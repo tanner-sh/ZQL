@@ -4,9 +4,9 @@
 //! LOB-aware batching (max 1000 rows / 32 MiB), L1/L2/L3_FULL_HASH verification,
 //! and Markdown report generation.
 
-pub mod package;
 mod artifacts;
 mod overlap;
+pub mod package;
 mod submit;
 pub use submit::MigrationTask;
 
@@ -16,22 +16,9 @@ use crate::i18n::migration::MigrationMsg;
 use crate::storage::BackupStorageRegistry;
 use chrono::{TimeZone, Utc};
 use futures::stream::{self, StreamExt};
-use zql_core::schema_export_order::{ExportOrderEdge, ExportOrderNode, order_schema_export};
-use zql_core::{
-    CellValue, ColumnInfo, ConnectionProfile, DbType, Environment, ErrorCode, ExecutionGuard,
-    ZqlError, ZqlResult, ObjectDetail,
-};
-use zql_dialects::DialectRegistry;
-use zql_dialects::type_mapping::{
-    CanonicalTypeKind, map_type_to_dialect, normalize_type,
-};
-use zql_engine::{DbSession, EngineHub, QueryBatch, SshTunnelGuard};
-use zql_store::{
-    MigrationArtifactRecord, MigrationItemRecord, MigrationJobRecord, NewAuditEvent, Store,
-};
 use package::{
-    ZQLB_FORMAT_VERSION, ZqlPackageReader, ZqlPackageWriter, ZqlbCell, PackageManifest,
-    PackageSchema,
+    PackageManifest, PackageSchema, ZQLB_FORMAT_VERSION, ZqlPackageReader, ZqlPackageWriter,
+    ZqlbCell,
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -40,6 +27,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+use zql_core::schema_export_order::{ExportOrderEdge, ExportOrderNode, order_schema_export};
+use zql_core::{
+    CellValue, ColumnInfo, ConnectionProfile, DbType, Environment, ErrorCode, ExecutionGuard,
+    ObjectDetail, ZqlError, ZqlResult,
+};
+use zql_dialects::DialectRegistry;
+use zql_dialects::type_mapping::{CanonicalTypeKind, map_type_to_dialect, normalize_type};
+use zql_engine::{DbSession, EngineHub, QueryBatch, SshTunnelGuard};
+use zql_store::{
+    MigrationArtifactRecord, MigrationItemRecord, MigrationJobRecord, NewAuditEvent, Store,
+};
 
 pub const DEFAULT_MIGRATION_CONCURRENCY: usize = 4;
 pub const MAX_MIGRATION_CONCURRENCY: usize = 8;
@@ -360,10 +358,18 @@ impl MigrationEngine {
     /// DDL preview, program object warnings, and production/readonly policy checks.
     pub async fn assess(&self, req: &MigrationAssessRequest) -> ZqlResult<MigrationAssessment> {
         if req.options.column_type_overrides.values().any(|value| {
-            let ty=value.trim();
-            let (name,args)=ty.split_once('(').map_or((ty,None),|(name,args)|(name,Some(args)));
-            name.trim().is_empty() || !name.chars().all(|c|c.is_ascii_alphanumeric()||c=='_'||c==' ')
-                || args.is_some_and(|s|!s.strip_suffix(')').is_some_and(|v|v.split(',').all(|n|n.trim().parse::<u32>().is_ok())))
+            let ty = value.trim();
+            let (name, args) = ty
+                .split_once('(')
+                .map_or((ty, None), |(name, args)| (name, Some(args)));
+            name.trim().is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ' ')
+                || args.is_some_and(|s| {
+                    !s.strip_suffix(')')
+                        .is_some_and(|v| v.split(',').all(|n| n.trim().parse::<u32>().is_ok()))
+                })
         }) {
             return Err(ZqlError::bad_request(
                 MigrationMsg::InvalidTypeOverride.text(),
@@ -383,26 +389,27 @@ impl MigrationEngine {
             };
 
         let mut policy_warnings = Vec::new();
-        let (target_db_type, target_jdbc_url) = if let Some(target_conn_id) = req.target_connection_id {
-            let target_conn = self.store.get_connection(target_conn_id)?;
-            if target_conn.readonly {
-                policy_warnings.push(MigrationMsg::TargetReadonlyWarning.text().to_string());
-            }
-            if target_conn.environment == Environment::Prod
-                && ExecutionGuard::check_production(
-                    &target_conn,
-                    req.options.production_confirmation.as_deref(),
-                )
-                .is_err()
-            {
-                policy_warnings.push(i18n::format_target_prod_warning(&target_conn.name));
-            }
-            (target_conn.db_type, target_conn.jdbc_url)
-        } else if let Some(dt) = req.target_db_type {
-            (dt, String::new())
-        } else {
-            (source_db_type, String::new())
-        };
+        let (target_db_type, target_jdbc_url) =
+            if let Some(target_conn_id) = req.target_connection_id {
+                let target_conn = self.store.get_connection(target_conn_id)?;
+                if target_conn.readonly {
+                    policy_warnings.push(MigrationMsg::TargetReadonlyWarning.text().to_string());
+                }
+                if target_conn.environment == Environment::Prod
+                    && ExecutionGuard::check_production(
+                        &target_conn,
+                        req.options.production_confirmation.as_deref(),
+                    )
+                    .is_err()
+                {
+                    policy_warnings.push(i18n::format_target_prod_warning(&target_conn.name));
+                }
+                (target_conn.db_type, target_conn.jdbc_url)
+            } else if let Some(dt) = req.target_db_type {
+                (dt, String::new())
+            } else {
+                (source_db_type, String::new())
+            };
 
         // Compute topological FK dependency order
         let nodes: Vec<ExportOrderNode> = source_details
@@ -428,11 +435,7 @@ impl MigrationEngine {
         }
         let order_res = order_schema_export(&nodes, &edges);
         let ordered_names: Vec<String> = order_res.ordered.iter().map(|n| n.name.clone()).collect();
-        let cyclic_tables: Vec<String> = order_res
-            .cycles
-            .into_iter()
-            .flatten()
-            .collect();
+        let cyclic_tables: Vec<String> = order_res.cycles.into_iter().flatten().collect();
         let order_index: HashMap<String, usize> = ordered_names
             .iter()
             .enumerate()
@@ -459,7 +462,8 @@ impl MigrationEngine {
                 &self.store.get_connection(dst)?,
                 req.target_schema.as_deref(),
                 &table_assessments,
-            ).await?;
+            )
+            .await?;
         }
         let ready = policy_warnings.is_empty() && !table_assessments.is_empty();
         Ok(MigrationAssessment {
@@ -481,17 +485,23 @@ impl MigrationEngine {
         &self,
         req: DirectMigrationRequest,
     ) -> ZqlResult<MigrationRunSummary> {
-        self.start_direct_migration_run(req,None).await
+        self.start_direct_migration_run(req, None).await
     }
 
-    async fn start_direct_migration_run(&self,req:DirectMigrationRequest,accepted:Option<tokio::sync::oneshot::Sender<MigrationJobRecord>>)->ZqlResult<MigrationRunSummary>{
+    async fn start_direct_migration_run(
+        &self,
+        req: DirectMigrationRequest,
+        accepted: Option<tokio::sync::oneshot::Sender<MigrationJobRecord>>,
+    ) -> ZqlResult<MigrationRunSummary> {
         let target_conn = self.store.get_connection(req.target_connection_id)?;
         enforce_target_write_policy(&target_conn, &req.options)?;
         let source_conn = self.store.get_connection(req.source_connection_id)?;
         // 旧版单字段仅在没有生产目标时可表示源连接确认。
-        let source_confirmation = req.options.source_production_confirmation.as_deref()
-            .or(req.options.production_confirmation.as_deref()
-                .filter(|_| target_conn.environment != Environment::Prod));
+        let source_confirmation = req.options.source_production_confirmation.as_deref().or(req
+            .options
+            .production_confirmation
+            .as_deref()
+            .filter(|_| target_conn.environment != Environment::Prod));
         ExecutionGuard::check_production(&source_conn, source_confirmation)?;
 
         let assessment = self
@@ -545,7 +555,7 @@ impl MigrationEngine {
             finished_at: None,
             created_at: now,
         })?;
-        let mut running=submit::RunningJob::new(&self.store,job.id);
+        let mut running = submit::RunningJob::new(&self.store, job.id);
 
         let mut items = Vec::with_capacity(assessment.tables.len());
         for (idx, tbl) in assessment.tables.iter().enumerate() {
@@ -592,8 +602,10 @@ impl MigrationEngine {
             )
             .await?;
         let cancel = op_guard.cancel_token();
-        running.cancel=Some(cancel.clone());
-        if let Some(tx)=accepted {let _=tx.send(job.clone());}
+        running.cancel = Some(cancel.clone());
+        if let Some(tx) = accepted {
+            let _ = tx.send(job.clone());
+        }
 
         // Load full source table details for column types
         let (_, _, source_details, _) = self
@@ -709,9 +721,9 @@ impl MigrationEngine {
             .collect()
             .await;
 
-        let verification = self.verify_before_finish(
-            job.id, req.options.verification_level, &op_guard,
-        ).await?;
+        let verification = self
+            .verify_before_finish(job.id, req.options.verification_level, &op_guard)
+            .await?;
         self.finalize_job_counts(job.id, cancel.is_cancelled())?;
         op_guard.finish();
 
@@ -749,14 +761,20 @@ impl MigrationEngine {
         &self,
         req: ExportArtifactRequest,
     ) -> ZqlResult<MigrationRunSummary> {
-        self.export_to_artifact_run(req,None).await
+        self.export_to_artifact_run(req, None).await
     }
 
-    async fn export_to_artifact_run(&self,req:ExportArtifactRequest,accepted:Option<tokio::sync::oneshot::Sender<MigrationJobRecord>>)->ZqlResult<MigrationRunSummary>{
+    async fn export_to_artifact_run(
+        &self,
+        req: ExportArtifactRequest,
+        accepted: Option<tokio::sync::oneshot::Sender<MigrationJobRecord>>,
+    ) -> ZqlResult<MigrationRunSummary> {
         let source_conn = self.store.get_connection(req.source_connection_id)?;
         ExecutionGuard::check_production(
             &source_conn,
-            req.options.source_production_confirmation.as_deref()
+            req.options
+                .source_production_confirmation
+                .as_deref()
                 .or(req.options.production_confirmation.as_deref()),
         )?;
         let (source_db_type, source_schema, source_details, _) = self
@@ -787,8 +805,8 @@ impl MigrationEngine {
         } else {
             format!("{base_name}.zqlpkg")
         };
-        let artifact_path = migrations_dir.join(format!("{}.zqlpkg",uuid::Uuid::new_v4()));
-        let mut cleanup=artifacts::TempPackage::new(artifact_path.clone());
+        let artifact_path = migrations_dir.join(format!("{}.zqlpkg", uuid::Uuid::new_v4()));
+        let mut cleanup = artifacts::TempPackage::new(artifact_path.clone());
 
         let now = Utc::now().to_rfc3339();
         let job = self.store.insert_migration_job(&MigrationJobRecord {
@@ -822,7 +840,7 @@ impl MigrationEngine {
             finished_at: None,
             created_at: now,
         })?;
-        let mut running=submit::RunningJob::new(&self.store,job.id);
+        let mut running = submit::RunningJob::new(&self.store, job.id);
 
         let op_key = format!("migration-export-{}", job.id);
         let op_guard = self
@@ -836,15 +854,13 @@ impl MigrationEngine {
             )
             .await?;
         let cancel = op_guard.cancel_token();
-        running.cancel=Some(cancel.clone());
-        if let Some(tx)=accepted {let _=tx.send(job.clone());}
+        running.cancel = Some(cancel.clone());
+        if let Some(tx) = accepted {
+            let _ = tx.send(job.clone());
+        }
 
-        let mut writer = ZqlPackageWriter::create(
-            &artifact_path,
-            source_db_type,
-            None,
-            source_schema.clone(),
-        )?;
+        let mut writer =
+            ZqlPackageWriter::create(&artifact_path, source_db_type, None, source_schema.clone())?;
         writer.write_schema(&PackageSchema {
             source_db_type,
             source_schema: source_schema.clone(),
@@ -893,10 +909,10 @@ impl MigrationEngine {
                 detail.schema_name.as_deref().or(source_schema.as_deref()),
                 &detail.name,
             );
-            let base_sql = build_ordered_select_sql(source_dialect.as_ref(), &qualified, Some(detail));
+            let base_sql =
+                build_ordered_select_sql(source_dialect.as_ref(), &qualified, Some(detail));
             let col_names: Vec<String> = detail.columns.iter().map(|c| c.name.clone()).collect();
-            let col_hints: Vec<Option<&ColumnInfo>> =
-                detail.columns.iter().map(Some).collect();
+            let col_hints: Vec<Option<&ColumnInfo>> = detail.columns.iter().map(Some).collect();
 
             let pooled = self.engine.pools.borrow(req.source_connection_id).await?;
             self.engine.pools.ensure_current(&source_conn)?;
@@ -1022,7 +1038,10 @@ impl MigrationEngine {
                                     source_dialect.pagination_helper_column().and_then(|h| {
                                         qr.columns
                                             .last()
-                                            .filter(|c| c.label.eq_ignore_ascii_case(h) || c.key.eq_ignore_ascii_case(h))
+                                            .filter(|c| {
+                                                c.label.eq_ignore_ascii_case(h)
+                                                    || c.key.eq_ignore_ascii_case(h)
+                                            })
                                             .map(|_| qr.columns.len() - 1)
                                     })
                                 })
@@ -1098,7 +1117,7 @@ impl MigrationEngine {
         }
 
         if cancel.is_cancelled() {
-            self.finalize_job_counts(job.id,true)?;
+            self.finalize_job_counts(job.id, true)?;
             return Err(ZqlError::new(
                 409,
                 ErrorCode::SqlCancelled,
@@ -1106,7 +1125,7 @@ impl MigrationEngine {
             ));
         }
         let manifest: PackageManifest = writer.finish()?;
-        let (checksum,file_size)=artifacts::file_digest(&artifact_path)?;
+        let (checksum, file_size) = artifacts::file_digest(&artifact_path)?;
 
         // Optional remote storage upload (use flat filename compatible with Local/Mount/SFTP/FTP adapters)
         let mut uploaded_remote_path = req
@@ -1135,26 +1154,29 @@ impl MigrationEngine {
             uploaded_remote_path = Some(stored);
         }
 
-        let artifact = self.store.insert_migration_artifact(&MigrationArtifactRecord {
-            id: 0,
-            name: file_name.clone(),
-            file_path: artifact_path.to_string_lossy().to_string(),
-            storage_profile_id: req.storage_profile_id,
-            remote_path: uploaded_remote_path,
-            file_size,
-            checksum,
-            source_db_type: source_db_type.code().to_string(),
-            source_version: None,
-            source_schema: source_schema.clone(),
-            format_version: i32::from(ZQLB_FORMAT_VERSION),
-            table_count: manifest.table_count as i64,
-            total_rows: manifest.total_rows as i64,
-            total_bytes: manifest.total_bytes as i64,
-            manifest_json: serde_json::to_string(&manifest).unwrap_or_else(|_| "{}".to_string()),
-            owner_user_id: None,
-            created_at: Utc::now().to_rfc3339(),
-            expires_at: None,
-        })?;
+        let artifact = self
+            .store
+            .insert_migration_artifact(&MigrationArtifactRecord {
+                id: 0,
+                name: file_name.clone(),
+                file_path: artifact_path.to_string_lossy().to_string(),
+                storage_profile_id: req.storage_profile_id,
+                remote_path: uploaded_remote_path,
+                file_size,
+                checksum,
+                source_db_type: source_db_type.code().to_string(),
+                source_version: None,
+                source_schema: source_schema.clone(),
+                format_version: i32::from(ZQLB_FORMAT_VERSION),
+                table_count: manifest.table_count as i64,
+                total_rows: manifest.total_rows as i64,
+                total_bytes: manifest.total_bytes as i64,
+                manifest_json: serde_json::to_string(&manifest)
+                    .unwrap_or_else(|_| "{}".to_string()),
+                owner_user_id: None,
+                created_at: Utc::now().to_rfc3339(),
+                expires_at: None,
+            })?;
 
         cleanup.keep();
         self.store.with_conn(|conn| {
@@ -1199,10 +1221,14 @@ impl MigrationEngine {
         &self,
         req: ImportArtifactRequest,
     ) -> ZqlResult<MigrationRunSummary> {
-        self.import_from_artifact_run(req,None).await
+        self.import_from_artifact_run(req, None).await
     }
 
-    async fn import_from_artifact_run(&self,req:ImportArtifactRequest,accepted:Option<tokio::sync::oneshot::Sender<MigrationJobRecord>>)->ZqlResult<MigrationRunSummary>{
+    async fn import_from_artifact_run(
+        &self,
+        req: ImportArtifactRequest,
+        accepted: Option<tokio::sync::oneshot::Sender<MigrationJobRecord>>,
+    ) -> ZqlResult<MigrationRunSummary> {
         let artifact = self.get_artifact(req.artifact_id)?;
         let target_conn = self.store.get_connection(req.target_connection_id)?;
         enforce_target_write_policy(&target_conn, &req.options)?;
@@ -1273,7 +1299,7 @@ impl MigrationEngine {
             finished_at: None,
             created_at: now,
         })?;
-        let mut running=submit::RunningJob::new(&self.store,job.id);
+        let mut running = submit::RunningJob::new(&self.store, job.id);
 
         let table_meta_by_name: HashMap<String, package::PackageTableMeta> = reader
             .manifest
@@ -1327,8 +1353,10 @@ impl MigrationEngine {
             )
             .await?;
         let cancel = op_guard.cancel_token();
-        running.cancel=Some(cancel.clone());
-        if let Some(tx)=accepted {let _=tx.send(job.clone());}
+        running.cancel = Some(cancel.clone());
+        if let Some(tx) = accepted {
+            let _ = tx.send(job.clone());
+        }
 
         // Phase 1: DDL sequentially in topological order
         let mut work_items = Vec::new();
@@ -1426,9 +1454,9 @@ impl MigrationEngine {
             .collect()
             .await;
 
-        let verification = self.verify_before_finish(
-            job.id, req.options.verification_level, &op_guard,
-        ).await?;
+        let verification = self
+            .verify_before_finish(job.id, req.options.verification_level, &op_guard)
+            .await?;
         self.finalize_job_counts(job.id, cancel.is_cancelled())?;
         op_guard.finish();
 
@@ -1462,16 +1490,18 @@ impl MigrationEngine {
     }
 
     /// Retry only the failed items of an existing migration job (resumable checkpoints).
-    pub async fn retry_failed(
+    pub async fn retry_failed(&self, job_id: i64, actor: &str) -> ZqlResult<MigrationRunSummary> {
+        self.retry_confirmed(job_id, actor, None).await
+    }
+
+    pub async fn retry_confirmed(
         &self,
         job_id: i64,
         actor: &str,
+        confirmation: Option<String>,
     ) -> ZqlResult<MigrationRunSummary> {
-        self.retry_confirmed(job_id,actor,None).await
-    }
-
-    pub async fn retry_confirmed(&self,job_id:i64,actor:&str,confirmation:Option<String>)->ZqlResult<MigrationRunSummary>{
-        self.retry_with_confirmations(job_id, actor, None, confirmation).await
+        self.retry_with_confirmations(job_id, actor, None, confirmation)
+            .await
     }
 
     pub async fn retry_with_confirmations(
@@ -1489,14 +1519,14 @@ impl MigrationEngine {
             .collect();
 
         if failed_items.is_empty() {
-            return Err(ZqlError::bad_request(
-                i18n::format_retry_no_failed_items(job_id),
-            ));
+            return Err(ZqlError::bad_request(i18n::format_retry_no_failed_items(
+                job_id,
+            )));
         }
 
-        let target_conn_id = job.target_connection_id.ok_or_else(|| {
-            ZqlError::bad_request(MigrationMsg::RetryRequiresTarget.text())
-        })?;
+        let target_conn_id = job
+            .target_connection_id
+            .ok_or_else(|| ZqlError::bad_request(MigrationMsg::RetryRequiresTarget.text()))?;
         let target_conn = self.store.get_connection(target_conn_id)?;
         let mut options: MigrationOptions = serde_json::from_str(&job.options_json)
             .map_err(|_| ZqlError::bad_request(MigrationMsg::InvalidJobOptions.text()))?;
@@ -1507,27 +1537,27 @@ impl MigrationEngine {
             .assessment_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
-            .ok_or_else(|| {
-                ZqlError::bad_request(MigrationMsg::MissingAssessmentMetadata.text())
-            })?;
+            .ok_or_else(|| ZqlError::bad_request(MigrationMsg::MissingAssessmentMetadata.text()))?;
         let retry_source = if job.source_kind == "ARTIFACT" {
-            let id = job
-                .source_artifact_id
-                .ok_or_else(|| ZqlError::bad_request(MigrationMsg::MissingSourceArtifactId.text()))?;
+            let id = job.source_artifact_id.ok_or_else(|| {
+                ZqlError::bad_request(MigrationMsg::MissingSourceArtifactId.text())
+            })?;
             self.load_source_from_artifact(id, &[]).await?;
             None
         } else {
-            let id = job
-                .source_connection_id
-                .ok_or_else(|| {
-                    ZqlError::bad_request(MigrationMsg::MissingSourceConnectionId.text())
-                })?;
+            let id = job.source_connection_id.ok_or_else(|| {
+                ZqlError::bad_request(MigrationMsg::MissingSourceConnectionId.text())
+            })?;
             let source = self.store.get_connection(id)?;
             ExecutionGuard::check_production(&source, source_confirmation.as_deref())?;
             self.reject_overlapping_tables(
-                &source, job.source_schema.as_deref(), &target_conn, job.target_schema.as_deref(),
+                &source,
+                job.source_schema.as_deref(),
+                &target_conn,
+                job.target_schema.as_deref(),
                 &assessment.tables,
-            ).await?;
+            )
+            .await?;
             Some(source)
         };
         let tbl_map: HashMap<String, TableAssessment> = assessment
@@ -1555,8 +1585,10 @@ impl MigrationEngine {
         self.store.with_conn(|conn| {
             conn.execute(
                 "UPDATE migration_job SET status='RUNNING', phase='RETRY', finished_at=NULL,
-                 verify_status=NULL, verify_report_json=NULL WHERE id=?1", params![job_id],
-            ).map_err(sqlite_err)?;
+                 verify_status=NULL, verify_report_json=NULL WHERE id=?1",
+                params![job_id],
+            )
+            .map_err(sqlite_err)?;
             Ok(())
         })?;
         let mut running = submit::RunningJob::new(&self.store, job_id);
@@ -1611,11 +1643,9 @@ impl MigrationEngine {
 
             update_item_running_in_store(&self.store, item.id)?;
             let res = if job.source_kind == "ARTIFACT" {
-                let artifact_id = job
-                    .source_artifact_id
-                    .ok_or_else(|| {
-                        ZqlError::bad_request(MigrationMsg::MissingSourceArtifactId.text())
-                    })?;
+                let artifact_id = job.source_artifact_id.ok_or_else(|| {
+                    ZqlError::bad_request(MigrationMsg::MissingSourceArtifactId.text())
+                })?;
                 let artifact = self.get_artifact(artifact_id)?;
                 import_table_from_artifact(
                     &self.engine,
@@ -1713,7 +1743,8 @@ impl MigrationEngine {
             )
             .await?;
         guard.update_progress(Some("VERIFY"), 0, None).await;
-        self.verify_with_token(job_id, level, &guard.cancel_token()).await
+        self.verify_with_token(job_id, level, &guard.cancel_token())
+            .await
     }
 
     async fn verify_before_finish(
@@ -1743,9 +1774,9 @@ impl MigrationEngine {
     ) -> ZqlResult<MigrationVerificationReport> {
         let job = self.get_job(job_id)?;
         let items = self.list_job_items(job_id)?;
-        let target_conn_id = job.target_connection_id.ok_or_else(|| {
-            ZqlError::bad_request(MigrationMsg::VerifyRequiresTarget.text())
-        })?;
+        let target_conn_id = job
+            .target_connection_id
+            .ok_or_else(|| ZqlError::bad_request(MigrationMsg::VerifyRequiresTarget.text()))?;
         let target_conn = self.store.get_connection(target_conn_id)?;
         let target_dialect = self
             .dialects
@@ -1786,7 +1817,11 @@ impl MigrationEngine {
                 && let Ok(dst_detail) = self
                     .engine
                     .metadata
-                    .object_detail_shared(target_conn_id, job.target_schema.as_deref(), &item.target_name)
+                    .object_detail_shared(
+                        target_conn_id,
+                        job.target_schema.as_deref(),
+                        &item.target_name,
+                    )
                     .await
             {
                 binary_cols = binary_mask_from_detail(&dst_detail);
@@ -2136,9 +2171,7 @@ impl MigrationEngine {
                     .into_iter()
                     .filter(|t| {
                         filter_owned.is_empty()
-                            || filter_owned
-                                .iter()
-                                .any(|f| f.eq_ignore_ascii_case(&t.name))
+                            || filter_owned.iter().any(|f| f.eq_ignore_ascii_case(&t.name))
                     })
                     .collect();
                 Ok((
@@ -2165,7 +2198,10 @@ impl MigrationEngine {
         let target_db_type = target.db_type;
         let target_dialect = self.dialects.dialect_for(target_db_type, &target.jdbc_url);
         // Invalidate target metadata cache before existence check so Fail/Skip never rely on stale data (P2-12).
-        self.engine.metadata.invalidate_connection(target_conn_id).await;
+        self.engine
+            .metadata
+            .invalidate_connection(target_conn_id)
+            .await;
         let existing = self
             .engine
             .metadata
@@ -2173,10 +2209,12 @@ impl MigrationEngine {
             .await?;
         let target_key = overlap::object_key(target, &tbl.target_name);
         let exists = existing.iter().any(|o| {
-            o.object_type.eq_ignore_ascii_case("TABLE") && overlap::object_key(target, &o.name) == target_key
+            o.object_type.eq_ignore_ascii_case("TABLE")
+                && overlap::object_key(target, &o.name) == target_key
         });
 
-        let qualified = qualify_table_name(target_dialect.as_ref(), target_schema, &tbl.target_name);
+        let qualified =
+            qualify_table_name(target_dialect.as_ref(), target_schema, &tbl.target_name);
         if exists {
             match conflict_mode {
                 MigrationConflictMode::Fail => {
@@ -2206,8 +2244,7 @@ impl MigrationEngine {
             }
         }
 
-        self.exec_ddl(target, tbl.target_create_ddl.clone())
-            .await?;
+        self.exec_ddl(target, tbl.target_create_ddl.clone()).await?;
 
         let mut index_warnings = Vec::new();
         let mut unique_index_errors = Vec::new();
@@ -2239,7 +2276,10 @@ impl MigrationEngine {
                 }
             }
         }
-        self.engine.metadata.invalidate_connection(target_conn_id).await;
+        self.engine
+            .metadata
+            .invalidate_connection(target_conn_id)
+            .await;
         if !unique_index_errors.is_empty() {
             return Err(ZqlError::bad_request(unique_index_errors.join("; ")));
         }
@@ -2329,7 +2369,10 @@ impl MigrationEngine {
                     .execute_query(&paged, &[], L2_SAMPLE_LIMIT, 180, cancel.clone())
                     .await?;
                 crate::strip_pagination_helper_column(&mut qr, dialect);
-                Some(accumulate_rows_digest_with_binary_mask(&qr.rows, binary_cols))
+                Some(accumulate_rows_digest_with_binary_mask(
+                    &qr.rows,
+                    binary_cols,
+                ))
             }
             VerificationLevel::L3FullHash => {
                 let mut acc = RowDigestAccumulator::new();
@@ -2452,7 +2495,15 @@ impl MigrationEngine {
                      phase = 'DONE', completed_items = ?2, failed_items = ?3,
                      total_rows = ?4, migrated_rows = ?4, migrated_bytes = ?5, finished_at = ?6
                  WHERE id = ?7",
-                params![status, completed, failed, migrated_rows, migrated_bytes, &now, job_id],
+                params![
+                    status,
+                    completed,
+                    failed,
+                    migrated_rows,
+                    migrated_bytes,
+                    &now,
+                    job_id
+                ],
             )
             .map_err(sqlite_err)?;
             Ok(())
@@ -2529,7 +2580,11 @@ fn enforce_target_write_policy(
     options: &MigrationOptions,
 ) -> ZqlResult<()> {
     ExecutionGuard::check_execution(
-        target, zql_core::StatementKind::Ddl, options.production_confirmation.as_deref(), &[], false,
+        target,
+        zql_core::StatementKind::Ddl,
+        options.production_confirmation.as_deref(),
+        &[],
+        false,
     )
 }
 
@@ -2572,13 +2627,20 @@ fn build_table_assessment(
             // ClickHouse columns are non-nullable by default; nullable non-PK columns wrap in Nullable(T).
             let ch_type = if col.nullable
                 && !col.primary_key
-                && !target_type.trim().to_ascii_lowercase().starts_with("nullable(")
+                && !target_type
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("nullable(")
             {
                 format!("Nullable({target_type})")
             } else {
                 target_type.clone()
             };
-            format!("{} {}", target_dialect.quote_identifier(&target_col), ch_type)
+            format!(
+                "{} {}",
+                target_dialect.quote_identifier(&target_col),
+                ch_type
+            )
         } else {
             let mut d = format!(
                 "{} {}",
@@ -2682,7 +2744,8 @@ async fn copy_table_direct(
     cancel: &CancellationToken,
 ) -> ZqlResult<(u64, u64)> {
     let source_dialect = dialects.dialect_for(source.db_type, &source.jdbc_url);
-    let src_qualified = qualify_table_name(source_dialect.as_ref(), source_schema, &tbl.source_name);
+    let src_qualified =
+        qualify_table_name(source_dialect.as_ref(), source_schema, &tbl.source_name);
     let base_sql = build_ordered_select_sql(source_dialect.as_ref(), &src_qualified, detail);
 
     let target_cols: Vec<String> = tbl
@@ -2757,7 +2820,10 @@ async fn copy_table_direct(
                             r.iter()
                                 .enumerate()
                                 .map(|(i, v)| {
-                                    ZqlbCell::from_cell_value(v, col_hints.get(i).copied().flatten())
+                                    ZqlbCell::from_cell_value(
+                                        v,
+                                        col_hints.get(i).copied().flatten(),
+                                    )
                                 })
                                 .collect()
                         })
@@ -2832,7 +2898,9 @@ async fn copy_table_direct(
                     source_dialect.pagination_helper_column().and_then(|h| {
                         qr.columns
                             .last()
-                            .filter(|c| c.label.eq_ignore_ascii_case(h) || c.key.eq_ignore_ascii_case(h))
+                            .filter(|c| {
+                                c.label.eq_ignore_ascii_case(h) || c.key.eq_ignore_ascii_case(h)
+                            })
                             .map(|_| qr.columns.len() - 1)
                     })
                 })
@@ -2951,7 +3019,10 @@ async fn import_table_from_artifact(
                             MigrationMsg::ImportCancelled.text(),
                         ));
                     }
-                    if event_tx.blocking_send(PartStreamEvent::Batch(batch)).is_err() {
+                    if event_tx
+                        .blocking_send(PartStreamEvent::Batch(batch))
+                        .is_err()
+                    {
                         return Err(ZqlError::new(
                             499,
                             ErrorCode::SqlCancelled,
@@ -2960,7 +3031,10 @@ async fn import_table_from_artifact(
                     }
                     Ok(())
                 })?;
-                if event_tx.blocking_send(PartStreamEvent::PartFinished).is_err() {
+                if event_tx
+                    .blocking_send(PartStreamEvent::PartFinished)
+                    .is_err()
+                {
                     return Err(ZqlError::new(
                         499,
                         ErrorCode::SqlCancelled,
@@ -3266,10 +3340,7 @@ pub(crate) fn build_insert_batch_sql(
         }
         tuples.push(format!("({})", vals.join(", ")));
     }
-    if !dialect.supports_multi_row_values()
-        && dialect.supports_insert_all()
-        && tuples.len() > 1
-    {
+    if !dialect.supports_multi_row_values() && dialect.supports_insert_all() && tuples.len() > 1 {
         let mut sql = String::with_capacity(tuples.len() * 64 + 32);
         sql.push_str("INSERT ALL\n");
         for tuple in &tuples {
@@ -3293,7 +3364,9 @@ pub(crate) fn build_insert_batch_sql(
 
 /// Identifies a single-column stable primary key suitable for deterministic Keyset Seek
 /// pagination (`WHERE pk > last_pk ORDER BY pk ASC`), excluding lossy float/LOB/temporal types.
-pub(crate) fn single_stable_pk_column(detail: Option<&ObjectDetail>) -> Option<(usize, &ColumnInfo)> {
+pub(crate) fn single_stable_pk_column(
+    detail: Option<&ObjectDetail>,
+) -> Option<(usize, &ColumnInfo)> {
     let d = detail?;
     let mut found: Option<(usize, &ColumnInfo)> = None;
     for (idx, col) in d.columns.iter().enumerate() {
@@ -3333,7 +3406,10 @@ pub(crate) fn build_keyset_page_query(
     let pk_kind = normalize_type(&pk_col.type_name).kind;
     let where_clause = match last_pk {
         None => String::new(),
-        Some(CellValue::Int(n)) => format!(" WHERE {quoted_pk} > {}", dialect.literal(&CellValue::Int(*n))),
+        Some(CellValue::Int(n)) => format!(
+            " WHERE {quoted_pk} > {}",
+            dialect.literal(&CellValue::Int(*n))
+        ),
         Some(CellValue::String(s)) => {
             if pk_kind == CanonicalTypeKind::Decimal && is_valid_sql_decimal(s) {
                 format!(" WHERE {quoted_pk} > {}", s.trim())
@@ -3464,9 +3540,9 @@ fn format_cell_sql_literal(
         ZqlbCell::Decimal(s) => {
             let trimmed = s.trim();
             if !is_valid_sql_decimal(trimmed) {
-                return Err(ZqlError::bad_request(
-                    i18n::format_invalid_decimal_literal(trimmed),
-                ));
+                return Err(ZqlError::bad_request(i18n::format_invalid_decimal_literal(
+                    trimmed,
+                )));
             }
             Ok(trimmed.to_string())
         }
@@ -3701,10 +3777,7 @@ fn canonical_temporal_str(raw: &str) -> Option<String> {
     let mut frac_trimmed = "";
     let mut nanos: u32 = 0;
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let frac_len = after_dot
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
+        let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
         if frac_len == 0 || frac_len > 9 {
             return None;
         }
@@ -3734,19 +3807,20 @@ fn canonical_temporal_str(raw: &str) -> Option<String> {
             _ => return None,
         };
         let tz_body = &rest[1..];
-        let (tz_h, tz_m): (i32, i32) = if tz_body.len() == 2 && tz_body.bytes().all(|b| b.is_ascii_digit()) {
-            (tz_body.parse().ok()?, 0)
-        } else if tz_body.len() == 4 && tz_body.bytes().all(|b| b.is_ascii_digit()) {
-            (tz_body[0..2].parse().ok()?, tz_body[2..4].parse().ok()?)
-        } else if tz_body.len() == 5
-            && tz_body.as_bytes()[2] == b':'
-            && tz_body[0..2].bytes().all(|b| b.is_ascii_digit())
-            && tz_body[3..5].bytes().all(|b| b.is_ascii_digit())
-        {
-            (tz_body[0..2].parse().ok()?, tz_body[3..5].parse().ok()?)
-        } else {
-            return None;
-        };
+        let (tz_h, tz_m): (i32, i32) =
+            if tz_body.len() == 2 && tz_body.bytes().all(|b| b.is_ascii_digit()) {
+                (tz_body.parse().ok()?, 0)
+            } else if tz_body.len() == 4 && tz_body.bytes().all(|b| b.is_ascii_digit()) {
+                (tz_body[0..2].parse().ok()?, tz_body[2..4].parse().ok()?)
+            } else if tz_body.len() == 5
+                && tz_body.as_bytes()[2] == b':'
+                && tz_body[0..2].bytes().all(|b| b.is_ascii_digit())
+                && tz_body[3..5].bytes().all(|b| b.is_ascii_digit())
+            {
+                (tz_body[0..2].parse().ok()?, tz_body[3..5].parse().ok()?)
+            } else {
+                return None;
+            };
         if tz_h > 23 || tz_m > 59 {
             return None;
         }
@@ -3755,7 +3829,10 @@ fn canonical_temporal_str(raw: &str) -> Option<String> {
 
     let offset = chrono::FixedOffset::east_opt(offset_secs)?;
     let ndt = date.and_time(chrono::NaiveTime::from_hms_nano_opt(hour, min, sec, nanos)?);
-    let utc = offset.from_local_datetime(&ndt).single()?.with_timezone(&Utc);
+    let utc = offset
+        .from_local_datetime(&ndt)
+        .single()?
+        .with_timezone(&Utc);
     let base = utc.format("%Y-%m-%d %H:%M:%S").to_string();
     let utc_nanos = utc.timestamp_subsec_nanos();
     if utc_nanos == 0 {
@@ -3768,7 +3845,10 @@ fn canonical_temporal_str(raw: &str) -> Option<String> {
 
 /// Detect code-like strings such as `"007"` or `"00"` that should remain strings rather than numbers.
 fn is_leading_zero_code(s: &str) -> bool {
-    let unsigned = s.strip_prefix('+').or_else(|| s.strip_prefix('-')).unwrap_or(s);
+    let unsigned = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .unwrap_or(s);
     unsigned.len() >= 2 && unsigned.starts_with('0') && unsigned.as_bytes()[1].is_ascii_digit()
 }
 
@@ -4172,8 +4252,14 @@ mod tests {
             let qualified = dialect.qualified_name(Some("app"), "orders");
             let first =
                 build_keyset_page_query(dialect.as_ref(), &qualified, &pk_col, None, 2000).unwrap();
-            assert!(!first.contains("OFFSET"), "{db:?} first page should not use OFFSET: {first}");
-            assert!(first.contains("ORDER BY"), "{db:?} missing ORDER BY: {first}");
+            assert!(
+                !first.contains("OFFSET"),
+                "{db:?} first page should not use OFFSET: {first}"
+            );
+            assert!(
+                first.contains("ORDER BY"),
+                "{db:?} missing ORDER BY: {first}"
+            );
 
             let next = build_keyset_page_query(
                 dialect.as_ref(),
@@ -4183,13 +4269,28 @@ mod tests {
                 2000,
             )
             .unwrap();
-            assert!(!next.contains("OFFSET"), "{db:?} next page should not use OFFSET: {next}");
-            assert!(next.contains("> 42000"), "{db:?} missing keyset predicate: {next}");
+            assert!(
+                !next.contains("OFFSET"),
+                "{db:?} next page should not use OFFSET: {next}"
+            );
+            assert!(
+                next.contains("> 42000"),
+                "{db:?} missing keyset predicate: {next}"
+            );
             if matches!(db, DbType::Oracle | DbType::OceanBaseOracle) {
-                assert!(next.contains("ROWNUM <= 2000"), "Oracle must push ROWNUM: {next}");
-                assert!(!next.contains("__ZQL_ROWNUM__"), "Oracle keyset avoids helper col: {next}");
+                assert!(
+                    next.contains("ROWNUM <= 2000"),
+                    "Oracle must push ROWNUM: {next}"
+                );
+                assert!(
+                    !next.contains("__ZQL_ROWNUM__"),
+                    "Oracle keyset avoids helper col: {next}"
+                );
             } else if db == DbType::SqlServer {
-                assert!(next.contains("SELECT TOP 2000"), "MSSQL must use TOP: {next}");
+                assert!(
+                    next.contains("SELECT TOP 2000"),
+                    "MSSQL must use TOP: {next}"
+                );
             } else {
                 assert!(next.contains("LIMIT 2000"), "{db:?} must use LIMIT: {next}");
             }
@@ -4213,7 +4314,10 @@ mod tests {
                 build_insert_batch_sql(d.as_ref(), db, "\"T\"", "\"ID\", \"NAME\"", &kinds, &batch)
                     .unwrap();
             assert!(multi_sql.starts_with("INSERT ALL\n"), "{db:?}: {multi_sql}");
-            assert!(multi_sql.ends_with("SELECT 1 FROM DUAL"), "{db:?}: {multi_sql}");
+            assert!(
+                multi_sql.ends_with("SELECT 1 FROM DUAL"),
+                "{db:?}: {multi_sql}"
+            );
             assert_eq!(multi_sql.matches("INTO \"T\"").count(), 2);
 
             // Single-row batch uses compact INSERT INTO instead of INSERT ALL
@@ -4412,9 +4516,11 @@ mod tests {
 
         // Oracle > 2000B HEXTORAW chunking
         let big = ZqlbCell::StreamBlob(vec![0xCD; 2_500]);
-        let ora_bin =
-            format_cell_sql_literal(&big, None, oracle.as_ref(), DbType::Oracle).unwrap();
-        assert!(ora_bin.contains(" || "), "Oracle >2000B blob must split with ||");
+        let ora_bin = format_cell_sql_literal(&big, None, oracle.as_ref(), DbType::Oracle).unwrap();
+        assert!(
+            ora_bin.contains(" || "),
+            "Oracle >2000B blob must split with ||"
+        );
         assert!(ora_bin.starts_with("HEXTORAW('"));
 
         // ClickHouse binary literal uses unhex(...)

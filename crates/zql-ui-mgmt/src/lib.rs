@@ -22,9 +22,7 @@ pub use backup_panel::{BackupPanelView, BackupSubTab};
 pub use config_archive_panel::{
     ConfigArchivePanelView, format_archive_import_summary, format_archive_import_summary_for,
 };
-pub use connections_panel::{
-    ConnectionsPanelView, build_structured_jdbc_url, filter_connections,
-};
+pub use connections_panel::{ConnectionsPanelView, build_structured_jdbc_url, filter_connections};
 pub use data_panels::{
     DataDiffPanelView, DataSearchPanelView, DataTransferPanelView, ScheduledExportsPanelView,
     SchemaDiffPanelView, SchemaExportPanelView, SchemaSnapshotsPanelView,
@@ -43,9 +41,7 @@ pub use mcp_clients::{
     install_mcp_client_config, uninstall_mcp_client_config,
 };
 pub use mcp_panel::{McpClientGuideKind, McpPanelView, build_mcp_client_guide_json};
-pub use migration_panel::{
-    MigrationPanelView, MigrationWizardMode, parse_column_type_overrides,
-};
+pub use migration_panel::{MigrationPanelView, MigrationWizardMode, parse_column_type_overrides};
 pub use ops_panels::{ServerInfoPanelView, SessionsPanelView};
 pub use settings_panels::{
     AboutSettingsPanelView, AppearanceSettingsPanelView, GeneralSettingsPanelView,
@@ -101,7 +97,10 @@ mod tests {
         let mut violations = Vec::new();
         let mut all_source = String::new();
 
-        for entry in std::fs::read_dir(&src_dir).expect("read mgmt src").flatten() {
+        for entry in std::fs::read_dir(&src_dir)
+            .expect("read mgmt src")
+            .flatten()
+        {
             let path = entry.path();
             if path.extension().is_none_or(|e| e != "rs") {
                 continue;

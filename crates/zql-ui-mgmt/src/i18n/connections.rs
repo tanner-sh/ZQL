@@ -617,15 +617,15 @@ pub fn format_driver_missing_companions(
     }
 }
 
-pub fn format_driver_missing_primary(
-    jars: &[String],
-    artifact_id: &str,
-    locale: Locale,
-) -> String {
+pub fn format_driver_missing_primary(jars: &[String], artifact_id: &str, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("{}（缺少主驱动 {}）", jars.join("、"), artifact_id),
         Locale::ZhTw => format!("{}（缺少主驅動 {}）", jars.join("、"), artifact_id),
-        Locale::En => format!("{} (missing primary driver: {})", jars.join(", "), artifact_id),
+        Locale::En => format!(
+            "{} (missing primary driver: {})",
+            jars.join(", "),
+            artifact_id
+        ),
     }
 }
 
@@ -657,10 +657,7 @@ pub fn format_connection_count(count: usize, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("共 {count} 个连接"),
         Locale::ZhTw => format!("共 {count} 個連線"),
-        Locale::En => format!(
-            "{count} {}",
-            en_plural(count, "connection", "connections")
-        ),
+        Locale::En => format!("{count} {}", en_plural(count, "connection", "connections")),
     }
 }
 

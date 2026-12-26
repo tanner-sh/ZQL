@@ -170,10 +170,14 @@ pub fn format_invalid_listen_host(host: &str) -> String {
             format!("无效的监听地址「{host}」，请使用 IPv4/IPv6 地址（如 0.0.0.0 或 127.0.0.1）。")
         }
         Locale::ZhTw => {
-            format!("無效的監聽位址「{host}」，請使用 IPv4/IPv6 位址（例如 0.0.0.0 或 127.0.0.1）。")
+            format!(
+                "無效的監聽位址「{host}」，請使用 IPv4/IPv6 位址（例如 0.0.0.0 或 127.0.0.1）。"
+            )
         }
         Locale::En => {
-            format!("Invalid listen host \"{host}\". Use an IPv4 or IPv6 address (e.g. 0.0.0.0 or 127.0.0.1).")
+            format!(
+                "Invalid listen host \"{host}\". Use an IPv4 or IPv6 address (e.g. 0.0.0.0 or 127.0.0.1)."
+            )
         }
     }
 }
@@ -246,10 +250,7 @@ mod tests {
             resolve_web_cli_locale_with(None, Some("zh-TW")),
             Locale::ZhTw
         );
-        assert_eq!(
-            resolve_web_cli_locale_with(None, Some("fr-FR")),
-            Locale::En
-        );
+        assert_eq!(resolve_web_cli_locale_with(None, Some("fr-FR")), Locale::En);
         assert_eq!(
             resolve_web_cli_locale_with(Some("zh-TW"), Some("zh-CN")),
             Locale::ZhTw
@@ -263,7 +264,12 @@ mod tests {
             Locale::En
         );
 
-        let args1: Vec<OsString> = vec!["zql-web".into(), "--lang".into(), "zh-TW".into(), "--help".into()];
+        let args1: Vec<OsString> = vec![
+            "zql-web".into(),
+            "--lang".into(),
+            "zh-TW".into(),
+            "--help".into(),
+        ];
         assert_eq!(prescan_lang_arg(&args1).as_deref(), Some("zh-TW"));
         let args2: Vec<OsString> = vec!["zql-web".into(), "--lang=zh-CN".into()];
         assert_eq!(prescan_lang_arg(&args2).as_deref(), Some("zh-CN"));

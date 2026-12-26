@@ -19,9 +19,7 @@ use zql_server::i18n::api::ApiMsg;
 use zql_server::i18n::auth::AuthMsg;
 use zql_server::i18n::mcp::McpMsg;
 use zql_server::i18n::web::WebMsg;
-use zql_server::{
-    AuthMode, ServerMode, ServerState, ZqlServer, ZqlServerConfig, ZqlServerOptions,
-};
+use zql_server::{AuthMode, ServerMode, ServerState, ZqlServer, ZqlServerConfig, ZqlServerOptions};
 use zql_store::{AppHome, AuditChainStatus, AuditLogQuery, CryptoService, Store};
 
 #[allow(deprecated)]
@@ -46,12 +44,7 @@ fn ephemeral_loopback() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
 }
 
-fn sqlite_conn_req(
-    name: &str,
-    url: String,
-    env: Environment,
-    readonly: bool,
-) -> ConnectionRequest {
+fn sqlite_conn_req(name: &str, url: String, env: Environment, readonly: bool) -> ConnectionRequest {
     ConnectionRequest {
         name: name.into(),
         db_type: DbType::Sqlite,
@@ -183,7 +176,12 @@ async fn concurrent_requests_across_awaits_have_zero_locale_crosstalk() {
     let ro_conn = services
         .engine
         .create_connection(
-            &sqlite_conn_req("ro-conc", temp_sqlite_url(&dir, "ro"), Environment::Dev, true),
+            &sqlite_conn_req(
+                "ro-conc",
+                temp_sqlite_url(&dir, "ro"),
+                Environment::Dev,
+                true,
+            ),
             "setup",
         )
         .unwrap();
@@ -279,7 +277,10 @@ async fn accept_language_weights_and_english_fallback_end_to_end() {
         .json()
         .await
         .unwrap();
-    assert_eq!(r_tw[0]["name"], ApiMsg::TemplateReadOnlyName.get(Locale::ZhTw));
+    assert_eq!(
+        r_tw[0]["name"],
+        ApiMsg::TemplateReadOnlyName.get(Locale::ZhTw)
+    );
 
     // Unmatched non-zh/en Accept-Language falls back to English even in Desktop mode!
     let r_fr: Value = client
@@ -291,7 +292,10 @@ async fn accept_language_weights_and_english_fallback_end_to_end() {
         .json()
         .await
         .unwrap();
-    assert_eq!(r_fr[0]["name"], ApiMsg::TemplateReadOnlyName.get(Locale::En));
+    assert_eq!(
+        r_fr[0]["name"],
+        ApiMsg::TemplateReadOnlyName.get(Locale::En)
+    );
     assert!(!contains_cjk(r_fr[0]["name"].as_str().unwrap()));
     assert!(!contains_cjk(r_fr[0]["description"].as_str().unwrap()));
 
@@ -341,7 +345,10 @@ async fn accept_language_weights_and_english_fallback_end_to_end() {
         .await
         .unwrap();
     assert_eq!(missing_en["code"], "NOT_FOUND");
-    assert_eq!(missing_en["message"], WebMsg::ApiPathNotFound.get(Locale::En));
+    assert_eq!(
+        missing_en["message"],
+        WebMsg::ApiPathNotFound.get(Locale::En)
+    );
     assert!(!contains_cjk(missing_en["message"].as_str().unwrap()));
 
     // Same 404 with X-Zql-Lang: zh-TW -> Traditional Chinese
@@ -393,7 +400,12 @@ async fn mcp_contract_english_tools_null_fields_localized_errors_and_pat_403() {
     let conn = services
         .engine
         .create_connection(
-            &sqlite_conn_req("dev-mcp", temp_sqlite_url(&dir, "dev"), Environment::Dev, false),
+            &sqlite_conn_req(
+                "dev-mcp",
+                temp_sqlite_url(&dir, "dev"),
+                Environment::Dev,
+                false,
+            ),
             "setup",
         )
         .unwrap();
@@ -416,7 +428,12 @@ async fn mcp_contract_english_tools_null_fields_localized_errors_and_pat_403() {
     store.update_mcp_settings(&settings).unwrap();
 
     let ro_agent = store
-        .create_mcp_agent("agent-i18n", false, false, &[(conn.id, McpAccessLevel::ReadOnly)])
+        .create_mcp_agent(
+            "agent-i18n",
+            false,
+            false,
+            &[(conn.id, McpAccessLevel::ReadOnly)],
+        )
         .unwrap();
 
     // Local admin + PAT for 403 regression
@@ -514,14 +531,21 @@ async fn mcp_contract_english_tools_null_fields_localized_errors_and_pat_403() {
             .unwrap();
         assert_eq!(q["result"]["isError"], false);
         let sc = &q["result"]["structuredContent"];
-        assert_eq!(sc["rows"][0][2], Value::Null, "explicit null column must be preserved");
+        assert_eq!(
+            sc["rows"][0][2],
+            Value::Null,
+            "explicit null column must be preserved"
+        );
         assert_eq!(sc["truncated"], true);
         let reason = sc["truncationReason"].as_str().unwrap();
         match loc {
             Locale::ZhCn => assert!(reason.contains("单元格"), "got {reason}"),
             Locale::ZhTw => assert!(reason.contains("儲存格"), "got {reason}"),
             Locale::En => {
-                assert!(!contains_cjk(reason), "English truncationReason leaked CJK: {reason}");
+                assert!(
+                    !contains_cjk(reason),
+                    "English truncationReason leaked CJK: {reason}"
+                );
                 assert!(reason.contains("truncated"), "got {reason}");
             }
         }
@@ -766,8 +790,14 @@ fn zql_web_cli_supports_trilingual_help_and_env_fallback() {
         .expect("run zql-web --help");
     assert!(out_default.status.success());
     let help_en = String::from_utf8_lossy(&out_default.stdout);
-    assert!(help_en.contains("ZQL standalone Web server"), "got: {help_en}");
-    assert!(!contains_cjk(&help_en), "English help leaked CJK: {help_en}");
+    assert!(
+        help_en.contains("ZQL standalone Web server"),
+        "got: {help_en}"
+    );
+    assert!(
+        !contains_cjk(&help_en),
+        "English help leaked CJK: {help_en}"
+    );
 
     // `--lang zh-CN --help`
     let out_cn = Command::new(bin)
@@ -797,8 +827,14 @@ fn zql_web_cli_supports_trilingual_help_and_env_fallback() {
         .expect("run ZQL_LANG=ja-JP zql-web --help");
     assert!(out_ja.status.success());
     let help_ja = String::from_utf8_lossy(&out_ja.stdout);
-    assert!(help_ja.contains("ZQL standalone Web server"), "got: {help_ja}");
-    assert!(!contains_cjk(&help_ja), "Fallback help leaked CJK: {help_ja}");
+    assert!(
+        help_ja.contains("ZQL standalone Web server"),
+        "got: {help_ja}"
+    );
+    assert!(
+        !contains_cjk(&help_ja),
+        "Fallback help leaked CJK: {help_ja}"
+    );
 
     // Localized runtime error output (`crypto-key adopt --key ""`)
     let err_tw = Command::new(bin)

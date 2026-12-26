@@ -68,7 +68,10 @@ pub fn format_oracle_temporal_literal(iso_text: &str) -> String {
     }
 
     let Some(time_colon) = normalized.find(':') else {
-        return format!("TO_DATE('{}', 'YYYY-MM-DD')", normalized.replace('\'', "''"));
+        return format!(
+            "TO_DATE('{}', 'YYYY-MM-DD')",
+            normalized.replace('\'', "''")
+        );
     };
 
     let after_colon = &normalized[time_colon..];
@@ -85,7 +88,12 @@ pub fn format_oracle_temporal_literal(iso_text: &str) -> String {
         // Check for trailing named timezone like `2026-09-09 12:34:56 UTC` or `Asia/Shanghai`
         if let Some(sp_rel) = after_colon.find(' ') {
             let tz_part = after_colon[sp_rel + 1..].trim();
-            if !tz_part.is_empty() && tz_part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+')) && tz_part.bytes().any(|b| b.is_ascii_alphabetic()) {
+            if !tz_part.is_empty()
+                && tz_part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'))
+                && tz_part.bytes().any(|b| b.is_ascii_alphabetic())
+            {
                 has_named_tz = true;
             }
         }
@@ -95,7 +103,13 @@ pub fn format_oracle_temporal_literal(iso_text: &str) -> String {
     let time_tail = &normalized[time_colon..];
     let tz_start = time_tail
         .find(['+', '-'])
-        .or_else(|| if has_named_tz { time_tail.find(' ') } else { None })
+        .or_else(|| {
+            if has_named_tz {
+                time_tail.find(' ')
+            } else {
+                None
+            }
+        })
         .unwrap_or(time_tail.len());
     let has_fraction = time_tail[..tz_start].contains('.');
 
@@ -177,8 +191,17 @@ pub fn export_result_to_file_with_dialect<R: CellRowSource + ?Sized>(
     options: &ExportOptions,
     db_type: Option<DbType>,
 ) -> ZqlResult<u64> {
-    export_result_to_file_inner(destination, format, columns, rows, options, db_type, None, || {})
-        .map(|opt| opt.unwrap_or(0))
+    export_result_to_file_inner(
+        destination,
+        format,
+        columns,
+        rows,
+        options,
+        db_type,
+        None,
+        || {},
+    )
+    .map(|opt| opt.unwrap_or(0))
 }
 
 /// Cancellable variant of [`export_result_to_file_with_dialect`].
@@ -247,23 +270,13 @@ fn export_result_to_file_inner<R: CellRowSource + ?Sized, F: FnOnce()>(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let part_path = parent.join(format!(
-        ".{stem}.{}.{nanos}.{seq}.part",
-        std::process::id()
-    ));
+    let part_path = parent.join(format!(".{stem}.{}.{nanos}.{seq}.part", std::process::id()));
     let write_outcome = (|| -> ZqlResult<Option<u64>> {
         let file = File::create(&part_path)
             .map_err(|e| ZqlError::internal(messages::format_export_create_tmp_failed(e)))?;
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
-        let completed = write_export_to_writer(
-            &mut writer,
-            format,
-            columns,
-            rows,
-            options,
-            db_type,
-            cancel,
-        )?;
+        let completed =
+            write_export_to_writer(&mut writer, format, columns, rows, options, db_type, cancel)?;
         if !completed {
             drop(writer);
             let _ = std::fs::remove_file(&part_path);
@@ -305,7 +318,8 @@ fn write_export_to_writer<W: Write + Seek, R: CellRowSource + ?Sized>(
     db_type: Option<DbType>,
     cancel: Option<&AtomicBool>,
 ) -> ZqlResult<bool> {
-    let map_io = |e: std::io::Error| ZqlError::internal(messages::format_export_write_data_failed(e));
+    let map_io =
+        |e: std::io::Error| ZqlError::internal(messages::format_export_write_data_failed(e));
     match format {
         ExportFormat::Csv => {
             if options.csv_bom {
@@ -373,7 +387,9 @@ fn write_export_to_writer<W: Write + Seek, R: CellRowSource + ?Sized>(
                     }
                     let cell = row.get(i).unwrap_or(&CellValue::Null);
                     let lit = match db_type {
-                        Some(db) => dialect_sql_literal_for_column(db, col.type_name.as_deref(), cell),
+                        Some(db) => {
+                            dialect_sql_literal_for_column(db, col.type_name.as_deref(), cell)
+                        }
                         None => default_sql_literal(cell),
                     };
                     line.push_str(&lit);
@@ -447,7 +463,9 @@ fn write_export_to_writer<W: Write + Seek, R: CellRowSource + ?Sized>(
             let sheet = options.sheet_name.as_deref().unwrap_or("Result");
             if let Some(flag) = cancel {
                 if rows.row_len() + 1 > crate::xlsx::XLSX_MAX_ROWS {
-                    return Err(ZqlError::bad_request(CoreMsg::XlsxExportRowsExceeded.text()));
+                    return Err(ZqlError::bad_request(
+                        CoreMsg::XlsxExportRowsExceeded.text(),
+                    ));
                 }
                 let mut stream = crate::xlsx::XlsxStreamWriter::new(writer, sheet, columns)?;
                 for row_idx in 0..rows.row_len() {
@@ -473,7 +491,8 @@ fn write_json_stream<W: Write, R: CellRowSource + ?Sized>(
     rows: &R,
     cancel: Option<&AtomicBool>,
 ) -> ZqlResult<bool> {
-    let map_io = |e: std::io::Error| ZqlError::internal(messages::format_export_json_write_failed(e));
+    let map_io =
+        |e: std::io::Error| ZqlError::internal(messages::format_export_json_write_failed(e));
     if rows.is_empty_rows() {
         writer.write_all(b"[]").map_err(map_io)?;
         return Ok(true);
@@ -512,8 +531,9 @@ fn write_json_stream<W: Write, R: CellRowSource + ?Sized>(
                     CellValue::Bool(true) => row_buf.extend_from_slice(b"true"),
                     CellValue::Bool(false) => row_buf.extend_from_slice(b"false"),
                     CellValue::Int(n) => {
-                        serde_json::to_writer(&mut row_buf, n)
-                            .map_err(|e| ZqlError::internal(messages::format_export_json_num_failed(e)))?;
+                        serde_json::to_writer(&mut row_buf, n).map_err(|e| {
+                            ZqlError::internal(messages::format_export_json_num_failed(e))
+                        })?;
                     }
                     CellValue::Float(f) => {
                         if let Some(num) = serde_json::Number::from_f64(*f) {
@@ -568,9 +588,10 @@ pub fn format_csv<R: CellRowSource + ?Sized>(
                 line.push(',');
             }
             if let Some(cell) = row.get(i)
-                && !cell.is_null() {
-                    push_csv_cell(&mut line, &cell.as_display_string());
-                }
+                && !cell.is_null()
+            {
+                push_csv_cell(&mut line, &cell.as_display_string());
+            }
         }
         line.push_str("\r\n");
         out.extend_from_slice(line.as_bytes());
@@ -635,7 +656,11 @@ pub fn format_json<R: CellRowSource + ?Sized>(
     columns: &[ResultColumn],
     rows: &R,
 ) -> ZqlResult<Vec<u8>> {
-    let mut out = Vec::with_capacity(rows.row_len().saturating_mul(columns.len()).saturating_mul(16));
+    let mut out = Vec::with_capacity(
+        rows.row_len()
+            .saturating_mul(columns.len())
+            .saturating_mul(16),
+    );
     let _ = write_json_stream(&mut out, columns, rows, None)?;
     Ok(out)
 }
@@ -758,7 +783,11 @@ fn parse_qualified_table_segments(raw: &str) -> Option<Vec<(String, bool)>> {
             return None;
         }
     }
-    if segments.is_empty() { None } else { Some(segments) }
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments)
+    }
 }
 
 /// Safely quote a target table reference (bare or `schema.table`, already-quoted or raw user input)
@@ -824,7 +853,10 @@ fn is_oracle_temporal_type_name(type_name: Option<&str>) -> bool {
         return false;
     };
     let upper = t.trim().to_ascii_uppercase();
-    upper.contains("TIMESTAMP") || upper == "DATE" || upper.starts_with("DATE(") || upper.starts_with("DATE ")
+    upper.contains("TIMESTAMP")
+        || upper == "DATE"
+        || upper.starts_with("DATE(")
+        || upper.starts_with("DATE ")
 }
 
 fn looks_like_iso_date_prefix(s: &str) -> bool {
@@ -862,7 +894,13 @@ pub fn format_sql_inserts<R: CellRowSource + ?Sized>(
     columns: &[ResultColumn],
     rows: &R,
 ) -> String {
-    format_sql_inserts_with(table, columns, rows, default_quote_ident, default_sql_literal)
+    format_sql_inserts_with(
+        table,
+        columns,
+        rows,
+        default_quote_ident,
+        default_sql_literal,
+    )
 }
 
 /// 按指定数据库方言的标识符引用与字面量转义规则生成 `INSERT INTO` 语句。
@@ -1214,8 +1252,26 @@ mod tests {
 
     fn sample_cols() -> Vec<ResultColumn> {
         vec![
-            ResultColumn { key: "id".into(), label: "id".into(), type_name: Some("BIGINT".into()), nullable: false, source_table: None, source_column: None, editable: false, remarks: None },
-            ResultColumn { key: "name".into(), label: "name".into(), type_name: Some("VARCHAR".into()), nullable: true, source_table: None, source_column: None, editable: false, remarks: None },
+            ResultColumn {
+                key: "id".into(),
+                label: "id".into(),
+                type_name: Some("BIGINT".into()),
+                nullable: false,
+                source_table: None,
+                source_column: None,
+                editable: false,
+                remarks: None,
+            },
+            ResultColumn {
+                key: "name".into(),
+                label: "name".into(),
+                type_name: Some("VARCHAR".into()),
+                nullable: true,
+                source_table: None,
+                source_column: None,
+                editable: false,
+                remarks: None,
+            },
         ]
     }
 
@@ -1250,9 +1306,36 @@ mod tests {
     #[test]
     fn dialect_sql_inserts_markdown_backslash_and_json_duplicate_columns() {
         let cols = vec![
-            ResultColumn { key: "id".into(), label: "id".into(), type_name: Some("BIGINT".into()), nullable: false, source_table: None, source_column: None, editable: false, remarks: None },
-            ResultColumn { key: "id_dup".into(), label: "id".into(), type_name: None, nullable: true, source_table: None, source_column: None, editable: false, remarks: None },
-            ResultColumn { key: "id_2".into(), label: "id_2".into(), type_name: Some("VARCHAR".into()), nullable: true, source_table: None, source_column: None, editable: false, remarks: None },
+            ResultColumn {
+                key: "id".into(),
+                label: "id".into(),
+                type_name: Some("BIGINT".into()),
+                nullable: false,
+                source_table: None,
+                source_column: None,
+                editable: false,
+                remarks: None,
+            },
+            ResultColumn {
+                key: "id_dup".into(),
+                label: "id".into(),
+                type_name: None,
+                nullable: true,
+                source_table: None,
+                source_column: None,
+                editable: false,
+                remarks: None,
+            },
+            ResultColumn {
+                key: "id_2".into(),
+                label: "id_2".into(),
+                type_name: Some("VARCHAR".into()),
+                nullable: true,
+                source_table: None,
+                source_column: None,
+                editable: false,
+                remarks: None,
+            },
         ];
         let rows = vec![vec![
             CellValue::Int(10),
@@ -1267,7 +1350,10 @@ mod tests {
         assert_eq!(obj.len(), 3);
         assert_eq!(obj.get("id").and_then(|v| v.as_i64()), Some(10));
         assert_eq!(obj.get("id_3").and_then(|v| v.as_i64()), Some(20));
-        assert_eq!(obj.get("id_2").and_then(|v| v.as_str()), Some(r"C:\tmp\|a'b 中文"));
+        assert_eq!(
+            obj.get("id_2").and_then(|v| v.as_str()),
+            Some(r"C:\tmp\|a'b 中文")
+        );
 
         // Markdown 数值列右对齐（含无 type_name 但值全为整数的列）与反斜杠先于管道符转义
         let md = format_markdown(&cols, &rows);
@@ -1285,7 +1371,8 @@ mod tests {
         );
 
         // SQL Server 方言感知导出：方括号 + Unicode N'...'
-        let mssql_sql = format_sql_inserts_for_db(DbType::SqlServer, "[dbo].[orders]", &cols, &rows);
+        let mssql_sql =
+            format_sql_inserts_for_db(DbType::SqlServer, "[dbo].[orders]", &cols, &rows);
         assert!(mssql_sql.contains("INSERT INTO [dbo].[orders] ([id], [id], [id_2]) VALUES (10, 20, N'C:\\tmp\\|a''b 中文');"));
 
         // 自定义闭包版本
@@ -1333,13 +1420,34 @@ mod tests {
         assert_eq!(file_err.code, ErrorCode::SqlExportTargetRequired);
 
         // Dialect target_table quoting, unquoted case folding, already-quoted preservation & injection defense
-        assert_eq!(quote_sql_target_table(Some(DbType::MySql), "orders"), "`orders`");
-        assert_eq!(quote_sql_target_table(Some(DbType::MySql), "`orders`"), "`orders`");
-        assert_eq!(quote_sql_target_table(Some(DbType::SqlServer), "dbo.order items"), "[dbo].[order items]");
-        assert_eq!(quote_sql_target_table(Some(DbType::SqlServer), "[dbo].[orders]"), "[dbo].[orders]");
-        assert_eq!(quote_sql_target_table(Some(DbType::Oracle), "sim_assetsprop"), "\"SIM_ASSETSPROP\"");
-        assert_eq!(quote_sql_target_table(Some(DbType::Oracle), "\"sim_assetsprop\""), "\"sim_assetsprop\"");
-        assert_eq!(quote_sql_target_table(Some(DbType::PostgreSql), "Public.Users"), "\"public\".\"users\"");
+        assert_eq!(
+            quote_sql_target_table(Some(DbType::MySql), "orders"),
+            "`orders`"
+        );
+        assert_eq!(
+            quote_sql_target_table(Some(DbType::MySql), "`orders`"),
+            "`orders`"
+        );
+        assert_eq!(
+            quote_sql_target_table(Some(DbType::SqlServer), "dbo.order items"),
+            "[dbo].[order items]"
+        );
+        assert_eq!(
+            quote_sql_target_table(Some(DbType::SqlServer), "[dbo].[orders]"),
+            "[dbo].[orders]"
+        );
+        assert_eq!(
+            quote_sql_target_table(Some(DbType::Oracle), "sim_assetsprop"),
+            "\"SIM_ASSETSPROP\""
+        );
+        assert_eq!(
+            quote_sql_target_table(Some(DbType::Oracle), "\"sim_assetsprop\""),
+            "\"sim_assetsprop\""
+        );
+        assert_eq!(
+            quote_sql_target_table(Some(DbType::PostgreSql), "Public.Users"),
+            "\"public\".\"users\""
+        );
         assert_eq!(
             quote_sql_target_table(Some(DbType::PostgreSql), "users; DROP TABLE secrets; --"),
             "\"users; DROP TABLE secrets; --\""
@@ -1362,7 +1470,9 @@ mod tests {
         )
         .unwrap();
         let sql_str = String::from_utf8(bytes).unwrap();
-        assert!(sql_str.starts_with("INSERT INTO \"HR\".\"MY_USERS\" (\"id\", \"name\") VALUES (1, 'Alice');"));
+        assert!(sql_str.starts_with(
+            "INSERT INTO \"HR\".\"MY_USERS\" (\"id\", \"name\") VALUES (1, 'Alice');"
+        ));
 
         // Oracle temporal column literals in SQL export & helper
         assert_eq!(
@@ -1387,14 +1497,33 @@ mod tests {
         );
 
         let ora_cols = vec![
-            ResultColumn { key: "d".into(), label: "d".into(), type_name: Some("DATE".into()), nullable: true, source_table: None, source_column: None, editable: false, remarks: None },
-            ResultColumn { key: "ts".into(), label: "ts".into(), type_name: Some("TIMESTAMP(6) WITH TIME ZONE".into()), nullable: true, source_table: None, source_column: None, editable: false, remarks: None },
+            ResultColumn {
+                key: "d".into(),
+                label: "d".into(),
+                type_name: Some("DATE".into()),
+                nullable: true,
+                source_table: None,
+                source_column: None,
+                editable: false,
+                remarks: None,
+            },
+            ResultColumn {
+                key: "ts".into(),
+                label: "ts".into(),
+                type_name: Some("TIMESTAMP(6) WITH TIME ZONE".into()),
+                nullable: true,
+                source_table: None,
+                source_column: None,
+                editable: false,
+                remarks: None,
+            },
         ];
         let ora_rows = vec![vec![
             CellValue::String("2026-09-09".into()),
             CellValue::String("2026-09-09 12:34:56.123+08:00".into()),
         ]];
-        let ora_sql = format_sql_inserts_quoted(Some(DbType::Oracle), "events", &ora_cols, &ora_rows);
+        let ora_sql =
+            format_sql_inserts_quoted(Some(DbType::Oracle), "events", &ora_cols, &ora_rows);
         assert!(ora_sql.contains("INSERT INTO \"EVENTS\" (\"d\", \"ts\") VALUES (TO_DATE('2026-09-09', 'YYYY-MM-DD'), TO_TIMESTAMP_TZ('2026-09-09 12:34:56.123+08:00', 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM'));"), "got: {ora_sql}");
 
         // MySQL strings without backslash remain readable plain quoted strings
@@ -1404,20 +1533,15 @@ mod tests {
             &cols,
             &[vec![CellValue::Int(1), CellValue::String("O'Brien".into())]],
         );
-        assert_eq!(plain_mysql, "INSERT INTO `users` (`id`, `name`) VALUES (1, 'O''Brien');\n");
+        assert_eq!(
+            plain_mysql,
+            "INSERT INTO `users` (`id`, `name`) VALUES (1, 'O''Brien');\n"
+        );
     }
 
     #[test]
     fn xml_export_preserves_unicode_distinct_columns_and_strips_illegal_control_chars() {
-        let cols = [
-            "姓名",
-            "地址",
-            "a/b",
-            "a b",
-            "123",
-            "!!!",
-        ]
-        .map(|s| ResultColumn {
+        let cols = ["姓名", "地址", "a/b", "a b", "123", "!!!"].map(|s| ResultColumn {
             key: s.into(),
             label: s.into(),
             type_name: None,
@@ -1443,9 +1567,15 @@ mod tests {
         assert!(xml.contains("<姓名>AB\t\n😀</姓名>"), "xml:\n{xml}");
         assert!(xml.contains("<地址>北京</地址>"), "xml:\n{xml}");
         assert!(xml.contains("<a_b name=\"a/b\">v1</a_b>"), "xml:\n{xml}");
-        assert!(xml.contains("<a_b_2 name=\"a b\">v2</a_b_2>"), "xml:\n{xml}");
+        assert!(
+            xml.contains("<a_b_2 name=\"a b\">v2</a_b_2>"),
+            "xml:\n{xml}"
+        );
         assert!(xml.contains("<_123 name=\"123\">42</_123>"), "xml:\n{xml}");
-        assert!(xml.contains("<col name=\"!!!\" nil=\"true\"/>"), "xml:\n{xml}");
+        assert!(
+            xml.contains("<col name=\"!!!\" nil=\"true\"/>"),
+            "xml:\n{xml}"
+        );
         assert_eq!(xml.matches("<__>").count(), 0);
 
         // Must parse cleanly under strict quick-xml parser (memory & file export match)
@@ -1467,7 +1597,14 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let file_path = dir.join("out.xml");
-        let len = export_result_to_file(&file_path, ExportFormat::Xml, &cols, &rows, &ExportOptions::default()).unwrap();
+        let len = export_result_to_file(
+            &file_path,
+            ExportFormat::Xml,
+            &cols,
+            &rows,
+            &ExportOptions::default(),
+        )
+        .unwrap();
         let file_xml = std::fs::read_to_string(&file_path).unwrap();
         assert_eq!(len as usize, file_xml.len());
         assert_eq!(file_xml, xml);
@@ -1524,7 +1661,10 @@ mod tests {
         flag_after.store(true, Ordering::SeqCst);
         assert!(written.is_some());
         let content = std::fs::read_to_string(&dest).unwrap();
-        assert!(content.contains("new_value"), "published file lost: {content}");
+        assert!(
+            content.contains("new_value"),
+            "published file lost: {content}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

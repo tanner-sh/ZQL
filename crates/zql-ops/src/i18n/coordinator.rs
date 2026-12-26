@@ -142,12 +142,12 @@ pub(crate) fn format_conflict_with_restore(existing_title: &str, incoming: Coord
     let locale = current_locale();
     let kind = incoming.get(locale);
     match locale {
-        Locale::ZhCn => format!(
-            "当前连接正在执行恢复任务「{existing_title}」，无法同时启动{kind}。"
-        ),
-        Locale::ZhTw => format!(
-            "目前連線正在執行還原任務「{existing_title}」，無法同時啟動{kind}。"
-        ),
+        Locale::ZhCn => {
+            format!("当前连接正在执行恢复任务「{existing_title}」，无法同时启动{kind}。")
+        }
+        Locale::ZhTw => {
+            format!("目前連線正在執行還原任務「{existing_title}」，無法同時啟動{kind}。")
+        }
         Locale::En => format!(
             "A restore task \"{existing_title}\" is currently running on this connection; cannot start {kind} at the same time."
         ),
@@ -161,12 +161,12 @@ pub(crate) fn format_conflict_scheduled_query_busy(
     let locale = current_locale();
     let kind = existing_kind.get(locale);
     match locale {
-        Locale::ZhCn => format!(
-            "当前连接正在执行{kind}「{existing_title}」，无法同时启动定时导出。"
-        ),
-        Locale::ZhTw => format!(
-            "目前連線正在執行{kind}「{existing_title}」，無法同時啟動排程匯出。"
-        ),
+        Locale::ZhCn => {
+            format!("当前连接正在执行{kind}「{existing_title}」，无法同时启动定时导出。")
+        }
+        Locale::ZhTw => {
+            format!("目前連線正在執行{kind}「{existing_title}」，無法同時啟動排程匯出。")
+        }
         Locale::En => format!(
             "Connection is currently running {kind} \"{existing_title}\"; cannot start scheduled export at the same time."
         ),

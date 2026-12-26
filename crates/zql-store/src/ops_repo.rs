@@ -7,8 +7,8 @@ use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use zql_core::{BackupTask, ErrorCode, ZqlError, ZqlResult};
 use zql_core::i18n::Locale;
+use zql_core::{BackupTask, ErrorCode, ZqlError, ZqlResult};
 
 /// 进程异常重启后恢复僵尸任务时写入的统一失败原因（默认简体中文常量，兼容既有引用）。
 pub const INTERRUPTED_JOB_RECOVERY_MESSAGE: &str =
@@ -139,7 +139,10 @@ impl std::fmt::Debug for StorageProfileRequest {
 fn parse_nfs_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
-    enum Groups { Text(String), Ids(Vec<u32>) }
+    enum Groups {
+        Text(String),
+        Ids(Vec<u32>),
+    }
     Ok(Option::<Groups>::deserialize(d)?.map(|v| match v {
         Groups::Text(text) => text,
         Groups::Ids(ids) => ids.iter().map(u32::to_string).collect::<Vec<_>>().join(","),
@@ -430,10 +433,15 @@ pub struct MigrationItemRecord {
 impl Store {
     // ── Storage Profiles ─────────────────────────────────────────────────────
 
-    pub fn create_storage_profile(&self, req: &StorageProfileRequest) -> ZqlResult<StorageProfileRecord> {
+    pub fn create_storage_profile(
+        &self,
+        req: &StorageProfileRequest,
+    ) -> ZqlResult<StorageProfileRecord> {
         let name = req.name.trim();
         if name.is_empty() {
-            return Err(ZqlError::bad_request("Storage profile name cannot be empty"));
+            return Err(ZqlError::bad_request(
+                "Storage profile name cannot be empty",
+            ));
         }
         let now = Utc::now().to_rfc3339();
         let enc_pw = encrypt_new_secret(self.crypto(), req.password.as_deref())?;
@@ -485,7 +493,9 @@ impl Store {
     ) -> ZqlResult<StorageProfileRecord> {
         let name = req.name.trim();
         if name.is_empty() {
-            return Err(ZqlError::bad_request("Storage profile name cannot be empty"));
+            return Err(ZqlError::bad_request(
+                "Storage profile name cannot be empty",
+            ));
         }
         let req_type = req.storage_type.trim().to_ascii_uppercase();
         let now = Utc::now().to_rfc3339();
@@ -644,7 +654,10 @@ impl Store {
             .optional()
             .map_err(sqlite_err)?;
         let (pw, pk, pp) = row.ok_or_else(|| {
-            ZqlError::not_found(ErrorCode::NotFound, format!("Storage profile {id} not found"))
+            ZqlError::not_found(
+                ErrorCode::NotFound,
+                format!("Storage profile {id} not found"),
+            )
         })?;
         Ok(StorageProfileSecrets {
             password: self.crypto().decrypt_opt(pw.as_deref())?,
@@ -683,7 +696,11 @@ impl Store {
         self.save_backup_task(Some(id), req)
     }
 
-    pub fn save_backup_task(&self, existing: Option<i64>, req: &BackupTaskRequest) -> ZqlResult<BackupTask> {
+    pub fn save_backup_task(
+        &self,
+        existing: Option<i64>,
+        req: &BackupTaskRequest,
+    ) -> ZqlResult<BackupTask> {
         if req.name.trim().is_empty() {
             return Err(ZqlError::bad_request("Backup task name cannot be empty"));
         }
@@ -703,27 +720,33 @@ impl Store {
                     retention_count, storage_profile_id, remote_path, enabled, created_at
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
             };
-            let final_arg = existing.map_or_else(|| rusqlite::types::Value::Text(now), rusqlite::types::Value::Integer);
-            let changed = tx.execute(sql,
-                params![
-                    req.name.trim(),
-                    req.connection_id,
-                    req.scope.trim().to_ascii_uppercase(),
-                    req.schema_name.as_deref(),
-                    req.table_name.as_deref(),
-                    req.backup_method.trim().to_ascii_uppercase(),
-                    req.tool_path.as_deref(),
-                    req.extra_args.as_deref(),
-                    req.native_connect_name.as_deref(),
-                    req.cron.as_deref(),
-                    req.schedule_zone.as_deref().unwrap_or("UTC"),
-                    req.retention_count.unwrap_or(10),
-                    req.storage_profile_id,
-                    req.remote_path.as_deref(),
-                    bool_to_int(req.enabled),
-                    final_arg,
-                ],
-            ).map_err(sqlite_err)?;
+            let final_arg = existing.map_or_else(
+                || rusqlite::types::Value::Text(now),
+                rusqlite::types::Value::Integer,
+            );
+            let changed = tx
+                .execute(
+                    sql,
+                    params![
+                        req.name.trim(),
+                        req.connection_id,
+                        req.scope.trim().to_ascii_uppercase(),
+                        req.schema_name.as_deref(),
+                        req.table_name.as_deref(),
+                        req.backup_method.trim().to_ascii_uppercase(),
+                        req.tool_path.as_deref(),
+                        req.extra_args.as_deref(),
+                        req.native_connect_name.as_deref(),
+                        req.cron.as_deref(),
+                        req.schedule_zone.as_deref().unwrap_or("UTC"),
+                        req.retention_count.unwrap_or(10),
+                        req.storage_profile_id,
+                        req.remote_path.as_deref(),
+                        bool_to_int(req.enabled),
+                        final_arg,
+                    ],
+                )
+                .map_err(sqlite_err)?;
             if changed != 1 {
                 return Err(ZqlError::bad_request(
                     StoreMsg::TaskNotFoundOrConnectionChanged.text(),
@@ -731,7 +754,8 @@ impl Store {
             }
             let task_id = existing.unwrap_or_else(|| tx.last_insert_rowid());
             if existing.is_some() {
-                tx.execute("DELETE FROM backup_task_table WHERE task_id=?1", [task_id]).map_err(sqlite_err)?;
+                tx.execute("DELETE FROM backup_task_table WHERE task_id=?1", [task_id])
+                    .map_err(sqlite_err)?;
             }
             for (idx, tbl) in req.table_names.iter().enumerate() {
                 tx.execute(
@@ -824,24 +848,34 @@ impl Store {
     }
 
     pub fn set_backup_enabled(&self, id: i64, enabled: bool) -> ZqlResult<BackupTask> {
-        self.lock_conn()?.execute("UPDATE backup_task SET enabled=?1 WHERE id=?2", params![enabled,id])
+        self.lock_conn()?
+            .execute(
+                "UPDATE backup_task SET enabled=?1 WHERE id=?2",
+                params![enabled, id],
+            )
             .map_err(sqlite_err)?;
         self.bump_schedule_revision();
         self.get_backup_task(id)
     }
 
     pub fn backup_uploaded(&self, id: i64, remote: &str) -> ZqlResult<BackupHistoryRecord> {
-        self.lock_conn()?.execute(
-            "UPDATE backup_history SET remote_path=?1, file_path=NULL, staging_file_path=NULL,
+        self.lock_conn()?
+            .execute(
+                "UPDATE backup_history SET remote_path=?1, file_path=NULL, staging_file_path=NULL,
              upload_status='UPLOADED', message=?3 WHERE id=?2 AND upload_status='FAILED'",
-            params![remote, id, StoreMsg::RemoteUploadCompleted.text()],
-        ).map_err(sqlite_err)?;
+                params![remote, id, StoreMsg::RemoteUploadCompleted.text()],
+            )
+            .map_err(sqlite_err)?;
         self.get_backup_history(id)
     }
 
     pub fn delete_backup_history(&self, task: i64, history: i64) -> ZqlResult<()> {
-        self.lock_conn()?.execute("DELETE FROM backup_history WHERE id=?1 AND task_id=?2 AND status<>'RUNNING'",
-            params![history, task]).map_err(sqlite_err)?;
+        self.lock_conn()?
+            .execute(
+                "DELETE FROM backup_history WHERE id=?1 AND task_id=?2 AND status<>'RUNNING'",
+                params![history, task],
+            )
+            .map_err(sqlite_err)?;
         Ok(())
     }
 
@@ -853,7 +887,10 @@ impl Store {
         Ok(())
     }
 
-    pub fn insert_backup_history(&self, rec: &BackupHistoryRecord) -> ZqlResult<BackupHistoryRecord> {
+    pub fn insert_backup_history(
+        &self,
+        rec: &BackupHistoryRecord,
+    ) -> ZqlResult<BackupHistoryRecord> {
         let started_at = if rec.started_at.is_empty() {
             Utc::now().to_rfc3339()
         } else {
@@ -862,17 +899,33 @@ impl Store {
         let mut guard = self.lock_conn()?;
         let conn = guard.transaction().map_err(sqlite_err)?;
         let id = if rec.id > 0 {
-            let updated = conn.execute(
-                "UPDATE backup_history SET status=?1, message=?2, file_path=?3, remote_path=?4,
+            let updated = conn
+                .execute(
+                    "UPDATE backup_history SET status=?1, message=?2, file_path=?3, remote_path=?4,
                  staging_file_path=?5, upload_status=?6, file_size=?7, checksum_sha256=?8,
                  cancel_requested=MAX(cancel_requested, ?9), finished_at=?10
                  WHERE id=?11 AND task_id=?12 AND connection_id=?13 AND status='RUNNING'",
-                params![rec.status, rec.message, rec.file_path, rec.remote_path, rec.staging_file_path,
-                    rec.upload_status, rec.file_size, rec.checksum_sha256, bool_to_int(rec.cancel_requested), rec.finished_at,
-                    rec.id, rec.task_id, rec.connection_id],
-            ).map_err(sqlite_err)?;
+                    params![
+                        rec.status,
+                        rec.message,
+                        rec.file_path,
+                        rec.remote_path,
+                        rec.staging_file_path,
+                        rec.upload_status,
+                        rec.file_size,
+                        rec.checksum_sha256,
+                        bool_to_int(rec.cancel_requested),
+                        rec.finished_at,
+                        rec.id,
+                        rec.task_id,
+                        rec.connection_id
+                    ],
+                )
+                .map_err(sqlite_err)?;
             if updated != 1 {
-                return Err(ZqlError::bad_request(StoreMsg::NoRunningBackupRecord.text()));
+                return Err(ZqlError::bad_request(
+                    StoreMsg::NoRunningBackupRecord.text(),
+                ));
             }
             rec.id
         } else {
@@ -909,8 +962,17 @@ impl Store {
                     last_file_path = CASE WHEN ?2 = 'SUCCESS' THEN ?4 ELSE last_file_path END,
                     last_file_size = CASE WHEN ?2 = 'SUCCESS' THEN ?5 ELSE last_file_size END
              WHERE id = ?6 AND connection_id = ?7",
-            params![started_at, rec.status, rec.message, rec.file_path, rec.file_size, rec.task_id, rec.connection_id],
-        ).map_err(sqlite_err)?;
+            params![
+                started_at,
+                rec.status,
+                rec.message,
+                rec.file_path,
+                rec.file_size,
+                rec.task_id,
+                rec.connection_id
+            ],
+        )
+        .map_err(sqlite_err)?;
         conn.commit().map_err(sqlite_err)?;
         out.started_at = started_at;
         Ok(out)
@@ -972,7 +1034,8 @@ impl Store {
     }
 
     pub fn get_backup_history(&self, id: i64) -> ZqlResult<BackupHistoryRecord> {
-        self.backup_history_rows(None, Some(id), None, 1, 0)?.pop()
+        self.backup_history_rows(None, Some(id), None, 1, 0)?
+            .pop()
             .ok_or_else(|| ZqlError::bad_request(StoreMsg::BackupHistoryNotFound.text()))
     }
 
@@ -1003,7 +1066,12 @@ impl Store {
     }
 
     pub fn backup_history_rows(
-        &self, task_id: Option<i64>, id: Option<i64>, connection: Option<i64>, limit: usize, offset: usize,
+        &self,
+        task_id: Option<i64>,
+        id: Option<i64>,
+        connection: Option<i64>,
+        limit: usize,
+        offset: usize,
     ) -> ZqlResult<Vec<BackupHistoryRecord>> {
         let conn = self.lock_read_conn()?;
         let mut stmt = conn
@@ -1026,31 +1094,35 @@ impl Store {
                     clamp_sqlite_offset(offset)
                 ],
                 |r| {
-                Ok(BackupHistoryRecord {
-                    id: r.get(0)?,
-                    task_id: r.get(1)?,
-                    connection_id: r.get(2)?,
-                    status: r.get(3)?,
-                    message: r.get(4)?,
-                    file_path: r.get(5)?,
-                    remote_path: r.get(6)?,
-                    storage_profile_id: r.get(7)?,
-                    staging_file_path: r.get(8)?,
-                    upload_status: r.get(9)?,
-                    file_size: r.get(10)?,
-                    checksum_sha256: r.get(11)?,
-                    cancel_requested: int_to_bool(r.get(12)?),
-                    started_at: r.get(13)?,
-                    finished_at: r.get(14)?,
-                })
-            })
+                    Ok(BackupHistoryRecord {
+                        id: r.get(0)?,
+                        task_id: r.get(1)?,
+                        connection_id: r.get(2)?,
+                        status: r.get(3)?,
+                        message: r.get(4)?,
+                        file_path: r.get(5)?,
+                        remote_path: r.get(6)?,
+                        storage_profile_id: r.get(7)?,
+                        staging_file_path: r.get(8)?,
+                        upload_status: r.get(9)?,
+                        file_size: r.get(10)?,
+                        checksum_sha256: r.get(11)?,
+                        cancel_requested: int_to_bool(r.get(12)?),
+                        started_at: r.get(13)?,
+                        finished_at: r.get(14)?,
+                    })
+                },
+            )
             .map_err(sqlite_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
     }
 
     // ── Restore Uploads & Jobs ───────────────────────────────────────────────
 
-    pub fn insert_restore_upload(&self, rec: &RestoreUploadRecord) -> ZqlResult<RestoreUploadRecord> {
+    pub fn insert_restore_upload(
+        &self,
+        rec: &RestoreUploadRecord,
+    ) -> ZqlResult<RestoreUploadRecord> {
         let now = if rec.created_at.is_empty() {
             Utc::now().to_rfc3339()
         } else {
@@ -1090,7 +1162,12 @@ impl Store {
         )
         .optional()
         .map_err(sqlite_err)?
-        .ok_or_else(|| ZqlError::not_found(ErrorCode::NotFound, format!("Restore upload {id} not found")))
+        .ok_or_else(|| {
+            ZqlError::not_found(
+                ErrorCode::NotFound,
+                format!("Restore upload {id} not found"),
+            )
+        })
     }
 
     pub fn insert_restore_job(&self, rec: &RestoreJobRecord) -> ZqlResult<RestoreJobRecord> {
@@ -1404,7 +1481,11 @@ impl Store {
             .map_err(sqlite_err)?;
         let rows = stmt
             .query_map(
-                params![connection_id, schema_name, clamp_sqlite_limit(limit, 10_001)],
+                params![
+                    connection_id,
+                    schema_name,
+                    clamp_sqlite_limit(limit, 10_001)
+                ],
                 map_snapshot_row,
             )
             .map_err(sqlite_err)?;
@@ -1446,7 +1527,11 @@ impl Store {
                    ORDER BY captured_at DESC, id DESC
                    LIMIT ?3
                )",
-            params![connection_id, schema_name, keep_count.min(i64::MAX as usize) as i64],
+            params![
+                connection_id,
+                schema_name,
+                keep_count.min(i64::MAX as usize) as i64
+            ],
         )
         .map_err(sqlite_err)
     }
@@ -1551,15 +1636,20 @@ impl Store {
         self.get_schema_snapshot_target(id)
     }
 
-    pub fn snapshot_targets(&self, connection_id: i64) -> ZqlResult<Vec<SchemaSnapshotTargetRecord>> {
+    pub fn snapshot_targets(
+        &self,
+        connection_id: i64,
+    ) -> ZqlResult<Vec<SchemaSnapshotTargetRecord>> {
         let conn = self.lock_read_conn()?;
         let mut stmt = conn.prepare_cached(
             "SELECT id, connection_id, schema_name, cron, schedule_zone, enabled, keep_snapshots,
              last_run_at, last_status, last_message, created_at, updated_at
              FROM schema_snapshot_target WHERE connection_id=?1 ORDER BY id DESC"
         ).map_err(sqlite_err)?;
-        stmt.query_map([connection_id], map_snapshot_target).map_err(sqlite_err)?
-            .collect::<Result<_, _>>().map_err(sqlite_err)
+        stmt.query_map([connection_id], map_snapshot_target)
+            .map_err(sqlite_err)?
+            .collect::<Result<_, _>>()
+            .map_err(sqlite_err)
     }
 
     /// Return all enabled schema snapshot targets across all connections in a single SQL query
@@ -1582,8 +1672,14 @@ impl Store {
     }
 
     pub fn snapshot_target_connection(&self, id: i64) -> ZqlResult<i64> {
-        self.lock_read_conn()?.query_row("SELECT connection_id FROM schema_snapshot_target WHERE id=?1",
-            [id], |r|r.get(0)).optional().map_err(sqlite_err)?
+        self.lock_read_conn()?
+            .query_row(
+                "SELECT connection_id FROM schema_snapshot_target WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?
             .ok_or_else(|| {
                 ZqlError::not_found(
                     ErrorCode::SchemaSnapshotTargetNotFound,
@@ -1593,8 +1689,12 @@ impl Store {
     }
 
     pub fn delete_snapshot_target(&self, id: i64, connection_id: i64) -> ZqlResult<()> {
-        self.lock_conn()?.execute("DELETE FROM schema_snapshot_target WHERE id=?1 AND connection_id=?2",
-            params![id,connection_id]).map_err(sqlite_err)?;
+        self.lock_conn()?
+            .execute(
+                "DELETE FROM schema_snapshot_target WHERE id=?1 AND connection_id=?2",
+                params![id, connection_id],
+            )
+            .map_err(sqlite_err)?;
         self.bump_schedule_revision();
         Ok(())
     }
@@ -1663,7 +1763,9 @@ impl Store {
             let profile = crate::connections::query_connection_by_id(&conn, connection_id)?;
             (
                 Some(profile.name.clone()),
-                Some(crate::connections::connection_confirmation_fingerprint(&profile)),
+                Some(crate::connections::connection_confirmation_fingerprint(
+                    &profile,
+                )),
             )
         } else {
             (None, None)
@@ -1711,14 +1813,20 @@ impl Store {
         })
     }
 
-    pub fn update_scheduled_query(&self, task: &ScheduledQueryRecord) -> ZqlResult<ScheduledQueryRecord> {
+    pub fn update_scheduled_query(
+        &self,
+        task: &ScheduledQueryRecord,
+    ) -> ZqlResult<ScheduledQueryRecord> {
         let changed = {
             let conn = self.lock_conn()?;
             let (confirmed_name, confirmed_fp) = if task.production_confirmed {
-                let profile = crate::connections::query_connection_by_id(&conn, task.connection_id)?;
+                let profile =
+                    crate::connections::query_connection_by_id(&conn, task.connection_id)?;
                 (
                     Some(profile.name.clone()),
-                    Some(crate::connections::connection_confirmation_fingerprint(&profile)),
+                    Some(crate::connections::connection_confirmation_fingerprint(
+                        &profile,
+                    )),
                 )
             } else {
                 (None, None)
@@ -1834,14 +1942,27 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_scheduled_query_enabled(&self, id: i64, enabled: bool) -> ZqlResult<ScheduledQueryRecord> {
-        self.lock_conn()?.execute("UPDATE scheduled_query SET enabled=?1, updated_at=?2 WHERE id=?3",
-            params![enabled, Utc::now().to_rfc3339(), id]).map_err(sqlite_err)?;
+    pub fn set_scheduled_query_enabled(
+        &self,
+        id: i64,
+        enabled: bool,
+    ) -> ZqlResult<ScheduledQueryRecord> {
+        self.lock_conn()?
+            .execute(
+                "UPDATE scheduled_query SET enabled=?1, updated_at=?2 WHERE id=?3",
+                params![enabled, Utc::now().to_rfc3339(), id],
+            )
+            .map_err(sqlite_err)?;
         self.bump_schedule_revision();
         self.get_scheduled_query(id)
     }
 
-    pub fn scheduled_query_download(&self, task_id: i64, run_id: i64, connection_id: i64) -> ZqlResult<String> {
+    pub fn scheduled_query_download(
+        &self,
+        task_id: i64,
+        run_id: i64,
+        connection_id: i64,
+    ) -> ZqlResult<String> {
         self.lock_conn()?.query_row(
             "SELECT file_name FROM scheduled_query_run WHERE task_id=?1 AND id=?2 AND connection_id=?3
              AND status='SUCCESS' AND file_name IS NOT NULL",
@@ -1886,8 +2007,17 @@ impl Store {
                     last_file = CASE WHEN ?2 = 'SUCCESS' THEN ?4 ELSE last_file END,
                     updated_at = ?5
              WHERE id = ?6 AND connection_id = ?7",
-            params![started_at, rec.status, rec.message, rec.file_name, Utc::now().to_rfc3339(), rec.task_id, rec.connection_id],
-        ).map_err(sqlite_err)?;
+            params![
+                started_at,
+                rec.status,
+                rec.message,
+                rec.file_name,
+                Utc::now().to_rfc3339(),
+                rec.task_id,
+                rec.connection_id
+            ],
+        )
+        .map_err(sqlite_err)?;
         conn.commit().map_err(sqlite_err)?;
         out.started_at = started_at;
         Ok(out)
@@ -1905,7 +2035,12 @@ impl Store {
         )
         .optional()
         .map_err(sqlite_err)?
-        .ok_or_else(|| ZqlError::not_found(ErrorCode::NotFound, format!("Scheduled query {id} not found")))
+        .ok_or_else(|| {
+            ZqlError::not_found(
+                ErrorCode::NotFound,
+                format!("Scheduled query {id} not found"),
+            )
+        })
     }
 
     pub fn list_scheduled_queries(
@@ -2084,7 +2219,10 @@ impl Store {
         Ok(out)
     }
 
-    pub fn insert_migration_item(&self, rec: &MigrationItemRecord) -> ZqlResult<MigrationItemRecord> {
+    pub fn insert_migration_item(
+        &self,
+        rec: &MigrationItemRecord,
+    ) -> ZqlResult<MigrationItemRecord> {
         let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO migration_item (
@@ -2164,7 +2302,10 @@ impl Store {
                 .map_err(sqlite_err)?;
             let rows = stmt
                 .query_map([], |r| {
-                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                    ))
                 })
                 .map_err(sqlite_err)?;
             for row in rows {
@@ -2450,7 +2591,9 @@ fn map_backup_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BackupTask> {
 
 fn load_backup_task_tables(conn: &rusqlite::Connection, task_id: i64) -> ZqlResult<Vec<String>> {
     let mut stmt = conn
-        .prepare("SELECT table_name FROM backup_task_table WHERE task_id = ?1 ORDER BY target_order ASC")
+        .prepare(
+            "SELECT table_name FROM backup_task_table WHERE task_id = ?1 ORDER BY target_order ASC",
+        )
         .map_err(sqlite_err)?;
     let rows = stmt
         .query_map(params![task_id], |r| r.get::<_, String>(0))

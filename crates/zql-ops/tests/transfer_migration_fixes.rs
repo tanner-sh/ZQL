@@ -9,14 +9,14 @@ use tokio_util::sync::CancellationToken;
 use zql_core::{
     CellValue, ConnectionRequest, DbType, DriverMode, Environment, ErrorCode, ImportConflictMode,
 };
+use zql_ops::migration::package::{
+    MAX_PART_BYTES, MAX_PART_ROWS, MAX_ZQLB_CELL_BYTES, MAX_ZQLB_COLUMNS,
+};
 use zql_ops::{
     AppServices, DataDiffRequest, DataTransferRequest, DirectMigrationRequest,
     ExportArtifactRequest, ImportArtifactRequest, MigrationAssessRequest, MigrationConflictMode,
     MigrationOptions, PackageSchema, RowDigestAccumulator, VerificationLevel, ZqlPackageReader,
     ZqlPackageWriter, ZqlbCell, ZqlbPartWriter,
-};
-use zql_ops::migration::package::{
-    MAX_PART_BYTES, MAX_PART_ROWS, MAX_ZQLB_CELL_BYTES, MAX_ZQLB_COLUMNS,
 };
 use zql_store::{AppHome, CryptoService, Store};
 
@@ -369,9 +369,7 @@ async fn fix_05_migration_creates_unique_index_with_and_without_explicit_schema(
         );
 
         // Verify uniqueness constraint is actually enforced on target
-        let dup_err = e
-            .exec_result(d, "INSERT INTO items VALUES (2, 'a')")
-            .await;
+        let dup_err = e.exec_result(d, "INSERT INTO items VALUES (2, 'a')").await;
         assert!(
             dup_err.is_err(),
             "duplicate insert must be rejected by migrated unique index"
@@ -572,8 +570,11 @@ async fn fix_17_transfer_preserves_target_column_spelling_in_direct_and_staged_s
 async fn fix_13_package_writer_rejects_over_64mib_cell_and_accepts_exact_boundary() {
     let e = TestEnv::new("fix13-boundary");
     let (s_over, _) = e.create_sqlite_conn("over", Environment::Dev, false);
-    e.exec(s_over, "CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)")
-        .await;
+    e.exec(
+        s_over,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)",
+    )
+    .await;
     e.exec(
         s_over,
         &format!(
@@ -619,8 +620,11 @@ async fn fix_13_package_writer_rejects_over_64mib_cell_and_accepts_exact_boundar
 
     // Exact 64 MiB boundary MUST succeed, pass verify_checksums, and read back cleanly.
     let (s_exact, _) = e.create_sqlite_conn("exact", Environment::Dev, false);
-    e.exec(s_exact, "CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)")
-        .await;
+    e.exec(
+        s_exact,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)",
+    )
+    .await;
     e.exec(
         s_exact,
         &format!(
@@ -655,7 +659,8 @@ async fn fix_13_package_writer_rejects_over_64mib_cell_and_accepts_exact_boundar
 }
 
 #[test]
-fn fix_13_package_writer_enforces_column_limit_and_rolls_over_compressible_parts_by_decompressed_size() {
+fn fix_13_package_writer_enforces_column_limit_and_rolls_over_compressible_parts_by_decompressed_size()
+ {
     // Column count 0 and > MAX_ZQLB_COLUMNS must be rejected at write time.
     assert!(ZqlbPartWriter::new(Vec::<u8>::new(), 0).is_err());
     assert!(ZqlbPartWriter::new(Vec::<u8>::new(), MAX_ZQLB_COLUMNS + 1).is_err());
@@ -826,7 +831,8 @@ async fn fix_19_same_sqlite_transfer_handles_limited_and_offset_and_multipage_qu
     .await;
 
     // Case 1: Single-page query with LIMIT 1
-    e.exec(s, "CREATE TABLE dst1 (id INTEGER PRIMARY KEY)").await;
+    e.exec(s, "CREATE TABLE dst1 (id INTEGER PRIMARY KEY)")
+        .await;
     let mut req1 = transfer_req(s, s, ImportConflictMode::Insert);
     req1.source_table = None;
     req1.source_sql = Some("SELECT id FROM items ORDER BY id LIMIT 1".into());
@@ -839,7 +845,8 @@ async fn fix_19_same_sqlite_transfer_handles_limited_and_offset_and_multipage_qu
     );
 
     // Case 2: Multi-page query (> 1000 rows) with ORDER BY + LIMIT + OFFSET
-    e.exec(s, "CREATE TABLE dst2 (id INTEGER PRIMARY KEY)").await;
+    e.exec(s, "CREATE TABLE dst2 (id INTEGER PRIMARY KEY)")
+        .await;
     let mut req2 = transfer_req(s, s, ImportConflictMode::Insert);
     req2.source_table = None;
     req2.source_sql = Some("SELECT id FROM items ORDER BY id LIMIT 1150 OFFSET 50".into());
@@ -847,7 +854,8 @@ async fn fix_19_same_sqlite_transfer_handles_limited_and_offset_and_multipage_qu
     let res2 = e.services.ops.data_transfer.transfer(&req2).await.unwrap();
     assert_eq!(res2.rows_transferred, 1150);
     assert_eq!(
-        e.query(s, "SELECT COUNT(*), MIN(id), MAX(id) FROM dst2").await,
+        e.query(s, "SELECT COUNT(*), MIN(id), MAX(id) FROM dst2")
+            .await,
         vec![vec![
             CellValue::Int(1150),
             CellValue::Int(51),
@@ -992,10 +1000,16 @@ async fn fix_22_package_l3_verifies_blobs_empty_blob_null_and_encoded_looking_te
     assert_eq!(imported.job.status, "COMPLETED");
     assert_eq!(imported.job.verify_status.as_deref(), Some("PASSED"));
     assert_eq!(
-        e.query(s, "SELECT id, typeof(payload), hex(payload), note FROM items ORDER BY id")
-            .await,
-        e.query(d, "SELECT id, typeof(payload), hex(payload), note FROM items ORDER BY id")
-            .await
+        e.query(
+            s,
+            "SELECT id, typeof(payload), hex(payload), note FROM items ORDER BY id"
+        )
+        .await,
+        e.query(
+            d,
+            "SELECT id, typeof(payload), hex(payload), note FROM items ORDER BY id"
+        )
+        .await
     );
 
     // Changing a single byte in the target BLOB MUST cause L3 verification to FAIL
@@ -1110,9 +1124,15 @@ fn fix_22_canonical_binary_digest_matches_across_pg_hex_sqlite_hex_and_zqlb_byte
 
     // Plain text column containing "0xabcd" MUST NOT match "base64:q80=" (no mis-decoding on text cols!)
     let mut txt_hex = RowDigestAccumulator::new();
-    txt_hex.add_row_with_binary_mask(&[CellValue::Int(1), CellValue::from("0xabcd")], &[false, false]);
+    txt_hex.add_row_with_binary_mask(
+        &[CellValue::Int(1), CellValue::from("0xabcd")],
+        &[false, false],
+    );
     let mut txt_b64 = RowDigestAccumulator::new();
-    txt_b64.add_row_with_binary_mask(&[CellValue::Int(1), CellValue::from("base64:q80=")], &[false, false]);
+    txt_b64.add_row_with_binary_mask(
+        &[CellValue::Int(1), CellValue::from("base64:q80=")],
+        &[false, false],
+    );
     assert_ne!(txt_hex.finish(), txt_b64.finish());
 
     // Empty BLOB MUST remain distinct from NULL
@@ -1159,7 +1179,10 @@ fn fix_23_migration_options_defaults_match_across_omitted_empty_and_partial_json
     .unwrap();
 
     assert!(omitted.options.create_indexes);
-    assert_eq!(omitted.options.create_indexes, empty_obj.options.create_indexes);
+    assert_eq!(
+        omitted.options.create_indexes,
+        empty_obj.options.create_indexes
+    );
     assert_eq!(omitted.options.concurrency, empty_obj.options.concurrency);
     assert!(partial.options.create_indexes);
     assert_eq!(partial.options.concurrency, Some(2));
@@ -1215,18 +1238,15 @@ async fn fix_30_non_streaming_clickhouse_transfer_uses_paged_subquery_reads() {
                     r#"{"meta":[{"name":"name","type":"String"},{"name":"type","type":"String"},{"name":"is_in_primary_key","type":"UInt8"},{"name":"default_expression","type":"String"},{"name":"comment","type":"String"}],"data":[["id","Int64",1,"",""],["val","String",0,"",""]]}"#.to_string()
                 } else if body_part.contains("OFFSET 0") {
                     // Page 1: return full page of 1000 rows to force page 2 fetch
-                    let rows: Vec<String> = (1..=1000)
-                        .map(|i| format!("[{i},\"v{i}\"]"))
-                        .collect();
+                    let rows: Vec<String> = (1..=1000).map(|i| format!("[{i},\"v{i}\"]")).collect();
                     format!(
                         r#"{{"meta":[{{"name":"id","type":"Int64"}},{{"name":"val","type":"String"}}],"data":[{}]}}"#,
                         rows.join(",")
                     )
                 } else if body_part.contains("OFFSET 1000") {
                     // Page 2: final 5 rows (< 1000 -> stops pagination)
-                    let rows: Vec<String> = (1001..=1005)
-                        .map(|i| format!("[{i},\"v{i}\"]"))
-                        .collect();
+                    let rows: Vec<String> =
+                        (1001..=1005).map(|i| format!("[{i},\"v{i}\"]")).collect();
                     format!(
                         r#"{{"meta":[{{"name":"id","type":"Int64"}},{{"name":"val","type":"String"}}],"data":[{}]}}"#,
                         rows.join(",")
@@ -1279,7 +1299,8 @@ async fn fix_30_non_streaming_clickhouse_transfer_uses_paged_subquery_reads() {
     let res = e.services.ops.data_transfer.transfer(&req).await.unwrap();
     assert_eq!(res.rows_transferred, 1005);
     assert_eq!(
-        e.query(dst, "SELECT COUNT(*), MIN(id), MAX(id) FROM dest").await,
+        e.query(dst, "SELECT COUNT(*), MIN(id), MAX(id) FROM dest")
+            .await,
         vec![vec![
             CellValue::Int(1005),
             CellValue::Int(1),
@@ -1305,11 +1326,15 @@ async fn fix_30_non_streaming_clickhouse_transfer_uses_paged_subquery_reads() {
         .filter(|q| q.contains("zql_transfer_src"))
         .collect();
     assert!(
-        data_queries.iter().any(|q| q.contains("LIMIT 1000 OFFSET 0")),
+        data_queries
+            .iter()
+            .any(|q| q.contains("LIMIT 1000 OFFSET 0")),
         "expected paged OFFSET 0 query on non-streaming ClickHouse source: {queries:?}"
     );
     assert!(
-        data_queries.iter().any(|q| q.contains("LIMIT 1000 OFFSET 1000")),
+        data_queries
+            .iter()
+            .any(|q| q.contains("LIMIT 1000 OFFSET 1000")),
         "expected paged OFFSET 1000 query on non-streaming ClickHouse source: {queries:?}"
     );
     assert!(

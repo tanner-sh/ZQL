@@ -8,8 +8,8 @@ use crate::runtime::{
 use crate::select_item::PlainSelectItem;
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, ScrollStrategy,
-    StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle, Window,
+    IntoElement, ParentElement as _, Render, ScrollStrategy, StatefulInteractiveElement as _,
+    Styled as _, Subscription, UniformListScrollHandle, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IndexPath, Sizable as _,
@@ -30,8 +30,7 @@ use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::Arc;
 use zql_core::{
-    DbType, ErrorCode, ExportFormat, ImportConflictMode, StatusKind, WorkspaceStatus,
-    i18n::Locale,
+    DbType, ErrorCode, ExportFormat, ImportConflictMode, StatusKind, WorkspaceStatus, i18n::Locale,
 };
 use zql_ops::{
     AppServices, CancellationToken, DataDiffRequest, DataDiffResponse, DataSearchRequest,
@@ -858,15 +857,21 @@ impl SchemaSnapshotsPanelView {
                 InputState::new(window, cx)
                     .placeholder(DataMsg::SnapshotsLabelPlaceholder.get(locale))
             }),
-            cron_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("0 3 * * *").default_value("0 3 * * *")),
+            cron_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("0 3 * * *")
+                    .default_value("0 3 * * *")
+            }),
             tz_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("Asia/Shanghai")
                     .default_value("Asia/Shanghai")
             }),
-            keep_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("30").default_value("30")),
+            keep_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("30")
+                    .default_value("30")
+            }),
             last_connection_id,
             last_auto_schema: default_sc,
             snapshots: Vec::new(),
@@ -1067,10 +1072,10 @@ impl SchemaSnapshotsPanelView {
             let confirmed = request_confirmation(
                 app_state,
                 ConfirmationPrompt::NoticeConfirm {
-                    title: DataMsg::SnapshotsConfirmDeleteTargetTitle.get(locale).into(),
-                    description: DataMsg::SnapshotsConfirmDeleteTargetDesc
+                    title: DataMsg::SnapshotsConfirmDeleteTargetTitle
                         .get(locale)
                         .into(),
+                    description: DataMsg::SnapshotsConfirmDeleteTargetDesc.get(locale).into(),
                     confirm_label: DataMsg::BtnDelete.get(locale).into(),
                     danger: true,
                 },
@@ -2885,8 +2890,10 @@ impl SchemaExportPanelView {
                 .placeholder(DataMsg::SchemaExportFilterPlaceholder.get(locale))
                 .clean_on_escape()
         });
-        let search_sub = cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, window, cx| {
-            match ev {
+        let search_sub = cx.subscribe_in(
+            &search_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
                     if this.search_backend_active
                         && this.search_input.read(cx).value().trim().is_empty()
@@ -2900,8 +2907,8 @@ impl SchemaExportPanelView {
                     this.search_candidates_backend(window, cx);
                 }
                 _ => {}
-            }
-        });
+            },
+        );
         let type_filter_select = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(Self::type_filter_items(&[], locale)),
@@ -3135,11 +3142,20 @@ impl Render for SchemaExportPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (tokens, locale, cid) = {
             let st = self.app_state.read(cx);
-            (st.tokens(), st.locale(), st.active_connection_id.unwrap_or(0))
+            (
+                st.tokens(),
+                st.locale(),
+                st.active_connection_id.unwrap_or(0),
+            )
         };
         let export_script_opt = self.result.as_ref().map(|r| r.script.clone());
 
-        let kw = self.search_input.read(cx).value().trim().to_ascii_lowercase();
+        let kw = self
+            .search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
 
         self.filtered_indices.clear();
         for (ix, (name, ty)) in self.candidates.iter().enumerate() {
@@ -3716,8 +3732,11 @@ impl ScheduledExportsPanelView {
                 InputState::new(window, cx)
                     .placeholder(DataMsg::ScheduledNamePlaceholder.get(locale))
             }),
-            cron_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("0 8 * * *").default_value("0 8 * * *")),
+            cron_input: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("0 8 * * *")
+                    .default_value("0 8 * * *")
+            }),
             tz_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("Asia/Shanghai")
@@ -3745,9 +3764,8 @@ impl ScheduledExportsPanelView {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let cid = self.app_state.read(cx).active_connection_id;
         self.tasks = list_scheduled_queries(&self.services.store, cid).unwrap_or_default();
-        self.runs =
-            list_scheduled_query_runs_for_connection(&self.services.store, cid, 50)
-                .unwrap_or_default();
+        self.runs = list_scheduled_query_runs_for_connection(&self.services.store, cid, 50)
+            .unwrap_or_default();
         cx.notify();
     }
 
@@ -3781,8 +3799,9 @@ impl ScheduledExportsPanelView {
         let fmt = self.format;
         self.format_select
             .update(cx, |s, cx| s.set_selected_value(&fmt, window, cx));
-        self.tz_preset_select
-            .update(cx, |s, cx| s.set_selected_value(&task.schedule_zone, window, cx));
+        self.tz_preset_select.update(cx, |s, cx| {
+            s.set_selected_value(&task.schedule_zone, window, cx)
+        });
         self.name_input
             .update(cx, |i, cx| i.set_value(task.name.clone(), window, cx));
         self.cron_input
@@ -3803,8 +3822,9 @@ impl ScheduledExportsPanelView {
         self.editing_task_id = None;
         self.task_enabled = true;
         self.format = ExportFormat::Csv;
-        self.format_select
-            .update(cx, |s, cx| s.set_selected_value(&ExportFormat::Csv, window, cx));
+        self.format_select.update(cx, |s, cx| {
+            s.set_selected_value(&ExportFormat::Csv, window, cx)
+        });
         self.name_input
             .update(cx, |i, cx| i.set_value("", window, cx));
         cx.notify();
@@ -3818,7 +3838,10 @@ impl ScheduledExportsPanelView {
     ) {
         let (profile, locale) = {
             let st = self.app_state.read(cx);
-            (st.connection_by_id(task.connection_id).cloned(), st.locale())
+            (
+                st.connection_by_id(task.connection_id).cloned(),
+                st.locale(),
+            )
         };
         let next_enabled = !task.enabled;
         let fmt = ExportFormat::from_str(&task.export_format).unwrap_or(ExportFormat::Csv);
@@ -3890,7 +3913,10 @@ impl ScheduledExportsPanelView {
         };
         let sql_text = self.sql_editor.read(cx).value().trim().to_string();
         if name.is_empty() || sql_text.is_empty() {
-            self.status_msg = Some((false, DataMsg::ErrScheduledNameOrSqlEmpty.get(locale).into()));
+            self.status_msg = Some((
+                false,
+                DataMsg::ErrScheduledNameOrSqlEmpty.get(locale).into(),
+            ));
             cx.notify();
             return;
         }
@@ -3994,10 +4020,8 @@ impl ScheduledExportsPanelView {
                         if this.editing_task_id == Some(task_id) {
                             this.reset_form(window, cx);
                         }
-                        this.status_msg = Some((
-                            true,
-                            i18n::format_scheduled_deleted(&task_name, loc),
-                        ));
+                        this.status_msg =
+                            Some((true, i18n::format_scheduled_deleted(&task_name, loc)));
                         this.reload(cx);
                     }
                     Err(err) => {
@@ -4055,8 +4079,8 @@ impl Render for ScheduledExportsPanelView {
         };
         let entity = cx.entity().clone();
 
-        let fmt_dropdown = styled_form_select(&self.format_select, &tokens, false)
-            .id("sq-fmt-select");
+        let fmt_dropdown =
+            styled_form_select(&self.format_select, &tokens, false).id("sq-fmt-select");
 
         let tz_dropdown = div().w(px(148.0)).flex_shrink_0().child(
             styled_form_select(&self.tz_preset_select, &tokens, false)
@@ -4757,7 +4781,11 @@ impl DataTransferPanelView {
         let conflict_mode_sub = cx.subscribe_in(
             &conflict_mode_select,
             window,
-            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<ImportConflictMode>>>, _, cx| {
+            |this,
+             _,
+             ev: &SelectEvent<SearchableVec<PlainSelectItem<ImportConflictMode>>>,
+             _,
+             cx| {
                 if let SelectEvent::Confirm(Some(cm)) = ev
                     && this.conflict_mode != *cm
                 {
@@ -5268,9 +5296,7 @@ impl Render for DataTransferPanelView {
                 .iter()
                 .find(|t| {
                     t.kind == "DATA_TRANSFER"
-                        || prepared_op_id
-                            .as_deref()
-                            .is_some_and(|op| t.task_id == op)
+                        || prepared_op_id.as_deref().is_some_and(|op| t.task_id == op)
                 })
                 .cloned();
             (
@@ -5365,8 +5391,7 @@ impl Render for DataTransferPanelView {
                                 .icon(IconName::ChevronDown)
                                 .tooltip(DataMsg::TransferTooltipPickSourceSchema.get(locale))
                                 .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                                    menu =
-                                        menu.min_w(px(204.0)).max_h(px(260.0)).scrollable(true);
+                                    menu = menu.min_w(px(204.0)).max_h(px(260.0)).scrollable(true);
                                     if src_schemas_menu.is_empty() {
                                         menu = menu.item(
                                             PopupMenuItem::new(
@@ -5382,8 +5407,7 @@ impl Render for DataTransferPanelView {
                                             menu = menu.item(
                                                 PopupMenuItem::new(sc.clone())
                                                     .checked(checked)
-                                                    .on_click(
-                                                    move |_, window, cx| {
+                                                    .on_click(move |_, window, cx| {
                                                         ent.update(cx, |this, cx| {
                                                             this.src_schema.update(cx, |i, cx| {
                                                                 i.set_value(
@@ -5402,8 +5426,7 @@ impl Render for DataTransferPanelView {
                                                                 );
                                                             }
                                                         });
-                                                    },
-                                                ),
+                                                    }),
                                             );
                                         }
                                     }
@@ -5429,8 +5452,7 @@ impl Render for DataTransferPanelView {
                                 .label(DataMsg::TransferBtnPickTable.get(locale))
                                 .dropdown_caret(true)
                                 .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                                    menu =
-                                        menu.min_w(px(220.0)).max_h(px(300.0)).scrollable(true);
+                                    menu = menu.min_w(px(220.0)).max_h(px(300.0)).scrollable(true);
                                     if src_tables_menu.is_empty() {
                                         menu = menu.item(
                                             PopupMenuItem::new(
@@ -5446,8 +5468,7 @@ impl Render for DataTransferPanelView {
                                             menu = menu.item(
                                                 PopupMenuItem::new(tbl.clone())
                                                     .checked(checked)
-                                                    .on_click(
-                                                    move |_, window, cx| {
+                                                    .on_click(move |_, window, cx| {
                                                         ent.update(cx, |this, cx| {
                                                             this.src_table.update(cx, |i, cx| {
                                                                 i.set_value(
@@ -5457,8 +5478,7 @@ impl Render for DataTransferPanelView {
                                                                 )
                                                             });
                                                         });
-                                                    },
-                                                ),
+                                                    }),
                                             );
                                         }
                                     }
@@ -5504,8 +5524,7 @@ impl Render for DataTransferPanelView {
                                         menu = menu.item(
                                             PopupMenuItem::new(sc.clone())
                                                 .checked(checked)
-                                                .on_click(
-                                                move |_, window, cx| {
+                                                .on_click(move |_, window, cx| {
                                                     ent.update(cx, |this, cx| {
                                                         this.dst_schema.update(cx, |i, cx| {
                                                             i.set_value(sc_v.clone(), window, cx)
@@ -5520,8 +5539,7 @@ impl Render for DataTransferPanelView {
                                                             );
                                                         }
                                                     });
-                                                },
-                                            ),
+                                                }),
                                         );
                                     }
                                 }
@@ -5563,15 +5581,13 @@ impl Render for DataTransferPanelView {
                                         menu = menu.item(
                                             PopupMenuItem::new(tbl.clone())
                                                 .checked(checked)
-                                                .on_click(
-                                                move |_, window, cx| {
+                                                .on_click(move |_, window, cx| {
                                                     ent.update(cx, |this, cx| {
                                                         this.dst_table.update(cx, |i, cx| {
                                                             i.set_value(tbl_v.clone(), window, cx)
                                                         });
                                                     });
-                                                },
-                                            ),
+                                                }),
                                         );
                                     }
                                 }
@@ -6012,16 +6028,13 @@ impl DataSearchPanelView {
         cx: &mut Context<Self>,
     ) {
         let items = Self::schema_select_items(&self.available_schemas, locale);
-        let cur = self
-            .selected_schema
-            .as_ref()
-            .and_then(|s| {
-                self.available_schemas
-                    .iter()
-                    .find(|cand| cand.eq_ignore_ascii_case(s))
-                    .cloned()
-                    .or_else(|| Some(s.clone()))
-            });
+        let cur = self.selected_schema.as_ref().and_then(|s| {
+            self.available_schemas
+                .iter()
+                .find(|cand| cand.eq_ignore_ascii_case(s))
+                .cloned()
+                .or_else(|| Some(s.clone()))
+        });
         self.schema_select.update(cx, |s, cx| {
             s.set_items(SearchableVec::new(items), window, cx);
             s.set_selected_value(&cur, window, cx);
@@ -6050,9 +6063,7 @@ impl DataSearchPanelView {
                     .active_connection_id
                     .or_else(|| s.connections.first().map(|c| c.id));
                 let sc = if cid == s.active_connection_id {
-                    s.explorer_schema
-                        .clone()
-                        .filter(|v| !v.trim().is_empty())
+                    s.explorer_schema.clone().filter(|v| !v.trim().is_empty())
                 } else {
                     None
                 };
@@ -6093,25 +6104,13 @@ impl DataSearchPanelView {
                         );
                     });
                     this.max_tables_input.update(cx, |input, cx| {
-                        input.set_placeholder(
-                            DataMsg::PlaceholderUnlimited.get(loc),
-                            window,
-                            cx,
-                        );
+                        input.set_placeholder(DataMsg::PlaceholderUnlimited.get(loc), window, cx);
                     });
                     this.max_rows_input.update(cx, |input, cx| {
-                        input.set_placeholder(
-                            DataMsg::PlaceholderUnlimited.get(loc),
-                            window,
-                            cx,
-                        );
+                        input.set_placeholder(DataMsg::PlaceholderUnlimited.get(loc), window, cx);
                     });
                     this.time_budget_input.update(cx, |input, cx| {
-                        input.set_placeholder(
-                            DataMsg::PlaceholderUnlimited.get(loc),
-                            window,
-                            cx,
-                        );
+                        input.set_placeholder(DataMsg::PlaceholderUnlimited.get(loc), window, cx);
                     });
                     this.sync_schema_select_for(loc, window, cx);
                     cx.notify();
@@ -6140,8 +6139,7 @@ impl DataSearchPanelView {
         );
 
         let keyword_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(DataMsg::SearchKeywordPlaceholder.get(locale))
+            InputState::new(window, cx).placeholder(DataMsg::SearchKeywordPlaceholder.get(locale))
         });
         let keyword_sub = cx.subscribe_in(
             &keyword_input,
@@ -6893,7 +6891,10 @@ mod tests {
     fn truncate_diff_value_preserves_short_text_and_caps_unicode_cleanly() {
         assert_eq!(truncate_diff_value("short", 10), "short");
         assert_eq!(truncate_diff_value("0123456789", 10), "0123456789");
-        assert_eq!(truncate_diff_value("你好世界这是一段很长的字段值", 4), "你好世界…");
+        assert_eq!(
+            truncate_diff_value("你好世界这是一段很长的字段值", 4),
+            "你好世界…"
+        );
     }
 
     #[test]

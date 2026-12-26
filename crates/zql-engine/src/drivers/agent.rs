@@ -4,6 +4,10 @@
 //! and Tier 3 generic JDBC Agent (`zql-jdbc-agent.jar`). Keeps the ZQL core binary
 //! 100% pure Rust while isolating vendor C/JVM runtimes in managed child processes.
 
+use super::{
+    AgentProbeInfo, AgentRoutineInvokeParams, AgentRoutineInvokeResult, ConnectParams,
+    DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult,
+};
 use crate::i18n::drivers::{
     DriverMsg, format_agent_build_open_params_failed, format_agent_channel_closed,
     format_agent_exited_retry, format_agent_missing_stdin, format_agent_missing_stdout,
@@ -11,10 +15,6 @@ use crate::i18n::drivers::{
     format_agent_parse_ping_failed, format_agent_response_timeout, format_agent_send_failed,
     format_agent_send_timeout, format_agent_serialize_failed, format_agent_spawn_failed,
     format_agent_unexpected_exit, format_sql_timeout,
-};
-use super::{
-    AgentProbeInfo, AgentRoutineInvokeParams, AgentRoutineInvokeResult, ConnectParams,
-    DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -139,12 +139,14 @@ impl AgentProcess {
             )
         })?;
 
-        let stdin = child.stdin.take().ok_or_else(|| {
-            ZqlError::internal(format_agent_missing_stdin(&spec.driver_label))
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            ZqlError::internal(format_agent_missing_stdout(&spec.driver_label))
-        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| ZqlError::internal(format_agent_missing_stdin(&spec.driver_label)))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| ZqlError::internal(format_agent_missing_stdout(&spec.driver_label)))?;
         let stderr = child.stderr.take();
 
         let pending: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
@@ -271,9 +273,8 @@ impl AgentProcess {
             "method": method,
             "params": params_with_req,
         });
-        let mut encoded = serde_json::to_string(&payload).map_err(|e| {
-            ZqlError::internal(format_agent_serialize_failed(e))
-        })?;
+        let mut encoded = serde_json::to_string(&payload)
+            .map_err(|e| ZqlError::internal(format_agent_serialize_failed(e)))?;
         encoded.push('\n');
 
         let (tx, rx) = oneshot::channel();
@@ -384,7 +385,10 @@ fn map_rpc_error(err: JsonRpcError, driver_label: &str) -> ZqlError {
         return ZqlError::new(
             502,
             ErrorCode::ConnectionOperationFailed,
-            format!("[{driver_label}] {}", format_agent_unexpected_exit(driver_label)),
+            format!(
+                "[{driver_label}] {}",
+                format_agent_unexpected_exit(driver_label)
+            ),
         );
     }
     let status = err
@@ -518,7 +522,8 @@ async fn get_or_spawn_process(spec: &AgentLaunchSpec) -> ZqlResult<Arc<AgentProc
         let mut pool = AGENT_PROCESS_POOL.lock().await;
         if let Some(existing) = pool.get(&key)
             && existing.is_alive()
-            && (existing.jdbc_fingerprint == spec.jdbc_fingerprint || Arc::strong_count(existing) > 1)
+            && (existing.jdbc_fingerprint == spec.jdbc_fingerprint
+                || Arc::strong_count(existing) > 1)
         {
             existing.touch();
             Err((existing.clone(), spawned))
@@ -579,7 +584,10 @@ fn jdbc_jars_fingerprint(jdbc_dir: &Path, extra_jars: &[PathBuf]) -> String {
 async fn evict_dead_process(proc_ref: &AgentProcess) {
     if !proc_ref.is_alive() {
         let mut pool = AGENT_PROCESS_POOL.lock().await;
-        if pool.get(&proc_ref.key).is_some_and(|p| std::ptr::eq(p.as_ref(), proc_ref)) {
+        if pool
+            .get(&proc_ref.key)
+            .is_some_and(|p| std::ptr::eq(p.as_ref(), proc_ref))
+        {
             pool.remove(&proc_ref.key);
         }
     }
@@ -948,16 +956,16 @@ impl AgentSession {
                 return Err(e);
             }
         };
-        let parsed: OpenResponse =
-            serde_json::from_str(res.as_deref().map(RawValue::get).unwrap_or("null")).map_err(
-                |e| {
-                    ZqlError::new(
-                        502,
-                        ErrorCode::ConnectionTestFailed,
-                        format_agent_parse_open_failed(e),
-                    )
-                },
-            )?;
+        let parsed: OpenResponse = serde_json::from_str(
+            res.as_deref().map(RawValue::get).unwrap_or("null"),
+        )
+        .map_err(|e| {
+            ZqlError::new(
+                502,
+                ErrorCode::ConnectionTestFailed,
+                format_agent_parse_open_failed(e),
+            )
+        })?;
 
         Ok(Self {
             process,
@@ -1320,7 +1328,8 @@ impl DbSession for AgentSession {
         namespace: Option<&str>,
         object_name: &str,
     ) -> ZqlResult<Option<String>> {
-        self.inspect_ddl_with_type(namespace, object_name, None).await
+        self.inspect_ddl_with_type(namespace, object_name, None)
+            .await
     }
 
     async fn inspect_ddl_with_type(
@@ -1340,7 +1349,12 @@ impl DbSession for AgentSession {
             obj.insert("objectType".into(), Value::String(ot.to_string()));
         }
         let resp: DdlResponse = self
-            .call("session.inspect_ddl", payload, DEFAULT_RPC_TIMEOUT_SECS, None)
+            .call(
+                "session.inspect_ddl",
+                payload,
+                DEFAULT_RPC_TIMEOUT_SECS,
+                None,
+            )
             .await?;
         Ok(resp.ddl)
     }
@@ -1472,7 +1486,9 @@ mod tests {
         let marker = dir.join("opening");
         let spec = AgentLaunchSpec {
             program: "python3".into(),
-            args: vec!["-c".into(), r#"
+            args: vec![
+                "-c".into(),
+                r#"
 import json, pathlib, sys, time
 marker = pathlib.Path(sys.argv[1])
 for line in sys.stdin:
@@ -1482,7 +1498,10 @@ for line in sys.stdin:
         while marker.exists():
             time.sleep(.01)
     print(json.dumps({"id":req["id"],"result":{"sessionId":"test"}}), flush=True)
-"#.into(), marker.display().to_string()],
+"#
+                .into(),
+                marker.display().to_string(),
+            ],
             envs: vec![],
             driver_label: "mock".into(),
             jdbc_fingerprint: Some(jdbc_jars_fingerprint(&dir, &[])),
@@ -1500,14 +1519,15 @@ for line in sys.stdin:
             readonly: false,
         };
         let before = spec.clone();
-        let opening = tokio::spawn(async move {
-            AgentSession::connect_with_spec(&before, &params).await
-        });
+        let opening =
+            tokio::spawn(async move { AgentSession::connect_with_spec(&before, &params).await });
         tokio::time::timeout(Duration::from_secs(3), async {
             while !marker.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.expect("模拟代理未开始建连");
+        })
+        .await
+        .expect("模拟代理未开始建连");
         std::fs::write(dir.join("new.jar"), b"test").unwrap();
         let after = AgentLaunchSpec {
             jdbc_fingerprint: Some(jdbc_jars_fingerprint(&dir, &[])),
@@ -1524,7 +1544,9 @@ for line in sys.stdin:
             while old.strong_count() > 1 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let replacement = get_or_spawn_process(&after).await.unwrap();
         assert!(old.upgrade().is_none());
         assert_eq!(replacement.jdbc_fingerprint, after.jdbc_fingerprint);
@@ -1672,7 +1694,10 @@ for raw in sys.stdin:
         assert_eq!(info.product_name, "Oracle Mock");
         assert_eq!(info.db_type, DbType::Oracle);
         assert_eq!(sess.list_namespaces().await.unwrap(), vec!["HR", "SALES"]);
-        assert_eq!(sess.current_namespace().await.unwrap().as_deref(), Some("HR"));
+        assert_eq!(
+            sess.current_namespace().await.unwrap().as_deref(),
+            Some("HR")
+        );
 
         let q = sess
             .execute_query("SELECT 1 FROM DUAL", &[], 10, 5, CancellationToken::new())
@@ -1688,8 +1713,14 @@ for raw in sys.stdin:
             .await
             .unwrap();
         assert_eq!(mq.extra_result_sets.len(), 1);
-        assert_eq!(mq.extra_result_sets[0].name.as_deref(), Some("ResultSet #2"));
-        assert_eq!(mq.extra_result_sets[0].rows[0][0], CellValue::String("Alice".into()));
+        assert_eq!(
+            mq.extra_result_sets[0].name.as_deref(),
+            Some("ResultSet #2")
+        );
+        assert_eq!(
+            mq.extra_result_sets[0].rows[0][0],
+            CellValue::String("Alice".into())
+        );
 
         // inspect_ddl with objectType
         let ddl = sess
@@ -1732,13 +1763,21 @@ for raw in sys.stdin:
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(invoked.out_params, vec![("P_OUT".into(), CellValue::String("OK".into()))]);
+        assert_eq!(
+            invoked.out_params,
+            vec![("P_OUT".into(), CellValue::String("OK".into()))]
+        );
         assert_eq!(invoked.result_sets.len(), 1);
         assert_eq!(invoked.output_lines, vec!["DBMS_OUTPUT line 1"]);
         assert_eq!(invoked.warnings, vec!["SQLWarning 1"]);
 
         let upd = sess
-            .execute_update("UPDATE t SET a = ?", &[CellValue::Int(9)], 5, CancellationToken::new())
+            .execute_update(
+                "UPDATE t SET a = ?",
+                &[CellValue::Int(9)],
+                5,
+                CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(upd, 3);
@@ -1814,13 +1853,18 @@ for raw in sys.stdin:
             drivers_dir: Some(dir.clone()),
             readonly: false,
         };
-        let sess = AgentSession::connect_binary(&script_path, &params).await.unwrap();
+        let sess = AgentSession::connect_binary(&script_path, &params)
+            .await
+            .unwrap();
         let fast = sess.list_objects(Some("HR")).await.unwrap();
         assert_eq!(fast.len(), 1);
         assert!(fast[0].remarks.is_none());
 
         let remarks = sess.list_object_remarks(Some("HR")).await.unwrap();
-        assert_eq!(remarks.get("EMPLOYEES").map(String::as_str), Some("Employee master"));
+        assert_eq!(
+            remarks.get("EMPLOYEES").map(String::as_str),
+            Some("Employee master")
+        );
         assert!(!remarks.contains_key("EMPTY_NOTE"));
 
         let proc_arc = sess.process.clone();
@@ -1865,7 +1909,10 @@ time.sleep(30)
         .await
         .expect("stdin write must time out rather than deadlock")
         .unwrap_err();
-        assert!(matches!(err.code, ErrorCode::SqlTimeout | ErrorCode::ConnectionOperationFailed));
+        assert!(matches!(
+            err.code,
+            ErrorCode::SqlTimeout | ErrorCode::ConnectionOperationFailed
+        ));
         assert!(!process.is_alive());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2025,9 +2072,12 @@ for raw in sys.stdin:
             readonly: false,
         };
 
-        let sess = run_in_locale(Locale::ZhTw, AgentSession::connect_binary(&script_path, &params))
-            .await
-            .unwrap();
+        let sess = run_in_locale(
+            Locale::ZhTw,
+            AgentSession::connect_binary(&script_path, &params),
+        )
+        .await
+        .unwrap();
         let mut observed_pids = Vec::new();
         for &loc in Locale::ALL {
             let res = run_in_locale(
@@ -2043,9 +2093,12 @@ for raw in sys.stdin:
         assert!(observed_pids.iter().all(|p| p == &observed_pids[0]));
 
         // Opening another session under a different locale must reuse the same pooled process
-        let sess_en = run_in_locale(Locale::En, AgentSession::connect_binary(&script_path, &params))
-            .await
-            .unwrap();
+        let sess_en = run_in_locale(
+            Locale::En,
+            AgentSession::connect_binary(&script_path, &params),
+        )
+        .await
+        .unwrap();
         assert!(Arc::ptr_eq(&sess.process, &sess_en.process));
 
         let proc_arc = sess.process.clone();

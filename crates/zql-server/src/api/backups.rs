@@ -347,9 +347,11 @@ fn checked_row(
     let task = check_task(state, ctx, id, false)?;
     let row = state.services.store.get_backup_history(hid)?;
     if row.task_id != id || row.connection_id != task.connection_id {
-        return Err(
-            ZqlError::not_found(ErrorCode::NotFound, ApiMsg::BackupHistoryNotInTask.text()).into(),
-        );
+        return Err(ZqlError::not_found(
+            ErrorCode::NotFound,
+            ApiMsg::BackupHistoryNotInTask.text(),
+        )
+        .into());
     }
     Ok(row)
 }

@@ -84,7 +84,9 @@ impl SchemaObjectSql for MySqlObjectSql {
     fn template_ddl(&self, kind: SchemaObjectKind, ns: Option<&str>, name: &str) -> Option<String> {
         let q = qual(ns, name, quote_backtick);
         match kind {
-            SchemaObjectKind::View => Some(format!("CREATE OR REPLACE VIEW {q} AS\nSELECT 1 AS id;")),
+            SchemaObjectKind::View => {
+                Some(format!("CREATE OR REPLACE VIEW {q} AS\nSELECT 1 AS id;"))
+            }
             SchemaObjectKind::Sequence if self.mariadb => Some(format!(
                 "CREATE OR REPLACE SEQUENCE {q} START WITH 1 INCREMENT BY 1;"
             )),
@@ -105,7 +107,9 @@ impl SchemaObjectSql for MySqlObjectSql {
         let q = qual(ns, name, quote_backtick);
         match kind {
             SchemaObjectKind::View => Some(format!("DROP VIEW IF EXISTS {q}")),
-            SchemaObjectKind::Sequence if self.mariadb => Some(format!("DROP SEQUENCE IF EXISTS {q}")),
+            SchemaObjectKind::Sequence if self.mariadb => {
+                Some(format!("DROP SEQUENCE IF EXISTS {q}"))
+            }
             SchemaObjectKind::Trigger => Some(format!("DROP TRIGGER IF EXISTS {q}")),
             SchemaObjectKind::Procedure => Some(format!("DROP PROCEDURE IF EXISTS {q}")),
             SchemaObjectKind::Function => Some(format!("DROP FUNCTION IF EXISTS {q}")),
@@ -302,7 +306,9 @@ impl SchemaObjectSql for PostgreSqlObjectSql {
     fn template_ddl(&self, kind: SchemaObjectKind, ns: Option<&str>, name: &str) -> Option<String> {
         let q = qual(ns, name, quote_double);
         match kind {
-            SchemaObjectKind::View => Some(format!("CREATE OR REPLACE VIEW {q} AS\nSELECT 1 AS id;")),
+            SchemaObjectKind::View => {
+                Some(format!("CREATE OR REPLACE VIEW {q} AS\nSELECT 1 AS id;"))
+            }
             SchemaObjectKind::MaterializedView => {
                 Some(format!("CREATE MATERIALIZED VIEW {q} AS\nSELECT 1 AS id;"))
             }
@@ -325,7 +331,9 @@ impl SchemaObjectSql for PostgreSqlObjectSql {
         let q = qual(ns, name, quote_double);
         match kind {
             SchemaObjectKind::View => Some(format!("DROP VIEW IF EXISTS {q}")),
-            SchemaObjectKind::MaterializedView => Some(format!("DROP MATERIALIZED VIEW IF EXISTS {q}")),
+            SchemaObjectKind::MaterializedView => {
+                Some(format!("DROP MATERIALIZED VIEW IF EXISTS {q}"))
+            }
             SchemaObjectKind::Sequence => Some(format!("DROP SEQUENCE IF EXISTS {q}")),
             SchemaObjectKind::Trigger => {
                 // PostgreSQL DROP TRIGGER 必须指定真实表名；支持 "table.trigger" 编码，拒绝硬编码占位表名
@@ -536,13 +544,15 @@ impl SchemaObjectSql for OracleObjectSql {
     fn template_ddl(&self, kind: SchemaObjectKind, ns: Option<&str>, name: &str) -> Option<String> {
         let q = qual(ns, name, quote_double);
         match kind {
-            SchemaObjectKind::View => Some(format!("CREATE OR REPLACE VIEW {q} AS\nSELECT 1 AS ID FROM DUAL")),
-            SchemaObjectKind::MaterializedView => {
-                Some(format!("CREATE MATERIALIZED VIEW {q} AS\nSELECT 1 AS ID FROM DUAL"))
-            }
-            SchemaObjectKind::Sequence => {
-                Some(format!("CREATE SEQUENCE {q} START WITH 1 INCREMENT BY 1 NOCACHE"))
-            }
+            SchemaObjectKind::View => Some(format!(
+                "CREATE OR REPLACE VIEW {q} AS\nSELECT 1 AS ID FROM DUAL"
+            )),
+            SchemaObjectKind::MaterializedView => Some(format!(
+                "CREATE MATERIALIZED VIEW {q} AS\nSELECT 1 AS ID FROM DUAL"
+            )),
+            SchemaObjectKind::Sequence => Some(format!(
+                "CREATE SEQUENCE {q} START WITH 1 INCREMENT BY 1 NOCACHE"
+            )),
             SchemaObjectKind::Trigger => Some(format!(
                 "CREATE OR REPLACE TRIGGER {q}\nBEFORE INSERT ON \"TARGET_TABLE\"\nFOR EACH ROW\nBEGIN\n  NULL;\nEND;"
             )),
@@ -577,7 +587,10 @@ impl SchemaObjectSql for OracleObjectSql {
 
     fn toggle_trigger_sql(&self, ns: Option<&str>, name: &str, enable: bool) -> Option<String> {
         let verb = if enable { "ENABLE" } else { "DISABLE" };
-        Some(format!("ALTER TRIGGER {} {verb}", qual(ns, name, quote_double)))
+        Some(format!(
+            "ALTER TRIGGER {} {verb}",
+            qual(ns, name, quote_double)
+        ))
     }
 
     fn routine_parameters_sql(&self, kind: SchemaObjectKind) -> Option<&'static str> {
@@ -713,8 +726,12 @@ impl SchemaObjectSql for SqlServerObjectSql {
     fn template_ddl(&self, kind: SchemaObjectKind, ns: Option<&str>, name: &str) -> Option<String> {
         let q = qual(ns, name, quote_bracket);
         match kind {
-            SchemaObjectKind::View => Some(format!("CREATE OR ALTER VIEW {q} AS\nSELECT 1 AS id\nGO")),
-            SchemaObjectKind::Sequence => Some(format!("CREATE SEQUENCE {q} START WITH 1 INCREMENT BY 1\nGO")),
+            SchemaObjectKind::View => {
+                Some(format!("CREATE OR ALTER VIEW {q} AS\nSELECT 1 AS id\nGO"))
+            }
+            SchemaObjectKind::Sequence => Some(format!(
+                "CREATE SEQUENCE {q} START WITH 1 INCREMENT BY 1\nGO"
+            )),
             SchemaObjectKind::Trigger => Some(format!(
                 "CREATE OR ALTER TRIGGER {q}\nON [target_table]\nAFTER INSERT\nAS\nBEGIN\n  SET NOCOUNT ON;\nEND\nGO"
             )),
@@ -824,13 +841,22 @@ impl SchemaObjectSql for SqliteObjectSql {
 
     fn detail_sql(&self, kind: SchemaObjectKind) -> Option<&'static str> {
         match kind {
-            SchemaObjectKind::View => Some("SELECT sql AS source FROM sqlite_master WHERE type = 'view' AND name = ?"),
-            SchemaObjectKind::Trigger => Some("SELECT sql AS source FROM sqlite_master WHERE type = 'trigger' AND name = ?"),
+            SchemaObjectKind::View => {
+                Some("SELECT sql AS source FROM sqlite_master WHERE type = 'view' AND name = ?")
+            }
+            SchemaObjectKind::Trigger => {
+                Some("SELECT sql AS source FROM sqlite_master WHERE type = 'trigger' AND name = ?")
+            }
             _ => None,
         }
     }
 
-    fn template_ddl(&self, kind: SchemaObjectKind, _ns: Option<&str>, name: &str) -> Option<String> {
+    fn template_ddl(
+        &self,
+        kind: SchemaObjectKind,
+        _ns: Option<&str>,
+        name: &str,
+    ) -> Option<String> {
         let q = quote_double(name);
         match kind {
             SchemaObjectKind::View => Some(format!("CREATE VIEW {q} AS\nSELECT 1 AS id;")),
@@ -888,13 +914,16 @@ impl SchemaObjectSql for ClickHouseObjectSql {
     fn template_ddl(&self, kind: SchemaObjectKind, ns: Option<&str>, name: &str) -> Option<String> {
         let q = qual(ns, name, quote_backtick);
         match kind {
-            SchemaObjectKind::View => Some(format!("CREATE OR REPLACE VIEW {q} AS\nSELECT 1 AS id;")),
-            SchemaObjectKind::MaterializedView => {
-                Some(format!("CREATE MATERIALIZED VIEW {q} ENGINE = Memory AS\nSELECT 1 AS id;"))
+            SchemaObjectKind::View => {
+                Some(format!("CREATE OR REPLACE VIEW {q} AS\nSELECT 1 AS id;"))
             }
-            SchemaObjectKind::Function => {
-                Some(format!("CREATE OR REPLACE FUNCTION {} AS (x) -> x + 1;", quote_backtick(name)))
-            }
+            SchemaObjectKind::MaterializedView => Some(format!(
+                "CREATE MATERIALIZED VIEW {q} ENGINE = Memory AS\nSELECT 1 AS id;"
+            )),
+            SchemaObjectKind::Function => Some(format!(
+                "CREATE OR REPLACE FUNCTION {} AS (x) -> x + 1;",
+                quote_backtick(name)
+            )),
             _ => None,
         }
     }
@@ -902,14 +931,21 @@ impl SchemaObjectSql for ClickHouseObjectSql {
     fn drop_sql(&self, kind: SchemaObjectKind, ns: Option<&str>, name: &str) -> Option<String> {
         let q = qual(ns, name, quote_backtick);
         match kind {
-            SchemaObjectKind::View | SchemaObjectKind::MaterializedView => Some(format!("DROP VIEW IF EXISTS {q}")),
-            SchemaObjectKind::Function => Some(format!("DROP FUNCTION IF EXISTS {}", quote_backtick(name))),
+            SchemaObjectKind::View | SchemaObjectKind::MaterializedView => {
+                Some(format!("DROP VIEW IF EXISTS {q}"))
+            }
+            SchemaObjectKind::Function => {
+                Some(format!("DROP FUNCTION IF EXISTS {}", quote_backtick(name)))
+            }
             _ => None,
         }
     }
 
     fn refresh_sql(&self, ns: Option<&str>, name: &str) -> Option<String> {
-        Some(format!("SYSTEM REFRESH VIEW {}", qual(ns, name, quote_backtick)))
+        Some(format!(
+            "SYSTEM REFRESH VIEW {}",
+            qual(ns, name, quote_backtick)
+        ))
     }
 }
 
@@ -965,10 +1001,18 @@ impl SchemaObjectSql for H2ObjectSql {
     fn template_ddl(&self, kind: SchemaObjectKind, ns: Option<&str>, name: &str) -> Option<String> {
         let q = qual(ns, name, quote_double);
         match kind {
-            SchemaObjectKind::View => Some(format!("CREATE OR REPLACE VIEW {q} AS\nSELECT 1 AS ID;")),
-            SchemaObjectKind::Sequence => Some(format!("CREATE SEQUENCE {q} START WITH 1 INCREMENT BY 1;")),
-            SchemaObjectKind::Trigger => Some(format!("CREATE TRIGGER {q} AFTER INSERT ON \"TARGET_TABLE\" FOR EACH ROW CALL \"com.example.MyTrigger\";")),
-            SchemaObjectKind::Function => Some(format!("CREATE ALIAS {q} AS $$ int f(int x) {{ return x; }} $$;")),
+            SchemaObjectKind::View => {
+                Some(format!("CREATE OR REPLACE VIEW {q} AS\nSELECT 1 AS ID;"))
+            }
+            SchemaObjectKind::Sequence => {
+                Some(format!("CREATE SEQUENCE {q} START WITH 1 INCREMENT BY 1;"))
+            }
+            SchemaObjectKind::Trigger => Some(format!(
+                "CREATE TRIGGER {q} AFTER INSERT ON \"TARGET_TABLE\" FOR EACH ROW CALL \"com.example.MyTrigger\";"
+            )),
+            SchemaObjectKind::Function => Some(format!(
+                "CREATE ALIAS {q} AS $$ int f(int x) {{ return x; }} $$;"
+            )),
             _ => None,
         }
     }
@@ -1009,22 +1053,30 @@ mod tests {
 
     #[test]
     fn bug28_oracle_all_source_detail_sql_filters_by_object_type() {
-        let trig = ORACLE_OBJECT_SQL.detail_sql(SchemaObjectKind::Trigger).unwrap();
+        let trig = ORACLE_OBJECT_SQL
+            .detail_sql(SchemaObjectKind::Trigger)
+            .unwrap();
         assert!(trig.contains("ALL_SOURCE") && trig.contains("AND TYPE = 'TRIGGER'"));
         assert_eq!(trig.matches('?').count(), 2);
 
-        let proc_sql = ORACLE_OBJECT_SQL.detail_sql(SchemaObjectKind::Procedure).unwrap();
+        let proc_sql = ORACLE_OBJECT_SQL
+            .detail_sql(SchemaObjectKind::Procedure)
+            .unwrap();
         assert!(proc_sql.contains("ALL_SOURCE") && proc_sql.contains("AND TYPE = 'PROCEDURE'"));
         assert_eq!(proc_sql.matches('?').count(), 2);
 
-        let fn_sql = ORACLE_OBJECT_SQL.detail_sql(SchemaObjectKind::Function).unwrap();
+        let fn_sql = ORACLE_OBJECT_SQL
+            .detail_sql(SchemaObjectKind::Function)
+            .unwrap();
         assert!(fn_sql.contains("ALL_SOURCE") && fn_sql.contains("AND TYPE = 'FUNCTION'"));
         assert_eq!(fn_sql.matches('?').count(), 2);
     }
 
     #[test]
     fn pg_and_mssql_triggers_require_real_table_name_without_hardcoded_placeholder() {
-        let pg_list = POSTGRESQL_OBJECT_SQL.list_sql(SchemaObjectKind::Trigger).unwrap();
+        let pg_list = POSTGRESQL_OBJECT_SQL
+            .list_sql(SchemaObjectKind::Trigger)
+            .unwrap();
         assert!(pg_list.contains("c.relname AS subtype"));
         assert_eq!(
             POSTGRESQL_OBJECT_SQL.drop_sql(SchemaObjectKind::Trigger, Some("public"), "trg_audit"),
@@ -1032,7 +1084,11 @@ mod tests {
         );
         assert_eq!(
             POSTGRESQL_OBJECT_SQL
-                .drop_sql(SchemaObjectKind::Trigger, Some("public"), "orders.trg_audit")
+                .drop_sql(
+                    SchemaObjectKind::Trigger,
+                    Some("public"),
+                    "orders.trg_audit"
+                )
                 .as_deref(),
             Some("DROP TRIGGER IF EXISTS \"trg_audit\" ON \"public\".\"orders\"")
         );
@@ -1058,7 +1114,9 @@ mod tests {
             Some("ALTER TABLE \"public\".\"orders\" DISABLE TRIGGER \"trg_audit\"")
         );
 
-        let ms_list = SQLSERVER_OBJECT_SQL.list_sql(SchemaObjectKind::Trigger).unwrap();
+        let ms_list = SQLSERVER_OBJECT_SQL
+            .list_sql(SchemaObjectKind::Trigger)
+            .unwrap();
         assert!(ms_list.contains("o.name AS subtype"));
         assert_eq!(
             SQLSERVER_OBJECT_SQL.toggle_trigger_sql(Some("dbo"), "trg_audit", true),
@@ -1074,7 +1132,9 @@ mod tests {
 
     #[test]
     fn clickhouse_list_and_detail_honor_schema_parameter() {
-        let view_list = CLICKHOUSE_OBJECT_SQL.list_sql(SchemaObjectKind::View).unwrap();
+        let view_list = CLICKHOUSE_OBJECT_SQL
+            .list_sql(SchemaObjectKind::View)
+            .unwrap();
         assert!(view_list.contains("coalesce(?, currentDatabase())"));
         assert_eq!(view_list.matches('?').count(), 1);
 
@@ -1083,21 +1143,55 @@ mod tests {
             .unwrap();
         assert!(mv_list.contains("coalesce(?, currentDatabase())"));
 
-        let view_detail = CLICKHOUSE_OBJECT_SQL.detail_sql(SchemaObjectKind::View).unwrap();
+        let view_detail = CLICKHOUSE_OBJECT_SQL
+            .detail_sql(SchemaObjectKind::View)
+            .unwrap();
         assert!(view_detail.contains("coalesce(?, currentDatabase())"));
         assert_eq!(view_detail.matches('?').count(), 2);
     }
 
     #[test]
     fn routine_parameters_and_oracle_table_storage_sql_available() {
-        assert!(MYSQL_OBJECT_SQL.routine_parameters_sql(SchemaObjectKind::Procedure).is_some());
-        assert!(MYSQL_OBJECT_SQL.routine_parameters_sql(SchemaObjectKind::Function).is_some());
-        assert!(POSTGRESQL_OBJECT_SQL.routine_parameters_sql(SchemaObjectKind::Procedure).is_some());
-        assert!(POSTGRESQL_OBJECT_SQL.routine_parameters_sql(SchemaObjectKind::Function).is_some());
-        assert!(ORACLE_OBJECT_SQL.routine_parameters_sql(SchemaObjectKind::Procedure).is_some());
-        assert!(ORACLE_OBJECT_SQL.routine_parameters_sql(SchemaObjectKind::Function).is_some());
-        assert!(SQLSERVER_OBJECT_SQL.routine_parameters_sql(SchemaObjectKind::Procedure).is_some());
-        assert!(H2_OBJECT_SQL.routine_parameters_sql(SchemaObjectKind::Function).is_some());
+        assert!(
+            MYSQL_OBJECT_SQL
+                .routine_parameters_sql(SchemaObjectKind::Procedure)
+                .is_some()
+        );
+        assert!(
+            MYSQL_OBJECT_SQL
+                .routine_parameters_sql(SchemaObjectKind::Function)
+                .is_some()
+        );
+        assert!(
+            POSTGRESQL_OBJECT_SQL
+                .routine_parameters_sql(SchemaObjectKind::Procedure)
+                .is_some()
+        );
+        assert!(
+            POSTGRESQL_OBJECT_SQL
+                .routine_parameters_sql(SchemaObjectKind::Function)
+                .is_some()
+        );
+        assert!(
+            ORACLE_OBJECT_SQL
+                .routine_parameters_sql(SchemaObjectKind::Procedure)
+                .is_some()
+        );
+        assert!(
+            ORACLE_OBJECT_SQL
+                .routine_parameters_sql(SchemaObjectKind::Function)
+                .is_some()
+        );
+        assert!(
+            SQLSERVER_OBJECT_SQL
+                .routine_parameters_sql(SchemaObjectKind::Procedure)
+                .is_some()
+        );
+        assert!(
+            H2_OBJECT_SQL
+                .routine_parameters_sql(SchemaObjectKind::Function)
+                .is_some()
+        );
 
         let storage = ORACLE_OBJECT_SQL.oracle_table_storage_sql().unwrap();
         assert!(storage.contains("ALL_TABLES") && storage.contains("ALL_PART_TABLES"));
@@ -1116,7 +1210,10 @@ mod tests {
         assert!(seq_sql.contains("sys.sequences"));
         assert!(!seq_sql.contains("sys.sql_modules"));
         assert!(seq_sql.contains("@P1") && seq_sql.contains("@P2"));
-        assert_eq!(SQLSERVER_OBJECT_SQL.detail_sql(SchemaObjectKind::MaterializedView), None);
+        assert_eq!(
+            SQLSERVER_OBJECT_SQL.detail_sql(SchemaObjectKind::MaterializedView),
+            None
+        );
 
         // PostgreSQL dependencies_sql must support non-view objects without requiring pg_rewrite
         let pg_seq_dep = POSTGRESQL_OBJECT_SQL
@@ -1138,11 +1235,15 @@ mod tests {
 
         // Oracle MV refresh_sql must double-quote schema and object name (prevents case/comma issues)
         assert_eq!(
-            ORACLE_OBJECT_SQL.refresh_sql(Some("App"), "mv_sales").as_deref(),
+            ORACLE_OBJECT_SQL
+                .refresh_sql(Some("App"), "mv_sales")
+                .as_deref(),
             Some("BEGIN DBMS_MVIEW.REFRESH('\"App\".\"mv_sales\"', 'C'); END;")
         );
         assert_eq!(
-            ORACLE_OBJECT_SQL.refresh_sql(Some("HR"), "mv_a,mv_b").as_deref(),
+            ORACLE_OBJECT_SQL
+                .refresh_sql(Some("HR"), "mv_a,mv_b")
+                .as_deref(),
             Some("BEGIN DBMS_MVIEW.REFRESH('\"HR\".\"mv_a,mv_b\"', 'C'); END;")
         );
         assert_eq!(

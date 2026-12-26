@@ -28,9 +28,10 @@ impl EditorWindow {
             ));
             let state = cx.new(|_| {
                 let mut state = AppState::new(None);
-                state
-                    .catalogs
-                    .insert(1, Arc::new(sample_catalog("main", &["example_a", "example_b"])));
+                state.catalogs.insert(
+                    1,
+                    Arc::new(sample_catalog("main", &["example_a", "example_b"])),
+                );
                 state
             });
             let editor = cx.new(|cx| SqlEditorView::new(1, None, engine, state, None, window, cx));
@@ -492,8 +493,9 @@ fn format_selected_sql_supports_cmd_z_undo(cx: &mut TestAppContext) {
     let second_start = raw.find("select").unwrap();
     editor.dispatch(cx, |window, cx| {
         editor.view.update(cx, |view, cx| {
-            view.editor_state
-                .update(cx, |st, cx| st.set_selected_range(second_start..raw.len(), cx));
+            view.editor_state.update(cx, |st, cx| {
+                st.set_selected_range(second_start..raw.len(), cx)
+            });
             view.format_sql(zql_core::DbType::MySql, window, cx);
         });
     });
@@ -659,7 +661,10 @@ fn tab_schema_is_isolated_from_sidebar_supports_cross_schema_dot_and_recovers_on
     // 2. F12 object lookup must NOT fall back to sidebar's S1 catalog
     cx.update(|cx| {
         let view = editor.view.read(cx);
-        assert!(view.find_catalog_object(None, "tab_s2_orders", cx).is_some());
+        assert!(
+            view.find_catalog_object(None, "tab_s2_orders", cx)
+                .is_some()
+        );
         assert!(
             view.find_catalog_object(None, "sidebar_only_tbl", cx)
                 .is_none(),
@@ -751,9 +756,8 @@ fn unset_execution_schema_does_not_drift_to_sidebar_schema(cx: &mut TestAppConte
             public_cat.schemas = vec!["public".into(), "analytics".into()];
             s.set_schema_catalog(1, Some("public".into()), Arc::new(public_cat), cx);
         });
-        let editor = cx.new(|cx| {
-            SqlEditorView::new(1, None, engine, state.clone(), None, window, cx)
-        });
+        let editor =
+            cx.new(|cx| SqlEditorView::new(1, None, engine, state.clone(), None, window, cx));
         view_slot = Some(editor.clone());
         state_slot = Some(state);
         Root::new(editor, window, cx)
@@ -831,9 +835,8 @@ fn unset_schema_with_empty_namespaces_never_adopts_sidebar_catalog(cx: &mut Test
             analytics.schemas.clear();
             s.set_catalog(1, analytics, cx);
         });
-        let editor = cx.new(|cx| {
-            SqlEditorView::new(1, None, engine, state.clone(), None, window, cx)
-        });
+        let editor =
+            cx.new(|cx| SqlEditorView::new(1, None, engine, state.clone(), None, window, cx));
         view_slot = Some(editor.clone());
         state_slot = Some(state);
         Root::new(editor, window, cx)

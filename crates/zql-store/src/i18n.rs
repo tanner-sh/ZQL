@@ -395,8 +395,12 @@ pub(crate) fn format_audit_row_missing_hash(id: i64) -> String {
 
 pub(crate) fn format_audit_first_row_non_null_prev(id: i64) -> String {
     match current_locale() {
-        Locale::ZhCn => format!("首条链式审计记录 #{id} 的 prev_hash 非空（可能存在头部删除篡改）。"),
-        Locale::ZhTw => format!("首筆鏈式稽核記錄 #{id} 的 prev_hash 非空（可能存在頭部刪除竄改）。"),
+        Locale::ZhCn => {
+            format!("首条链式审计记录 #{id} 的 prev_hash 非空（可能存在头部删除篡改）。")
+        }
+        Locale::ZhTw => {
+            format!("首筆鏈式稽核記錄 #{id} 的 prev_hash 非空（可能存在頭部刪除竄改）。")
+        }
         Locale::En => format!(
             "First chained audit row #{id} has non-null prev_hash (possible head deletion tampering)"
         ),
@@ -451,18 +455,20 @@ pub(crate) fn format_master_key_db_open_failed(path: impl Display, err: impl Dis
     match current_locale() {
         Locale::ZhCn => format!("无法只读打开本地数据库 {path} 进行主密钥校验：{err}"),
         Locale::ZhTw => format!("無法以唯讀模式開啟本機資料庫 {path} 進行主金鑰驗證：{err}"),
-        Locale::En => format!("Failed to open local database {path} read-only to verify master key: {err}"),
+        Locale::En => {
+            format!("Failed to open local database {path} read-only to verify master key: {err}")
+        }
     }
 }
 
 pub(crate) fn format_master_key_decrypt_failed(err: impl Display) -> String {
     match current_locale() {
-        Locale::ZhCn => format!(
-            "提供的主密钥无法解密本地数据库中的已有密文，已中止接管以防凭据不可读：{err}"
-        ),
-        Locale::ZhTw => format!(
-            "提供的主金鑰無法解密本機資料庫中的現有密文，已中止接管以防憑證無法讀取：{err}"
-        ),
+        Locale::ZhCn => {
+            format!("提供的主密钥无法解密本地数据库中的已有密文，已中止接管以防凭据不可读：{err}")
+        }
+        Locale::ZhTw => {
+            format!("提供的主金鑰無法解密本機資料庫中的現有密文，已中止接管以防憑證無法讀取：{err}")
+        }
         Locale::En => format!(
             "Provided master key cannot decrypt existing secrets in the local database; adoption aborted to prevent unreadable credentials: {err}"
         ),
@@ -598,7 +604,10 @@ mod tests {
                     .create_local_user("short_pw", "Short", "1234567", "VIEWER")
                     .unwrap_err();
                 assert_eq!(short_pw.status, 400);
-                assert_eq!(short_pw.message, StoreMsg::RbacInvalidPasswordLength.get(loc));
+                assert_eq!(
+                    short_pw.message,
+                    StoreMsg::RbacInvalidPasswordLength.get(loc)
+                );
 
                 // get_user 404 error
                 let missing_user = store.get_user(999_999).unwrap_err();
@@ -612,14 +621,20 @@ mod tests {
                     .unwrap_err();
                 assert_eq!(unknown_err.status, 401);
                 assert_eq!(unknown_err.code, ErrorCode::AuthRequired);
-                assert_eq!(unknown_err.message, StoreMsg::RbacInvalidCredentials.get(loc));
+                assert_eq!(
+                    unknown_err.message,
+                    StoreMsg::RbacInvalidCredentials.get(loc)
+                );
 
                 let wrong_pw_err = store
                     .authenticate_local_user(&active.username, "WrongPass#2026!")
                     .unwrap_err();
                 assert_eq!(wrong_pw_err.status, 401);
                 assert_eq!(wrong_pw_err.code, ErrorCode::AuthRequired);
-                assert_eq!(wrong_pw_err.message, StoreMsg::RbacInvalidCredentials.get(loc));
+                assert_eq!(
+                    wrong_pw_err.message,
+                    StoreMsg::RbacInvalidCredentials.get(loc)
+                );
 
                 let disabled_err = store
                     .authenticate_local_user(&disabled.username, "DisabledPass#2026!")

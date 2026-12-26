@@ -7,9 +7,7 @@ use zql_core::i18n::Locale;
 
 use crate::cli::{LoginArgs, ProfileSetArgs};
 use crate::client::{ApiClient, RequestOptions};
-use crate::config::instance::{
-    is_insecure_remote_http_url, normalize_server_url, same_server_url,
-};
+use crate::config::instance::{is_insecure_remote_http_url, normalize_server_url, same_server_url};
 use crate::config::profiles::{
     derive_profile_name, load_profiles, parse_header_spec, update_profiles, validate_profile_name,
 };
@@ -85,8 +83,15 @@ pub async fn handle_login(
     }
 
     let mut warned_insecure_http = false;
-    if is_insecure_remote_http_url(&url) && args.token.is_none() && !args.token_stdin && io::stdin().is_terminal() {
-        eprintln!("{}", i18n::format_warn_insecure_http_credentials(&url, locale));
+    if is_insecure_remote_http_url(&url)
+        && args.token.is_none()
+        && !args.token_stdin
+        && io::stdin().is_terminal()
+    {
+        eprintln!(
+            "{}",
+            i18n::format_warn_insecure_http_credentials(&url, locale)
+        );
         warned_insecure_http = true;
     }
 
@@ -99,7 +104,10 @@ pub async fn handle_login(
     };
 
     if token.is_empty() {
-        return Err(CliError::usage("EMPTY_TOKEN", CliMsg::EmptyToken.get(locale)));
+        return Err(CliError::usage(
+            "EMPTY_TOKEN",
+            CliMsg::EmptyToken.get(locale),
+        ));
     }
     if !token.starts_with("zql_pat_") {
         return Err(CliError::usage(
@@ -478,7 +486,11 @@ pub fn handle_profile_rm(name: &str, profiles_path: &Path, quiet: bool) -> CliRe
     Ok(())
 }
 
-pub fn handle_profile_set(args: &ProfileSetArgs, profiles_path: &Path, quiet: bool) -> CliResult<()> {
+pub fn handle_profile_set(
+    args: &ProfileSetArgs,
+    profiles_path: &Path,
+    quiet: bool,
+) -> CliResult<()> {
     handle_profile_set_with_reader(args, profiles_path, quiet, io::stdin())
 }
 
@@ -500,7 +512,10 @@ pub fn handle_profile_set_with_reader<R: Read>(
     let stdin_token = if args.token_stdin {
         let tok = read_token_from_reader(token_reader, locale)?;
         if tok.is_empty() {
-            return Err(CliError::usage("EMPTY_TOKEN", CliMsg::EmptyToken.get(locale)));
+            return Err(CliError::usage(
+                "EMPTY_TOKEN",
+                CliMsg::EmptyToken.get(locale),
+            ));
         }
         Some(tok)
     } else {
@@ -647,10 +662,16 @@ pub fn handle_profile_set_with_reader<R: Read>(
     })?;
 
     if let Some(url) = warn_insecure_url {
-        eprintln!("{}", i18n::format_warn_insecure_http_credentials(&url, locale));
+        eprintln!(
+            "{}",
+            i18n::format_warn_insecure_http_credentials(&url, locale)
+        );
     }
     if cleared_old_creds && !quiet {
-        eprintln!("{}", CliMsg::ProfileUrlChangedCredentialsCleared.get(locale));
+        eprintln!(
+            "{}",
+            CliMsg::ProfileUrlChangedCredentialsCleared.get(locale)
+        );
     }
     if !quiet {
         println!("{}", i18n::format_updated_profile(&name));

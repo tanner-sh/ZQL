@@ -76,7 +76,9 @@ pub fn localized_command(locale: Locale) -> clap::Command {
             c.about(CliMsg::CmdSqlAbout.get(locale))
                 .mut_subcommand("query", |s| s.about(CliMsg::CmdSqlQueryAbout.get(locale)))
                 .mut_subcommand("exec", |s| s.about(CliMsg::CmdSqlExecAbout.get(locale)))
-                .mut_subcommand("explain", |s| s.about(CliMsg::CmdSqlExplainAbout.get(locale)))
+                .mut_subcommand("explain", |s| {
+                    s.about(CliMsg::CmdSqlExplainAbout.get(locale))
+                })
                 .mut_subcommand("tx", |s| {
                     s.about(CliMsg::CmdSqlTxAbout.get(locale))
                         .mut_subcommand("begin", |t| {
@@ -85,9 +87,7 @@ pub fn localized_command(locale: Locale) -> clap::Command {
                         .mut_subcommand("status", |t| {
                             t.about(CliMsg::CmdSqlTxStatusAbout.get(locale))
                         })
-                        .mut_subcommand("exec", |t| {
-                            t.about(CliMsg::CmdSqlTxExecAbout.get(locale))
-                        })
+                        .mut_subcommand("exec", |t| t.about(CliMsg::CmdSqlTxExecAbout.get(locale)))
                         .mut_subcommand("commit", |t| {
                             t.about(CliMsg::CmdSqlTxCommitAbout.get(locale))
                         })
@@ -346,7 +346,11 @@ pub struct SqlQueryArgs {
     pub size: Option<usize>,
 
     /// Production safety confirmation (must match connection name)
-    #[arg(long = "confirm-prod", alias = "confirm-production", value_name = "NAME")]
+    #[arg(
+        long = "confirm-prod",
+        alias = "confirm-production",
+        value_name = "NAME"
+    )]
     pub confirm_prod: Option<String>,
 
     /// Explicitly confirm unscoped UPDATE/DELETE without WHERE
@@ -400,7 +404,11 @@ pub struct SqlExecArgs {
     pub size: Option<usize>,
 
     /// Production safety confirmation (must match connection name)
-    #[arg(long = "confirm-prod", alias = "confirm-production", value_name = "NAME")]
+    #[arg(
+        long = "confirm-prod",
+        alias = "confirm-production",
+        value_name = "NAME"
+    )]
     pub confirm_prod: Option<String>,
 
     /// Explicitly confirm unscoped UPDATE/DELETE without WHERE
@@ -434,7 +442,11 @@ pub struct SqlExplainArgs {
     pub params: Vec<String>,
 
     /// Production safety confirmation (must match connection name)
-    #[arg(long = "confirm-prod", alias = "confirm-production", value_name = "NAME")]
+    #[arg(
+        long = "confirm-prod",
+        alias = "confirm-production",
+        value_name = "NAME"
+    )]
     pub confirm_prod: Option<String>,
 }
 
@@ -454,7 +466,11 @@ pub enum TxCommand {
         schema: Option<String>,
 
         /// Production safety confirmation (must match connection name)
-        #[arg(long = "confirm-prod", alias = "confirm-production", value_name = "NAME")]
+        #[arg(
+            long = "confirm-prod",
+            alias = "confirm-production",
+            value_name = "NAME"
+        )]
         confirm_prod: Option<String>,
     },
 
@@ -624,7 +640,11 @@ pub struct ScriptSubmitArgs {
     pub poll_interval_ms: u64,
 
     /// Production safety confirmation (must match connection name)
-    #[arg(long = "confirm-prod", alias = "confirm-production", value_name = "NAME")]
+    #[arg(
+        long = "confirm-prod",
+        alias = "confirm-production",
+        value_name = "NAME"
+    )]
     pub confirm_prod: Option<String>,
 
     /// Explicitly confirm unscoped UPDATE/DELETE without WHERE
@@ -776,7 +796,11 @@ pub struct ExportArgs {
     pub max_rows: Option<usize>,
 
     /// Production safety confirmation (must match connection name)
-    #[arg(long = "confirm-prod", alias = "confirm-production", value_name = "NAME")]
+    #[arg(
+        long = "confirm-prod",
+        alias = "confirm-production",
+        value_name = "NAME"
+    )]
     pub confirm_prod: Option<String>,
 }
 
@@ -801,6 +825,10 @@ pub struct ApiArgs {
     pub headers: Vec<String>,
 
     /// Production safety confirmation (must match connection name)
-    #[arg(long = "confirm-prod", alias = "confirm-production", value_name = "NAME")]
+    #[arg(
+        long = "confirm-prod",
+        alias = "confirm-production",
+        value_name = "NAME"
+    )]
     pub confirm_prod: Option<String>,
 }

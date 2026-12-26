@@ -15,6 +15,14 @@ use gpui_kit::{
     },
     div, px, uniform_list,
 };
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
 use zql_core::i18n::{Locale, current_locale};
 use zql_core::{
     DbType, ErrorCode, ExecutionGuard, ScriptEofAction, ScriptTransactionMode, StatementKind,
@@ -35,14 +43,6 @@ use zql_ui_shell::{
     labeled_field, neutral_badge, progress_bar, readonly_badge_for, status_beacon, status_dot,
     styled_form_select, tinted_badge, zql_icon_button, zql_tool_button,
 };
-use std::future::Future;
-use std::pin::Pin;
-use std::rc::Rc;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
-use std::time::Duration;
 
 const DRAWER_SEARCH_DEBOUNCE_MS: u64 = 150;
 const HISTORY_ROW_HEIGHT: f32 = 82.0;
@@ -64,7 +64,9 @@ pub struct SqlFileSubmitRequest {
 }
 
 pub type SqlFileSubmitHook = Arc<
-    dyn Fn(SqlFileSubmitRequest) -> Pin<Box<dyn Future<Output = ZqlResult<SqlFileExecutionRecord>> + Send>>
+    dyn Fn(
+            SqlFileSubmitRequest,
+        ) -> Pin<Box<dyn Future<Output = ZqlResult<SqlFileExecutionRecord>> + Send>>
         + Send
         + Sync,
 >;
@@ -79,9 +81,8 @@ pub struct SqlFileCancelTarget {
     pub file_path: String,
 }
 
-pub type SqlFileCancelHook = Arc<
-    dyn Fn(SqlFileCancelTarget) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync,
->;
+pub type SqlFileCancelHook =
+    Arc<dyn Fn(SqlFileCancelTarget) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
 const HISTORY_PAGE_SIZE: usize = 50;
 const HISTORY_SEARCH_DEBOUNCE_MS: u64 = 150;
@@ -100,10 +101,14 @@ fn classify_sql_verb_badge(sql: &str, tokens: &ThemeTokens) -> (&'static str, u3
         .trim_start_matches('(')
         .to_ascii_uppercase();
     match first.as_str() {
-        "SELECT" | "WITH" | "SHOW" | "DESC" | "DESCRIBE" | "VALUES" => ("SELECT", tokens.object_table),
+        "SELECT" | "WITH" | "SHOW" | "DESC" | "DESCRIBE" | "VALUES" => {
+            ("SELECT", tokens.object_table)
+        }
         "EXPLAIN" => ("EXPLAIN", tokens.code_type),
         "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "REPLACE" => ("DML", tokens.warning),
-        "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME" | "COMMENT" => ("DDL", tokens.object_routine),
+        "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME" | "COMMENT" => {
+            ("DDL", tokens.object_routine)
+        }
         "BEGIN" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" => ("TX", tokens.primary),
         _ => ("SQL", tokens.text_secondary),
     }
@@ -169,11 +174,12 @@ impl SqlHistoryDrawer {
                 .placeholder(DrawerMsg::HistorySearchPlaceholder.get(initial_locale))
                 .clean_on_escape()
         });
-        let input_sub = cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.schedule_debounced_reload(cx);
-            }
-        });
+        let input_sub =
+            cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.schedule_debounced_reload(cx);
+                }
+            });
         let lang_sub = cx.subscribe_in(
             &app_state,
             window,
@@ -577,7 +583,11 @@ impl Render for SqlHistoryDrawer {
                                                                 && let Some(ref cb) =
                                                                     this.on_load_sql
                                                             {
-                                                                cb(rec.sql_text.clone(), window, cx);
+                                                                cb(
+                                                                    rec.sql_text.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
                                                             }
                                                             this.close(cx);
                                                         },
@@ -666,193 +676,206 @@ impl Render for SqlHistoryDrawer {
                     PanelLoading::render(DrawerMsg::HistoryLoadingStats.get(locale), &tokens)
                         .into_any_element()
                 } else if let Some(ref st) = self.stats {
-                let max_slow_ms = st
-                    .slowest
-                    .iter()
-                    .map(|r| r.elapsed_ms.max(1))
-                    .max()
-                    .unwrap_or(1) as f32;
-                div()
-                    .id("sql-hist-stats")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_LG))
-                            .p(px(SPACE_XS))
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(SPACE_MD))
-                                    .child(stat_card(
-                                        DrawerMsg::HistoryStatTotal.get(locale),
-                                        st.total_count,
-                                        tokens.primary,
-                                        &tokens,
-                                    ))
-                                    .child(stat_card(
-                                        DrawerMsg::HistoryStatSuccess.get(locale),
-                                        st.success_count,
-                                        tokens.success,
-                                        &tokens,
-                                    ))
-                                    .child(stat_card(
-                                        DrawerMsg::HistoryStatFailed.get(locale),
-                                        st.failed_count,
-                                        tokens.danger,
-                                        &tokens,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(SPACE_XS))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_MD))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(DrawerMsg::HistorySlowestTop10.get(locale)),
-                                    )
-                                    .children(st.slowest.iter().enumerate().map(|(ix, r)| {
-                                        let ratio = ((r.elapsed_ms as f32) / max_slow_ms).clamp(0.06, 1.0);
-                                        let heat_hex = if ratio >= 0.75 {
-                                            tokens.danger
-                                        } else {
-                                            tokens.warning
-                                        };
-                                        div()
-                                            .px(px(SPACE_MD))
-                                            .py(px(SPACE_SM))
-                                            .border_b_1()
-                                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(SPACE_MD))
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .overflow_hidden()
-                                                    .font_family(mono_font.clone())
-                                                    .text_size(px(FONT_SM))
-                                                    .text_color(ThemeTokens::color(tokens.text))
-                                                    .truncate()
-                                                    .child(r.sql_text.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(SPACE_SM))
-                                                    .flex_shrink_0()
-                                                    .child(
-                                                        div().w(px(64.0)).flex_shrink_0().child(
-                                                            progress_bar(
-                                                                SharedString::from(format!(
-                                                                    "hist-slow-bar-{ix}"
+                    let max_slow_ms = st
+                        .slowest
+                        .iter()
+                        .map(|r| r.elapsed_ms.max(1))
+                        .max()
+                        .unwrap_or(1) as f32;
+                    div()
+                        .id("sql-hist-stats")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(SPACE_LG))
+                                .p(px(SPACE_XS))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(SPACE_MD))
+                                        .child(stat_card(
+                                            DrawerMsg::HistoryStatTotal.get(locale),
+                                            st.total_count,
+                                            tokens.primary,
+                                            &tokens,
+                                        ))
+                                        .child(stat_card(
+                                            DrawerMsg::HistoryStatSuccess.get(locale),
+                                            st.success_count,
+                                            tokens.success,
+                                            &tokens,
+                                        ))
+                                        .child(stat_card(
+                                            DrawerMsg::HistoryStatFailed.get(locale),
+                                            st.failed_count,
+                                            tokens.danger,
+                                            &tokens,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(SPACE_XS))
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_MD))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(DrawerMsg::HistorySlowestTop10.get(locale)),
+                                        )
+                                        .children(st.slowest.iter().enumerate().map(|(ix, r)| {
+                                            let ratio = ((r.elapsed_ms as f32) / max_slow_ms)
+                                                .clamp(0.06, 1.0);
+                                            let heat_hex = if ratio >= 0.75 {
+                                                tokens.danger
+                                            } else {
+                                                tokens.warning
+                                            };
+                                            div()
+                                                .px(px(SPACE_MD))
+                                                .py(px(SPACE_SM))
+                                                .border_b_1()
+                                                .border_color(ThemeTokens::color(
+                                                    tokens.border_subtle,
+                                                ))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(SPACE_MD))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .overflow_hidden()
+                                                        .font_family(mono_font.clone())
+                                                        .text_size(px(FONT_SM))
+                                                        .text_color(ThemeTokens::color(tokens.text))
+                                                        .truncate()
+                                                        .child(r.sql_text.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(SPACE_SM))
+                                                        .flex_shrink_0()
+                                                        .child(
+                                                            div()
+                                                                .w(px(64.0))
+                                                                .flex_shrink_0()
+                                                                .child(progress_bar(
+                                                                    SharedString::from(format!(
+                                                                        "hist-slow-bar-{ix}"
+                                                                    )),
+                                                                    Some(ratio * 100.0),
+                                                                    heat_hex,
+                                                                    5.0,
                                                                 )),
-                                                                Some(ratio * 100.0),
-                                                                heat_hex,
-                                                                5.0,
-                                                            ),
-                                                        ),
-                                                    )
-                                                    .child(tinted_badge(
-                                                        format!("{} ms", r.elapsed_ms),
-                                                        heat_hex,
-                                                        &tokens,
-                                                    )),
-                                            )
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(SPACE_XS))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_MD))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(DrawerMsg::HistoryMostFailed.get(locale)),
-                                    )
-                                    .children(st.most_failed.iter().map(|f| {
-                                        div()
-                                            .px(px(SPACE_MD))
-                                            .py(px(SPACE_SM))
-                                            .border_b_1()
-                                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(SPACE_MD))
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .overflow_hidden()
-                                                    .font_family(mono_font.clone())
-                                                    .text_size(px(FONT_SM))
-                                                    .text_color(ThemeTokens::color(tokens.danger))
-                                                    .truncate()
-                                                    .child(f.sql_text.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_size(px(FONT_SM))
-                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                    .child(i18n_drawers::format_count_times(
-                                                        f.fail_count,
-                                                        locale,
-                                                    )),
-                                            )
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(SPACE_XS))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_MD))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(DrawerMsg::HistoryTopActors.get(locale)),
-                                    )
-                                    .children(st.top_actors.iter().map(|a| {
-                                        div()
-                                            .px(px(SPACE_MD))
-                                            .py(px(SPACE_SM))
-                                            .border_b_1()
-                                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .text_size(px(FONT_SM))
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(a.actor.clone())
-                                            .child(
-                                                div()
-                                                    .text_size(px(FONT_SM))
-                                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                                    .child(i18n_drawers::format_count_times(
-                                                        a.count,
-                                                        locale,
-                                                    )),
-                                            )
-                                    })),
-                            ),
-                    )
-                    .into_any_element()
+                                                        )
+                                                        .child(tinted_badge(
+                                                            format!("{} ms", r.elapsed_ms),
+                                                            heat_hex,
+                                                            &tokens,
+                                                        )),
+                                                )
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(SPACE_XS))
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_MD))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(DrawerMsg::HistoryMostFailed.get(locale)),
+                                        )
+                                        .children(st.most_failed.iter().map(|f| {
+                                            div()
+                                                .px(px(SPACE_MD))
+                                                .py(px(SPACE_SM))
+                                                .border_b_1()
+                                                .border_color(ThemeTokens::color(
+                                                    tokens.border_subtle,
+                                                ))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(SPACE_MD))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .overflow_hidden()
+                                                        .font_family(mono_font.clone())
+                                                        .text_size(px(FONT_SM))
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.danger,
+                                                        ))
+                                                        .truncate()
+                                                        .child(f.sql_text.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(FONT_SM))
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.text_secondary,
+                                                        ))
+                                                        .child(i18n_drawers::format_count_times(
+                                                            f.fail_count,
+                                                            locale,
+                                                        )),
+                                                )
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(SPACE_XS))
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_MD))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(DrawerMsg::HistoryTopActors.get(locale)),
+                                        )
+                                        .children(st.top_actors.iter().map(|a| {
+                                            div()
+                                                .px(px(SPACE_MD))
+                                                .py(px(SPACE_SM))
+                                                .border_b_1()
+                                                .border_color(ThemeTokens::color(
+                                                    tokens.border_subtle,
+                                                ))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .text_size(px(FONT_SM))
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(a.actor.clone())
+                                                .child(
+                                                    div()
+                                                        .text_size(px(FONT_SM))
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.text_secondary,
+                                                        ))
+                                                        .child(i18n_drawers::format_count_times(
+                                                            a.count, locale,
+                                                        )),
+                                                )
+                                        })),
+                                ),
+                        )
+                        .into_any_element()
                 } else {
                     // P2-7: Never early-return from Render::render when stats == None;
                     // render an empty state inside DrawerShell so the drawer remains visible.
@@ -972,15 +995,9 @@ impl Render for SqlHistoryDrawer {
                                         .items(status_filter_opts),
                                 )
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(160.0))
-                                        .max_w(px(230.0))
-                                        .child(
-                                            Input::new(&self.search_input)
-                                                .small()
-                                                .cleanable(true),
-                                        ),
+                                    div().flex_1().min_w(px(160.0)).max_w(px(230.0)).child(
+                                        Input::new(&self.search_input).small().cleanable(true),
+                                    ),
                                 )
                         })),
                 )
@@ -1041,16 +1058,21 @@ impl SqlSnippetDrawer {
                 .placeholder(DrawerMsg::SnippetSqlPlaceholder.get(initial_locale))
                 .rows(4)
         });
-        let input_sub = cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.schedule_reload(DRAWER_SEARCH_DEBOUNCE_MS, cx);
-            }
-        });
-        let name_sub = cx.subscribe_in(&name_input, window, |this, _, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.save_snippet(window, cx);
-            }
-        });
+        let input_sub =
+            cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.schedule_reload(DRAWER_SEARCH_DEBOUNCE_MS, cx);
+                }
+            });
+        let name_sub = cx.subscribe_in(
+            &name_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.save_snippet(window, cx);
+                }
+            },
+        );
         let lang_sub = cx.subscribe_in(
             &app_state,
             window,
@@ -1109,9 +1131,12 @@ impl SqlSnippetDrawer {
         self.editing_id = None;
         self.error_msg = None;
         self.needs_clear_draft_inputs = false;
-        self.name_input.update(cx, |i, cx| i.set_value("", window, cx));
-        self.tags_input.update(cx, |i, cx| i.set_value("", window, cx));
-        self.sql_input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.name_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.tags_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.sql_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
     }
 
     pub fn open(&mut self, cx: &mut Context<Self>) {
@@ -1147,8 +1172,10 @@ impl SqlSnippetDrawer {
             i.set_value(suggested, window, cx);
             i.focus(window, cx);
         });
-        self.tags_input.update(cx, |i, cx| i.set_value("", window, cx));
-        self.sql_input.update(cx, |i, cx| i.set_value(sql, window, cx));
+        self.tags_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.sql_input
+            .update(cx, |i, cx| i.set_value(sql, window, cx));
         self.reload(cx);
     }
 
@@ -1316,14 +1343,12 @@ impl Render for SqlSnippetDrawer {
                         None,
                         &tokens,
                     ))
-                    .child(
-                        div().w(px(210.0)).flex_shrink_0().child(labeled_field(
-                            DrawerMsg::SnippetFieldTags.get(locale),
-                            Input::new(&self.tags_input).into_any_element(),
-                            None,
-                            &tokens,
-                        )),
-                    ),
+                    .child(div().w(px(210.0)).flex_shrink_0().child(labeled_field(
+                        DrawerMsg::SnippetFieldTags.get(locale),
+                        Input::new(&self.tags_input).into_any_element(),
+                        None,
+                        &tokens,
+                    ))),
             )
             .child(labeled_field(
                 DrawerMsg::SnippetFieldSql.get(locale),
@@ -1350,9 +1375,12 @@ impl Render for SqlSnippetDrawer {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.editing_id = None;
                                 this.error_msg = None;
-                                this.name_input.update(cx, |i, cx| i.set_value("", window, cx));
-                                this.tags_input.update(cx, |i, cx| i.set_value("", window, cx));
-                                this.sql_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                this.name_input
+                                    .update(cx, |i, cx| i.set_value("", window, cx));
+                                this.tags_input
+                                    .update(cx, |i, cx| i.set_value("", window, cx));
+                                this.sql_input
+                                    .update(cx, |i, cx| i.set_value("", window, cx));
                                 cx.notify();
                             }))
                     }))
@@ -1501,216 +1529,179 @@ impl Render for SqlSnippetDrawer {
                                                     .text_color(ThemeTokens::color(
                                                         tokens.text_muted,
                                                     ))
-                                                    .child(i18n_drawers::format_snippet_used_count(
-                                                        s.use_count,
-                                                        locale,
-                                                    )),
+                                                    .child(
+                                                        i18n_drawers::format_snippet_used_count(
+                                                            s.use_count,
+                                                            locale,
+                                                        ),
+                                                    ),
                                             ),
                                     )
-                                        .child({
-                                            let this_for_menu = cx.entity().clone();
-                                            let s_name_m = s_name.clone();
-                                            let s_tags_m = s_tags.clone();
-                                            let s_sql_m = s_sql.clone();
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .flex_shrink_0()
-                                                .gap(px(SPACE_XS))
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "snip-ins-{sid}"
-                                                    )))
-                                                    .secondary()
-                                                    .small()
-                                                    .label(DrawerMsg::SnippetInsert.get(locale))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            let _ = this
-                                                                .engine
-                                                                .store
-                                                                .mark_sql_snippet_used(sid);
-                                                            if let Some(ref cb) = on_ins {
-                                                                cb(sql_for_ins.clone(), window, cx);
-                                                            }
-                                                            this.close_with_window(window, cx);
-                                                        },
-                                                    )),
+                                    .child({
+                                        let this_for_menu = cx.entity().clone();
+                                        let s_name_m = s_name.clone();
+                                        let s_tags_m = s_tags.clone();
+                                        let s_sql_m = s_sql.clone();
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .gap(px(SPACE_XS))
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "snip-ins-{sid}"
+                                                )))
+                                                .secondary()
+                                                .small()
+                                                .label(DrawerMsg::SnippetInsert.get(locale))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        let _ = this
+                                                            .engine
+                                                            .store
+                                                            .mark_sql_snippet_used(sid);
+                                                        if let Some(ref cb) = on_ins {
+                                                            cb(sql_for_ins.clone(), window, cx);
+                                                        }
+                                                        this.close_with_window(window, cx);
+                                                    },
+                                                )),
+                                            )
+                                            .child(
+                                                zql_tool_button(
+                                                    SharedString::from(format!("snip-edit-{sid}")),
+                                                    IconName::Pencil,
+                                                    Some(DrawerMsg::SnippetEdit.get(locale).into()),
                                                 )
-                                                .child(
-                                                    zql_tool_button(
-                                                        SharedString::from(format!(
-                                                            "snip-edit-{sid}"
-                                                        )),
-                                                        IconName::Pencil,
-                                                        Some(
-                                                            DrawerMsg::SnippetEdit
-                                                                .get(locale)
-                                                                .into(),
-                                                        ),
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.editing_id = Some(sid);
-                                                            this.error_msg = None;
-                                                            this.name_input.update(cx, |i, cx| {
-                                                                i.set_value(
-                                                                    s_name.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                            this.tags_input.update(cx, |i, cx| {
-                                                                i.set_value(
-                                                                    s_tags.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                            this.sql_input.update(cx, |i, cx| {
-                                                                i.set_value(
-                                                                    s_sql.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                            cx.notify();
-                                                        },
-                                                    )),
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.editing_id = Some(sid);
+                                                        this.error_msg = None;
+                                                        this.name_input.update(cx, |i, cx| {
+                                                            i.set_value(s_name.clone(), window, cx);
+                                                        });
+                                                        this.tags_input.update(cx, |i, cx| {
+                                                            i.set_value(s_tags.clone(), window, cx);
+                                                        });
+                                                        this.sql_input.update(cx, |i, cx| {
+                                                            i.set_value(s_sql.clone(), window, cx);
+                                                        });
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                            )
+                                            .child(
+                                                zql_icon_button(
+                                                    SharedString::from(format!("snip-more-{sid}")),
+                                                    IconName::Ellipsis,
                                                 )
-                                                .child(
-                                                    zql_icon_button(
-                                                        SharedString::from(format!(
-                                                            "snip-more-{sid}"
-                                                        )),
-                                                        IconName::Ellipsis,
-                                                    )
-                                                    .tooltip(
-                                                        DrawerMsg::SnippetMoreTooltip.get(locale),
-                                                    )
-                                                    .dropdown_menu(move |menu: PopupMenu, _, _| {
-                                                        let ent_edit = this_for_menu.clone();
-                                                        let ent_del = this_for_menu.clone();
-                                                        let nm = s_name_m.clone();
-                                                        let tg = s_tags_m.clone();
-                                                        let sq = s_sql_m.clone();
-                                                        menu.min_w(px(200.0))
-                                                            .item(
-                                                                PopupMenuItem::new(
-                                                                    DrawerMsg::SnippetMenuLoadForm
-                                                                        .get(locale),
-                                                                )
-                                                                    .icon(IconName::Pencil)
-                                                                    .on_click(
-                                                                        move |_, window, cx| {
-                                                                            ent_edit.update(
+                                                .tooltip(DrawerMsg::SnippetMoreTooltip.get(locale))
+                                                .dropdown_menu(move |menu: PopupMenu, _, _| {
+                                                    let ent_edit = this_for_menu.clone();
+                                                    let ent_del = this_for_menu.clone();
+                                                    let nm = s_name_m.clone();
+                                                    let tg = s_tags_m.clone();
+                                                    let sq = s_sql_m.clone();
+                                                    menu.min_w(px(200.0))
+                                                        .item(
+                                                            PopupMenuItem::new(
+                                                                DrawerMsg::SnippetMenuLoadForm
+                                                                    .get(locale),
+                                                            )
+                                                            .icon(IconName::Pencil)
+                                                            .on_click(move |_, window, cx| {
+                                                                ent_edit.update(cx, |this, cx| {
+                                                                    this.editing_id = Some(sid);
+                                                                    this.error_msg = None;
+                                                                    this.name_input.update(
+                                                                        cx,
+                                                                        |i, cx| {
+                                                                            i.set_value(
+                                                                                nm.clone(),
+                                                                                window,
                                                                                 cx,
-                                                                                |this, cx| {
-                                                                                    this.editing_id =
-                                                                                        Some(sid);
-                                                                                    this.error_msg =
-                                                                                        None;
-                                                                                    this.name_input
-                                                                                        .update(
-                                                                                            cx,
-                                                                                            |i, cx| {
-                                                                                                i.set_value(
-                                                                                                    nm.clone(),
-                                                                                                    window,
-                                                                                                    cx,
-                                                                                                );
-                                                                                            },
-                                                                                        );
-                                                                                    this.tags_input
-                                                                                        .update(
-                                                                                            cx,
-                                                                                            |i, cx| {
-                                                                                                i.set_value(
-                                                                                                    tg.clone(),
-                                                                                                    window,
-                                                                                                    cx,
-                                                                                                );
-                                                                                            },
-                                                                                        );
-                                                                                    this.sql_input
-                                                                                        .update(
-                                                                                            cx,
-                                                                                            |i, cx| {
-                                                                                                i.set_value(
-                                                                                                    sq.clone(),
-                                                                                                    window,
-                                                                                                    cx,
-                                                                                                );
-                                                                                            },
-                                                                                        );
-                                                                                    cx.notify();
-                                                                                },
                                                                             );
                                                                         },
-                                                                    ),
-                                                            )
-                                                            .separator()
-                                                            .item(
-                                                                PopupMenuItem::new(
-                                                                    DrawerMsg::SnippetMenuDelete
-                                                                        .get(locale),
-                                                                )
-                                                                    .icon(IconName::Trash)
-                                                                    .on_click(move |_, window, cx| {
-                                                                        ent_del.update(
-                                                                            cx,
-                                                                            |this, cx| {
-                                                                                this.delete_snippet(
-                                                                                    sid,
-                                                                                    window,
-                                                                                    cx,
-                                                                                );
-                                                                            },
-                                                                        );
-                                                                    }),
-                                                            )
-                                                    }),
-                                                )
-                                        }),
-                                )
-                                .children(
-                                    (!tag_items.is_empty() || !parsed_params.is_empty()).then(
-                                        || {
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap(px(SPACE_XS))
-                                                .children(tag_items.into_iter().map(|tg| {
-                                                    neutral_badge(format!("#{tg}"), &tokens)
-                                                }))
-                                                .children(parsed_params.into_iter().take(6).map(
-                                                    |p| {
-                                                        tinted_badge(
-                                                            format!(":{p}"),
-                                                            tokens.code_variable,
-                                                            &tokens,
+                                                                    );
+                                                                    this.tags_input.update(
+                                                                        cx,
+                                                                        |i, cx| {
+                                                                            i.set_value(
+                                                                                tg.clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                    this.sql_input.update(
+                                                                        cx,
+                                                                        |i, cx| {
+                                                                            i.set_value(
+                                                                                sq.clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                    cx.notify();
+                                                                });
+                                                            }),
                                                         )
-                                                    },
-                                                ))
-                                        },
-                                    ),
-                                )
-                                .child(
+                                                        .separator()
+                                                        .item(
+                                                            PopupMenuItem::new(
+                                                                DrawerMsg::SnippetMenuDelete
+                                                                    .get(locale),
+                                                            )
+                                                            .icon(IconName::Trash)
+                                                            .on_click(move |_, window, cx| {
+                                                                ent_del.update(cx, |this, cx| {
+                                                                    this.delete_snippet(
+                                                                        sid, window, cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                        )
+                                                }),
+                                            )
+                                    }),
+                            )
+                            .children((!tag_items.is_empty() || !parsed_params.is_empty()).then(
+                                || {
                                     div()
-                                        .px(px(SPACE_SM))
-                                        .py(px(SPACE_XS))
-                                        .rounded(ThemeTokens::radius_sm())
-                                        .bg(ThemeTokens::color(tokens.surface_subtle))
-                                        .font_family(mono_font.clone())
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .truncate()
-                                        .child(
-                                            zql_ui_shell::format_grid_str_display(&s.sql_text)
-                                                .into_owned(),
-                                        ),
-                                )
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(SPACE_XS))
+                                        .children(
+                                            tag_items
+                                                .into_iter()
+                                                .map(|tg| neutral_badge(format!("#{tg}"), &tokens)),
+                                        )
+                                        .children(parsed_params.into_iter().take(6).map(|p| {
+                                            tinted_badge(
+                                                format!(":{p}"),
+                                                tokens.code_variable,
+                                                &tokens,
+                                            )
+                                        }))
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .px(px(SPACE_SM))
+                                    .py(px(SPACE_XS))
+                                    .rounded(ThemeTokens::radius_sm())
+                                    .bg(ThemeTokens::color(tokens.surface_subtle))
+                                    .font_family(mono_font.clone())
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .truncate()
+                                    .child(
+                                        zql_ui_shell::format_grid_str_display(&s.sql_text)
+                                            .into_owned(),
+                                    ),
+                            )
                         })),
                 )
                 .into_any_element()
@@ -1739,7 +1730,11 @@ impl Render for SqlSnippetDrawer {
                 .flex()
                 .flex_col()
                 .gap(px(SPACE_LG))
-                .child(div().flex_shrink_0().child(Input::new(&self.search_input).cleanable(true)))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(Input::new(&self.search_input).cleanable(true)),
+                )
                 .child(form)
                 .child(list),
         )
@@ -1894,7 +1889,11 @@ impl SqlFileExecutionDrawer {
         let tx_sub = cx.subscribe_in(
             &tx_mode_select,
             window,
-            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<ScriptTransactionMode>>>, window, cx| {
+            |this,
+             _,
+             ev: &SelectEvent<SearchableVec<PlainSelectItem<ScriptTransactionMode>>>,
+             window,
+             cx| {
                 if let SelectEvent::Confirm(Some(mode)) = ev {
                     if this.running || this.awaiting_confirm {
                         let locked = this.tx_mode;
@@ -1911,7 +1910,11 @@ impl SqlFileExecutionDrawer {
         let eof_sub = cx.subscribe_in(
             &eof_action_select,
             window,
-            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<ScriptEofAction>>>, window, cx| {
+            |this,
+             _,
+             ev: &SelectEvent<SearchableVec<PlainSelectItem<ScriptEofAction>>>,
+             window,
+             cx| {
                 if let SelectEvent::Confirm(Some(action)) = ev {
                     if this.running || this.awaiting_confirm {
                         let locked = this.eof_action;
@@ -2010,7 +2013,12 @@ impl SqlFileExecutionDrawer {
         self.on_cancel_file = Some(callback);
     }
 
-    pub fn open(&mut self, connection_id: i64, schema_name: Option<String>, cx: &mut Context<Self>) {
+    pub fn open(
+        &mut self,
+        connection_id: i64,
+        schema_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.running && !self.awaiting_confirm {
             self.connection_id = connection_id;
             self.schema_name = schema_name;
@@ -2063,7 +2071,9 @@ impl SqlFileExecutionDrawer {
         let locale = self.app_state.read(cx).locale();
         let path_str = self.file_path_input.read(cx).value().trim().to_string();
         if path_str.is_empty() {
-            self.status_notice = Some(FileStatusNotice::err(DrawerMsg::FilePathRequired.get(locale)));
+            self.status_notice = Some(FileStatusNotice::err(
+                DrawerMsg::FilePathRequired.get(locale),
+            ));
             cx.notify();
             return;
         }
@@ -2120,7 +2130,9 @@ impl SqlFileExecutionDrawer {
                 .ok()
                 .and_then(|jobs| jobs.iter().map(|j| j.id).max())
                 .unwrap_or(0);
-            self.status_notice = Some(FileStatusNotice::ok(DrawerMsg::FileSubmittingBg.get(locale)));
+            self.status_notice = Some(FileStatusNotice::ok(
+                DrawerMsg::FileSubmittingBg.get(locale),
+            ));
             cx.notify();
 
             let prod_for_req = prod_confirm.clone();
@@ -2192,23 +2204,24 @@ impl SqlFileExecutionDrawer {
                                     return false;
                                 }
                                 let cur_locale = app_state.read(cx).locale();
-                                let prompt = if err.code == ErrorCode::ProductionConfirmationRequired {
-                                    ConfirmationPrompt::Production {
-                                        connection_name: err
-                                            .confirmation_text
-                                            .clone()
-                                            .unwrap_or_else(|| conn_name.clone()),
-                                        action_label: DrawerMsg::FileConfirmAction
-                                            .get(cur_locale)
-                                            .to_string(),
-                                        detail: Some(err.message.clone()),
-                                    }
-                                } else {
-                                    ConfirmationPrompt::UnscopedMutation {
-                                        connection_name: conn_name.clone(),
-                                        statements: err.statements.clone(),
-                                    }
-                                };
+                                let prompt =
+                                    if err.code == ErrorCode::ProductionConfirmationRequired {
+                                        ConfirmationPrompt::Production {
+                                            connection_name: err
+                                                .confirmation_text
+                                                .clone()
+                                                .unwrap_or_else(|| conn_name.clone()),
+                                            action_label: DrawerMsg::FileConfirmAction
+                                                .get(cur_locale)
+                                                .to_string(),
+                                            detail: Some(err.message.clone()),
+                                        }
+                                    } else {
+                                        ConfirmationPrompt::UnscopedMutation {
+                                            connection_name: conn_name.clone(),
+                                            statements: err.statements.clone(),
+                                        }
+                                    };
                                 this.running = false;
                                 this.cancelling = false;
                                 this.awaiting_confirm = true;
@@ -2376,9 +2389,10 @@ impl SqlFileExecutionDrawer {
                             ));
                         }
                         Err(e) => {
-                            return FileOutcome::ReadErr(
-                                i18n_drawers::format_read_task_exception(&e.to_string(), locale),
-                            );
+                            return FileOutcome::ReadErr(i18n_drawers::format_read_task_exception(
+                                &e.to_string(),
+                                locale,
+                            ));
                         }
                     };
 
@@ -2509,9 +2523,7 @@ impl SqlFileExecutionDrawer {
                                     rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
                                     rec.status = "CANCELLED".to_string();
                                     rec.message = Some(
-                                        DrawerMsg::FileAwaitingConfirmShort
-                                            .get(locale)
-                                            .to_string(),
+                                        DrawerMsg::FileAwaitingConfirmShort.get(locale).to_string(),
                                     );
                                     let _ = engine.store.update_sql_file_execution(rec);
                                 }
@@ -2608,9 +2620,7 @@ impl SqlFileExecutionDrawer {
                                     rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
                                     rec.status = "CANCELLED".to_string();
                                     rec.message = Some(
-                                        DrawerMsg::FileAwaitingConfirmShort
-                                            .get(locale)
-                                            .to_string(),
+                                        DrawerMsg::FileAwaitingConfirmShort.get(locale).to_string(),
                                     );
                                     let _ = engine.store.update_sql_file_execution(rec);
                                 }
@@ -2720,7 +2730,12 @@ impl SqlFileExecutionDrawer {
                             )
                         } else if let Some(m) = err_msg {
                             let _ = session.rollback_transaction().await;
-                            ("FAILED".to_string(), Some("ROLLED_BACK".to_string()), true, m)
+                            (
+                                "FAILED".to_string(),
+                                Some("ROLLED_BACK".to_string()),
+                                true,
+                                m,
+                            )
                         } else if eof_action == ScriptEofAction::Rollback {
                             if let Err(e) = session.rollback_transaction().await {
                                 (
@@ -2983,12 +2998,7 @@ impl SqlFileExecutionDrawer {
                             let mut next_frozen = frozen;
                             next_frozen.resume_from_index = resume_index;
                             next_frozen.completed_before_resume = done_count;
-                            this.execute_file_snapshot(
-                                next_frozen,
-                                next_prod,
-                                next_unscoped,
-                                cx,
-                            );
+                            this.execute_file_snapshot(next_frozen, next_prod, next_unscoped, cx);
                         });
                     } else {
                         let _ = this.update(cx, |this, cx| {
@@ -3041,11 +3051,7 @@ impl SqlFileExecutionDrawer {
 
         // 1. Cancel standalone execution tokens / active statements
         let standalone_exec_id = self.active_exec_id.clone();
-        let stmt_id = self
-            .active_stmt_exec_id
-            .lock()
-            .ok()
-            .and_then(|g| g.clone());
+        let stmt_id = self.active_stmt_exec_id.lock().ok().and_then(|g| g.clone());
         let cancel_registry = self.cancel_registry.clone();
         let engine = self.engine.clone();
         if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
@@ -3181,7 +3187,9 @@ impl Render for SqlFileExecutionDrawer {
                         profile_cloned
                             .as_ref()
                             .map(|p| p.name.clone())
-                            .unwrap_or_else(|| DrawerMsg::FileConnUnavailable.get(locale).to_string()),
+                            .unwrap_or_else(|| {
+                                DrawerMsg::FileConnUnavailable.get(locale).to_string()
+                            }),
                     ),
             )
             .children(
@@ -3311,7 +3319,12 @@ impl Render for SqlFileExecutionDrawer {
                         .items_center()
                         .gap(px(SPACE_SM))
                         .child(status_beacon(tokens.primary, 12.0, &tokens))
-                        .child(div().text_size(px(FONT_SM)).text_color(fg).child(notice.text))
+                        .child(
+                            div()
+                                .text_size(px(FONT_SM))
+                                .text_color(fg)
+                                .child(notice.text),
+                        )
                         .into_any_element()
                 } else {
                     inline_feedback_banner(!notice.is_error, notice.text, &tokens)
@@ -3710,7 +3723,10 @@ mod tests {
                 "jdbc:sqlite::memory:",
             ))
             .unwrap();
-        let engine = Arc::new(EngineHub::new(store.clone(), Arc::new(DialectRegistry::default())));
+        let engine = Arc::new(EngineHub::new(
+            store.clone(),
+            Arc::new(DialectRegistry::default()),
+        ));
 
         let submitted: Arc<Mutex<Vec<SqlFileSubmitRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let cancel_targets: Arc<Mutex<Vec<SqlFileCancelTarget>>> = Arc::new(Mutex::new(Vec::new()));
@@ -3810,9 +3826,8 @@ mod tests {
                     }
                 })
                 .detach();
-                let mut d =
-                    SqlFileExecutionDrawer::new(engine.clone(), state.clone(), window, cx)
-                        .with_cancel_file(cancel_hook.clone());
+                let mut d = SqlFileExecutionDrawer::new(engine.clone(), state.clone(), window, cx)
+                    .with_cancel_file(cancel_hook.clone());
                 d.on_submit_file = Some(submit_hook.clone());
                 d
             });
@@ -3848,8 +3863,9 @@ mod tests {
         // Mutate live form fields while waiting for confirmation — confirmed retry MUST still send frozen snapshot!
         cx.update_window(window.into(), |_, window, cx| {
             drawer.update(cx, |d, cx| {
-                d.file_path_input
-                    .update(cx, |i, cx| i.set_value("mutated-after-submit.sql", window, cx));
+                d.file_path_input.update(cx, |i, cx| {
+                    i.set_value("mutated-after-submit.sql", window, cx)
+                });
                 d.tx_mode = ScriptTransactionMode::Script;
                 d.eof_action = ScriptEofAction::Commit;
             });
@@ -3874,7 +3890,10 @@ mod tests {
 
         {
             let reqs = submitted.lock().unwrap();
-            assert_eq!(reqs[1].file_path, "frozen.sql", "confirmed run must use frozen path");
+            assert_eq!(
+                reqs[1].file_path, "frozen.sql",
+                "confirmed run must use frozen path"
+            );
             assert_eq!(reqs[1].transaction_mode, ScriptTransactionMode::Autocommit);
             assert_eq!(reqs[1].end_of_file_action, ScriptEofAction::Rollback);
             assert_eq!(reqs[1].production_confirmation.as_deref(), Some("prod-db"));
@@ -4080,7 +4099,10 @@ mod tests {
         let conn = store
             .create_connection(&test_conn_req("sqlite-local", DbType::Sqlite, &jdbc_url))
             .unwrap();
-        let engine = Arc::new(EngineHub::new(store.clone(), Arc::new(DialectRegistry::default())));
+        let engine = Arc::new(EngineHub::new(
+            store.clone(),
+            Arc::new(DialectRegistry::default()),
+        ));
 
         // Create tables in real SQLite database
         rt.block_on(async {
@@ -4125,9 +4147,8 @@ mod tests {
                 s.connections = vec![conn.clone()];
                 s
             });
-            let drawer = cx.new(|cx| {
-                SqlFileExecutionDrawer::new(engine.clone(), state.clone(), window, cx)
-            });
+            let drawer =
+                cx.new(|cx| SqlFileExecutionDrawer::new(engine.clone(), state.clone(), window, cx));
             drawer_slot = Some(drawer.clone());
             state_slot = Some(state);
             Root::new(drawer, window, cx)
@@ -4201,7 +4222,11 @@ mod tests {
                 drawer.read(cx).awaiting_confirm && state.read(cx).pending_confirmation.is_some()
             })
         });
-        assert_eq!(count_items(), 501, "statements 0..501 ran before unscoped pause");
+        assert_eq!(
+            count_items(),
+            501,
+            "statements 0..501 ran before unscoped pause"
+        );
 
         // Confirm unscoped mutation -> must resume at index 501 instead of re-running 0..501
         cx.update(|cx| {
@@ -4336,7 +4361,10 @@ mod tests {
                 "jdbc:mysql://localhost:3306/demo",
             ))
             .unwrap();
-        let engine = Arc::new(EngineHub::new(store.clone(), Arc::new(DialectRegistry::default())));
+        let engine = Arc::new(EngineHub::new(
+            store.clone(),
+            Arc::new(DialectRegistry::default()),
+        ));
 
         let mut drawer_slot = None;
         let mut state_slot = None;

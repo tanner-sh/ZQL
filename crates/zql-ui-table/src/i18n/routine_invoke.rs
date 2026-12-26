@@ -145,10 +145,14 @@ pub fn format_param_list_heading(count: usize, locale: Locale) -> String {
 pub fn format_result_set_truncated(shown: usize, total: usize, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => {
-            format!("结果集已截断：当前仅展示前 {shown} 行（共返回 {total} 行），完整结果请使用后台命令窗口查看。")
+            format!(
+                "结果集已截断：当前仅展示前 {shown} 行（共返回 {total} 行），完整结果请使用后台命令窗口查看。"
+            )
         }
         Locale::ZhTw => {
-            format!("結果集已截斷：目前僅顯示前 {shown} 列（共回傳 {total} 列），完整結果請使用背景命令視窗檢視。")
+            format!(
+                "結果集已截斷：目前僅顯示前 {shown} 列（共回傳 {total} 列），完整結果請使用背景命令視窗檢視。"
+            )
         }
         Locale::En => format!(
             "Result set truncated: showing first {shown} of {total} rows. Run in Command Console to inspect full output."
@@ -158,11 +162,15 @@ pub fn format_result_set_truncated(shown: usize, total: usize, locale: Locale) -
 
 pub fn format_timeout_bg_hint(err: &str, locale: Locale) -> String {
     match locale {
-        Locale::ZhCn => format!("{err} · 建议改用「后台调用（派发至命令窗口）」异步执行长耗时例程。"),
-        Locale::ZhTw => format!("{err} · 建議改用「背景呼叫（派發至命令視窗）」非同步執行長耗時常式。"),
-        Locale::En => format!(
-            "{err} · Tip: Use \"Run in Command Console\" for long-running routines."
-        ),
+        Locale::ZhCn => {
+            format!("{err} · 建议改用「后台调用（派发至命令窗口）」异步执行长耗时例程。")
+        }
+        Locale::ZhTw => {
+            format!("{err} · 建議改用「背景呼叫（派發至命令視窗）」非同步執行長耗時常式。")
+        }
+        Locale::En => {
+            format!("{err} · Tip: Use \"Run in Command Console\" for long-running routines.")
+        }
     }
 }
 

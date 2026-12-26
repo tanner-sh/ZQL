@@ -26,27 +26,9 @@ use scheduled::*;
 mod table;
 use table::*;
 mod restore;
-use restore::*;
 use chrono::Utc;
 use futures::stream::Stream;
-use zql_core::ConnectionPermission as Perm;
-use zql_core::{
-    CellValue, ConnectionPermission, ConnectionRequest, DbType, ErrorCode, ExecutionGuard,
-    ExportFormat, ZqlError, ScriptEofAction, ScriptTransactionMode, StatementKind, TableQuery,
-};
-use zql_dialects::{
-    DetailedStatementKind, SqlClassifier, SqlFormatter, SqlSplitter,
-};
-use zql_engine::{
-    DataChangeBatch, QueryExportRequest, SqlExecuteRequest, SqlPageRequest, SqlScriptRequest,
-    TableDataRequest, TableExportRequest, TestConnectionRequest,
-};
-use zql_ops::{
-    BackendEvent, BackupStorageRegistry, OperationKind,
-    DirectMigrationRequest, ExportArtifactRequest, ImportArtifactRequest, MigrationAssessRequest,
-    ScheduledQueryCreateRequest, VerificationLevel,
-};
-use zql_store::{AuditLogQuery, BackupTaskRequest, SqlFileExecutionRecord, StorageProfileRequest};
+use restore::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -54,6 +36,22 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::time::Duration;
 use uuid::Uuid;
+use zql_core::ConnectionPermission as Perm;
+use zql_core::{
+    CellValue, ConnectionPermission, ConnectionRequest, DbType, ErrorCode, ExecutionGuard,
+    ExportFormat, ScriptEofAction, ScriptTransactionMode, StatementKind, TableQuery, ZqlError,
+};
+use zql_dialects::{DetailedStatementKind, SqlClassifier, SqlFormatter, SqlSplitter};
+use zql_engine::{
+    DataChangeBatch, QueryExportRequest, SqlExecuteRequest, SqlPageRequest, SqlScriptRequest,
+    TableDataRequest, TableExportRequest, TestConnectionRequest,
+};
+use zql_ops::{
+    BackendEvent, BackupStorageRegistry, DirectMigrationRequest, ExportArtifactRequest,
+    ImportArtifactRequest, MigrationAssessRequest, OperationKind, ScheduledQueryCreateRequest,
+    VerificationLevel,
+};
+use zql_store::{AuditLogQuery, BackupTaskRequest, SqlFileExecutionRecord, StorageProfileRequest};
 
 use crate::auth::{
     ApiError, ApiResult, AuthContext, AuthMode, SESSION_COOKIE_NAME, ServerState,
@@ -68,10 +66,10 @@ use crate::i18n::api::{
 };
 use crate::i18n::with_locale_async;
 use crate::lifecycle::SERVER_VERSION;
-use zql_core::i18n::{Locale, current_locale, with_locale};
 use base64::Engine;
 use std::fs;
 use std::path::Path as FsPath;
+use zql_core::i18n::{Locale, current_locale, with_locale};
 
 pub const API_VERSION: u32 = 1;
 
@@ -93,20 +91,35 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/tokens", get(list_my_tokens).post(create_my_token))
         .route("/api/tokens/{id}", delete(revoke_my_token))
         .route("/api/admin/users", get(list_admin_users).post(create_user))
-        .route("/api/admin/users/{id}", delete(delete_user).put(update_user))
+        .route(
+            "/api/admin/users/{id}",
+            delete(delete_user).put(update_user),
+        )
         .route("/api/admin/access/groups", get(groups).post(create_group))
-        .route("/api/admin/access/groups/{id}", delete(delete_group).put(update_group))
+        .route(
+            "/api/admin/access/groups/{id}",
+            delete(delete_group).put(update_group),
+        )
         .route("/api/admin/access/templates", get(templates))
-        .route("/api/admin/access/connections/{id}", get(policy).put(save_policy))
+        .route(
+            "/api/admin/access/connections/{id}",
+            get(policy).put(save_policy),
+        )
         .route("/api/access/me", get(my_permissions))
         .route("/api/admin/tokens", get(admin_tokens))
         .route("/api/admin/tokens/{id}", delete(admin_revoke_token))
         .route("/api/tokens/connections", get(token_connections))
-        .route("/api/tokens/{id}/connections", axum::routing::put(change_token_scope))
+        .route(
+            "/api/tokens/{id}/connections",
+            axum::routing::put(change_token_scope),
+        )
         .route("/api/mcp/config", get(mcp_config).put(update_mcp_config))
         .route("/api/mcp/status", axum::routing::put(mcp_status))
         .route("/api/mcp/agents", post(create_agent))
-        .route("/api/mcp/agents/{id}", delete(delete_agent).put(update_agent))
+        .route(
+            "/api/mcp/agents/{id}",
+            delete(delete_agent).put(update_agent),
+        )
         .route("/api/mcp/agents/{id}/rotate-key", post(rotate_agent))
         .route("/api/admin/mcp/settings", get(get_admin_mcp_settings))
         .route("/api/audit", get(get_audit_logs))
@@ -127,14 +140,35 @@ pub fn api_router() -> Router<ServerState> {
                 .delete(delete_storage_profile),
         )
         .route("/api/storage-profiles/test", post(test_storage_draft))
-        .route("/api/admin/connection-pool-settings", get(pool_settings).put(update_pool_settings))
-        .route("/api/settings/remote-pool", get(pool_settings).put(update_pool_settings))
-        .route("/api/admin/connections/archive/export", post(post_connections_archive_export))
-        .route("/api/admin/connections/archive/import", post(post_connections_archive_import))
-        .route("/api/storage-profiles/{id}/test", post(test_storage_profile))
-        .route("/api/restores/uploads", post(post_restore_upload).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)))
+        .route(
+            "/api/admin/connection-pool-settings",
+            get(pool_settings).put(update_pool_settings),
+        )
+        .route(
+            "/api/settings/remote-pool",
+            get(pool_settings).put(update_pool_settings),
+        )
+        .route(
+            "/api/admin/connections/archive/export",
+            post(post_connections_archive_export),
+        )
+        .route(
+            "/api/admin/connections/archive/import",
+            post(post_connections_archive_import),
+        )
+        .route(
+            "/api/storage-profiles/{id}/test",
+            post(test_storage_profile),
+        )
+        .route(
+            "/api/restores/uploads",
+            post(post_restore_upload).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/api/restores/preflight", post(post_restore_preflight))
-        .route("/api/restores", get(get_restore_jobs).post(post_restore_start))
+        .route(
+            "/api/restores",
+            get(get_restore_jobs).post(post_restore_start),
+        )
         .route("/api/restores/{id}", get(get_restore_job))
         .route("/api/restores/{id}/cancel", post(cancel_restore))
         .route(
@@ -144,22 +178,49 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/migrations/dialects", get(get_migration_dialects))
         .route("/api/migrations/jobs", get(job_page).post(start_migration))
         .route("/api/migrations/jobs/{id}/cancel", post(cancel_migration))
-        .route("/api/migrations/plans/{token}/tables/{table}", get(plan_table))
+        .route(
+            "/api/migrations/plans/{token}/tables/{table}",
+            get(plan_table),
+        )
         .route("/api/migrations/plans/{token}/ddl", get(plan_ddl))
-        .route("/api/migrations/artifacts/upload", post(package_upload).layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024)))
-        .route("/api/migrations/artifacts/from-storage", post(package_storage))
-        .route("/api/migrations/artifacts/{id}/download", get(package_download))
+        .route(
+            "/api/migrations/artifacts/upload",
+            post(package_upload).layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
+        .route(
+            "/api/migrations/artifacts/from-storage",
+            post(package_storage),
+        )
+        .route(
+            "/api/migrations/artifacts/{id}/download",
+            get(package_download),
+        )
         .route("/api/migrations/jobs/{id}", get(job_detail))
         .route("/api/migrations/jobs/{id}/items", get(get_migration_items))
-        .route("/api/migrations/jobs/{id}/retry-failed", post(post_migration_retry))
-        .route("/api/migrations/jobs/{id}/verify", post(post_migration_verify))
-        .route("/api/migrations/jobs/{id}/verify/report.md", get(get_migration_report))
-        .route("/api/migrations/supported-dialects", get(get_migration_dialects))
+        .route(
+            "/api/migrations/jobs/{id}/retry-failed",
+            post(post_migration_retry),
+        )
+        .route(
+            "/api/migrations/jobs/{id}/verify",
+            post(post_migration_verify),
+        )
+        .route(
+            "/api/migrations/jobs/{id}/verify/report.md",
+            get(get_migration_report),
+        )
+        .route(
+            "/api/migrations/supported-dialects",
+            get(get_migration_dialects),
+        )
         .route("/api/migrations/assess", post(post_migration_assess))
         .route("/api/migrations/export", post(post_migration_export))
         .route("/api/migrations/import", post(post_migration_import))
         .route("/api/migrations/artifacts", get(get_migration_artifacts))
-        .route("/api/migrations/artifacts/{id}", get(get_migration_artifact).delete(package_delete))
+        .route(
+            "/api/migrations/artifacts/{id}",
+            get(get_migration_artifact).delete(package_delete),
+        )
         .route("/api/migrations/{id}", get(get_migration_job))
         .route("/api/migrations/{id}/items", get(get_migration_items))
         .route("/api/migrations/{id}/retry", post(post_migration_retry))
@@ -167,52 +228,106 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/migrations/{id}/report", get(get_migration_report))
         // Operations compatibility endpoints
         .route("/api/native-tools", get(get_native_tools))
-        .route(
-            "/api/backups",
-            get(get_backup_tasks).post(post_backup_task),
-        )
+        .route("/api/backups", get(get_backup_tasks).post(post_backup_task))
         .route("/api/backups/preview-cron", post(post_backup_cron_preview))
         .route("/api/backups/page", get(backup_task_page))
         .route("/api/backups/history", get(connection_history))
-        .route("/api/backups/{id}", delete(delete_backup_task).put(update_backup_task))
-        .route("/api/backups/{id}/enabled", axum::routing::patch(toggle_backup_task))
+        .route(
+            "/api/backups/{id}",
+            delete(delete_backup_task).put(update_backup_task),
+        )
+        .route(
+            "/api/backups/{id}/enabled",
+            axum::routing::patch(toggle_backup_task),
+        )
         .route("/api/backups/{id}/download", get(download_latest))
         .route("/api/backups/{id}/history/{hid}", delete(delete_history))
-        .route("/api/backups/{id}/history/{hid}/download", get(download_history))
-        .route("/api/backups/{id}/history/{hid}/verify", post(verify_history))
-        .route("/api/backups/{id}/history/{hid}/cancel", post(cancel_history))
-        .route("/api/backups/{id}/history/{hid}/retry-upload", post(retry_history))
-        .route("/api/metadata/{conn_id}/backup-targets/namespaces", get(backup_targets))
-        .route("/api/metadata/{conn_id}/backup-targets/tables", get(backup_targets))
+        .route(
+            "/api/backups/{id}/history/{hid}/download",
+            get(download_history),
+        )
+        .route(
+            "/api/backups/{id}/history/{hid}/verify",
+            post(verify_history),
+        )
+        .route(
+            "/api/backups/{id}/history/{hid}/cancel",
+            post(cancel_history),
+        )
+        .route(
+            "/api/backups/{id}/history/{hid}/retry-upload",
+            post(retry_history),
+        )
+        .route(
+            "/api/metadata/{conn_id}/backup-targets/namespaces",
+            get(backup_targets),
+        )
+        .route(
+            "/api/metadata/{conn_id}/backup-targets/tables",
+            get(backup_targets),
+        )
         .route("/api/backups/{id}/run", post(post_backup_run))
         .route("/api/backups/{id}/history", get(get_backup_history))
         .route(
             "/api/scheduled-queries",
             get(get_scheduled_queries).post(post_scheduled_query),
         )
-        .route("/api/scheduled-queries/{id}", delete(delete_scheduled_query).put(update_scheduled_query))
-        .route("/api/scheduled-queries/{id}/enabled", axum::routing::patch(toggle_scheduled_query))
-        .route("/api/scheduled-queries/{id}/cancel", post(cancel_scheduled_query))
-        .route("/api/scheduled-queries/active", get(active_scheduled_queries))
-        .route("/api/scheduled-queries/stream", get(stream_active_operations))
-        .route("/api/scheduled-queries/{id}/runs/{run_id}/download", get(download_scheduled_query))
-        .route("/api/scheduled-queries/{id}/run", post(post_scheduled_query_run))
-        .route("/api/scheduled-queries/{id}/runs", get(get_scheduled_query_runs))
+        .route(
+            "/api/scheduled-queries/{id}",
+            delete(delete_scheduled_query).put(update_scheduled_query),
+        )
+        .route(
+            "/api/scheduled-queries/{id}/enabled",
+            axum::routing::patch(toggle_scheduled_query),
+        )
+        .route(
+            "/api/scheduled-queries/{id}/cancel",
+            post(cancel_scheduled_query),
+        )
+        .route(
+            "/api/scheduled-queries/active",
+            get(active_scheduled_queries),
+        )
+        .route(
+            "/api/scheduled-queries/stream",
+            get(stream_active_operations),
+        )
+        .route(
+            "/api/scheduled-queries/{id}/runs/{run_id}/download",
+            get(download_scheduled_query),
+        )
+        .route(
+            "/api/scheduled-queries/{id}/run",
+            post(post_scheduled_query_run),
+        )
+        .route(
+            "/api/scheduled-queries/{id}/runs",
+            get(get_scheduled_query_runs),
+        )
         .route("/api/data/search", post(search_data))
         .route("/api/data/transfer", post(transfer_data))
         .route("/api/data/transfer/prepare", post(prepare_transfer_data))
         .route("/api/schema-diff/data", post(compare_data))
         .route("/api/schema-snapshots/capture", post(capture_snapshot))
         .route("/api/schema-snapshots/{id}/drift", get(snapshot_drift))
-        .route("/api/schema-snapshots/targets", get(snapshot_targets).post(save_snapshot_target))
-        .route("/api/schema-snapshots/targets/{id}", delete(delete_snapshot_target))
+        .route(
+            "/api/schema-snapshots/targets",
+            get(snapshot_targets).post(save_snapshot_target),
+        )
+        .route(
+            "/api/schema-snapshots/targets/{id}",
+            delete(delete_snapshot_target),
+        )
         .route("/api/schema-diff", post(post_schema_diff))
         .route(
             "/api/schema-snapshots",
             get(get_schema_snapshots).post(post_schema_snapshot),
         )
         // Connections & Pools
-        .route("/api/connections", get(list_connections).post(create_connection))
+        .route(
+            "/api/connections",
+            get(list_connections).post(create_connection),
+        )
         .route("/api/connections/pools", get(get_pool_overview))
         .route("/api/connections/test", post(test_draft_connection))
         .route(
@@ -231,7 +346,10 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/sql/history", get(history))
         .route("/api/sql/history/stats", get(history_stats))
         .route("/api/sql-snippets", get(list_snippets).post(create_snippet))
-        .route("/api/sql-snippets/{id}", delete(delete_snippet).put(update_snippet))
+        .route(
+            "/api/sql-snippets/{id}",
+            delete(delete_snippet).put(update_snippet),
+        )
         .route("/api/sql-snippets/{id}/use", post(use_snippet))
         .route("/api/sessions", get(sessions))
         .route("/api/sessions/{session_id}/kill", post(kill_session))
@@ -241,49 +359,138 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/sql/explain", post(post_sql_explain))
         .route("/api/sql/format", post(post_sql_format))
         .route("/api/sql/cancel", post(post_sql_cancel_body))
-        .route("/api/sql/executions/{id}/cancel", post(post_sql_cancel_path))
+        .route(
+            "/api/sql/executions/{id}/cancel",
+            post(post_sql_cancel_path),
+        )
         // Manual Transactions
         .route("/api/sql/transactions", post(post_tx_begin))
         .route("/api/sql/transactions/active", get(get_tx_active))
         .route("/api/sql/transactions/{id}/execute", post(post_tx_execute))
         .route("/api/sql/transactions/{id}/commit", post(post_tx_commit))
-        .route("/api/sql/transactions/{id}/rollback", post(post_tx_rollback))
+        .route(
+            "/api/sql/transactions/{id}/rollback",
+            post(post_tx_rollback),
+        )
         // Background SQL Scripts
         .route("/api/sql-file-executions", get(list_files))
-        .route("/api/sql-file-executions/{id}/command-log", get(command_log))
+        .route(
+            "/api/sql-file-executions/{id}/command-log",
+            get(command_log),
+        )
         .route("/api/sql-file-executions/{id}/start", post(start_file))
-        .route("/api/sql-file-executions/uploads", post(upload_sql_file).layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024)))
-        .route("/api/sql-file-executions/csv-imports", post(upload_import_file::<1>).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)))
-        .route("/api/sql-file-executions/xlsx-imports", post(upload_import_file::<2>).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)))
-        .route("/api/sql-file-executions/commands", post(post_command_window))
+        .route(
+            "/api/sql-file-executions/uploads",
+            post(upload_sql_file).layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024)),
+        )
+        .route(
+            "/api/sql-file-executions/csv-imports",
+            post(upload_import_file::<1>)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route(
+            "/api/sql-file-executions/xlsx-imports",
+            post(upload_import_file::<2>)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route(
+            "/api/sql-file-executions/commands",
+            post(post_command_window),
+        )
         .route("/api/sql-file-executions/scripts", post(post_script_submit))
         .route("/api/sql-file-executions/{id}", get(get_script_status))
-        .route("/api/sql-file-executions/{id}/cancel", post(post_script_cancel))
+        .route(
+            "/api/sql-file-executions/{id}/cancel",
+            post(post_script_cancel),
+        )
         // Metadata
         .route("/api/metadata/{conn_id}", get(get_metadata_overview))
-        .route("/api/metadata/{conn_id}/namespaces", get(get_metadata_namespaces))
+        .route(
+            "/api/metadata/{conn_id}/namespaces",
+            get(get_metadata_namespaces),
+        )
         .route("/api/metadata/{conn_id}/objects", get(get_metadata_objects))
-        .route("/api/metadata/{conn_id}/objects/detail", get(get_metadata_detail))
-        .route("/api/metadata/{conn_id}/objects/structure", get(get_metadata_structure))
-        .route("/api/metadata/{conn_id}/objects/columns", get(get_metadata_columns))
-        .route("/api/metadata/{conn_id}/objects/relations", get(get_metadata_relations))
-        .route("/api/metadata/{conn_id}/objects/design/preview", post(change_design::<false>))
-        .route("/api/metadata/{conn_id}/objects/design/execute", post(change_design::<true>))
-        .route("/api/metadata/{conn_id}/tables/lifecycle/preview", post(table_lifecycle::<false>))
-        .route("/api/metadata/{conn_id}/tables/lifecycle/execute", post(table_lifecycle::<true>))
-        .route("/api/metadata/{conn_id}/schema-objects/lifecycle/preview", post(object_lifecycle::<false>))
-        .route("/api/metadata/{conn_id}/schema-objects/lifecycle/execute", post(object_lifecycle::<true>))
-        .route("/api/metadata/{conn_id}/table-properties/preview", post(change_properties::<false>))
-        .route("/api/metadata/{conn_id}/table-properties/execute", post(change_properties::<true>))
-        .route("/api/metadata/{conn_id}/schema-objects", get(schema_objects))
-        .route("/api/metadata/{conn_id}/schema-objects/detail", get(object_detail))
-        .route("/api/metadata/{conn_id}/schema-objects/template", get(object_template))
-        .route("/api/metadata/{conn_id}/schema-objects/invoke", post(invoke_routine::<false>))
-        .route("/api/metadata/{conn_id}/schema-objects/invoke-background", post(invoke_routine::<true>))
-        .route("/api/metadata/{conn_id}/schema-export/candidates", get(export_candidates))
+        .route(
+            "/api/metadata/{conn_id}/objects/detail",
+            get(get_metadata_detail),
+        )
+        .route(
+            "/api/metadata/{conn_id}/objects/structure",
+            get(get_metadata_structure),
+        )
+        .route(
+            "/api/metadata/{conn_id}/objects/columns",
+            get(get_metadata_columns),
+        )
+        .route(
+            "/api/metadata/{conn_id}/objects/relations",
+            get(get_metadata_relations),
+        )
+        .route(
+            "/api/metadata/{conn_id}/objects/design/preview",
+            post(change_design::<false>),
+        )
+        .route(
+            "/api/metadata/{conn_id}/objects/design/execute",
+            post(change_design::<true>),
+        )
+        .route(
+            "/api/metadata/{conn_id}/tables/lifecycle/preview",
+            post(table_lifecycle::<false>),
+        )
+        .route(
+            "/api/metadata/{conn_id}/tables/lifecycle/execute",
+            post(table_lifecycle::<true>),
+        )
+        .route(
+            "/api/metadata/{conn_id}/schema-objects/lifecycle/preview",
+            post(object_lifecycle::<false>),
+        )
+        .route(
+            "/api/metadata/{conn_id}/schema-objects/lifecycle/execute",
+            post(object_lifecycle::<true>),
+        )
+        .route(
+            "/api/metadata/{conn_id}/table-properties/preview",
+            post(change_properties::<false>),
+        )
+        .route(
+            "/api/metadata/{conn_id}/table-properties/execute",
+            post(change_properties::<true>),
+        )
+        .route(
+            "/api/metadata/{conn_id}/schema-objects",
+            get(schema_objects),
+        )
+        .route(
+            "/api/metadata/{conn_id}/schema-objects/detail",
+            get(object_detail),
+        )
+        .route(
+            "/api/metadata/{conn_id}/schema-objects/template",
+            get(object_template),
+        )
+        .route(
+            "/api/metadata/{conn_id}/schema-objects/invoke",
+            post(invoke_routine::<false>),
+        )
+        .route(
+            "/api/metadata/{conn_id}/schema-objects/invoke-background",
+            post(invoke_routine::<true>),
+        )
+        .route(
+            "/api/metadata/{conn_id}/schema-export/candidates",
+            get(export_candidates),
+        )
         .route("/api/metadata/{conn_id}/schema-export", post(export_schema))
-        .route("/api/metadata/{conn_id}/objects/row-count", get(get_metadata_row_count))
-        .route("/api/metadata/{conn_id}/diagram", get(get_metadata_schema_diagram))
+        .route(
+            "/api/metadata/{conn_id}/objects/row-count",
+            get(get_metadata_row_count),
+        )
+        .route(
+            "/api/metadata/{conn_id}/diagram",
+            get(get_metadata_schema_diagram),
+        )
         .route("/api/metadata/{conn_id}/objects/ddl", get(get_metadata_ddl))
         .route("/api/metadata/{conn_id}/search", get(get_metadata_search))
         .route(
@@ -300,10 +507,7 @@ pub fn api_router() -> Router<ServerState> {
         )
         // Exports (all 6 formats)
         .route("/api/sql/export", post(post_sql_export))
-        .route(
-            "/api/data/table",
-            get(get_table_data).post(post_table_data),
-        )
+        .route("/api/data/table", get(get_table_data).post(post_table_data))
         .route("/api/data/table/query", post(query_table_data))
         .route("/api/data/table/browse", post(post_table_data))
         .route("/api/data/count", get(get_table_row_count))
@@ -312,8 +516,14 @@ pub fn api_router() -> Router<ServerState> {
         .route("/api/data/conflict-row", post(post_data_conflict_row))
         .route("/api/data/table/export", post(post_table_export))
         // Active Background Operations + SSE stream
-        .route("/api/restores/operations/active", get(get_active_operations))
-        .route("/api/restores/operations/stream", get(stream_active_operations))
+        .route(
+            "/api/restores/operations/active",
+            get(get_active_operations),
+        )
+        .route(
+            "/api/restores/operations/stream",
+            get(stream_active_operations),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -398,11 +608,10 @@ async fn get_system_drivers(
     ctx.require_authenticated()?;
     let engine = state.services.engine.clone();
     let req_locale = current_locale();
-    let overview = tokio::task::spawn_blocking(move || {
-        with_locale(req_locale, || engine.driver_overview())
-    })
-    .await
-    .map_err(|err| ZqlError::internal(format_driver_overview_probe_failed(err)))?;
+    let overview =
+        tokio::task::spawn_blocking(move || with_locale(req_locale, || engine.driver_overview()))
+            .await
+            .map_err(|err| ZqlError::internal(format_driver_overview_probe_failed(err)))?;
     let overview = if ctx.is_admin() {
         overview
     } else {
@@ -433,9 +642,7 @@ fn validate_driver_jar_filename(raw: &str) -> Result<&str, ZqlError> {
         || !trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        || trimmed
-            .to_ascii_lowercase()
-            .starts_with("zql-jdbc-agent")
+        || trimmed.to_ascii_lowercase().starts_with("zql-jdbc-agent")
     {
         return Err(ZqlError::bad_request(ApiMsg::DriverImportInvalidJar.text()));
     }
@@ -707,7 +914,9 @@ async fn post_login(
         .run_crypto_blocking(move || store.authenticate_local_user(&auth_username, &auth_password))
         .await
         .inspect_err(|_| {
-            state.login_limiter.record_failure(&client_ip, &req.username);
+            state
+                .login_limiter
+                .record_failure(&client_ip, &req.username);
             let _ = crate::security::append_audit_with_context(
                 &state.services.store,
                 zql_store::NewAuditEvent {
@@ -719,7 +928,9 @@ async fn post_login(
             );
         })?;
 
-    state.login_limiter.record_success(&client_ip, &req.username);
+    state
+        .login_limiter
+        .record_success(&client_ip, &req.username);
 
     // 销毁既有旧 Session，防御会话固定攻击
     if let Some(old_sid) = crate::auth::extract_cookie(&headers, SESSION_COOKIE_NAME) {
@@ -753,10 +964,7 @@ async fn post_login(
     Ok(resp)
 }
 
-async fn post_logout(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-) -> ApiResult<Response> {
+async fn post_logout(State(state): State<ServerState>, headers: HeaderMap) -> ApiResult<Response> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     if let Some(sid) = ctx.session_id {
         state.sessions.remove(&sid);
@@ -794,7 +1002,12 @@ async fn list_my_tokens(
         return Ok(Json(json!([])));
     };
     let tokens = state.services.store.list_user_access_tokens(user.id)?;
-    Ok(Json(json!(tokens.iter().map(|t| token_view(&user,t)).collect::<Vec<_>>())))
+    Ok(Json(json!(
+        tokens
+            .iter()
+            .map(|t| token_view(&user, t))
+            .collect::<Vec<_>>()
+    )))
 }
 
 #[derive(Deserialize)]
@@ -822,19 +1035,39 @@ async fn create_my_token(
             ApiMsg::PatNotNeededInDesktop.text(),
         )
     })?;
-    let scope = body.connection_scope.unwrap_or_else(|| if body.connection_ids.is_empty() { "ALL" } else { "SELECTED" }.into()).to_ascii_uppercase();
-    validate_scope(&state,&user,&scope,&body.connection_ids)?;
-    let expires = match (body.expires_in_days,body.expires_at) {
-        (Some(days @ 1..=365),None) => Some((Utc::now()+chrono::Duration::days(days)).to_rfc3339()),
-        (None,Some(s)) if chrono::DateTime::parse_from_rfc3339(&s).is_ok_and(|v|v>Utc::now())=>Some(s),
-        (None,None)=>None,
-        _=>return Err(ZqlError::bad_request(ApiMsg::TokenExpiryInvalid.text()).into()),
+    let scope = body
+        .connection_scope
+        .unwrap_or_else(|| {
+            if body.connection_ids.is_empty() {
+                "ALL"
+            } else {
+                "SELECTED"
+            }
+            .into()
+        })
+        .to_ascii_uppercase();
+    validate_scope(&state, &user, &scope, &body.connection_ids)?;
+    let expires = match (body.expires_in_days, body.expires_at) {
+        (Some(days @ 1..=365), None) => {
+            Some((Utc::now() + chrono::Duration::days(days)).to_rfc3339())
+        }
+        (None, Some(s))
+            if chrono::DateTime::parse_from_rfc3339(&s).is_ok_and(|v| v > Utc::now()) =>
+        {
+            Some(s)
+        }
+        (None, None) => None,
+        _ => return Err(ZqlError::bad_request(ApiMsg::TokenExpiryInvalid.text()).into()),
     };
-    if body.name.trim().is_empty() || body.name.chars().count()>120 {
+    if body.name.trim().is_empty() || body.name.chars().count() > 120 {
         return Err(ZqlError::bad_request(ApiMsg::TokenNameInvalid.text()).into());
     }
     let created = state.services.store.create_access_token(
-        user.id, &body.name, &scope, &body.connection_ids, expires.as_deref(),
+        user.id,
+        &body.name,
+        &scope,
+        &body.connection_ids,
+        expires.as_deref(),
     )?;
     let _ = crate::security::append_audit_with_context(
         &state.services.store,
@@ -902,7 +1135,9 @@ async fn list_admin_users(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_admin()?;
     let users = state.services.store.list_users()?;
-    Ok(Json(serde_json::to_value(users).unwrap_or_else(|_| json!([]))))
+    Ok(Json(
+        serde_json::to_value(users).unwrap_or_else(|_| json!([])),
+    ))
 }
 
 async fn get_admin_mcp_settings(
@@ -912,7 +1147,9 @@ async fn get_admin_mcp_settings(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_admin()?;
     let settings = state.get_mcp_settings_cached()?;
-    Ok(Json(serde_json::to_value(settings).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(settings).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -934,38 +1171,60 @@ struct AuditParams {
 
 impl AuditParams {
     fn into_query(self) -> ApiResult<AuditLogQuery> {
-        let parse = |raw: Option<String>| raw.filter(|s| !s.is_empty()).map(|s| {
-            chrono::DateTime::parse_from_rfc3339(&s).map(|v| v.timestamp_millis())
-                .map_err(|_| ZqlError::bad_request(ApiMsg::AuditDateIso8601Required.text()))
-        }).transpose();
+        let parse = |raw: Option<String>| {
+            raw.filter(|s| !s.is_empty())
+                .map(|s| {
+                    chrono::DateTime::parse_from_rfc3339(&s)
+                        .map(|v| v.timestamp_millis())
+                        .map_err(|_| ZqlError::bad_request(ApiMsg::AuditDateIso8601Required.text()))
+                })
+                .transpose()
+        };
         Ok(AuditLogQuery {
             actor: self.actor.filter(|s| !s.is_empty()),
             action: self.action.filter(|s| !s.is_empty()),
-            connection_id: self.connection_id, keyword: self.keyword,
-            from_ms: parse(self.from)?.or(self.from_ms), to_ms: parse(self.to)?.or(self.to_ms),
-            limit: self.limit, offset: self.offset,
+            connection_id: self.connection_id,
+            keyword: self.keyword,
+            from_ms: parse(self.from)?.or(self.from_ms),
+            to_ms: parse(self.to)?.or(self.to_ms),
+            limit: self.limit,
+            offset: self.offset,
         })
     }
 }
 
 async fn get_audit_logs(
-    State(state): State<ServerState>, headers: HeaderMap, Query(params): Query<AuditParams>,
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(params): Query<AuditParams>,
 ) -> ApiResult<Json<Value>> {
     resolve_auth_context(&state, &headers, false)?.require_admin()?;
     let page = params.page.unwrap_or(0);
-    let size = params.page_size.or(params.limit).unwrap_or(100).clamp(1, 4999);
+    let size = params
+        .page_size
+        .or(params.limit)
+        .unwrap_or(100)
+        .clamp(1, 4999);
     let mut query = params.into_query()?;
-    query.offset = Some(query.offset.unwrap_or_else(|| page.saturating_mul(size)).min(i64::MAX as usize));
+    query.offset = Some(
+        query
+            .offset
+            .unwrap_or_else(|| page.saturating_mul(size))
+            .min(i64::MAX as usize),
+    );
     query.limit = Some(size + 1);
     let mut entries = state.services.store.query_audit_logs(&query)?;
     let more = entries.len() > size;
     entries.truncate(size);
-    Ok(Json(json!({"items": entries, "entries": entries, "total": entries.len(),
-        "page":page, "pageSize":size, "hasMore":more})))
+    Ok(Json(
+        json!({"items": entries, "entries": entries, "total": entries.len(),
+        "page":page, "pageSize":size, "hasMore":more}),
+    ))
 }
 
 async fn get_audit_facets(
-    State(state): State<ServerState>, headers: HeaderMap,
+    State(state): State<ServerState>,
+    headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     resolve_auth_context(&state, &headers, false)?.require_admin()?;
     let (actors, actions) = state.services.store.audit_facets()?;
@@ -973,10 +1232,14 @@ async fn get_audit_facets(
 }
 
 async fn get_audit_detail(
-    State(state): State<ServerState>, headers: HeaderMap, Path(id): Path<i64>,
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     resolve_auth_context(&state, &headers, false)?.require_admin()?;
-    Ok(Json(json!({"detail":state.services.store.audit_detail(id)?})))
+    Ok(Json(
+        json!({"detail":state.services.store.audit_detail(id)?}),
+    ))
 }
 
 #[derive(Deserialize, Default)]
@@ -1072,7 +1335,9 @@ async fn post_connections_archive_export(
     let services = state.services.clone();
     let passphrase = req.passphrase;
     let archive = state
-        .run_crypto_blocking(move || services.export_config_archive_with_options(&passphrase, &options))
+        .run_crypto_blocking(move || {
+            services.export_config_archive_with_options(&passphrase, &options)
+        })
         .await?;
     let mut resp = Json(archive).into_response();
     resp.headers_mut()
@@ -1128,7 +1393,9 @@ async fn post_connections_archive_import(
     if summary.mcp_settings_imported || summary.mcp_origins_imported > 0 {
         state.invalidate_mcp_cache();
     }
-    Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(summary).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn get_storage_profiles(
@@ -1138,7 +1405,9 @@ async fn get_storage_profiles(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_admin()?;
     let profiles = state.services.store.list_storage_profiles()?;
-    Ok(Json(json!(profiles.iter().map(storage_response).collect::<Vec<_>>())))
+    Ok(Json(json!(
+        profiles.iter().map(storage_response).collect::<Vec<_>>()
+    )))
 }
 
 async fn post_storage_profile(
@@ -1149,10 +1418,7 @@ async fn post_storage_profile(
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_admin()?;
     let profile = state.services.store.create_storage_profile(&request)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(storage_response(&profile)),
-    ))
+    Ok((StatusCode::CREATED, Json(storage_response(&profile))))
 }
 
 async fn get_storage_profile(
@@ -1221,8 +1487,16 @@ async fn post_migration_direct(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
-    ctx.require_permissions(&state.services.store, request.source_connection_id, &[Perm::Query, Perm::Export])?;
-    ctx.require_permissions(&state.services.store, request.target_connection_id, &[Perm::DataWrite, Perm::Ddl])?;
+    ctx.require_permissions(
+        &state.services.store,
+        request.source_connection_id,
+        &[Perm::Query, Perm::Export],
+    )?;
+    ctx.require_permissions(
+        &state.services.store,
+        request.target_connection_id,
+        &[Perm::DataWrite, Perm::Ddl],
+    )?;
     request.actor = ctx.actor;
     if request.options.production_confirmation.is_none() {
         request.options.production_confirmation = extract_production_confirmation(&headers);
@@ -1231,13 +1505,23 @@ async fn post_migration_direct(
         request.options.source_production_confirmation =
             extract_source_production_confirmation(&headers);
     }
-    let source_conn = state.services.store.get_connection(request.source_connection_id)?;
+    let source_conn = state
+        .services
+        .store
+        .get_connection(request.source_connection_id)?;
     ExecutionGuard::check_production(
         &source_conn,
         request.options.source_production_confirmation.as_deref(),
     )?;
-    let summary = state.services.ops.migration.start_direct_migration(request).await?;
-    Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
+    let summary = state
+        .services
+        .ops
+        .migration
+        .start_direct_migration(request)
+        .await?;
+    Ok(Json(
+        serde_json::to_value(summary).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn post_migration_export(
@@ -1247,21 +1531,35 @@ async fn post_migration_export(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_admin()?;
-    ctx.require_permissions(&state.services.store, request.source_connection_id, &[Perm::Query, Perm::Export])?;
+    ctx.require_permissions(
+        &state.services.store,
+        request.source_connection_id,
+        &[Perm::Query, Perm::Export],
+    )?;
     if request.options.source_production_confirmation.is_none() {
         request.options.source_production_confirmation =
             extract_source_production_confirmation(&headers);
     }
     // Export only reads the source connection: never fall back to `X-Production-Confirmation` (P1-4 / P-01).
     request.options.production_confirmation = None;
-    let source_conn = state.services.store.get_connection(request.source_connection_id)?;
+    let source_conn = state
+        .services
+        .store
+        .get_connection(request.source_connection_id)?;
     ExecutionGuard::check_production(
         &source_conn,
         request.options.source_production_confirmation.as_deref(),
     )?;
     request.actor = ctx.actor;
-    let summary = state.services.ops.migration.export_to_artifact(request).await?;
-    Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
+    let summary = state
+        .services
+        .ops
+        .migration
+        .export_to_artifact(request)
+        .await?;
+    Ok(Json(
+        serde_json::to_value(summary).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn post_migration_import(
@@ -1271,13 +1569,24 @@ async fn post_migration_import(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_admin()?;
-    ctx.require_permissions(&state.services.store, request.target_connection_id, &[Perm::DataWrite, Perm::Ddl])?;
+    ctx.require_permissions(
+        &state.services.store,
+        request.target_connection_id,
+        &[Perm::DataWrite, Perm::Ddl],
+    )?;
     if request.options.production_confirmation.is_none() {
         request.options.production_confirmation = extract_production_confirmation(&headers);
     }
     request.actor = ctx.actor;
-    let summary = state.services.ops.migration.import_from_artifact(request).await?;
-    Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
+    let summary = state
+        .services
+        .ops
+        .migration
+        .import_from_artifact(request)
+        .await?;
+    Ok(Json(
+        serde_json::to_value(summary).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn get_migration_artifact(
@@ -1339,12 +1648,18 @@ async fn get_migration_jobs(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_authenticated()?;
-    let jobs = state.services.ops.migration.list_jobs(query.limit.unwrap_or(100))?;
+    let jobs = state
+        .services
+        .ops
+        .migration
+        .list_jobs(query.limit.unwrap_or(100))?;
     let jobs: Vec<_> = jobs
         .into_iter()
         .filter(|job| can_access_migration(&state, &ctx, job))
         .collect();
-    Ok(Json(serde_json::to_value(jobs).unwrap_or_else(|_| json!([]))))
+    Ok(Json(
+        serde_json::to_value(jobs).unwrap_or_else(|_| json!([])),
+    ))
 }
 
 async fn get_migration_job(
@@ -1356,7 +1671,9 @@ async fn get_migration_job(
     ctx.require_authenticated()?;
     let job = state.services.ops.migration.get_job(id)?;
     check_migration_access(&state, &ctx, &job)?;
-    Ok(Json(serde_json::to_value(job).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(job).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn get_migration_items(
@@ -1369,14 +1686,16 @@ async fn get_migration_items(
     let job = state.services.ops.migration.get_job(id)?;
     check_migration_access(&state, &ctx, &job)?;
     let items = state.services.ops.migration.list_job_items(id)?;
-    Ok(Json(serde_json::to_value(items).unwrap_or_else(|_| json!([]))))
+    Ok(Json(
+        serde_json::to_value(items).unwrap_or_else(|_| json!([])),
+    ))
 }
 
 async fn post_migration_retry(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(id): Path<i64>,
-    body:Option<Json<Value>>,
+    body: Option<Json<Value>>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
@@ -1395,9 +1714,15 @@ async fn post_migration_retry(
         .or_else(|| extract_source_production_confirmation(&headers));
     let target = confirmation("targetProductionConfirmation")
         .or_else(|| extract_production_confirmation(&headers));
-    let summary = state.services.ops.migration
-        .retry_with_confirmations(id, &ctx.actor, source, target).await?;
-    Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
+    let summary = state
+        .services
+        .ops
+        .migration
+        .retry_with_confirmations(id, &ctx.actor, source, target)
+        .await?;
+    Ok(Json(
+        serde_json::to_value(summary).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn post_migration_verify(
@@ -1415,10 +1740,16 @@ async fn post_migration_verify(
         "L1" | "L1_COUNT" => VerificationLevel::L1Count,
         "L2" | "L2_SAMPLED" => VerificationLevel::L2Sampled,
         "L3" | "L3_FULL_HASH" | "L3FULLHASH" => VerificationLevel::L3FullHash,
-        _ => return Err(ApiError::from(ZqlError::bad_request(ApiMsg::InvalidMigrationVerifyLevel.text()))),
+        _ => {
+            return Err(ApiError::from(ZqlError::bad_request(
+                ApiMsg::InvalidMigrationVerifyLevel.text(),
+            )));
+        }
     };
     let report = state.services.ops.migration.verify_job(id, level).await?;
-    Ok(Json(serde_json::to_value(report).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(report).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn get_migration_report(
@@ -1490,7 +1821,7 @@ struct ScheduledQueryQuery {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MigrationVerifyRequest {
-    #[serde(alias="verifyLevel")]
+    #[serde(alias = "verifyLevel")]
     level: String,
 }
 
@@ -1511,7 +1842,9 @@ async fn get_native_tools(
             tool.resolved_path = tool.resolved_path.take().map(|_| "<redacted>".to_string());
         }
     }
-    Ok(Json(serde_json::to_value(response).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(response).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn post_schema_diff(
@@ -1538,7 +1871,9 @@ async fn post_schema_diff(
         .schema_diff
         .compare_with_options(&request.base, &request.options)
         .await?;
-    Ok(Json(serde_json::to_value(response).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(response).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn get_schema_snapshots(
@@ -1548,13 +1883,19 @@ async fn get_schema_snapshots(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_authenticated()?;
-    ctx.require_permissions(&state.services.store, query.connection_id, &[Perm::ViewMetadata])?;
+    ctx.require_permissions(
+        &state.services.store,
+        query.connection_id,
+        &[Perm::ViewMetadata],
+    )?;
     let snapshots = state.services.ops.snapshots.timeline(
         query.connection_id,
         query.schema_name.as_deref(),
         query.limit.unwrap_or(100).min(200),
     )?;
-    Ok(Json(json!(snapshots.iter().map(snapshot_summary).collect::<Vec<_>>())))
+    Ok(Json(json!(
+        snapshots.iter().map(snapshot_summary).collect::<Vec<_>>()
+    )))
 }
 
 async fn post_schema_snapshot(
@@ -1564,7 +1905,11 @@ async fn post_schema_snapshot(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
-    ctx.require_permissions(&state.services.store, request.connection_id, &[Perm::ViewMetadata])?;
+    ctx.require_permissions(
+        &state.services.store,
+        request.connection_id,
+        &[Perm::ViewMetadata],
+    )?;
     let (snapshot, warnings) = state
         .services
         .ops
@@ -1639,7 +1984,9 @@ async fn list_connections(
         .filter(|c| ctx.allows_connection_with_store(&state.services.store, c.id))
         .map(sanitize_connection_profile)
         .collect();
-    Ok(Json(serde_json::to_value(filtered).unwrap_or_else(|_| json!([]))))
+    Ok(Json(
+        serde_json::to_value(filtered).unwrap_or_else(|_| json!([])),
+    ))
 }
 
 async fn get_connection(
@@ -1650,7 +1997,9 @@ async fn get_connection(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.check_any_connection_permission(&state.services.store, id)?;
     let conn = sanitize_connection_profile(state.services.engine.get_connection(id)?);
-    Ok(Json(serde_json::to_value(conn).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(conn).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn create_connection(
@@ -1664,13 +2013,16 @@ async fn create_connection(
     if let Some(ref user) = ctx.user
         && !user.role.eq_ignore_ascii_case("ADMIN")
     {
-        state
-            .services
-            .store
-            .set_connection_access_policy(created.id, "RESTRICTED", Some(user.id))?;
+        state.services.store.set_connection_access_policy(
+            created.id,
+            "RESTRICTED",
+            Some(user.id),
+        )?;
     }
     let created = sanitize_connection_profile(created);
-    Ok(Json(serde_json::to_value(created).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(created).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn update_connection(
@@ -1689,7 +2041,9 @@ async fn update_connection(
             .update_connection_checked(id, &req, &ctx.actor)
             .await?,
     );
-    Ok(Json(serde_json::to_value(updated).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(updated).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 #[derive(Deserialize, Default)]
@@ -1747,7 +2101,9 @@ async fn test_draft_connection(
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_connection_admin(&state.services.store, None)?;
     let res = state.services.engine.test_draft_connection(&req).await;
-    Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn get_server_info(
@@ -1778,7 +2134,9 @@ async fn get_capabilities(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_permissions(&state.services.store, id, &[Perm::ViewMetadata])?;
     let report = state.services.engine.capability_report(id).await?;
-    Ok(Json(serde_json::to_value(report).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(report).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn get_pool_overview(
@@ -1788,7 +2146,9 @@ async fn get_pool_overview(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_admin()?;
     let overview = state.services.engine.pool_overview().await;
-    Ok(Json(serde_json::to_value(overview).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(overview).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn evict_pool(
@@ -1863,7 +2223,11 @@ struct HttpSqlResult<'a>(&'a zql_core::SqlResult);
 impl Serialize for HttpSqlResult<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let len = if self.0.edit_pk_columns.is_empty() { 16 } else { 17 };
+        let len = if self.0.edit_pk_columns.is_empty() {
+            16
+        } else {
+            17
+        };
         let mut st = serializer.serialize_struct("HttpSqlResult", len)?;
         serialize_sql_result_fields(&mut st, self.0)?;
         st.end()
@@ -2032,7 +2396,11 @@ fn authorize_sql_parsed(
     };
     if effective_sql.trim().is_empty() {
         required.insert(ConnectionPermission::Query);
-        ctx.require_permissions(store, connection_id, &required.into_iter().collect::<Vec<_>>())?;
+        ctx.require_permissions(
+            store,
+            connection_id,
+            &required.into_iter().collect::<Vec<_>>(),
+        )?;
         return Ok(None);
     }
     let batch = SqlClassifier::parse_batch(effective_sql, profile.db_type, delimiter);
@@ -2044,7 +2412,11 @@ fn authorize_sql_parsed(
         }
         required_permissions_for_classification(&batch.merged, &mut required);
     }
-    ctx.require_permissions(store, connection_id, &required.into_iter().collect::<Vec<_>>())?;
+    ctx.require_permissions(
+        store,
+        connection_id,
+        &required.into_iter().collect::<Vec<_>>(),
+    )?;
     Ok(delimiter.is_none().then_some(batch))
 }
 
@@ -2070,14 +2442,14 @@ async fn post_sql_query(
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
     let scoped_exec_id = req.execution_id.as_deref().map(|id| ctx.execution_key(id));
-    let _exec_guard = state.track_execution(
-        scoped_exec_id.as_deref(),
-        req.connection_id,
-        &ctx.actor,
-    );
+    let _exec_guard =
+        state.track_execution(scoped_exec_id.as_deref(), req.connection_id, &ctx.actor);
 
     let result = if req.offset.is_some() || req.page.is_some() || req.query.is_some() {
-        let page_size = req.page_size.or(req.max_rows).unwrap_or(200)
+        let page_size = req
+            .page_size
+            .or(req.max_rows)
+            .unwrap_or(200)
             .clamp(1, zql_engine::sql::HARD_SQL_MAX_ROWS);
         let offset = req
             .offset
@@ -2136,11 +2508,8 @@ async fn post_sql_execute(
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
     let scoped_exec_id = req.execution_id.as_deref().map(|id| ctx.execution_key(id));
-    let _exec_guard = state.track_execution(
-        scoped_exec_id.as_deref(),
-        req.connection_id,
-        &ctx.actor,
-    );
+    let _exec_guard =
+        state.track_execution(scoped_exec_id.as_deref(), req.connection_id, &ctx.actor);
 
     let result = state
         .services
@@ -2191,16 +2560,19 @@ async fn post_sql_execute_script(
     Json(req): Json<HttpSqlScriptRequest>,
 ) -> ApiResult<Response> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    authorize_sql(&state, &ctx, req.connection_id, &req.sql, req.delimiter.as_deref())?;
+    authorize_sql(
+        &state,
+        &ctx,
+        req.connection_id,
+        &req.sql,
+        req.delimiter.as_deref(),
+    )?;
     let prod_confirm = req
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
     let scoped_exec_id = req.execution_id.as_deref().map(|id| ctx.execution_key(id));
-    let _exec_guard = state.track_execution(
-        scoped_exec_id.as_deref(),
-        req.connection_id,
-        &ctx.actor,
-    );
+    let _exec_guard =
+        state.track_execution(scoped_exec_id.as_deref(), req.connection_id, &ctx.actor);
 
     let res = state
         .services
@@ -2244,11 +2616,8 @@ async fn post_sql_explain(
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
     let scoped_exec_id = req.execution_id.as_deref().map(|id| ctx.execution_key(id));
-    let _exec_guard = state.track_execution(
-        scoped_exec_id.as_deref(),
-        req.connection_id,
-        &ctx.actor,
-    );
+    let _exec_guard =
+        state.track_execution(scoped_exec_id.as_deref(), req.connection_id, &ctx.actor);
 
     let resp = state
         .services
@@ -2392,7 +2761,9 @@ async fn post_tx_begin(
     if let Ok(mut guard) = state.tx_connections.write() {
         guard.insert(info.id.clone(), info.connection_id);
     }
-    Ok(Json(serde_json::to_value(info).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(info).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn enforce_tx_connection_scope(
@@ -2428,8 +2799,8 @@ async fn enforce_tx_connection_scope(
         }
         found
     };
-    let cid = conn_id
-        .ok_or_else(|| ZqlError::bad_request(ApiMsg::TransactionNotFoundOrEnded.text()))?;
+    let cid =
+        conn_id.ok_or_else(|| ZqlError::bad_request(ApiMsg::TransactionNotFoundOrEnded.text()))?;
     ctx.require_permissions(&state.services.store, cid, &[Perm::DataWrite])?;
     Ok(cid)
 }
@@ -2541,7 +2912,9 @@ async fn post_tx_commit(
     if let Ok(mut guard) = state.tx_connections.write() {
         guard.remove(&id);
     }
-    Ok(Json(serde_json::to_value(info).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(info).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn post_tx_rollback(
@@ -2571,7 +2944,9 @@ async fn post_tx_rollback(
     if let Ok(mut guard) = state.tx_connections.write() {
         guard.remove(&id);
     }
-    Ok(Json(serde_json::to_value(info).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(info).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -2665,14 +3040,14 @@ pub(crate) async fn spawn_background_script(
     state: &ServerState,
     spec: BackgroundScriptSpec,
 ) -> Result<SqlFileExecutionRecord, ZqlError> {
-    run_script(state,spec,None).await
+    run_script(state, spec, None).await
 }
 
 async fn run_script(
-    state:&ServerState,
-    spec:BackgroundScriptSpec,
-    uploaded:Option<SqlFileExecutionRecord>
-)->Result<SqlFileExecutionRecord,ZqlError>{
+    state: &ServerState,
+    spec: BackgroundScriptSpec,
+    uploaded: Option<SqlFileExecutionRecord>,
+) -> Result<SqlFileExecutionRecord, ZqlError> {
     let BackgroundScriptSpec {
         connection_id,
         sql,
@@ -2749,7 +3124,7 @@ async fn run_script(
     let created_temp_file = uploaded.is_none();
     let file_path = match &uploaded {
         Some(rec) => std::path::PathBuf::from(&rec.file_path),
-        None => persist_script(state,&sql).await?,
+        None => persist_script(state, &sql).await?,
     };
     let now = Utc::now().to_rfc3339();
     let initial = SqlFileExecutionRecord {
@@ -2788,27 +3163,33 @@ async fn run_script(
         finished_at: None,
         created_at: now,
     };
-    let store=&state.services.store;
-    let mut rec=if let Some(uploaded)=uploaded {
-        let rec=SqlFileExecutionRecord{
-            id:uploaded.id,file_name:uploaded.file_name,created_at:uploaded.created_at,..initial
+    let store = &state.services.store;
+    let mut rec = if let Some(uploaded) = uploaded {
+        let rec = SqlFileExecutionRecord {
+            id: uploaded.id,
+            file_name: uploaded.file_name,
+            created_at: uploaded.created_at,
+            ..initial
         };
         store.claim_sql_file_execution(&rec)?;
         rec
     } else {
         match store.create_sql_file_execution(&initial) {
-            Ok(rec)=>rec,
-            Err(err)=>{let _=tokio::fs::remove_file(&file_path).await;return Err(err);}
+            Ok(rec) => rec,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&file_path).await;
+                return Err(err);
+            }
         }
     };
-    if let Err(err)=store.create_sql_command_job(rec.id,&on_error){
+    if let Err(err) = store.create_sql_command_job(rec.id, &on_error) {
         if created_temp_file {
             let _ = tokio::fs::remove_file(&file_path).await;
         }
-        rec.status="FAILED".into();
-        rec.phase=Some("FAILED".into());
-        rec.finished_at=Some(Utc::now().to_rfc3339());
-        rec.message=Some(err.message.clone());
+        rec.status = "FAILED".into();
+        rec.phase = Some("FAILED".into());
+        rec.finished_at = Some(Utc::now().to_rfc3339());
+        rec.message = Some(err.message.clone());
         let _ = store.update_sql_file_execution(&rec);
         return Err(err);
     }
@@ -2842,8 +3223,8 @@ async fn run_script(
             }
             let mut done = 0i64;
             let mut failed_any = false;
-            for (index,span) in spans.iter().enumerate() {
-                let started=std::time::Instant::now();
+            for (index, span) in spans.iter().enumerate() {
+                let started = std::time::Instant::now();
                 if cancel.is_cancelled() {
                     bg_rec.cancel_requested = true;
                     break;
@@ -2867,14 +3248,24 @@ async fn run_script(
                         .await
                         .map(|_| ())
                 };
-                let (kind,text)=match &res {
-                    Ok(())=>("SUCCESS",ApiMsg::ExecutionSucceeded.text()),
-                    Err(e)=>("ERROR",e.message.as_str()),
+                let (kind, text) = match &res {
+                    Ok(()) => ("SUCCESS", ApiMsg::ExecutionSucceeded.text()),
+                    Err(e) => ("ERROR", e.message.as_str()),
                 };
-                let _=services.store.append_sql_command_log(bg_rec.id,kind,Some(index as i64+1),
-                    Some(span.start_line as i64),Some(span.end_line as i64),Some(started.elapsed().as_millis() as i64),text);
-                bg_rec.processed_bytes=span.end_offset as i64;
-                if cancel.is_cancelled() { bg_rec.cancel_requested=true;break; }
+                let _ = services.store.append_sql_command_log(
+                    bg_rec.id,
+                    kind,
+                    Some(index as i64 + 1),
+                    Some(span.start_line as i64),
+                    Some(span.end_line as i64),
+                    Some(started.elapsed().as_millis() as i64),
+                    text,
+                );
+                bg_rec.processed_bytes = span.end_offset as i64;
+                if cancel.is_cancelled() {
+                    bg_rec.cancel_requested = true;
+                    break;
+                }
                 match res {
                     Ok(()) => {
                         done += 1;
@@ -2906,7 +3297,11 @@ async fn run_script(
                         }
                         let _ = services.store.update_sql_file_execution(&bg_rec);
                         op_guard
-                            .update_progress(Some("EXECUTING"), done as u64, Some(spans.len() as u64))
+                            .update_progress(
+                                Some("EXECUTING"),
+                                done as u64,
+                                Some(spans.len() as u64),
+                            )
                             .await;
                     }
                     Err(e) => {
@@ -2918,10 +3313,15 @@ async fn run_script(
                         // 某些错误会让数据库自动结束事务，后续语句可能变成自动提交。
                         if use_tx || !continue_on_error {
                             if use_tx {
-                                zql_ops::sql_file::rollback_script(session.as_ref(), &mut bg_rec).await?;
+                                zql_ops::sql_file::rollback_script(session.as_ref(), &mut bg_rec)
+                                    .await?;
                             }
                             let collected: Vec<zql_core::CompilationError> =
-                                compile_errors_by_object.values().flatten().cloned().collect();
+                                compile_errors_by_object
+                                    .values()
+                                    .flatten()
+                                    .cloned()
+                                    .collect();
                             bg_rec.compilation_errors = if collected.is_empty() {
                                 None
                             } else {
@@ -2936,8 +3336,11 @@ async fn run_script(
                     }
                 }
             }
-            let collected: Vec<zql_core::CompilationError> =
-                compile_errors_by_object.values().flatten().cloned().collect();
+            let collected: Vec<zql_core::CompilationError> = compile_errors_by_object
+                .values()
+                .flatten()
+                .cloned()
+                .collect();
             bg_rec.compilation_errors = if collected.is_empty() {
                 None
             } else {
@@ -3018,8 +3421,11 @@ async fn run_script(
         .await;
 
         if let Err(err) = exec_res {
-            let collected: Vec<zql_core::CompilationError> =
-                compile_errors_by_object.values().flatten().cloned().collect();
+            let collected: Vec<zql_core::CompilationError> = compile_errors_by_object
+                .values()
+                .flatten()
+                .cloned()
+                .collect();
             if !collected.is_empty() {
                 bg_rec.compilation_errors = serde_json::to_string(&collected).ok();
             }
@@ -3029,7 +3435,11 @@ async fn run_script(
             bg_rec.finished_at = Some(Utc::now().to_rfc3339());
             let _ = services.store.update_sql_file_execution(&bg_rec);
         }
-        services.engine.metadata.invalidate_connection(profile.id).await;
+        services
+            .engine
+            .metadata
+            .invalidate_connection(profile.id)
+            .await;
         if let Ok(mut guard) = script_op_ids.write() {
             guard.remove(&bg_rec.id);
         }
@@ -3155,7 +3565,10 @@ fn strip_leading_sql_comments_and_ws(mut s: &str) -> &str {
     }
 }
 
-fn extract_oracle_ddl_object(sql: &str, db_type: DbType) -> Option<(Option<String>, String, String)> {
+fn extract_oracle_ddl_object(
+    sql: &str,
+    db_type: DbType,
+) -> Option<(Option<String>, String, String)> {
     let classified = SqlClassifier::classify(sql, db_type);
     if let Some(rh) = classified.routine_header {
         return Some((rh.schema_name, rh.object_name, rh.object_type));
@@ -3171,7 +3584,9 @@ fn extract_oracle_ddl_object(sql: &str, db_type: DbType) -> Option<(Option<Strin
     }
     if tokens[0].eq_ignore_ascii_case("CREATE") {
         let mut idx = 1;
-        if tokens.get(idx).is_some_and(|t| t.eq_ignore_ascii_case("OR"))
+        if tokens
+            .get(idx)
+            .is_some_and(|t| t.eq_ignore_ascii_case("OR"))
             && tokens
                 .get(idx + 1)
                 .is_some_and(|t| t.eq_ignore_ascii_case("REPLACE"))
@@ -3184,14 +3599,19 @@ fn extract_oracle_ddl_object(sql: &str, db_type: DbType) -> Option<(Option<Strin
         {
             idx += 1;
         }
-        let kind = if tokens.get(idx).is_some_and(|t| t.eq_ignore_ascii_case("MATERIALIZED"))
+        let kind = if tokens
+            .get(idx)
+            .is_some_and(|t| t.eq_ignore_ascii_case("MATERIALIZED"))
             && tokens
                 .get(idx + 1)
                 .is_some_and(|t| t.eq_ignore_ascii_case("VIEW"))
         {
             idx += 2;
             "MATERIALIZED VIEW"
-        } else if tokens.get(idx).is_some_and(|t| t.eq_ignore_ascii_case("VIEW")) {
+        } else if tokens
+            .get(idx)
+            .is_some_and(|t| t.eq_ignore_ascii_case("VIEW"))
+        {
             idx += 1;
             "VIEW"
         } else {
@@ -3217,7 +3637,13 @@ async fn post_script_submit(
     Json(req): Json<ScriptSubmitBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    authorize_sql(&state, &ctx, req.connection_id, &req.sql, req.delimiter.as_deref())?;
+    authorize_sql(
+        &state,
+        &ctx,
+        req.connection_id,
+        &req.sql,
+        req.delimiter.as_deref(),
+    )?;
     let prod_confirm = req
         .production_confirmation
         .or_else(|| extract_production_confirmation(&headers));
@@ -3309,7 +3735,7 @@ async fn post_script_cancel(
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
     let rec = state.services.store.get_sql_file_execution(id)?;
-    check_file(&state,&ctx,&rec)?;
+    check_file(&state, &ctx, &rec)?;
     state.services.store.request_sql_file_cancel(id)?;
     let mapped_op = state
         .script_op_ids
@@ -3348,7 +3774,7 @@ async fn post_script_cancel(
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct MetadataListQuery {
-    #[serde(alias="schemaName")]
+    #[serde(alias = "schemaName")]
     schema: Option<String>,
     keyword: Option<String>,
     page: Option<usize>,
@@ -3364,7 +3790,12 @@ async fn get_metadata_overview(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
     let profile = state.services.engine.get_connection(conn_id)?;
-    let namespaces = state.services.engine.metadata.list_namespaces(conn_id).await?;
+    let namespaces = state
+        .services
+        .engine
+        .metadata
+        .list_namespaces(conn_id)
+        .await?;
     let page = q.page.unwrap_or(0);
     let page_size = q.page_size.unwrap_or(200);
     let obj_page = state
@@ -3415,7 +3846,12 @@ async fn get_metadata_namespaces(
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
     let profile = state.services.engine.get_connection(conn_id)?;
-    let namespaces = state.services.engine.metadata.list_namespaces(conn_id).await?;
+    let namespaces = state
+        .services
+        .engine
+        .metadata
+        .list_namespaces(conn_id)
+        .await?;
     Ok(Json(json!({
         "currentSchema": profile.default_schema,
         "namespaces": namespaces,
@@ -3443,7 +3879,9 @@ async fn get_metadata_objects(
             q.page_size.unwrap_or(200),
         )
         .await?;
-    Ok(Json(serde_json::to_value(obj_page).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(obj_page).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -3584,7 +4022,12 @@ async fn get_metadata_search(
         .services
         .engine
         .metadata
-        .search_objects_with_truncation(conn_id, q.schema.as_deref(), &q.keyword, q.limit.unwrap_or(50))
+        .search_objects_with_truncation(
+            conn_id,
+            q.schema.as_deref(),
+            &q.keyword,
+            q.limit.unwrap_or(50),
+        )
         .await?;
     let total = res.items.len();
     Ok(Json(json!({
@@ -3618,7 +4061,9 @@ async fn get_metadata_completion_catalog(
         .metadata
         .completion_catalog(conn_id, q.schema_name.as_deref())
         .await?;
-    Ok(Json(serde_json::to_value(catalog).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(catalog).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 async fn get_metadata_schema_diagram(
@@ -3643,14 +4088,16 @@ async fn get_metadata_schema_diagram(
         .metadata
         .schema_diagram(conn_id, q.schema_name.as_deref())
         .await?;
-    Ok(Json(serde_json::to_value(diagram).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(diagram).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MetadataRowCountQuery {
     schema_name: Option<String>,
-    #[serde(alias="objectName")]
+    #[serde(alias = "objectName")]
     table_name: String,
     timeout_secs: Option<u64>,
 }
@@ -3675,7 +4122,9 @@ async fn get_metadata_row_count(
             q.timeout_secs.unwrap_or(30).min(300),
         )
         .await?;
-    Ok(Json(json!({ "rowCount": count, "tableName": q.table_name, "value":count, "exact":true, "elapsedMs":started.elapsed().as_millis() })))
+    Ok(Json(
+        json!({ "rowCount": count, "tableName": q.table_name, "value":count, "exact":true, "elapsedMs":started.elapsed().as_millis() }),
+    ))
 }
 
 async fn get_metadata_table_properties(
@@ -3712,7 +4161,9 @@ async fn get_metadata_oracle_storage(
         .metadata
         .inspect_oracle_table_storage(conn_id, q.schema_name.as_deref(), &q.object_name)
         .await?;
-    Ok(Json(serde_json::to_value(storage).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(storage).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -3744,7 +4195,11 @@ async fn post_sql_export(
     Json(req): Json<HttpSqlExportRequest>,
 ) -> ApiResult<Response> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_permissions(&state.services.store, req.connection_id, &[Perm::Query, Perm::Export])?;
+    ctx.require_permissions(
+        &state.services.store,
+        req.connection_id,
+        &[Perm::Query, Perm::Export],
+    )?;
     let format = parse_export_format(&req.format)?;
     let target_table = req.target_table.or_else(|| {
         req.target_table_parts
@@ -3759,17 +4214,25 @@ async fn post_sql_export(
         .services
         .engine
         .data_edit
-        .export_bound_query(&QueryExportRequest {
-            connection_id: req.connection_id,
-            schema_name: req.schema_name.clone(),
-            sql: req.sql.clone(),
-            format,
-            target_table,
-            csv_bom: req.csv_bom,
-            max_rows: if req.full_result { Some(100_000) } else { req.max_rows },
-            production_confirmation: prod_confirm,
-            actor: Some(ctx.actor),
-        }, req.params.as_ref(), tokio_util::sync::CancellationToken::new())
+        .export_bound_query(
+            &QueryExportRequest {
+                connection_id: req.connection_id,
+                schema_name: req.schema_name.clone(),
+                sql: req.sql.clone(),
+                format,
+                target_table,
+                csv_bom: req.csv_bom,
+                max_rows: if req.full_result {
+                    Some(100_000)
+                } else {
+                    req.max_rows
+                },
+                production_confirmation: prod_confirm,
+                actor: Some(ctx.actor),
+            },
+            req.params.as_ref(),
+            tokio_util::sync::CancellationToken::new(),
+        )
         .await?;
 
     Ok(build_export_response(artifact))
@@ -3783,7 +4246,12 @@ async fn post_table_data(
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_permissions(&state.services.store, request.connection_id, &[Perm::Query])?;
     request.actor = Some(ctx.actor);
-    let page = state.services.engine.data_edit.browse_table(&request).await?;
+    let page = state
+        .services
+        .engine
+        .data_edit
+        .browse_table(&request)
+        .await?;
     Ok(Json(page))
 }
 
@@ -3814,7 +4282,9 @@ async fn get_table_row_count(
             query.timeout_secs.unwrap_or(30).min(300),
         )
         .await?;
-    Ok(Json(json!({ "rowCount": count, "tableName": query.table_name })))
+    Ok(Json(
+        json!({ "rowCount": count, "tableName": query.table_name }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -3848,7 +4318,11 @@ async fn post_table_export(
     Json(req): Json<HttpTableExportRequest>,
 ) -> ApiResult<Response> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    ctx.require_permissions(&state.services.store, req.query.connection_id, &[Perm::Query, Perm::Export])?;
+    ctx.require_permissions(
+        &state.services.store,
+        req.query.connection_id,
+        &[Perm::Query, Perm::Export],
+    )?;
     let format = parse_export_format(&req.format)?;
     let prod_confirm = req
         .production_confirmation
@@ -3905,7 +4379,8 @@ fn build_export_response(artifact: zql_engine::ExportArtifact) -> Response {
         resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
     }
     if let Some(limit) = artifact.row_limit {
-        resp.headers_mut().insert("x-export-row-limit", limit.into());
+        resp.headers_mut()
+            .insert("x-export-row-limit", limit.into());
     }
     resp.headers_mut().insert(
         "x-export-truncated",
@@ -3950,9 +4425,16 @@ async fn get_active_operations(
     if let Some(cid) = q.connection_id {
         ctx.require_permissions(&state.services.store, cid, &[Perm::BackupRestore])?;
     }
-    let snap = state.services.ops.coordinator.snapshot(q.connection_id).await;
+    let snap = state
+        .services
+        .ops
+        .coordinator
+        .snapshot(q.connection_id)
+        .await;
     let snap = visible_operations(&state, &ctx, snap, q.connection_id);
-    Ok(Json(serde_json::to_value(snap).unwrap_or_else(|_| json!({}))))
+    Ok(Json(
+        serde_json::to_value(snap).unwrap_or_else(|_| json!({})),
+    ))
 }
 
 struct SseLoopState {
@@ -3994,7 +4476,12 @@ async fn stream_active_operations(
     })?;
 
     let rx = state.services.subscribe_events();
-    let initial = state.services.ops.coordinator.snapshot(q.connection_id).await;
+    let initial = state
+        .services
+        .ops
+        .coordinator
+        .snapshot(q.connection_id)
+        .await;
     let filter_conn = q.connection_id;
 
     let initial = stream_payload(&state, &ctx, initial, filter_conn, exports);
@@ -4171,7 +4658,11 @@ mod tests {
         );
 
         let mut map = std::collections::BTreeMap::new();
-        let key = ("HR".to_string(), "CALC_BONUS".to_string(), "PROCEDURE".to_string());
+        let key = (
+            "HR".to_string(),
+            "CALC_BONUS".to_string(),
+            "PROCEDURE".to_string(),
+        );
         apply_compilation_errors_snapshot(
             &mut map,
             key.clone(),

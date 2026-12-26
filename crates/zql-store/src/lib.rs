@@ -31,18 +31,17 @@ pub use crypto::{
 };
 pub use db::Store;
 pub use home::{AppHome, DesktopPaths};
-pub use migrations::LATEST_SCHEMA_VERSION;
-pub use zql_core;
 pub use mcp_repo::{
     McpAgentConnectionGrant, McpAgentCreated, McpAgentRecord, McpSettings, validate_mcp_settings,
 };
+pub use migrations::LATEST_SCHEMA_VERSION;
 pub use ops_repo::{
     BackupHistoryRecord, BackupTaskRequest, INTERRUPTED_JOB_RECOVERY_MESSAGE,
     InterruptedRecoveryReport, MigrationArtifactRecord, MigrationItemRecord, MigrationJobRecord,
     RestoreJobRecord, RestoreUploadRecord, ScheduledQueryConfirmationAnchor, ScheduledQueryRecord,
     ScheduledQueryRunRecord, SchemaSnapshotCaptureResult, SchemaSnapshotRecord,
-    SchemaSnapshotTargetRecord, StorageProfileRecord, StorageProfileRequest,
-    StorageProfileSecrets, interrupted_job_recovery_message,
+    SchemaSnapshotTargetRecord, StorageProfileRecord, StorageProfileRequest, StorageProfileSecrets,
+    interrupted_job_recovery_message,
 };
 pub use preferences::{
     MAX_RECENT_COMMANDS, MAX_RECENT_OBJECTS, ObjectRef, PreferencesStore, SqlSessionTab,
@@ -54,22 +53,23 @@ pub use rbac_repo::{
     verify_password_argon2,
 };
 pub use sql_dev::{
-    ActorStat, DEFAULT_MAX_COMPLETED_COMMAND_LOG_JOBS, DEFAULT_MAX_SQL_HISTORY_ROWS,
-    FailedSqlStat, HistoryGroup, HistorySummary, HistoryWindow, NewSqlCommandLog,
-    SqlCommandJobRecord, SqlCommandLogRecord, SqlFileExecutionRecord, SqlHistoryQuery,
-    SqlHistoryRecord, SqlHistoryStats, SqlSnippetRecord, SqlSnippetRequest, TableRelationRecord,
+    ActorStat, DEFAULT_MAX_COMPLETED_COMMAND_LOG_JOBS, DEFAULT_MAX_SQL_HISTORY_ROWS, FailedSqlStat,
+    HistoryGroup, HistorySummary, HistoryWindow, NewSqlCommandLog, SqlCommandJobRecord,
+    SqlCommandLogRecord, SqlFileExecutionRecord, SqlHistoryQuery, SqlHistoryRecord,
+    SqlHistoryStats, SqlSnippetRecord, SqlSnippetRequest, TableRelationRecord,
     canonical_relation_key,
 };
+pub use zql_core;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
     use zql_core::{
         ConnectionPermission, ConnectionRequest, DbType, DriverMode, Environment, ErrorCode,
         McpAccessLevel, PASSWORD_MASK, SshAuthMode, SshTunnelConfig,
     };
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
 
     fn sample_conn_req(name: &str) -> ConnectionRequest {
         ConnectionRequest {
@@ -177,15 +177,23 @@ mod tests {
         assert!(home.agents_dir().is_dir());
         assert!(home.jdbc_drivers_dir().is_dir());
         assert_eq!(home.db_path(), dir.join("data").join("zql.db"));
-        assert_eq!(home.master_key_path(), dir.join("secrets").join("zql-master.key"));
+        assert_eq!(
+            home.master_key_path(),
+            dir.join("secrets").join("zql-master.key")
+        );
         assert_eq!(home.log_path(), dir.join("logs").join("zql.log"));
         assert_eq!(home.app_lock_path(), dir.join("runtime").join("app.lock"));
-        assert_eq!(home.cli_endpoint_path(), dir.join("runtime").join("cli-endpoint.json"));
+        assert_eq!(
+            home.cli_endpoint_path(),
+            dir.join("runtime").join("cli-endpoint.json")
+        );
         assert_eq!(home.preferences_path(), dir.join("preferences.json"));
 
         let crypto_a = Arc::new(CryptoService::new("master-key-A"));
         let store = Store::open_with_crypto(home.clone(), crypto_a.clone()).unwrap();
-        store.create_connection(&sample_conn_req("pg-prod")).unwrap();
+        store
+            .create_connection(&sample_conn_req("pg-prod"))
+            .unwrap();
         drop(store);
 
         // Re-opening with the same key succeeds
@@ -238,7 +246,9 @@ mod tests {
     #[test]
     fn connections_crud_masked_password_preservation_clone_and_archive() {
         let store = Store::open_in_memory("conn-test-key").unwrap();
-        let created = store.create_connection(&sample_conn_req("pg-main")).unwrap();
+        let created = store
+            .create_connection(&sample_conn_req("pg-main"))
+            .unwrap();
         assert_eq!(created.tags, vec!["primary", "analytics"]);
         assert!(created.ssh.enabled);
         assert!(created.ssh.has_private_key);
@@ -266,7 +276,11 @@ mod tests {
         let cloned = store.clone_connection(created.id, None).unwrap();
         assert_eq!(cloned.name, "pg-main (Copy)");
         assert_eq!(
-            store.get_connection_secrets(cloned.id).unwrap().password.as_deref(),
+            store
+                .get_connection_secrets(cloned.id)
+                .unwrap()
+                .password
+                .as_deref(),
             Some("super-secret-pw")
         );
 
@@ -281,7 +295,10 @@ mod tests {
         assert_eq!(summary.imported, 2);
         assert_eq!(summary.updated, 0);
         assert_eq!(summary.skipped, 0);
-        let imported_conn = target_store.get_connection_by_name("pg-main").unwrap().unwrap();
+        let imported_conn = target_store
+            .get_connection_by_name("pg-main")
+            .unwrap()
+            .unwrap();
         assert_eq!(
             target_store
                 .get_connection_secrets(imported_conn.id)
@@ -301,7 +318,15 @@ mod tests {
             .insert_sql_history(conn.id, "SELECT 1", "QUERY", "SUCCESS", 15, None, "alice")
             .unwrap();
         store
-            .insert_sql_history(conn.id, "SELECT slow()", "QUERY", "SUCCESS", 850, None, "alice")
+            .insert_sql_history(
+                conn.id,
+                "SELECT slow()",
+                "QUERY",
+                "SUCCESS",
+                850,
+                None,
+                "alice",
+            )
             .unwrap();
         store
             .insert_sql_history(
@@ -358,10 +383,28 @@ mod tests {
 
         // Table relations canonical key upsert
         let rel1 = store
-            .upsert_table_relation(conn.id, "orders", "user_id", "users", "id", "CONFIRMED", "USER", Some("alice"))
+            .upsert_table_relation(
+                conn.id,
+                "orders",
+                "user_id",
+                "users",
+                "id",
+                "CONFIRMED",
+                "USER",
+                Some("alice"),
+            )
             .unwrap();
         let rel2 = store
-            .upsert_table_relation(conn.id, "users", "id", "orders", "user_id", "REJECTED", "USER", Some("bob"))
+            .upsert_table_relation(
+                conn.id,
+                "users",
+                "id",
+                "orders",
+                "user_id",
+                "REJECTED",
+                "USER",
+                Some("bob"),
+            )
             .unwrap();
         assert_eq!(rel1.id, rel2.id);
         assert_eq!(rel2.status, "REJECTED");
@@ -373,7 +416,15 @@ mod tests {
         let conn = store.create_connection(&sample_conn_req("ops-db")).unwrap();
 
         let first = store
-            .capture_schema_snapshot(conn.id, "public", Some("v1"), 12, "sha-aaa", "[]", "desktop")
+            .capture_schema_snapshot(
+                conn.id,
+                "public",
+                Some("v1"),
+                12,
+                "sha-aaa",
+                "[]",
+                "desktop",
+            )
             .unwrap();
         assert!(!first.deduplicated);
 
@@ -385,11 +436,25 @@ mod tests {
         assert!(second.snapshot.last_seen_at >= first.snapshot.last_seen_at);
 
         let third = store
-            .capture_schema_snapshot(conn.id, "public", Some("v2"), 13, "sha-bbb", "[{}]", "desktop")
+            .capture_schema_snapshot(
+                conn.id,
+                "public",
+                Some("v2"),
+                13,
+                "sha-bbb",
+                "[{}]",
+                "desktop",
+            )
             .unwrap();
         assert!(!third.deduplicated);
         assert_ne!(third.snapshot.id, first.snapshot.id);
-        assert_eq!(store.list_schema_snapshots(conn.id, Some("public"), 10).unwrap().len(), 2);
+        assert_eq!(
+            store
+                .list_schema_snapshots(conn.id, Some("public"), 10)
+                .unwrap()
+                .len(),
+            2
+        );
 
         // Storage profile + backup task in-use check + type immutability
         let sp = store
@@ -521,7 +586,9 @@ mod tests {
         assert_eq!(v_ok.first_invalid_id, None);
 
         // CSV export contains header and rows
-        let csv = store.export_audit_logs_csv(&AuditLogQuery::default()).unwrap();
+        let csv = store
+            .export_audit_logs_csv(&AuditLogQuery::default())
+            .unwrap();
         assert!(csv.starts_with("id,createdAt,actor,action,"));
         assert!(csv.contains("CONNECTION_CREATE"));
 
@@ -554,8 +621,14 @@ mod tests {
         });
         let t0 = Instant::now();
         assert!(svc.try_enqueue_at(e1.clone(), t0));
-        assert!(!svc.try_enqueue_at(e1.clone(), t0 + Duration::from_secs(10)), "cooldown should suppress");
-        assert!(svc.try_enqueue_at(e1.clone(), t0 + Duration::from_secs(31)), "after cooldown should pass");
+        assert!(
+            !svc.try_enqueue_at(e1.clone(), t0 + Duration::from_secs(10)),
+            "cooldown should suppress"
+        );
+        assert!(
+            svc.try_enqueue_at(e1.clone(), t0 + Duration::from_secs(31)),
+            "after cooldown should pass"
+        );
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_ok());
     }
@@ -563,7 +636,9 @@ mod tests {
     #[test]
     fn rbac_lockout_permissions_pat_and_mcp_agents() {
         let store = Store::open_in_memory("rbac-key").unwrap();
-        let conn = store.create_connection(&sample_conn_req("prod-db")).unwrap();
+        let conn = store
+            .create_connection(&sample_conn_req("prod-db"))
+            .unwrap();
 
         let admin = store
             .create_local_user("admin", "Admin", "AdminPass123!", "ADMIN")
@@ -577,7 +652,10 @@ mod tests {
 
         // Successful auth
         assert_eq!(
-            store.authenticate_local_user("alice", "AlicePass123!").unwrap().id,
+            store
+                .authenticate_local_user("alice", "AlicePass123!")
+                .unwrap()
+                .id,
             op.id
         );
 
@@ -595,9 +673,17 @@ mod tests {
         store
             .set_connection_access_policy(conn.id, "RESTRICTED", None)
             .unwrap();
-        assert!(store.evaluate_connection_permissions(op.id, conn.id).unwrap().is_empty());
+        assert!(
+            store
+                .evaluate_connection_permissions(op.id, conn.id)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
-            store.evaluate_connection_permissions(admin.id, conn.id).unwrap().len(),
+            store
+                .evaluate_connection_permissions(admin.id, conn.id)
+                .unwrap()
+                .len(),
             7
         );
 
@@ -609,7 +695,9 @@ mod tests {
         store
             .grant_connection_permission(conn.id, "USER", op.id, ConnectionPermission::Export)
             .unwrap();
-        let eff = store.evaluate_connection_permissions(op.id, conn.id).unwrap();
+        let eff = store
+            .evaluate_connection_permissions(op.id, conn.id)
+            .unwrap();
         assert!(eff.contains(&ConnectionPermission::Query));
         assert!(eff.contains(&ConnectionPermission::Export));
         assert!(!eff.contains(&ConnectionPermission::Ddl));
@@ -625,7 +713,10 @@ mod tests {
             .unwrap();
         assert_eq!(verified.user.id, op.id);
         assert!(Store::token_allows_connection(&verified.token, conn.id));
-        assert!(!Store::token_allows_connection(&verified.token, conn.id + 99));
+        assert!(!Store::token_allows_connection(
+            &verified.token,
+            conn.id + 99
+        ));
 
         store.bump_user_auth_version(op.id).unwrap();
         assert!(
@@ -760,7 +851,15 @@ mod tests {
             .append_sql_command_log(job.id, "STMT_OK", Some(1), Some(1), Some(2), Some(8), "OK")
             .unwrap();
         let l2 = store
-            .append_sql_command_log(job.id, "STMT_OK", Some(2), Some(3), Some(4), Some(5), "DONE")
+            .append_sql_command_log(
+                job.id,
+                "STMT_OK",
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+                "DONE",
+            )
             .unwrap();
         assert_eq!(l1.seq, 1);
         assert_eq!(l2.seq, 2);
@@ -799,8 +898,11 @@ mod tests {
         // Tail truncation detection against audit_chain_state.anchor_hash
         store
             .with_conn(|c| {
-                c.execute("DELETE FROM audit_log WHERE id = ?1", rusqlite::params![chained.id])
-                    .unwrap();
+                c.execute(
+                    "DELETE FROM audit_log WHERE id = ?1",
+                    rusqlite::params![chained.id],
+                )
+                .unwrap();
                 Ok(())
             })
             .unwrap();
@@ -999,10 +1101,16 @@ mod tests {
         let updated = store.update_mcp_settings(&settings).unwrap();
         assert_eq!(updated.max_query_rows, 250);
 
-        store.add_mcp_allowed_origin("http://localhost:3000").unwrap();
-        store.add_mcp_allowed_origin("http://127.0.0.1:15173").unwrap();
+        store
+            .add_mcp_allowed_origin("http://localhost:3000")
+            .unwrap();
+        store
+            .add_mcp_allowed_origin("http://127.0.0.1:15173")
+            .unwrap();
         assert_eq!(store.list_mcp_allowed_origins().unwrap().len(), 2);
-        store.remove_mcp_allowed_origin("http://localhost:3000").unwrap();
+        store
+            .remove_mcp_allowed_origin("http://localhost:3000")
+            .unwrap();
         assert_eq!(
             store.list_mcp_allowed_origins().unwrap(),
             vec!["http://127.0.0.1:15173".to_string()]
@@ -1048,7 +1156,9 @@ mod tests {
         // Create DB with encrypted connection + storage profile secrets under the original key
         let crypto = Arc::new(CryptoService::new("master-key-original-2026"));
         let store = Store::open_with_crypto(home.clone(), crypto).unwrap();
-        store.create_connection(&sample_conn_req("prod-main")).unwrap();
+        store
+            .create_connection(&sample_conn_req("prod-main"))
+            .unwrap();
         store
             .create_storage_profile(&StorageProfileRequest {
                 name: "sftp-vault".into(),
@@ -1112,14 +1222,19 @@ mod tests {
     fn config_archive_mcp_remapping_conflict_strategies_and_v1_compat() {
         let src = Store::open_in_memory("archive-src-key").unwrap();
         let c1 = src.create_connection(&sample_conn_req("core-pg")).unwrap();
-        let c2 = src.create_connection(&sample_conn_req("analytics-pg")).unwrap();
+        let c2 = src
+            .create_connection(&sample_conn_req("analytics-pg"))
+            .unwrap();
 
         let mut mcp_cfg = src.get_mcp_settings().unwrap();
         mcp_cfg.max_query_rows = 333;
         mcp_cfg.session_ttl_minutes = 90;
         src.save_mcp_configuration(
             &mcp_cfg,
-            Some(&["http://localhost:3000".into(), "http://127.0.0.1:4173".into()]),
+            Some(&[
+                "http://localhost:3000".into(),
+                "http://127.0.0.1:4173".into(),
+            ]),
         )
         .unwrap();
         let created_agent = src
@@ -1154,11 +1269,16 @@ mod tests {
             .unwrap();
         assert_eq!(export_audits.len(), 1);
         assert_eq!(export_audits[0].actor, "sec-admin");
-        assert_eq!(src.verify_audit_chain().unwrap().status, AuditChainStatus::Valid);
+        assert_eq!(
+            src.verify_audit_chain().unwrap().status,
+            AuditChainStatus::Valid
+        );
 
         // Target store starts with a pre-existing unrelated connection so IDs shift (c1/c2 get new IDs)
         let dst = Store::open_in_memory("archive-dst-key").unwrap();
-        let pre = dst.create_connection(&sample_conn_req("unrelated-first")).unwrap();
+        let pre = dst
+            .create_connection(&sample_conn_req("unrelated-first"))
+            .unwrap();
         assert_eq!(pre.id, 1);
 
         let import1 = dst
@@ -1199,9 +1319,11 @@ mod tests {
         assert!(verified_agent.connections.iter().any(|g| {
             g.connection_id == dst_c1.id && g.access_level == McpAccessLevel::DataWrite
         }));
-        assert!(verified_agent.connections.iter().any(|g| {
-            g.connection_id == dst_c2.id && g.access_level == McpAccessLevel::Full
-        }));
+        assert!(
+            verified_agent.connections.iter().any(|g| {
+                g.connection_id == dst_c2.id && g.access_level == McpAccessLevel::Full
+            })
+        );
 
         // Verify per-connection CONNECTION_ARCHIVE_IMPORT audits carry connection_id and caller actor
         let import_audits = dst
@@ -1212,8 +1334,16 @@ mod tests {
             .unwrap();
         assert_eq!(import_audits.len(), 2);
         assert!(import_audits.iter().all(|e| e.actor == "migrator"));
-        assert!(import_audits.iter().any(|e| e.connection_id == Some(dst_c1.id)));
-        assert!(import_audits.iter().any(|e| e.connection_id == Some(dst_c2.id)));
+        assert!(
+            import_audits
+                .iter()
+                .any(|e| e.connection_id == Some(dst_c1.id))
+        );
+        assert!(
+            import_audits
+                .iter()
+                .any(|e| e.connection_id == Some(dst_c2.id))
+        );
 
         // Re-import with Skip -> nothing modified
         let import_skip = dst
@@ -1291,7 +1421,10 @@ mod tests {
             .unwrap();
         assert_eq!(import_overwrite.updated, 2);
         assert_eq!(import_overwrite.mcp_agents_updated, 1);
-        assert_eq!(dst.verify_audit_chain().unwrap().status, AuditChainStatus::Valid);
+        assert_eq!(
+            dst.verify_audit_chain().unwrap().status,
+            AuditChainStatus::Valid
+        );
 
         // Backward compatibility: raw v1 archive JSON without any `mcp` field
         let v1_json = serde_json::json!({
@@ -1324,7 +1457,10 @@ mod tests {
             .unwrap();
         assert_eq!(v1_res.imported, 1);
         assert!(!v1_res.mcp_settings_imported);
-        let v1_conn = dst.get_connection_by_name("legacy-v1-conn").unwrap().unwrap();
+        let v1_conn = dst
+            .get_connection_by_name("legacy-v1-conn")
+            .unwrap()
+            .unwrap();
         assert!(v1_conn.readonly);
     }
 
@@ -1598,7 +1734,11 @@ mod tests {
                 "missing residual path {expected}"
             );
         }
-        assert!(!report.residual_file_paths.contains(&"/tmp/zql-bak-good.sql".to_string()));
+        assert!(
+            !report
+                .residual_file_paths
+                .contains(&"/tmp/zql-bak-good.sql".to_string())
+        );
 
         // Verify records updated properly
         let bt_after = store.get_backup_task(bt.id).unwrap();
@@ -1611,7 +1751,10 @@ mod tests {
         assert_eq!(bh_after.status, "FAILED");
         assert_eq!(bh_after.upload_status.as_deref(), Some("FAILED"));
         assert!(bh_after.finished_at.is_some());
-        assert_eq!(store.get_backup_history(bh_ok.id).unwrap().status, "SUCCESS");
+        assert_eq!(
+            store.get_backup_history(bh_ok.id).unwrap().status,
+            "SUCCESS"
+        );
 
         let rjob_after = store.get_restore_job(rjob.id).unwrap();
         assert_eq!(rjob_after.status, "FAILED");
@@ -1635,29 +1778,36 @@ mod tests {
         let cmd_logs = store.list_sql_command_logs(cmd_exec.id, 0, 10).unwrap();
         assert_eq!(cmd_logs.len(), 1);
         assert_eq!(cmd_logs[0].text, INTERRUPTED_JOB_RECOVERY_MESSAGE);
-        assert_eq!(store.get_sql_file_execution(plain_exec.id).unwrap().status, "FAILED");
+        assert_eq!(
+            store.get_sql_file_execution(plain_exec.id).unwrap().status,
+            "FAILED"
+        );
 
         // Verify migration_job & migration_item
-        let (mj_status, mj_fin, mi_status, mi_err): (String, Option<String>, String, Option<String>) =
-            store
-                .with_conn(|c| {
-                    let mj: (String, Option<String>) = c
-                        .query_row(
-                            "SELECT status, finished_at FROM migration_job WHERE id = ?1",
-                            rusqlite::params![mjob.id],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .unwrap();
-                    let mi: (String, Option<String>) = c
-                        .query_row(
-                            "SELECT status, error_message FROM migration_item WHERE id = ?1",
-                            rusqlite::params![mitem.id],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .unwrap();
-                    Ok((mj.0, mj.1, mi.0, mi.1))
-                })
-                .unwrap();
+        let (mj_status, mj_fin, mi_status, mi_err): (
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+        ) = store
+            .with_conn(|c| {
+                let mj: (String, Option<String>) = c
+                    .query_row(
+                        "SELECT status, finished_at FROM migration_job WHERE id = ?1",
+                        rusqlite::params![mjob.id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                let mi: (String, Option<String>) = c
+                    .query_row(
+                        "SELECT status, error_message FROM migration_item WHERE id = ?1",
+                        rusqlite::params![mitem.id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                Ok((mj.0, mj.1, mi.0, mi.1))
+            })
+            .unwrap();
         assert_eq!(mj_status, "FAILED");
         assert!(mj_fin.is_some());
         assert_eq!(mi_status, "FAILED");
@@ -1673,7 +1823,9 @@ mod tests {
     #[test]
     fn schema_snapshot_prune_delete_and_target_update() {
         let store = Store::open_in_memory("snap-prune-key").unwrap();
-        let conn = store.create_connection(&sample_conn_req("snap-db")).unwrap();
+        let conn = store
+            .create_connection(&sample_conn_req("snap-db"))
+            .unwrap();
 
         let mut ids = Vec::new();
         for i in 0..5 {
@@ -1697,12 +1849,17 @@ mod tests {
 
         let pruned = store.prune_schema_snapshots(conn.id, "public", 2).unwrap();
         assert_eq!(pruned, 3);
-        let remaining = store.list_schema_snapshots(conn.id, Some("public"), 10).unwrap();
+        let remaining = store
+            .list_schema_snapshots(conn.id, Some("public"), 10)
+            .unwrap();
         assert_eq!(remaining.len(), 2);
         assert_eq!(remaining[0].id, ids[4]);
         assert_eq!(remaining[1].id, ids[3]);
         assert_eq!(
-            store.list_schema_snapshots(conn.id, Some("other"), 10).unwrap().len(),
+            store
+                .list_schema_snapshots(conn.id, Some("other"), 10)
+                .unwrap()
+                .len(),
             1
         );
 
@@ -1734,7 +1891,15 @@ mod tests {
         assert_eq!(updated.keep_snapshots, 7);
         assert_eq!(
             store
-                .update_schema_snapshot_target(target.id, conn.id + 99, "public", "0 4 * * *", "UTC", true, 5)
+                .update_schema_snapshot_target(
+                    target.id,
+                    conn.id + 99,
+                    "public",
+                    "0 4 * * *",
+                    "UTC",
+                    true,
+                    5
+                )
                 .err()
                 .unwrap()
                 .code,
@@ -1776,7 +1941,9 @@ mod tests {
         assert_eq!(inc.checked_count, 3);
 
         // Incremental verification past head still verifies anchor integrity
-        let at_head = store.verify_audit_chain_from(Some(entries[5].id + 1)).unwrap();
+        let at_head = store
+            .verify_audit_chain_from(Some(entries[5].id + 1))
+            .unwrap();
         assert_eq!(at_head.status, AuditChainStatus::Valid);
         assert_eq!(at_head.checked_count, 0);
 
@@ -1836,8 +2003,11 @@ mod tests {
             .unwrap();
         store_tail
             .with_conn(|c| {
-                c.execute("DELETE FROM audit_log WHERE id = ?1", rusqlite::params![a2.id])
-                    .unwrap();
+                c.execute(
+                    "DELETE FROM audit_log WHERE id = ?1",
+                    rusqlite::params![a2.id],
+                )
+                .unwrap();
                 Ok(())
             })
             .unwrap();
@@ -1938,10 +2108,20 @@ mod tests {
     #[test]
     fn sql_history_window_excludes_failed_and_keyword_escapes_like_and_matches_error() {
         let store = Store::open_in_memory("sql-hist-fix-key").unwrap();
-        let conn = store.create_connection(&sample_conn_req("hist-db")).unwrap();
+        let conn = store
+            .create_connection(&sample_conn_req("hist-db"))
+            .unwrap();
 
         store
-            .insert_sql_history(conn.id, "SELECT 100", "QUERY", "SUCCESS", 120, None, "alice")
+            .insert_sql_history(
+                conn.id,
+                "SELECT 100",
+                "QUERY",
+                "SUCCESS",
+                120,
+                None,
+                "alice",
+            )
             .unwrap();
         store
             .insert_sql_history(
@@ -2220,7 +2400,8 @@ mod tests {
         use zql_core::i18n::{Locale, with_locale};
 
         let src = Store::open_in_memory("rename-src-key").unwrap();
-        src.create_connection(&sample_conn_req("prod-orders")).unwrap();
+        src.create_connection(&sample_conn_req("prod-orders"))
+            .unwrap();
         let archive = src
             .export_config_archive_with_options(
                 "strong-archive-pass-2026",
@@ -2233,7 +2414,8 @@ mod tests {
             .unwrap();
 
         let dst = Store::open_in_memory("rename-dst-key").unwrap();
-        dst.create_connection(&sample_conn_req("prod-orders")).unwrap();
+        dst.create_connection(&sample_conn_req("prod-orders"))
+            .unwrap();
 
         with_locale(Locale::En, || {
             dst.import_config_archive_with_options(
@@ -2260,8 +2442,16 @@ mod tests {
 
         // Switching locale afterwards must never alter already persisted connection names
         with_locale(Locale::ZhTw, || {
-            assert!(dst.get_connection_by_name("prod-orders (Imported)").unwrap().is_some());
-            assert!(dst.get_connection_by_name("prod-orders (Imported 2)").unwrap().is_some());
+            assert!(
+                dst.get_connection_by_name("prod-orders (Imported)")
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                dst.get_connection_by_name("prod-orders (Imported 2)")
+                    .unwrap()
+                    .is_some()
+            );
         });
     }
 
@@ -2271,7 +2461,9 @@ mod tests {
         let home = AppHome::new(&dir);
         let crypto = Arc::new(CryptoService::new("wal-rw-key"));
         let store = Arc::new(Store::open_with_crypto(home, crypto).unwrap());
-        let conn = store.create_connection(&sample_conn_req("wal-conn")).unwrap();
+        let conn = store
+            .create_connection(&sample_conn_req("wal-conn"))
+            .unwrap();
         store
             .insert_sql_history(conn.id, "SELECT 1", "QUERY", "SUCCESS", 10, None, "alice")
             .unwrap();
@@ -2539,8 +2731,16 @@ mod tests {
             ssh_passphrase: Some("ssh_pass_secret_4".into()),
         };
         let dbg_conn = format!("{conn_sec:?}");
-        for leak in ["db_pw_secret_1", "ssh_pw_secret_2", "PRIVATE_KEY_BODY_3", "ssh_pass_secret_4"] {
-            assert!(!dbg_conn.contains(leak), "leaked {leak} in ConnectionSecrets Debug");
+        for leak in [
+            "db_pw_secret_1",
+            "ssh_pw_secret_2",
+            "PRIVATE_KEY_BODY_3",
+            "ssh_pass_secret_4",
+        ] {
+            assert!(
+                !dbg_conn.contains(leak),
+                "leaked {leak} in ConnectionSecrets Debug"
+            );
         }
         assert!(dbg_conn.contains("<redacted>"));
 
@@ -2601,7 +2801,9 @@ mod tests {
     #[test]
     fn p1_5_and_p2_8_rbac_atomic_lockout_case_insensitive_username_enum_and_pat() {
         let store = Store::open_in_memory("rbac-hardening-key").unwrap();
-        let conn = store.create_connection(&sample_conn_req("rbac-db")).unwrap();
+        let conn = store
+            .create_connection(&sample_conn_req("rbac-db"))
+            .unwrap();
 
         // Migration v4 indexes exist and re-running migrations is idempotent
         store
@@ -2725,7 +2927,13 @@ mod tests {
             .create_local_user("disabled_u", "Disabled", "DisabledPass#2026!", "VIEWER")
             .unwrap();
         store
-            .update_user_role_and_enabled(disabled.id, "VIEWER", false, Some(admin.id), Some("admin"))
+            .update_user_role_and_enabled(
+                disabled.id,
+                "VIEWER",
+                false,
+                Some(admin.id),
+                Some("admin"),
+            )
             .unwrap();
         assert_eq!(
             store
@@ -2793,7 +3001,9 @@ mod tests {
     #[test]
     fn wave3_desktop_rbac_safe_store_methods_and_audit_trail() {
         let store = Store::open_in_memory("wave3-rbac-key").unwrap();
-        let conn = store.create_connection(&sample_conn_req("rbac-conn")).unwrap();
+        let conn = store
+            .create_connection(&sample_conn_req("rbac-conn"))
+            .unwrap();
 
         let admin1 = store
             .create_local_user("admin1", "Admin 1", "AdminPass1#2026!", "ADMIN")
@@ -2892,7 +3102,10 @@ mod tests {
         store
             .grant_connection_permission(conn.id, "GROUP", grp.id, ConnectionPermission::Query)
             .unwrap();
-        assert_eq!(store.list_connection_access_grants(conn.id).unwrap().len(), 1);
+        assert_eq!(
+            store.list_connection_access_grants(conn.id).unwrap().len(),
+            1
+        );
         store
             .delete_user_group_audited(grp.id, Some("admin1"))
             .unwrap();
@@ -2909,7 +3122,10 @@ mod tests {
             .unwrap();
         assert_eq!(pol_open.access_mode, "OPEN");
         assert_eq!(pol_open.owner_user_id, Some(admin1.id));
-        let pol_read = store.get_connection_access_policy(conn.id).unwrap().unwrap();
+        let pol_read = store
+            .get_connection_access_policy(conn.id)
+            .unwrap()
+            .unwrap();
         assert_eq!(pol_read.owner_user_id, Some(admin1.id));
 
         // Audit chain recorded all governance actions and remains Valid
@@ -2940,7 +3156,9 @@ mod tests {
     fn p1_6_and_r15_archive_overwrite_clears_secrets_and_blocks_origin_and_skip_hijack() {
         // 1. P1-6: Archive Overwrite with password=None & ssh=None MUST wipe old DB & SSH secrets
         let dst = Store::open_in_memory("archive-p1-6-dst").unwrap();
-        let existing = dst.create_connection(&sample_conn_req("target-pg")).unwrap();
+        let existing = dst
+            .create_connection(&sample_conn_req("target-pg"))
+            .unwrap();
         let before = dst.get_connection_secrets(existing.id).unwrap();
         assert_eq!(before.password.as_deref(), Some("super-secret-pw"));
         assert!(before.ssh_private_key.is_some());
@@ -2980,14 +3198,25 @@ mod tests {
         let after_profile = dst.get_connection(existing.id).unwrap();
         assert!(!after_profile.ssh.enabled);
         let after_secrets = dst.get_connection_secrets(existing.id).unwrap();
-        assert!(after_secrets.password.is_none(), "old DB password must be cleared");
+        assert!(
+            after_secrets.password.is_none(),
+            "old DB password must be cleared"
+        );
         assert!(after_secrets.ssh_password.is_none());
-        assert!(after_secrets.ssh_private_key.is_none(), "old SSH key must be cleared");
-        assert!(after_secrets.ssh_passphrase.is_none(), "old SSH passphrase must be cleared");
+        assert!(
+            after_secrets.ssh_private_key.is_none(),
+            "old SSH key must be cleared"
+        );
+        assert!(
+            after_secrets.ssh_passphrase.is_none(),
+            "old SSH passphrase must be cleared"
+        );
 
         // 2. R-15: Skip must NEVER bind imported MCP agent to pre-existing local connection,
         //    allowedOrigins must NEVER be imported, and invalid mcp_settings must be rejected
-        let local_prod = dst.create_connection(&sample_conn_req("local-prod")).unwrap();
+        let local_prod = dst
+            .create_connection(&sample_conn_req("local-prod"))
+            .unwrap();
         let legacy_mcp_json = serde_json::json!({
             "exportedAt": "2026-01-01T00:00:00Z",
             "connections": [{
@@ -3082,7 +3311,11 @@ mod tests {
             )
             .is_err()
         );
-        assert!(dst.get_connection_by_name("should-rollback-conn").unwrap().is_none());
+        assert!(
+            dst.get_connection_by_name("should-rollback-conn")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -3096,12 +3329,22 @@ mod tests {
         // UI-17: readonly connection rejects DataWrite and Full on create and save
         assert!(
             store
-                .create_mcp_agent("a-bad-1", false, false, &[(ro_conn.id, McpAccessLevel::DataWrite)])
+                .create_mcp_agent(
+                    "a-bad-1",
+                    false,
+                    false,
+                    &[(ro_conn.id, McpAccessLevel::DataWrite)]
+                )
                 .is_err()
         );
         assert!(
             store
-                .create_mcp_agent("a-bad-2", false, false, &[(ro_conn.id, McpAccessLevel::Full)])
+                .create_mcp_agent(
+                    "a-bad-2",
+                    false,
+                    false,
+                    &[(ro_conn.id, McpAccessLevel::Full)]
+                )
                 .is_err()
         );
 
@@ -3141,7 +3384,10 @@ mod tests {
             store
                 .set_mcp_agent_connections(
                     "svc.etl.reader",
-                    &[(rw_conn.id, McpAccessLevel::Full), (ro_conn.id, McpAccessLevel::ReadOnly)],
+                    &[
+                        (rw_conn.id, McpAccessLevel::Full),
+                        (ro_conn.id, McpAccessLevel::ReadOnly)
+                    ],
                 )
                 .is_ok()
         );
@@ -3209,9 +3455,8 @@ mod tests {
         // `cargo test` never touches the host OS Keychain and deterministically writes zql-master.key.
         let dir = std::env::temp_dir().join(format!("zql-perms-test-{}", uuid::Uuid::new_v4()));
         let home = AppHome::new(&dir);
-        let loaded_crypto = Arc::new(
-            CryptoService::load_or_init_with_env(&home, true, true, None).unwrap(),
-        );
+        let loaded_crypto =
+            Arc::new(CryptoService::load_or_init_with_env(&home, true, true, None).unwrap());
         assert!(
             home.master_key_path().is_file(),
             "master key file must be deterministically created when keychain is disabled"
@@ -3228,7 +3473,9 @@ mod tests {
         );
 
         let store = Store::open_with_crypto(home.clone(), loaded_crypto).unwrap();
-        store.create_connection(&sample_conn_req("perm-db")).unwrap();
+        store
+            .create_connection(&sample_conn_req("perm-db"))
+            .unwrap();
 
         let prefs_store = PreferencesStore::from_home(&home);
         prefs_store.save(&UserPreferences::default()).unwrap();
@@ -3298,7 +3545,9 @@ mod tests {
     #[test]
     fn indexed_query_plans_for_history_window_and_audit_logs() {
         let store = Store::open_in_memory("idx-plan-key").unwrap();
-        let conn = store.create_connection(&sample_conn_req("plan-db")).unwrap();
+        let conn = store
+            .create_connection(&sample_conn_req("plan-db"))
+            .unwrap();
         store
             .insert_sql_history(conn.id, "SELECT 1", "QUERY", "SUCCESS", 12, None, "alice")
             .unwrap();
@@ -3444,8 +3693,12 @@ mod tests {
     #[test]
     fn command_log_batch_and_list_enabled_snapshot_targets() {
         let store = Store::open_in_memory("batch-snap-key").unwrap();
-        let c1 = store.create_connection(&sample_conn_req("snap-c1")).unwrap();
-        let c2 = store.create_connection(&sample_conn_req("snap-c2")).unwrap();
+        let c1 = store
+            .create_connection(&sample_conn_req("snap-c1"))
+            .unwrap();
+        let c2 = store
+            .create_connection(&sample_conn_req("snap-c2"))
+            .unwrap();
 
         let job = store
             .create_sql_file_execution(&SqlFileExecutionRecord {
@@ -3522,7 +3775,9 @@ mod tests {
     #[test]
     fn p2_7_p08_r19_p2_11_sql_dev_cancel_state_machine_limits_and_prefs_nan() {
         let store = Store::open_in_memory("ops-sql-dev-hardening").unwrap();
-        let conn = store.create_connection(&sample_conn_req("ops-dev")).unwrap();
+        let conn = store
+            .create_connection(&sample_conn_req("ops-dev"))
+            .unwrap();
 
         // P2-7: update_sql_snippet validates non-empty SQL, visibility, and duplicate name
         let s1 = store
@@ -3608,7 +3863,15 @@ mod tests {
 
         // P2-7: history_window UPPER(status) consistency for lowercase "failed"
         store
-            .insert_sql_history(conn.id, "BAD SQL", "QUERY", "failed", 10, Some("err"), "alice")
+            .insert_sql_history(
+                conn.id,
+                "BAD SQL",
+                "QUERY",
+                "failed",
+                10,
+                Some("err"),
+                "alice",
+            )
             .unwrap();
         let win = store
             .history_window(conn.id, Some("alice"), "2000-01-01T00:00:00Z")
@@ -3642,7 +3905,10 @@ mod tests {
         exec.status = "SUCCESS".into();
         exec.phase = Some("DONE".into());
         assert!(!store.update_sql_file_execution_checked(&exec).unwrap());
-        assert_eq!(store.get_sql_file_execution(exec.id).unwrap().status, "CANCELLED");
+        assert_eq!(
+            store.get_sql_file_execution(exec.id).unwrap().status,
+            "CANCELLED"
+        );
 
         // P-08: backup_history cancel persistence preserved across terminal update
         let bt = store
@@ -3707,7 +3973,9 @@ mod tests {
             created_at: String::new(),
         };
         // Case A: cancel before commit blocks mark_restore_job_committing
-        let r1 = store.insert_restore_job(&mk_rjob("RUNNING", Some("EXECUTING"))).unwrap();
+        let r1 = store
+            .insert_restore_job(&mk_rjob("RUNNING", Some("EXECUTING")))
+            .unwrap();
         let r1_cancelled = store.request_restore_job_cancel(r1.id).unwrap();
         assert_eq!(r1_cancelled.status, "CANCELLING");
         assert_eq!(r1_cancelled.phase.as_deref(), Some("CANCELLING"));
@@ -3720,7 +3988,9 @@ mod tests {
         store.finish_restore_job(&r1_fin).unwrap();
 
         // Case B: commit begins first -> cancel does NOT clobber COMMITTING -> finish UNKNOWN preserves phase
-        let r2 = store.insert_restore_job(&mk_rjob("RUNNING", Some("EXECUTING"))).unwrap();
+        let r2 = store
+            .insert_restore_job(&mk_rjob("RUNNING", Some("EXECUTING")))
+            .unwrap();
         assert!(store.mark_restore_job_committing(r2.id).unwrap());
         let r2_cancel = store.request_restore_job_cancel(r2.id).unwrap();
         assert_eq!(r2_cancel.status, "RUNNING");
@@ -3738,12 +4008,19 @@ mod tests {
         assert!(r2_saved.cancel_requested);
 
         // Case C: crash recovery turns COMMITTING restore into UNKNOWN and CANCELLING into FAILED
-        let r3 = store.insert_restore_job(&mk_rjob("RUNNING", Some("COMMITTING"))).unwrap();
-        let r4 = store.insert_restore_job(&mk_rjob("CANCELLING", Some("CANCELLING"))).unwrap();
+        let r3 = store
+            .insert_restore_job(&mk_rjob("RUNNING", Some("COMMITTING")))
+            .unwrap();
+        let r4 = store
+            .insert_restore_job(&mk_rjob("CANCELLING", Some("CANCELLING")))
+            .unwrap();
         let rec_rep = store.recover_interrupted_jobs().unwrap();
         assert_eq!(rec_rep.restore_jobs, 2);
         assert_eq!(store.get_restore_job(r3.id).unwrap().status, "UNKNOWN");
-        assert_eq!(store.get_restore_job(r3.id).unwrap().phase.as_deref(), Some("UNKNOWN"));
+        assert_eq!(
+            store.get_restore_job(r3.id).unwrap().phase.as_deref(),
+            Some("UNKNOWN")
+        );
         assert_eq!(store.get_restore_job(r4.id).unwrap().status, "FAILED");
 
         // P2-11: usize::MAX pagination limits/offsets clamp safely without negative wraparound
@@ -3767,10 +4044,30 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(!store.list_sql_file_executions(None, usize::MAX).unwrap().is_empty());
-        assert!(store.list_sql_command_logs(exec.id, 0, usize::MAX).unwrap().is_empty());
-        assert!(store.backup_history_rows(None, None, None, usize::MAX, usize::MAX).unwrap().is_empty());
-        assert!(store.list_schema_snapshots(conn.id, None, usize::MAX).unwrap().is_empty());
+        assert!(
+            !store
+                .list_sql_file_executions(None, usize::MAX)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .list_sql_command_logs(exec.id, 0, usize::MAX)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .backup_history_rows(None, None, None, usize::MAX, usize::MAX)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .list_schema_snapshots(conn.id, None, usize::MAX)
+                .unwrap()
+                .is_empty()
+        );
         // prune_local_history with usize::MAX must NOT wrap OFFSET to -1 and delete history!
         let (pruned_h, _) = store.prune_local_history(usize::MAX, usize::MAX).unwrap();
         assert_eq!(pruned_h, 0);

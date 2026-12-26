@@ -332,9 +332,10 @@ impl McpSessionStore {
                     ));
                 }
                 entry.last_used_ms.store(now_ms, Ordering::Release);
-                entry
-                    .last_used_seq
-                    .store(self.next_seq.fetch_add(1, Ordering::Relaxed), Ordering::Release);
+                entry.last_used_seq.store(
+                    self.next_seq.fetch_add(1, Ordering::Relaxed),
+                    Ordering::Release,
+                );
                 false
             }
         };
@@ -899,7 +900,11 @@ impl AuthContext {
         if let Some(perms) = self.evaluate_connection_permissions(store, connection_id)?
             && perms.is_empty()
         {
-            self.audit_conn_denied(Some(store), connection_id, "reason=connection_access_denied");
+            self.audit_conn_denied(
+                Some(store),
+                connection_id,
+                "reason=connection_access_denied",
+            );
             return Err(ZqlError::forbidden(
                 ErrorCode::ConnectionAccessDenied,
                 format_connection_access_denied(connection_id),
@@ -1101,7 +1106,10 @@ pub fn resolve_auth_context(
 }
 
 pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
-    let raw = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
+    let raw = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
     let rest = raw
         .strip_prefix("Bearer ")
         .or_else(|| raw.strip_prefix("bearer "))?;
@@ -1191,7 +1199,8 @@ impl From<ZqlError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let status = StatusCode::from_u16(self.0.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let status =
+            StatusCode::from_u16(self.0.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let retry_after = if self.0.code == ErrorCode::RemotePoolExhausted {
             let secs = self
                 .0
@@ -1209,7 +1218,8 @@ impl IntoResponse for ApiError {
         };
         let mut resp = (status, Json(self.0)).into_response();
         if let Some(hv) = retry_after {
-            resp.headers_mut().insert(axum::http::header::RETRY_AFTER, hv);
+            resp.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, hv);
         }
         resp
     }
@@ -1329,7 +1339,10 @@ mod cancellation_scope_tests {
         })
         .await;
         assert_eq!(tw_loc, Locale::ZhTw);
-        assert_eq!(tw_msg, AuthMsg::McpSessionMissingOrExpired.get(Locale::ZhTw));
+        assert_eq!(
+            tw_msg,
+            AuthMsg::McpSessionMissingOrExpired.get(Locale::ZhTw)
+        );
     }
 
     #[test]
@@ -1358,11 +1371,15 @@ mod cancellation_scope_tests {
         assert!(!Arc::ptr_eq(&o2, &o3));
 
         // Mutate allowed origins -> cache refreshes immediately
-        store.add_mcp_allowed_origin("https://claude.local").unwrap();
+        store
+            .add_mcp_allowed_origin("https://claude.local")
+            .unwrap();
         let (_, o4) = state.get_mcp_config_cached().unwrap();
         assert_eq!(o4.as_slice(), &["https://claude.local".to_string()]);
 
-        store.remove_mcp_allowed_origin("https://claude.local").unwrap();
+        store
+            .remove_mcp_allowed_origin("https://claude.local")
+            .unwrap();
         let (_, o5) = state.get_mcp_config_cached().unwrap();
         assert!(o5.is_empty());
 

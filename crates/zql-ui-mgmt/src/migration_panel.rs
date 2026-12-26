@@ -305,7 +305,11 @@ async fn confirm_migration(
         state.clone(),
         source,
         MigrationMsg::ConfirmReadSourceAction.get(locale),
-        Some(MigrationMsg::ConfirmReadSourceDetail.get(locale).to_string()),
+        Some(
+            MigrationMsg::ConfirmReadSourceDetail
+                .get(locale)
+                .to_string(),
+        ),
         cx,
     )
     .await?;
@@ -313,7 +317,11 @@ async fn confirm_migration(
         state,
         target,
         MigrationMsg::ConfirmWriteTargetAction.get(locale),
-        Some(MigrationMsg::ConfirmWriteTargetDetail.get(locale).to_string()),
+        Some(
+            MigrationMsg::ConfirmWriteTargetDetail
+                .get(locale)
+                .to_string(),
+        ),
         cx,
     )
     .await?;
@@ -392,7 +400,11 @@ impl MigrationPanelView {
         let mode_sub = cx.subscribe_in(
             &mode_select,
             window,
-            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<MigrationWizardMode>>>, _, cx| {
+            |this,
+             _,
+             ev: &SelectEvent<SearchableVec<PlainSelectItem<MigrationWizardMode>>>,
+             _,
+             cx| {
                 if let SelectEvent::Confirm(Some(m)) = ev
                     && apply_wizard_mode_transition(&mut this.mode, *m, &mut this.assessment)
                 {
@@ -437,7 +449,11 @@ impl MigrationPanelView {
         let case_policy_sub = cx.subscribe_in(
             &case_policy_select,
             window,
-            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<IdentifierCasePolicy>>>, _, cx| {
+            |this,
+             _,
+             ev: &SelectEvent<SearchableVec<PlainSelectItem<IdentifierCasePolicy>>>,
+             _,
+             cx| {
                 if let SelectEvent::Confirm(Some(cp)) = ev
                     && this.case_policy != *cp
                 {
@@ -458,7 +474,11 @@ impl MigrationPanelView {
         let verify_level_sub = cx.subscribe_in(
             &verify_level_select,
             window,
-            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<VerificationLevel>>>, _, cx| {
+            |this,
+             _,
+             ev: &SelectEvent<SearchableVec<PlainSelectItem<VerificationLevel>>>,
+             _,
+             cx| {
                 if let SelectEvent::Confirm(Some(vl)) = ev
                     && this.verify_level != *vl
                 {
@@ -551,7 +571,12 @@ impl MigrationPanelView {
     }
 
     pub fn reload_records(&mut self, cx: &mut Context<Self>) {
-        self.jobs = self.services.ops.migration.list_jobs(50).unwrap_or_default();
+        self.jobs = self
+            .services
+            .ops
+            .migration
+            .list_jobs(50)
+            .unwrap_or_default();
         self.artifacts = self
             .services
             .ops
@@ -618,7 +643,11 @@ impl MigrationPanelView {
     ) {
         let cur_mode = self.mode;
         self.mode_select.update(cx, |s, cx| {
-            s.set_items(SearchableVec::new(build_wizard_mode_items(locale)), window, cx);
+            s.set_items(
+                SearchableVec::new(build_wizard_mode_items(locale)),
+                window,
+                cx,
+            );
             s.set_selected_value(&cur_mode, window, cx);
         });
 
@@ -634,13 +663,21 @@ impl MigrationPanelView {
 
         let cur_cp = self.case_policy;
         self.case_policy_select.update(cx, |s, cx| {
-            s.set_items(SearchableVec::new(build_case_policy_items(locale)), window, cx);
+            s.set_items(
+                SearchableVec::new(build_case_policy_items(locale)),
+                window,
+                cx,
+            );
             s.set_selected_value(&cur_cp, window, cx);
         });
 
         let cur_vl = self.verify_level;
         self.verify_level_select.update(cx, |s, cx| {
-            s.set_items(SearchableVec::new(build_verify_level_items(locale)), window, cx);
+            s.set_items(
+                SearchableVec::new(build_verify_level_items(locale)),
+                window,
+                cx,
+            );
             s.set_selected_value(&cur_vl, window, cx);
         });
     }
@@ -684,17 +721,16 @@ impl MigrationPanelView {
             return;
         }
         let locale = self.app_state.read(cx).locale();
-        let concurrency = match parse_migration_concurrency_for(
-            &self.concurrency_input.read(cx).value(),
-            locale,
-        ) {
-            Ok(c) => c,
-            Err(msg) => {
-                self.status_msg = Some((false, msg));
-                cx.notify();
-                return;
-            }
-        };
+        let concurrency =
+            match parse_migration_concurrency_for(&self.concurrency_input.read(cx).value(), locale)
+            {
+                Ok(c) => c,
+                Err(msg) => {
+                    self.status_msg = Some((false, msg));
+                    cx.notify();
+                    return;
+                }
+            };
         self.wizard_step = 2;
         let req = MigrationAssessRequest {
             source_connection_id: if self.mode == MigrationWizardMode::ImportArtifact {
@@ -1158,9 +1194,7 @@ impl MigrationPanelView {
                                     .when(is_cur, |d| d.border_1().border_color(cur_bdr))
                                     .id(("mig-wiz-step", i))
                                     .cursor_pointer()
-                                    .hover(move |s| {
-                                        if is_cur { s } else { s.bg(hover_bg) }
-                                    })
+                                    .hover(move |s| if is_cur { s } else { s.bg(hover_bg) })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.wizard_step = i;
                                         cx.notify();
@@ -1377,12 +1411,9 @@ impl MigrationPanelView {
                     Some(MigrationMsg::SectionExecutionModeDesc.get(locale).into()),
                     tokens,
                 )
-                .child(
-                    div().w(px(360.0)).max_w_full().child(
-                        styled_form_select(&self.mode_select, tokens, false)
-                            .id("mig-mode-select"),
-                    ),
-                ),
+                .child(div().w(px(360.0)).max_w_full().child(
+                    styled_form_select(&self.mode_select, tokens, false).id("mig-mode-select"),
+                )),
             )
             .child(
                 endpoints_section
@@ -1422,7 +1453,11 @@ impl MigrationPanelView {
             .child(
                 form_section(
                     MigrationMsg::SectionScopeAndConcurrency.get(locale),
-                    Some(MigrationMsg::SectionScopeAndConcurrencyDesc.get(locale).into()),
+                    Some(
+                        MigrationMsg::SectionScopeAndConcurrencyDesc
+                            .get(locale)
+                            .into(),
+                    ),
                     tokens,
                 )
                 .child(
@@ -1497,11 +1532,9 @@ impl MigrationPanelView {
                     tokens,
                 )
                 .child(
-                    div().h(px(88.0)).child(
-                        Editor::new(&self.overrides_editor)
-                            .h_full()
-                            .bordered(true),
-                    ),
+                    div()
+                        .h(px(88.0))
+                        .child(Editor::new(&self.overrides_editor).h_full().bordered(true)),
                 ),
             )
     }
@@ -1527,10 +1560,8 @@ impl MigrationPanelView {
                 .unwrap_or_else(|| MigrationMsg::UnselectedSourceConn.get(locale).into()),
         };
         let dst_summary = match self.mode {
-            MigrationWizardMode::ExportArtifact => {
-                Self::opt_input(&self.artifact_name_input, cx)
-                    .unwrap_or_else(|| MigrationMsg::AutoNamedArchive.get(locale).into())
-            }
+            MigrationWizardMode::ExportArtifact => Self::opt_input(&self.artifact_name_input, cx)
+                .unwrap_or_else(|| MigrationMsg::AutoNamedArchive.get(locale).into()),
             _ => self
                 .target_conn_id
                 .and_then(|cid| connections.iter().find(|c| c.id == cid))
@@ -1726,7 +1757,10 @@ impl MigrationPanelView {
                             .iter()
                             .take(6)
                             .map(|m| {
-                                format!("{}: {} → {}", m.source_column, m.source_type, m.target_type)
+                                format!(
+                                    "{}: {} → {}",
+                                    m.source_column, m.source_type, m.target_type
+                                )
                             })
                             .collect::<Vec<_>>()
                             .join(" · ");
@@ -2438,126 +2472,124 @@ impl MigrationPanelView {
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
-                centered_content()
-                    .child(
-                        section_card(tokens)
-                            .child(
-                                panel_toolbar()
-                                    .pb(px(SPACE_SM))
-                                    .border_b_1()
-                                    .border_color(ThemeTokens::color(tokens.border))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_MD))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(format_artifacts_section_title(
-                                                arts.len(),
-                                                locale,
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new("mig-refresh-arts")
-                                            .outline()
-                                            .small()
-                                            .icon(IconName::RefreshCw)
-                                            .label(MigrationMsg::BtnRefresh.get(locale))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.reload_records(cx)
-                                            })),
-                                    ),
-                            )
-                            .child(if arts.is_empty() {
-                                PanelEmpty::render(
-                                    IconName::Folder,
-                                    MigrationMsg::EmptyArtifactsTitle.get(locale),
-                                    Some(MigrationMsg::EmptyArtifactsSubtitle.get(locale).into()),
-                                    tokens,
+                centered_content().child(
+                    section_card(tokens)
+                        .child(
+                            panel_toolbar()
+                                .pb(px(SPACE_SM))
+                                .border_b_1()
+                                .border_color(ThemeTokens::color(tokens.border))
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_MD))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(ThemeTokens::color(tokens.text))
+                                        .child(format_artifacts_section_title(arts.len(), locale)),
                                 )
-                                .into_any_element()
-                            } else {
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(SPACE_2XS))
-                                    .children(arts.into_iter().map(|a| {
-                                let aid = a.id;
-                                list_row(("mig-art-row", aid as usize), false, tokens)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(SPACE_2XS))
-                                            .min_w_0()
-                                            .flex_1()
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(px(FONT_MD))
-                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                    .text_color(ThemeTokens::color(tokens.text))
-                                                    .child(format!("#{aid} {}", a.name)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(SPACE_SM))
-                                                    .min_w_0()
-                                                    .child(mono_code_badge(
-                                                        a.source_db_type,
-                                                        tokens,
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .truncate()
-                                                            .text_size(px(FONT_SM))
-                                                            .text_color(ThemeTokens::color(
-                                                                tokens.text_secondary,
-                                                            ))
-                                                            .child(format_artifact_row_meta(
-                                                                a.table_count,
-                                                                a.total_rows,
-                                                                &format_byte_size(
-                                                                    a.file_size.max(0) as u64,
-                                                                ),
-                                                                &a.file_path,
-                                                                locale,
-                                                            )),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        Button::new(("mig-use-art", aid as usize))
-                                            .secondary()
-                                            .small()
-                                            .label(MigrationMsg::BtnUseForImport.get(locale))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.selected_artifact_id = Some(aid);
-                                                this.artifact_select.update(cx, |s, cx| {
-                                                    s.set_selected_value(&aid, window, cx);
-                                                });
-                                                let _ = apply_wizard_mode_transition(
-                                                    &mut this.mode,
-                                                    MigrationWizardMode::ImportArtifact,
-                                                    &mut this.assessment,
-                                                );
-                                                this.mode_select.update(cx, |s, cx| {
-                                                    s.set_selected_value(
+                                .child(
+                                    Button::new("mig-refresh-arts")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::RefreshCw)
+                                        .label(MigrationMsg::BtnRefresh.get(locale))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.reload_records(cx)),
+                                        ),
+                                ),
+                        )
+                        .child(if arts.is_empty() {
+                            PanelEmpty::render(
+                                IconName::Folder,
+                                MigrationMsg::EmptyArtifactsTitle.get(locale),
+                                Some(MigrationMsg::EmptyArtifactsSubtitle.get(locale).into()),
+                                tokens,
+                            )
+                            .into_any_element()
+                        } else {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(SPACE_2XS))
+                                .children(arts.into_iter().map(|a| {
+                                    let aid = a.id;
+                                    list_row(("mig-art-row", aid as usize), false, tokens)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(SPACE_2XS))
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(FONT_MD))
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(ThemeTokens::color(tokens.text))
+                                                        .child(format!("#{aid} {}", a.name)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(SPACE_SM))
+                                                        .min_w_0()
+                                                        .child(mono_code_badge(
+                                                            a.source_db_type,
+                                                            tokens,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_size(px(FONT_SM))
+                                                                .text_color(ThemeTokens::color(
+                                                                    tokens.text_secondary,
+                                                                ))
+                                                                .child(format_artifact_row_meta(
+                                                                    a.table_count,
+                                                                    a.total_rows,
+                                                                    &format_byte_size(
+                                                                        a.file_size.max(0) as u64,
+                                                                    ),
+                                                                    &a.file_path,
+                                                                    locale,
+                                                                )),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new(("mig-use-art", aid as usize))
+                                                .secondary()
+                                                .small()
+                                                .label(MigrationMsg::BtnUseForImport.get(locale))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.selected_artifact_id = Some(aid);
+                                                        this.artifact_select.update(cx, |s, cx| {
+                                                            s.set_selected_value(&aid, window, cx);
+                                                        });
+                                                        let _ = apply_wizard_mode_transition(
+                                                            &mut this.mode,
+                                                            MigrationWizardMode::ImportArtifact,
+                                                            &mut this.assessment,
+                                                        );
+                                                        this.mode_select.update(cx, |s, cx| {
+                                                            s.set_selected_value(
                                                         &MigrationWizardMode::ImportArtifact,
                                                         window,
                                                         cx,
                                                     );
-                                                });
-                                                this.wizard_step = 0;
-                                                this.sub_tab = MigrationSubTab::Wizard;
-                                                cx.notify();
-                                            })),
-                                    )
-                            }))
-                            .into_any_element()
-                            }),
-                    ),
+                                                        });
+                                                        this.wizard_step = 0;
+                                                        this.sub_tab = MigrationSubTab::Wizard;
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                }))
+                                .into_any_element()
+                        }),
+                ),
             )
     }
 }
@@ -2636,7 +2668,14 @@ impl Render for MigrationPanelView {
                         .child(inline_feedback_banner(ok, msg, &tokens)),
                 )
             })
-            .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(content))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(content),
+            )
     }
 }
 
@@ -2765,8 +2804,14 @@ mod tests {
     #[test]
     fn parses_migration_concurrency_strictly_and_validates_required_inputs_preflight() {
         assert_eq!(parse_migration_concurrency_for("", Locale::En), Ok(None));
-        assert_eq!(parse_migration_concurrency_for("4", Locale::En), Ok(Some(4)));
-        assert_eq!(parse_migration_concurrency_for("8", Locale::En), Ok(Some(8)));
+        assert_eq!(
+            parse_migration_concurrency_for("4", Locale::En),
+            Ok(Some(4))
+        );
+        assert_eq!(
+            parse_migration_concurrency_for("8", Locale::En),
+            Ok(Some(8))
+        );
         assert!(parse_migration_concurrency_for("0", Locale::En).is_err());
         assert!(parse_migration_concurrency_for("9", Locale::En).is_err());
         assert!(parse_migration_concurrency_for("abc", Locale::En).is_err());

@@ -1,10 +1,20 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use clap::Parser;
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use uuid::Uuid;
 use zql_cli::cli::{
     Cli, Command, ConnCommand, MetaCommand, ProfileCommand, ProfileSetArgs, ScriptCommand,
     ScriptEofArg, ScriptOnErrorArg, ScriptTxModeArg, SqlCommand, TxCommand,
 };
+use zql_cli::cli::{SqlExecArgs, SqlQueryArgs};
 use zql_cli::client::{ApiClient, RequestOptions, map_error_response, minor_mismatch};
 use zql_cli::commands::api::{
     parse_allowed_method, parse_typed_field_value, validate_relative_api_path,
@@ -13,12 +23,11 @@ use zql_cli::commands::auth::{
     handle_logout, handle_profile_rm, handle_profile_set, handle_profile_use,
 };
 use zql_cli::commands::meta::split_object_name;
+use zql_cli::commands::sql::{handle_sql_exec, handle_sql_query};
 use zql_cli::commands::{
     CommandContext, bind_sql_params, bind_sql_params_for_db, params_to_json_map, parse_sql_params,
     resolve_conn_and_target, resolve_conn_arg,
 };
-use zql_cli::commands::sql::{handle_sql_exec, handle_sql_query};
-use zql_cli::cli::{SqlExecArgs, SqlQueryArgs};
 use zql_cli::config::desktop::{
     DesktopRuntimeEndpoint, DiscoveredDesktop, discover_desktop_from_file,
     resolve_desktop_home_with, resolve_desktop_runtime_file_with,
@@ -43,15 +52,6 @@ use zql_cli::types::{
     CliExportFormat, ConnectionDto, InstanceSource, OutputFormat, ProfileBasicAuth, ProfileConfig,
     ProfilesFile, ResolvedInstance, SqlTransactionDto,
 };
-use reqwest::{Method, StatusCode};
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
-use std::fs;
-use std::path::PathBuf;
-use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use uuid::Uuid;
 
 fn temp_dir(prefix: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("zql-cli-test-{prefix}-{}", Uuid::new_v4()));
@@ -277,14 +277,7 @@ fn parse_sql_query_exec_explain_tx_script() {
 
     // sql explain
     let exp = Cli::try_parse_from([
-        "zql",
-        "sql",
-        "explain",
-        "dev-pg",
-        "-c",
-        "SELECT 1",
-        "--schema",
-        "public",
+        "zql", "sql", "explain", "dev-pg", "-c", "SELECT 1", "--schema", "public",
     ])
     .unwrap();
     assert!(matches!(
@@ -386,9 +379,10 @@ fn parse_sql_query_exec_explain_tx_script() {
     .unwrap();
     match sc.command {
         Some(Command::Sql {
-            action: SqlCommand::Script {
-                action: ScriptCommand::Submit(args),
-            },
+            action:
+                SqlCommand::Script {
+                    action: ScriptCommand::Submit(args),
+                },
         }) => {
             assert_eq!(args.connection.as_deref(), Some("dev-pg"));
             assert_eq!(args.file.as_deref(), Some("migration.sql"));
@@ -461,12 +455,13 @@ fn parse_meta_export_and_api_subcommands() {
         .command
     {
         Some(Command::Meta {
-            action: MetaCommand::Describe {
-                first,
-                second,
-                connection,
-                ..
-            },
+            action:
+                MetaCommand::Describe {
+                    first,
+                    second,
+                    connection,
+                    ..
+                },
         }) => {
             let (conn, obj) =
                 resolve_conn_and_target(&first, second.as_deref(), connection.as_deref(), "object")
@@ -490,12 +485,13 @@ fn parse_meta_export_and_api_subcommands() {
     .command
     {
         Some(Command::Meta {
-            action: MetaCommand::Ddl {
-                first,
-                second,
-                connection,
-                schema,
-            },
+            action:
+                MetaCommand::Ddl {
+                    first,
+                    second,
+                    connection,
+                    schema,
+                },
         }) => {
             let (conn, obj) =
                 resolve_conn_and_target(&first, second.as_deref(), connection.as_deref(), "object")
@@ -511,7 +507,10 @@ fn parse_meta_export_and_api_subcommands() {
             .unwrap()
             .command,
         Some(Command::Meta {
-            action: MetaCommand::Search { limit: Some(10), .. }
+            action: MetaCommand::Search {
+                limit: Some(10),
+                ..
+            }
         })
     ));
 
@@ -589,7 +588,10 @@ fn desktop_home_and_endpoint_discovery() {
         resolve_desktop_home_with("linux", &env, None),
         PathBuf::from("/Users/alice/.local/share/zql")
     );
-    let win_local = HashMap::from([("LOCALAPPDATA".into(), r"C:\Users\alice\AppData\Local".into())]);
+    let win_local = HashMap::from([(
+        "LOCALAPPDATA".into(),
+        r"C:\Users\alice\AppData\Local".into(),
+    )]);
     assert_eq!(
         resolve_desktop_home_with("windows", &win_local, None),
         PathBuf::from(r"C:\Users\alice\AppData\Local").join("ZQL")
@@ -665,11 +667,19 @@ fn profile_persistence_and_commands_roundtrip() {
     assert_eq!(team.url, "https://team.example.com");
     assert_eq!(team.token.as_deref(), Some("zql_pat_secret123"));
     assert_eq!(
-        team.headers.as_ref().unwrap().get("X-Gateway").map(String::as_str),
+        team.headers
+            .as_ref()
+            .unwrap()
+            .get("X-Gateway")
+            .map(String::as_str),
         Some("env:GW_SECRET")
     );
     assert_eq!(
-        team.headers.as_ref().unwrap().get("X-Team").map(String::as_str),
+        team.headers
+            .as_ref()
+            .unwrap()
+            .get("X-Team")
+            .map(String::as_str),
         Some("core")
     );
     assert_eq!(
@@ -833,8 +843,14 @@ fn profiles_path_and_url_helpers() {
         "https://db.example.com"
     );
     assert!(normalize_server_url("ftp://db.example.com").is_err());
-    assert!(same_server_url("https://db.example.com/", "https://db.example.com"));
-    assert_eq!(derive_profile_name("https://db-prod.corp.local:8443"), "db-prod.corp.local");
+    assert!(same_server_url(
+        "https://db.example.com/",
+        "https://db.example.com"
+    ));
+    assert_eq!(
+        derive_profile_name("https://db-prod.corp.local:8443"),
+        "db-prod.corp.local"
+    );
     assert!(validate_profile_name("valid_name-1.0").is_ok());
     assert!(validate_profile_name("bad name/!").is_err());
     assert!(minor_mismatch("1.0.3", "1.1.0"));
@@ -853,11 +869,20 @@ fn env_var_header_expansion_and_client_headers() {
         ("REQ_HDR".into(), "trace-999".into()),
     ]);
 
-    assert_eq!(expand_header_value("env:GW_TOKEN", &env).unwrap(), "s3cr3t-gw");
+    assert_eq!(
+        expand_header_value("env:GW_TOKEN", &env).unwrap(),
+        "s3cr3t-gw"
+    );
     let missing_err = expand_header_value("env:UNSET_VAR", &env).unwrap_err();
     assert_eq!(missing_err.code, "MISSING_ENV_VAR");
-    assert_eq!(expand_header_value("env:", &env).unwrap_err().code, "INVALID_ENV_VAR");
-    assert_eq!(expand_header_value("literal-val", &env).unwrap(), "literal-val");
+    assert_eq!(
+        expand_header_value("env:", &env).unwrap_err().code,
+        "INVALID_ENV_VAR"
+    );
+    assert_eq!(
+        expand_header_value("literal-val", &env).unwrap(),
+        "literal-val"
+    );
 
     assert_eq!(
         parse_header_spec("X-Auth=env:GW_TOKEN").unwrap(),
@@ -886,7 +911,13 @@ fn env_var_header_expansion_and_client_headers() {
         key_file: None,
         source: InstanceSource::Profile,
     };
-    let conflict_client = ApiClient::new(conflict_instance, Duration::from_secs(10), true, env.clone()).unwrap();
+    let conflict_client = ApiClient::new(
+        conflict_instance,
+        Duration::from_secs(10),
+        true,
+        env.clone(),
+    )
+    .unwrap();
 
     let probe_hdrs = conflict_client
         .build_headers(&RequestOptions {
@@ -901,7 +932,9 @@ fn env_var_header_expansion_and_client_headers() {
         &format!("Basic {}", BASE64.encode("alice:hunter2"))
     );
 
-    let conflict_err = conflict_client.build_headers(&RequestOptions::post()).unwrap_err();
+    let conflict_err = conflict_client
+        .build_headers(&RequestOptions::post())
+        .unwrap_err();
     assert_eq!(conflict_err.code, "CONFLICTING_AUTH_HEADERS");
 
     // Missing basic_auth password_env must fail explicitly rather than sending empty password
@@ -925,7 +958,9 @@ fn env_var_header_expansion_and_client_headers() {
         env.clone(),
     )
     .unwrap();
-    let missing_pw_err = missing_pw_client.build_headers(&RequestOptions::get()).unwrap_err();
+    let missing_pw_err = missing_pw_client
+        .build_headers(&RequestOptions::get())
+        .unwrap_err();
     assert_eq!(missing_pw_err.code, "MISSING_ENV_VAR");
 
     // Authenticated PAT-only request with production confirmation & per-request env header
@@ -952,7 +987,10 @@ fn env_var_header_expansion_and_client_headers() {
         .headers
         .insert("X-Trace".into(), "env:REQ_HDR".into());
     let auth_hdrs = pat_client.build_headers(&auth_opts).unwrap();
-    assert_eq!(auth_hdrs.get("authorization").unwrap(), "Bearer zql_pat_abc");
+    assert_eq!(
+        auth_hdrs.get("authorization").unwrap(),
+        "Bearer zql_pat_abc"
+    );
     assert_eq!(auth_hdrs.get("x-zql-client").unwrap(), "cli");
     assert!(auth_hdrs.contains_key("x-zql-client-host"));
     assert!(
@@ -1022,7 +1060,10 @@ fn output_formatters_table_json_ndjson_csv_and_errors() {
     // KeyValue formatting
     let kv = format_key_value(
         OutputFormat::Table,
-        &[("Target".into(), json!("local")), ("Mode".into(), json!("desktop"))],
+        &[
+            ("Target".into(), json!("local")),
+            ("Mode".into(), json!("desktop")),
+        ],
         None,
     );
     assert!(kv.contains("Target  local"));
@@ -1130,7 +1171,10 @@ fn repl_meta_commands_multiline_sql_and_prompt() {
     assert_eq!(parse_repl_command("\\help").unwrap(), ReplCommand::Help);
     assert_eq!(parse_repl_command("\\status").unwrap(), ReplCommand::Status);
     assert_eq!(parse_repl_command("\\conn").unwrap(), ReplCommand::ConnLs);
-    assert_eq!(parse_repl_command("\\conn ls").unwrap(), ReplCommand::ConnLs);
+    assert_eq!(
+        parse_repl_command("\\conn ls").unwrap(),
+        ReplCommand::ConnLs
+    );
     assert_eq!(
         parse_repl_command("\\conn prod-pg").unwrap(),
         ReplCommand::ConnUse("prod-pg".into())
@@ -1194,9 +1238,15 @@ fn repl_meta_commands_multiline_sql_and_prompt() {
         parse_repl_command("\\format ndjson").unwrap(),
         ReplCommand::FormatSet(OutputFormat::Ndjson)
     );
-    assert_eq!(parse_repl_command("\\tx begin").unwrap(), ReplCommand::TxBegin);
+    assert_eq!(
+        parse_repl_command("\\tx begin").unwrap(),
+        ReplCommand::TxBegin
+    );
     assert_eq!(parse_repl_command("\\tx").unwrap(), ReplCommand::TxStatus);
-    assert_eq!(parse_repl_command("\\tx commit").unwrap(), ReplCommand::TxCommit);
+    assert_eq!(
+        parse_repl_command("\\tx commit").unwrap(),
+        ReplCommand::TxCommit
+    );
     assert_eq!(
         parse_repl_command("\\tx rollback").unwrap(),
         ReplCommand::TxRollback
@@ -1228,7 +1278,9 @@ fn repl_meta_commands_multiline_sql_and_prompt() {
     assert!(!sql_statement_complete("SELECT 'unterminated;"));
 
     assert!(is_readonly_sql_statement("  SELECT * FROM t"));
-    assert!(is_readonly_sql_statement("WITH cte AS (SELECT 1) SELECT * FROM cte"));
+    assert!(is_readonly_sql_statement(
+        "WITH cte AS (SELECT 1) SELECT * FROM cte"
+    ));
     assert!(!is_readonly_sql_statement("DELETE FROM t WHERE id = 1"));
 
     // Prompt rendering reflects connection, schema, transaction, and multi-line buffer
@@ -1294,7 +1346,8 @@ async fn api_client_probes_and_sends_expanded_headers() {
                 )
             } else if first_line.starts_with("GET /api/connections ") {
                 assert!(
-                    req.to_ascii_lowercase().contains("authorization: bearer zql_pat_live"),
+                    req.to_ascii_lowercase()
+                        .contains("authorization: bearer zql_pat_live"),
                     "Missing PAT header on authenticated request: {req}"
                 );
                 (
@@ -1302,7 +1355,10 @@ async fn api_client_probes_and_sends_expanded_headers() {
                     r#"[{"id":1,"name":"dev-pg","dbType":"postgresql","environment":"dev","jdbcUrl":"jdbc:postgresql://localhost/dev"}]"#,
                 )
             } else {
-                ("404 Not Found", r#"{"code":"NOT_FOUND","message":"unknown"}"#)
+                (
+                    "404 Not Found",
+                    r#"{"code":"NOT_FOUND","message":"unknown"}"#,
+                )
             };
             let resp = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1407,7 +1463,9 @@ fn bug20_param_json_map_and_backslash_safe_fallback_binding() {
     // 3. Fallback scanner skips $$...$$, MySQL \', backticks, and [...]
     let complex = r"SELECT $$:name$$, 'it\'s :name', `:name`, [:name] FROM t WHERE name = :name";
     let bound_complex = bind_sql_params(complex, &params);
-    assert!(bound_complex.starts_with(r"SELECT $$:name$$, 'it\'s :name', `:name`, [:name] FROM t WHERE name = 'a\\''"));
+    assert!(bound_complex.starts_with(
+        r"SELECT $$:name$$, 'it\'s :name', `:name`, [:name] FROM t WHERE name = 'a\\''"
+    ));
 }
 
 #[tokio::test]
@@ -1457,7 +1515,10 @@ async fn bug20_sql_query_and_exec_forward_structured_params_to_server() {
                     r#"{"columns":[],"rows":[],"affectedRows":0,"elapsedMs":1,"resultSet":false}"#,
                 )
             } else {
-                ("404 Not Found", r#"{"code":"NOT_FOUND","message":"unknown"}"#)
+                (
+                    "404 Not Found",
+                    r#"{"code":"NOT_FOUND","message":"unknown"}"#,
+                )
             };
 
             let resp = format!(
@@ -1561,7 +1622,10 @@ fn bug29_api_path_traversal_and_history_permissions() {
         save_history_secure(&mut editor, &hist_path);
         let file_mode = fs::metadata(&hist_path).unwrap().permissions().mode() & 0o777;
         let dir_mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
-        assert_eq!(file_mode, 0o600, "history.txt must be 0600, got {file_mode:o}");
+        assert_eq!(
+            file_mode, 0o600,
+            "history.txt must be 0600, got {file_mode:o}"
+        );
         assert_eq!(dir_mode, 0o700, "config dir must be 0700, got {dir_mode:o}");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1570,7 +1634,9 @@ fn bug29_api_path_traversal_and_history_permissions() {
 #[test]
 fn bug30_repl_statement_complete_and_readonly_detection() {
     // Dollar-quoted strings, MySQL \', and backtick identifiers
-    assert!(!sql_statement_complete("CREATE FUNCTION f() RETURNS INT AS $$\nBEGIN\n  RETURN 1;"));
+    assert!(!sql_statement_complete(
+        "CREATE FUNCTION f() RETURNS INT AS $$\nBEGIN\n  RETURN 1;"
+    ));
     assert!(sql_statement_complete(
         "CREATE FUNCTION f() RETURNS INT AS $$\nBEGIN\n  RETURN 1;\nEND;\n$$ LANGUAGE plpgsql;"
     ));
@@ -1584,10 +1650,16 @@ fn bug30_repl_statement_complete_and_readonly_detection() {
 
     // Leading comments still recognized as read-only SELECT
     assert!(is_readonly_sql_statement("-- leading comment\nSELECT 1"));
-    assert!(is_readonly_sql_statement("/* block comment */\n-- line\nSELECT * FROM users"));
-    assert!(is_readonly_sql_statement("SELECT REPLACE(name, 'a', 'b') FROM users"));
+    assert!(is_readonly_sql_statement(
+        "/* block comment */\n-- line\nSELECT * FROM users"
+    ));
+    assert!(is_readonly_sql_statement(
+        "SELECT REPLACE(name, 'a', 'b') FROM users"
+    ));
     assert!(is_readonly_sql_statement("EXPLAIN SELECT * FROM users"));
-    assert!(is_readonly_sql_statement("EXPLAIN (ANALYZE false) DELETE FROM users"));
+    assert!(is_readonly_sql_statement(
+        "EXPLAIN (ANALYZE false) DELETE FROM users"
+    ));
 
     // Data-modifying CTE, EXPLAIN ANALYZE DML, FOR UPDATE, and multi-statement writes rejected
     assert!(!is_readonly_sql_statement(
@@ -1599,7 +1671,9 @@ fn bug30_repl_statement_complete_and_readonly_detection() {
     assert!(!is_readonly_sql_statement(
         "WITH ins AS (INSERT INTO logs VALUES (1) RETURNING *) SELECT * FROM ins"
     ));
-    assert!(!is_readonly_sql_statement("EXPLAIN ANALYZE DELETE FROM users"));
+    assert!(!is_readonly_sql_statement(
+        "EXPLAIN ANALYZE DELETE FROM users"
+    ));
     assert!(!is_readonly_sql_statement(
         "EXPLAIN (ANALYZE, BUFFERS) UPDATE users SET a = 1"
     ));
@@ -1652,7 +1726,10 @@ fn f09_sql_result_dto_preserves_explain_insights_and_omits_for_query() {
         ]
     });
     let explain: zql_cli::types::SqlResultDto = serde_json::from_value(explain_json).unwrap();
-    let insights = explain.insights.as_ref().expect("explain insights must be preserved");
+    let insights = explain
+        .insights
+        .as_ref()
+        .expect("explain insights must be preserved");
     assert_eq!(insights.len(), 1);
     assert_eq!(insights[0].title, "主键索引命中");
     let serialized = serde_json::to_value(&explain).unwrap();
@@ -1734,9 +1811,16 @@ async fn cli_ctrl_c_and_timeout_send_server_cancel_and_preserve_exit_codes() {
     };
 
     // 1. Simulated Ctrl-C cancels in-flight query -> sends POST /api/sql/executions/exec-ctrlc/cancel and exits 130
-    let client = ApiClient::new(instance.clone(), Duration::from_secs(30), true, HashMap::new()).unwrap();
+    let client = ApiClient::new(
+        instance.clone(),
+        Duration::from_secs(30),
+        true,
+        HashMap::new(),
+    )
+    .unwrap();
     let mut opts = RequestOptions::post();
-    opts.json_body = Some(json!({"connectionId": 1, "sql": "SELECT 1", "executionId": "exec-ctrlc"}));
+    opts.json_body =
+        Some(json!({"connectionId": 1, "sql": "SELECT 1", "executionId": "exec-ctrlc"}));
     let ctrl_c_err = request_json_with_cancel_signal::<Value, _>(
         &client,
         "/api/sql/query",
@@ -1759,9 +1843,11 @@ async fn cli_ctrl_c_and_timeout_send_server_cancel_and_preserve_exit_codes() {
     );
 
     // 2. Timeout cancels in-flight query -> sends POST /api/sql/executions/exec-timeout/cancel and exits 5
-    let short_client = ApiClient::new(instance, Duration::from_millis(120), true, HashMap::new()).unwrap();
+    let short_client =
+        ApiClient::new(instance, Duration::from_millis(120), true, HashMap::new()).unwrap();
     let mut opts2 = RequestOptions::post();
-    opts2.json_body = Some(json!({"connectionId": 1, "sql": "SELECT 1", "executionId": "exec-timeout"}));
+    opts2.json_body =
+        Some(json!({"connectionId": 1, "sql": "SELECT 1", "executionId": "exec-timeout"}));
     let timeout_err = request_json_with_cancel_signal::<Value, _>(
         &short_client,
         "/api/sql/explain",
@@ -1816,24 +1902,39 @@ fn i18n_cli_lang_flag_and_localized_command() {
             "--lang", "repl", "status", "login", "logout", "profile", "conn", "sql", "meta",
             "export", "api",
         ] {
-            assert!(help.contains(token), "missing CLI token {token} in {loc} help");
+            assert!(
+                help.contains(token),
+                "missing CLI token {token} in {loc} help"
+            );
         }
         match loc {
             Locale::ZhCn => {
                 assert!(help.contains("命令行工具"), "expected zh-CN help: {help}");
-                assert!(help.contains("显示语言"), "expected zh-CN --lang help: {help}");
+                assert!(
+                    help.contains("显示语言"),
+                    "expected zh-CN --lang help: {help}"
+                );
             }
             Locale::ZhTw => {
                 assert!(help.contains("命令列工具"), "expected zh-TW help: {help}");
-                assert!(help.contains("資料庫連線"), "expected zh-TW terminology: {help}");
-                assert!(help.contains("顯示語言"), "expected zh-TW --lang help: {help}");
+                assert!(
+                    help.contains("資料庫連線"),
+                    "expected zh-TW terminology: {help}"
+                );
+                assert!(
+                    help.contains("顯示語言"),
+                    "expected zh-TW --lang help: {help}"
+                );
             }
             Locale::En => {
                 assert!(
                     !contains_cjk(&help),
                     "English help must not contain CJK characters: {help}"
                 );
-                assert!(help.contains("Display language"), "expected en --lang help: {help}");
+                assert!(
+                    help.contains("Display language"),
+                    "expected en --lang help: {help}"
+                );
             }
         }
     }
@@ -1934,19 +2035,35 @@ fn i18n_locale_resolution_priority_and_validation() {
     // 6. Clap pre-scanner respects `--lang`, `--lang=`, `--` terminator, and ZQL_LANG fallback
     let args = |items: &[&str]| -> Vec<OsString> { items.iter().map(OsString::from).collect() };
     assert_eq!(
-        prescan_locale_for_clap(&args(&["zql", "--lang", "zh-TW", "--help"]), &empty_env, ["en"]),
+        prescan_locale_for_clap(
+            &args(&["zql", "--lang", "zh-TW", "--help"]),
+            &empty_env,
+            ["en"]
+        ),
         Locale::ZhTw
     );
     assert_eq!(
-        prescan_locale_for_clap(&args(&["zql", "--lang=zh-CN", "--help"]), &empty_env, ["en"]),
+        prescan_locale_for_clap(
+            &args(&["zql", "--lang=zh-CN", "--help"]),
+            &empty_env,
+            ["en"]
+        ),
         Locale::ZhCn
     );
     assert_eq!(
-        prescan_locale_for_clap(&args(&["zql", "--", "--lang", "zh-CN"]), &empty_env, ["en-US"]),
+        prescan_locale_for_clap(
+            &args(&["zql", "--", "--lang", "zh-CN"]),
+            &empty_env,
+            ["en-US"]
+        ),
         Locale::En
     );
     assert_eq!(
-        prescan_locale_for_clap(&args(&["zql", "--lang", "invalid", "--help"]), &zh_tw_env, ["en"]),
+        prescan_locale_for_clap(
+            &args(&["zql", "--lang", "invalid", "--help"]),
+            &zh_tw_env,
+            ["en"]
+        ),
         Locale::ZhTw
     );
 }
@@ -2002,7 +2119,13 @@ fn i18n_api_client_headers_carry_x_zql_lang_and_accept_language() {
 
         // ApiClient::new captures thread-local locale automatically
         let scoped_client = with_locale(loc, || {
-            ApiClient::new(instance.clone(), Duration::from_secs(10), true, HashMap::new()).unwrap()
+            ApiClient::new(
+                instance.clone(),
+                Duration::from_secs(10),
+                true,
+                HashMap::new(),
+            )
+            .unwrap()
         });
         assert_eq!(scoped_client.locale, loc);
         let hdrs = scoped_client.build_headers(&RequestOptions::get()).unwrap();
@@ -2100,17 +2223,41 @@ async fn i18n_e2e_wire_requests_carry_lang_headers_and_avoid_mixed_language_erro
         match loc {
             Locale::ZhCn => {
                 assert!(err.message.contains("生产环境"), "{}", err.message);
-                assert!(err.message.contains("请添加 --confirm-prod prod-db"), "{}", err.message);
-                assert!(!err.message.contains("Re-run with"), "mixed language: {}", err.message);
+                assert!(
+                    err.message.contains("请添加 --confirm-prod prod-db"),
+                    "{}",
+                    err.message
+                );
+                assert!(
+                    !err.message.contains("Re-run with"),
+                    "mixed language: {}",
+                    err.message
+                );
             }
             Locale::ZhTw => {
                 assert!(err.message.contains("正式環境"), "{}", err.message);
-                assert!(err.message.contains("請加上 --confirm-prod prod-db"), "{}", err.message);
-                assert!(!err.message.contains("Re-run with"), "mixed language: {}", err.message);
+                assert!(
+                    err.message.contains("請加上 --confirm-prod prod-db"),
+                    "{}",
+                    err.message
+                );
+                assert!(
+                    !err.message.contains("Re-run with"),
+                    "mixed language: {}",
+                    err.message
+                );
             }
             Locale::En => {
-                assert!(err.message.contains("Re-run with --confirm-prod prod-db"), "{}", err.message);
-                assert!(!contains_cjk(&err.message), "CJK leaked into English: {}", err.message);
+                assert!(
+                    err.message.contains("Re-run with --confirm-prod prod-db"),
+                    "{}",
+                    err.message
+                );
+                assert!(
+                    !contains_cjk(&err.message),
+                    "CJK leaked into English: {}",
+                    err.message
+                );
             }
         }
 
@@ -2126,9 +2273,15 @@ fn i18n_map_error_response_all_hints_strictly_same_language() {
         with_locale(loc, || {
             // 1. UNSCOPED_MUTATION_CONFIRMATION_REQUIRED
             let unscoped_msg = match loc {
-                Locale::ZhCn => "检测到 1 条不含顶层 WHERE 条件的 UPDATE/DELETE 语句，请确认后再执行。",
-                Locale::ZhTw => "偵測到 1 條不含頂層 WHERE 條件的 UPDATE/DELETE 陳述式，請確認後再執行。",
-                Locale::En => "Detected 1 UPDATE/DELETE statement without a top-level WHERE clause; confirm before executing.",
+                Locale::ZhCn => {
+                    "检测到 1 条不含顶层 WHERE 条件的 UPDATE/DELETE 语句，请确认后再执行。"
+                }
+                Locale::ZhTw => {
+                    "偵測到 1 條不含頂層 WHERE 條件的 UPDATE/DELETE 陳述式，請確認後再執行。"
+                }
+                Locale::En => {
+                    "Detected 1 UPDATE/DELETE statement without a top-level WHERE clause; confirm before executing."
+                }
             };
             let unscoped = map_error_response(
                 StatusCode::CONFLICT,
@@ -2146,7 +2299,9 @@ fn i18n_map_error_response_all_hints_strictly_same_language() {
             let prod_msg = match loc {
                 Locale::ZhCn => "当前连接「prod-db」属于生产环境，请输入完整连接名确认后再执行。",
                 Locale::ZhTw => "目前連線「prod-db」屬於正式環境，請輸入完整連線名稱確認後再執行。",
-                Locale::En => "Connection \"prod-db\" is a production environment; enter the exact connection name to confirm before executing.",
+                Locale::En => {
+                    "Connection \"prod-db\" is a production environment; enter the exact connection name to confirm before executing."
+                }
             };
             let prod = map_error_response(
                 StatusCode::CONFLICT,
@@ -2236,8 +2391,16 @@ fn i18n_map_error_response_all_hints_strictly_same_language() {
             // Spot-check zh-TW Taiwan technical vocabulary
             if loc == Locale::ZhTw {
                 assert!(delim.message.contains("指令碼"), "{}", delim.message);
-                assert!(export_err.message.contains("資料表"), "{}", export_err.message);
-                assert!(export_err.message.contains("匯出"), "{}", export_err.message);
+                assert!(
+                    export_err.message.contains("資料表"),
+                    "{}",
+                    export_err.message
+                );
+                assert!(
+                    export_err.message.contains("匯出"),
+                    "{}",
+                    export_err.message
+                );
             }
         });
     }
@@ -2256,10 +2419,23 @@ fn i18n_dictionary_integrity_and_trilingual_repl_and_cli_errors() {
             let help = format_repl_help(loc);
             // REPL meta-command names stay strictly English
             for cmd in [
-                "\\conn", "\\schema", "\\tables", "\\describe", "\\d", "\\ddl", "\\search",
-                "\\format", "\\tx", "\\status", "sql query|exec|explain", "\\q | exit",
+                "\\conn",
+                "\\schema",
+                "\\tables",
+                "\\describe",
+                "\\d",
+                "\\ddl",
+                "\\search",
+                "\\format",
+                "\\tx",
+                "\\status",
+                "sql query|exec|explain",
+                "\\q | exit",
             ] {
-                assert!(help.contains(cmd), "missing REPL meta-command {cmd} in {loc}");
+                assert!(
+                    help.contains(cmd),
+                    "missing REPL meta-command {cmd} in {loc}"
+                );
             }
 
             let e_repl = parse_repl_command("\\bogus").unwrap_err();
@@ -2346,7 +2522,10 @@ fn i18n_binary_subprocess_lang_priority_and_invalid_locale_exit_code() {
     assert!(out_en.status.success());
     let help_en = String::from_utf8_lossy(&out_en.stdout);
     assert!(help_en.contains("ZQL companion CLI"), "{help_en}");
-    assert!(!contains_cjk(&help_en), "CJK leaked in en --help: {help_en}");
+    assert!(
+        !contains_cjk(&help_en),
+        "CJK leaked in en --help: {help_en}"
+    );
 
     // 4. Invalid --lang returns ExitCode::UsageError (2) with [INVALID_LOCALE]
     let out_bad = ProcessCommand::new(bin)
@@ -2356,7 +2535,10 @@ fn i18n_binary_subprocess_lang_priority_and_invalid_locale_exit_code() {
         .unwrap();
     assert_eq!(out_bad.status.code(), Some(ExitCode::UsageError.as_i32()));
     let stderr = String::from_utf8_lossy(&out_bad.stderr);
-    assert!(stderr.contains("INVALID_LOCALE"), "unexpected stderr: {stderr}");
+    assert!(
+        stderr.contains("INVALID_LOCALE"),
+        "unexpected stderr: {stderr}"
+    );
 }
 
 // ===========================================================================
@@ -2386,7 +2568,10 @@ fn loopback_http_url_detection_only_matches_plain_http_loopback() {
         "http://192.168.1.10:15173",
     ] {
         let u = reqwest::Url::parse(no).unwrap();
-        assert!(!is_loopback_http_url(&u), "expected non-loopback/TLS for {no}");
+        assert!(
+            !is_loopback_http_url(&u),
+            "expected non-loopback/TLS for {no}"
+        );
     }
 }
 
@@ -2410,7 +2595,11 @@ async fn desktop_client_skips_upfront_probe_and_resolves_numeric_id_directly() {
             let n = sock.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]).to_string();
             let first_line = req.lines().next().unwrap_or("");
-            let path = first_line.split_whitespace().nth(1).unwrap_or("").to_string();
+            let path = first_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .to_string();
             seen_srv.lock().unwrap().push(path.clone());
 
             let (status, body) = match path.as_str() {
@@ -2432,7 +2621,10 @@ async fn desktop_client_skips_upfront_probe_and_resolves_numeric_id_directly() {
                     "200 OK",
                     r#"{"product":"ZQL","version":"1.0.3","apiVersion":1,"mode":"desktop","authMode":"DISABLED"}"#,
                 ),
-                _ => ("404 Not Found", r#"{"code":"NOT_FOUND","message":"unknown"}"#),
+                _ => (
+                    "404 Not Found",
+                    r#"{"code":"NOT_FOUND","message":"unknown"}"#,
+                ),
             };
             let resp = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2503,7 +2695,9 @@ fn p2_2_insecure_http_warning_profile_url_hygiene_and_token_stdin() {
     assert!(!is_insecure_remote_http_url("http://localhost:8080"));
     assert!(!is_insecure_remote_http_url("http://[::1]:8080"));
     assert!(!is_insecure_remote_http_url("https://remote.example.com"));
-    assert!(is_insecure_remote_http_url("http://remote.example.com:8080"));
+    assert!(is_insecure_remote_http_url(
+        "http://remote.example.com:8080"
+    ));
     assert!(is_insecure_remote_http_url("http://10.0.0.5:8080"));
 
     // 2. Embedded credentials in server URL rejected
@@ -2612,7 +2806,10 @@ fn p2_2_insecure_http_warning_profile_url_hygiene_and_token_stdin() {
     )
     .unwrap();
     assert_eq!(
-        bad_pat_client.build_headers(&RequestOptions::get()).unwrap_err().code,
+        bad_pat_client
+            .build_headers(&RequestOptions::get())
+            .unwrap_err()
+            .code,
         "INVALID_TOKEN_FORMAT"
     );
 
@@ -2637,7 +2834,10 @@ fn p2_2_insecure_http_warning_profile_url_hygiene_and_token_stdin() {
     )
     .unwrap();
     assert_eq!(
-        bad_basic_client.build_headers(&RequestOptions::get()).unwrap_err().code,
+        bad_basic_client
+            .build_headers(&RequestOptions::get())
+            .unwrap_err()
+            .code,
         "INVALID_BASIC_AUTH"
     );
 
@@ -2689,7 +2889,10 @@ fn p2_2_insecure_http_warning_profile_url_hygiene_and_token_stdin() {
     )
     .unwrap();
     let cfg = load_profiles(&path).unwrap();
-    assert_eq!(cfg.profiles["corp"].token.as_deref(), Some("zql_pat_from_stdin_123"));
+    assert_eq!(
+        cfg.profiles["corp"].token.as_deref(),
+        Some("zql_pat_from_stdin_123")
+    );
     assert!(cfg.profiles["corp"].headers.is_some());
     assert!(cfg.profiles["corp"].basic_auth.is_some());
 
@@ -2732,7 +2935,10 @@ fn p2_2_insecure_http_warning_profile_url_hygiene_and_token_stdin() {
     };
     handle_profile_set(&same_url_args, &path, true).unwrap();
     let same_cfg = load_profiles(&path).unwrap();
-    assert_eq!(same_cfg.profiles["corp"].token.as_deref(), Some("zql_pat_from_stdin_123"));
+    assert_eq!(
+        same_cfg.profiles["corp"].token.as_deref(),
+        Some("zql_pat_from_stdin_123")
+    );
     assert!(same_cfg.profiles["corp"].headers.is_some());
     assert!(same_cfg.profiles["corp"].basic_auth.is_some());
 
@@ -2755,9 +2961,18 @@ fn p2_2_insecure_http_warning_profile_url_hygiene_and_token_stdin() {
     let changed_cfg = load_profiles(&path).unwrap();
     let corp = &changed_cfg.profiles["corp"];
     assert_eq!(corp.url, "https://host-b.example.com");
-    assert!(corp.token.is_none(), "old PAT must be cleared on URL change");
-    assert!(corp.headers.is_none(), "old headers must be cleared on URL change");
-    assert!(corp.basic_auth.is_none(), "old Basic Auth must be cleared on URL change");
+    assert!(
+        corp.token.is_none(),
+        "old PAT must be cleared on URL change"
+    );
+    assert!(
+        corp.headers.is_none(),
+        "old headers must be cleared on URL change"
+    );
+    assert!(
+        corp.basic_auth.is_none(),
+        "old Basic Auth must be cleared on URL change"
+    );
     assert_eq!(corp.ca_file.as_deref(), Some("/tmp/ca.pem"));
 
     // Changing URL while explicitly re-setting new credentials keeps ONLY the new credentials
@@ -2786,7 +3001,12 @@ fn p2_2_insecure_http_warning_profile_url_hygiene_and_token_stdin() {
     assert_eq!(host_c.url, "https://host-c.example.com");
     assert_eq!(host_c.token.as_deref(), Some("zql_pat_host_c"));
     assert_eq!(
-        host_c.headers.as_ref().unwrap().get("X-New").map(String::as_str),
+        host_c
+            .headers
+            .as_ref()
+            .unwrap()
+            .get("X-New")
+            .map(String::as_str),
         Some("env:NEW_GW")
     );
     assert!(!host_c.headers.as_ref().unwrap().contains_key("X-Gw"));
@@ -2848,10 +3068,7 @@ async fn p2_3_jdbc_url_password_redaction_unit_and_subprocess() {
             "jdbc:mysql://host:3306/db?useSSL=false;password=mixedSemi",
             "jdbc:mysql://host:3306/db?useSSL=false;password=******",
         ),
-        (
-            "jdbc:sqlite:/tmp/demo.db",
-            "jdbc:sqlite:/tmp/demo.db",
-        ),
+        ("jdbc:sqlite:/tmp/demo.db", "jdbc:sqlite:/tmp/demo.db"),
         (
             "jdbc:oracle:thin:@//localhost:1521/ORCLPDB1",
             "jdbc:oracle:thin:@//localhost:1521/ORCLPDB1",
@@ -2893,7 +3110,10 @@ async fn p2_3_jdbc_url_password_redaction_unit_and_subprocess() {
                 } else if first.starts_with("GET /api/connections/1/server-info ") {
                     ("200 OK", r#"{"product":"PostgreSQL","version":"16.1"}"#)
                 } else {
-                    ("404 Not Found", r#"{"code":"NOT_FOUND","message":"not found"}"#)
+                    (
+                        "404 Not Found",
+                        r#"{"code":"NOT_FOUND","message":"not found"}"#,
+                    )
                 };
                 let resp = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2918,25 +3138,59 @@ async fn p2_3_jdbc_url_password_redaction_unit_and_subprocess() {
     })
     .await
     .unwrap();
-    assert!(ls_out.status.success(), "stderr: {}", String::from_utf8_lossy(&ls_out.stderr));
+    assert!(
+        ls_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ls_out.stderr)
+    );
     let ls_stdout = String::from_utf8_lossy(&ls_out.stdout);
-    assert!(!ls_stdout.contains("SuperSecretPG"), "leaked authority password: {ls_stdout}");
-    assert!(!ls_stdout.contains("QuerySecret99"), "leaked query password: {ls_stdout}");
-    assert!(ls_stdout.contains("alice:******@db.internal:5432/app?password=******"), "{ls_stdout}");
+    assert!(
+        !ls_stdout.contains("SuperSecretPG"),
+        "leaked authority password: {ls_stdout}"
+    );
+    assert!(
+        !ls_stdout.contains("QuerySecret99"),
+        "leaked query password: {ls_stdout}"
+    );
+    assert!(
+        ls_stdout.contains("alice:******@db.internal:5432/app?password=******"),
+        "{ls_stdout}"
+    );
 
     let info_out = tokio::task::spawn_blocking(move || {
         ProcessCommand::new(bin)
-            .args(["--server", &server_url, "--format", "table", "conn", "info", "pg-secret"])
+            .args([
+                "--server",
+                &server_url,
+                "--format",
+                "table",
+                "conn",
+                "info",
+                "pg-secret",
+            ])
             .output()
             .unwrap()
     })
     .await
     .unwrap();
-    assert!(info_out.status.success(), "stderr: {}", String::from_utf8_lossy(&info_out.stderr));
+    assert!(
+        info_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&info_out.stderr)
+    );
     let info_stdout = String::from_utf8_lossy(&info_out.stdout);
-    assert!(!info_stdout.contains("SuperSecretPG"), "leaked authority password: {info_stdout}");
-    assert!(!info_stdout.contains("QuerySecret99"), "leaked query password: {info_stdout}");
-    assert!(info_stdout.contains("alice:******@db.internal:5432/app?password=******"), "{info_stdout}");
+    assert!(
+        !info_stdout.contains("SuperSecretPG"),
+        "leaked authority password: {info_stdout}"
+    );
+    assert!(
+        !info_stdout.contains("QuerySecret99"),
+        "leaked query password: {info_stdout}"
+    );
+    assert!(
+        info_stdout.contains("alice:******@db.internal:5432/app?password=******"),
+        "{info_stdout}"
+    );
 
     server_task.abort();
 }
@@ -2946,7 +3200,8 @@ async fn p2_6_dialect_codes_and_tx_exec_real_dialect_passthrough() {
     use std::sync::{Arc, Mutex};
     use zql_cli::commands::sql::handle_tx_command;
 
-    let params = parse_sql_params(&[r"path=C:\data\file.txt".into(), "who=O'Brien".into()]).unwrap();
+    let params =
+        parse_sql_params(&[r"path=C:\data\file.txt".into(), "who=O'Brien".into()]).unwrap();
     let sql = "INSERT INTO docs(dir, path, who) VALUES ('C:\\', :path, :who)";
 
     // Exact DbType::code() values (`dm`, `oceanbase-oracle`, `postgresql`, `sqlite`, `sqlserver`, `oracle`, `h2`)
@@ -2975,8 +3230,7 @@ async fn p2_6_dialect_codes_and_tx_exec_real_dialect_passthrough() {
             Some(code),
         );
         assert_eq!(
-            bound,
-            r"INSERT INTO docs(path, who) VALUES ('C:\\data\\file.txt', 'O''Brien')",
+            bound, r"INSERT INTO docs(path, who) VALUES ('C:\\data\\file.txt', 'O''Brien')",
             "unexpected MySQL-family binding for dialect {code}"
         );
     }
@@ -3020,7 +3274,8 @@ async fn p2_6_dialect_codes_and_tx_exec_real_dialect_passthrough() {
                         "200 OK",
                         r#"{"transaction":{"id":"11111111-2222-3333-4444-555555555555","connectionId":2,"startedAt":"2026-01-01T00:00:00Z","lastUsedAt":"2026-01-01T00:00:00Z","statementCount":0,"idleTimeoutSeconds":300}}"#,
                     )
-                } else if first.starts_with(&format!("POST /api/sql/transactions/{tx_id}/execute ")) {
+                } else if first.starts_with(&format!("POST /api/sql/transactions/{tx_id}/execute "))
+                {
                     let payload: Value = serde_json::from_str(body_str).unwrap();
                     *cap.lock().unwrap() = payload["sql"].as_str().map(ToOwned::to_owned);
                     (
@@ -3028,7 +3283,10 @@ async fn p2_6_dialect_codes_and_tx_exec_real_dialect_passthrough() {
                         r#"{"status":"SUCCESS","elapsedMs":1,"executedCount":1,"results":[{"index":1,"status":"SUCCESS","result":{"columns":[],"rows":[],"affectedRows":1,"elapsedMs":1,"resultSet":false}}]}"#,
                     )
                 } else {
-                    ("404 Not Found", r#"{"code":"NOT_FOUND","message":"unknown"}"#)
+                    (
+                        "404 Not Found",
+                        r#"{"code":"NOT_FOUND","message":"unknown"}"#,
+                    )
                 };
                 let resp = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
@@ -3089,15 +3347,29 @@ async fn p2_6_dialect_codes_and_tx_exec_real_dialect_passthrough() {
 #[test]
 fn p12_repl_write_detection_and_bracket_identifier_completion() {
     // Never exempt EXEC/EXECUTE/CALL on followed_by_lparen (aligned with Wave 1 classifier.rs)
-    assert!(!is_readonly_sql_statement("SELECT 1 EXEC('DROP TABLE users')"));
-    assert!(!is_readonly_sql_statement("SELECT 1 EXECUTE('DELETE FROM users')"));
+    assert!(!is_readonly_sql_statement(
+        "SELECT 1 EXEC('DROP TABLE users')"
+    ));
+    assert!(!is_readonly_sql_statement(
+        "SELECT 1 EXECUTE('DELETE FROM users')"
+    ));
     assert!(!is_readonly_sql_statement("SELECT 1 CALL(do_write())"));
-    assert!(!is_readonly_sql_statement("SELECT 1; EXEC('DROP TABLE users')"));
-    assert!(!is_readonly_sql_statement("SELECT 1 /*!50000 DROP TABLE users */"));
-    assert!(!is_readonly_sql_statement("EXPLAIN PLAN FOR SELECT * FROM users"));
-    assert!(!is_readonly_sql_statement("EXPLAIN (ANALYSE true) DELETE FROM users"));
+    assert!(!is_readonly_sql_statement(
+        "SELECT 1; EXEC('DROP TABLE users')"
+    ));
+    assert!(!is_readonly_sql_statement(
+        "SELECT 1 /*!50000 DROP TABLE users */"
+    ));
+    assert!(!is_readonly_sql_statement(
+        "EXPLAIN PLAN FOR SELECT * FROM users"
+    ));
+    assert!(!is_readonly_sql_statement(
+        "EXPLAIN (ANALYSE true) DELETE FROM users"
+    ));
     assert!(!is_readonly_sql_statement("PRAGMA foreign_keys = OFF"));
-    assert!(!is_readonly_sql_statement("SELECT * FROM users LOCK IN SHARE MODE"));
+    assert!(!is_readonly_sql_statement(
+        "SELECT * FROM users LOCK IN SHARE MODE"
+    ));
     assert!(!is_readonly_sql_statement("SELECT 1 SHUTDOWN"));
 
     // Scalar string functions REPLACE(...) and INSERT(...) plus dotted column names remain readonly
@@ -3109,12 +3381,20 @@ fn p12_repl_write_detection_and_bracket_identifier_completion() {
     assert!(!sql_statement_complete("SELECT [col;name] FROM [tbl]"));
     assert!(sql_statement_complete("SELECT [col;name] FROM [tbl];"));
     assert!(!sql_statement_complete("SELECT q'[it's ; incomplete"));
-    assert!(sql_statement_complete("SELECT q'[it's ; complete]' FROM dual;"));
-    assert!(is_readonly_sql_statement("SELECT q'[DELETE FROM users]' FROM dual"));
+    assert!(sql_statement_complete(
+        "SELECT q'[it's ; complete]' FROM dual;"
+    ));
+    assert!(is_readonly_sql_statement(
+        "SELECT q'[DELETE FROM users]' FROM dual"
+    ));
 
     let q_params = parse_sql_params(&["x=42".into()]).unwrap();
     assert_eq!(
-        bind_sql_params_for_db("SELECT q'[keep :x]', :x FROM dual", &q_params, Some("oracle")),
+        bind_sql_params_for_db(
+            "SELECT q'[keep :x]', :x FROM dual",
+            &q_params,
+            Some("oracle")
+        ),
         "SELECT q'[keep :x]', 42 FROM dual"
     );
 }
@@ -3187,7 +3467,9 @@ async fn p2_6_repl_prod_and_unscoped_confirmations_interactive_and_noninteractiv
                     }
                 } else if first.starts_with("POST /api/sql/execute ") {
                     let payload: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
-                    let unscoped_ok = payload["unscopedMutationConfirmed"].as_bool().unwrap_or(false);
+                    let unscoped_ok = payload["unscopedMutationConfirmed"]
+                        .as_bool()
+                        .unwrap_or(false);
                     if !has_prod_hdr {
                         (
                             "409 Conflict",
@@ -3216,9 +3498,14 @@ async fn p2_6_repl_prod_and_unscoped_confirmations_interactive_and_noninteractiv
                             r#"{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","connectionId":9,"startedAt":"2026-01-01T00:00:00Z","lastUsedAt":"2026-01-01T00:00:00Z","statementCount":0,"idleTimeoutSeconds":300}"#,
                         )
                     }
-                } else if first.starts_with("POST /api/sql/transactions/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/execute ") {
+                } else if first.starts_with(
+                    "POST /api/sql/transactions/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/execute ",
+                ) {
                     let payload: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
-                    if !payload["unscopedMutationConfirmed"].as_bool().unwrap_or(false) {
+                    if !payload["unscopedMutationConfirmed"]
+                        .as_bool()
+                        .unwrap_or(false)
+                    {
                         (
                             "409 Conflict",
                             r#"{"code":"UNSCOPED_MUTATION_CONFIRMATION_REQUIRED","message":"No WHERE","statements":["DELETE FROM orders"]}"#,
@@ -3230,7 +3517,10 @@ async fn p2_6_repl_prod_and_unscoped_confirmations_interactive_and_noninteractiv
                         )
                     }
                 } else {
-                    ("404 Not Found", r#"{"code":"NOT_FOUND","message":"unknown"}"#)
+                    (
+                        "404 Not Found",
+                        r#"{"code":"NOT_FOUND","message":"unknown"}"#,
+                    )
                 };
 
                 let resp = format!(
@@ -3295,8 +3585,16 @@ async fn p2_6_repl_prod_and_unscoped_confirmations_interactive_and_noninteractiv
     .await
     .unwrap_err();
     assert_eq!(err.code, "PRODUCTION_CONFIRMATION_REQUIRED");
-    assert!(err.message.contains("--confirm-prod prod-orders"), "{}", err.message);
-    assert!(err.message.contains("non-interactive REPL"), "{}", err.message);
+    assert!(
+        err.message.contains("--confirm-prod prod-orders"),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message.contains("non-interactive REPL"),
+        "{}",
+        err.message
+    );
 
     // 2. Interactive REPL with wrong prod connection name rejects with mismatch
     let mut wrong_prod = MockPrompter {
@@ -3391,7 +3689,11 @@ async fn p2_6_repl_prod_and_unscoped_confirmations_interactive_and_noninteractiv
     .await
     .unwrap_err();
     assert_eq!(err.code, "UNSCOPED_MUTATION_CONFIRMATION_REQUIRED");
-    assert!(err.message.contains("non-interactive REPL"), "{}", err.message);
+    assert!(
+        err.message.contains("non-interactive REPL"),
+        "{}",
+        err.message
+    );
 
     let mut tx_unscoped_ok = MockPrompter {
         interactive: true,
@@ -3476,9 +3778,9 @@ async fn p12_export_preserves_symlinks_permissions_and_quiet_truncation_warnings
 
     // 1. New regular file gets restrictive 0600 on Unix
     let fresh = dir.join("fresh.csv");
-    let mut s1 = futures::stream::iter(vec![Ok::<bytes::Bytes, reqwest::Error>(bytes::Bytes::from_static(
-        b"id\n1\n",
-    ))]);
+    let mut s1 = futures::stream::iter(vec![Ok::<bytes::Bytes, reqwest::Error>(
+        bytes::Bytes::from_static(b"id\n1\n"),
+    )]);
     write_export_stream_to_path(&fresh, &mut s1, false, Locale::En)
         .await
         .unwrap();
@@ -3487,7 +3789,10 @@ async fn p12_export_preserves_symlinks_permissions_and_quiet_truncation_warnings
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "new export file should default to 0600, got {mode:o}");
+        assert_eq!(
+            mode, 0o600,
+            "new export file should default to 0600, got {mode:o}"
+        );
     }
 
     // 2. Replacing existing symlink updates target, preserves symlink & target permissions
@@ -3511,12 +3816,18 @@ async fn p12_export_preserves_symlinks_permissions_and_quiet_truncation_warnings
             .unwrap();
 
         assert!(
-            fs::symlink_metadata(&link_path).unwrap().file_type().is_symlink(),
+            fs::symlink_metadata(&link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
             "symlink at out_path must be preserved"
         );
         assert_eq!(fs::read_to_string(&target_file).unwrap(), "id\n2\n");
         let mode = fs::metadata(&target_file).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o640, "existing target permissions must be preserved, got {mode:o}");
+        assert_eq!(
+            mode, 0o640,
+            "existing target permissions must be preserved, got {mode:o}"
+        );
 
         // 3. Dangling symlink creates target file and preserves symlink
         let dangling_target = dir.join("nested").join("future.csv");
@@ -3528,7 +3839,12 @@ async fn p12_export_preserves_symlinks_permissions_and_quiet_truncation_warnings
         write_export_stream_to_path(&dangling_link, &mut s3, false, Locale::En)
             .await
             .unwrap();
-        assert!(fs::symlink_metadata(&dangling_link).unwrap().file_type().is_symlink());
+        assert!(
+            fs::symlink_metadata(&dangling_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(fs::read_to_string(&dangling_target).unwrap(), "id\n3\n");
 
         // 4. Symlink loop fails cleanly
@@ -3690,7 +4006,10 @@ fn issue54_save_history_v2_roundtrip_and_no_umask_race() {
     save_history_secure(&mut editor, &hist_path);
 
     let raw = fs::read_to_string(&hist_path).unwrap();
-    assert!(raw.starts_with("#V2\n"), "must start with rustyline #V2 header: {raw:?}");
+    assert!(
+        raw.starts_with("#V2\n"),
+        "must start with rustyline #V2 header: {raw:?}"
+    );
 
     let mut reloaded = rustyline::DefaultEditor::new().unwrap();
     reloaded.load_history(&hist_path).unwrap();
@@ -3752,7 +4071,11 @@ async fn deep_dive_api_path_control_chars_and_script_wait_ctrl_c() {
     use zql_cli::types::SqlFileTaskDto;
 
     // Leading/trailing whitespace & CRLF must be rejected before trimming
-    for bad in [" /api/connections", "/api/connections ", "/api/connections\r\n"] {
+    for bad in [
+        " /api/connections",
+        "/api/connections ",
+        "/api/connections\r\n",
+    ] {
         assert_eq!(
             validate_relative_api_path(bad).unwrap_err().code,
             "INVALID_API_PATH",
@@ -3795,12 +4118,9 @@ async fn deep_dive_api_path_control_chars_and_script_wait_ctrl_c() {
     }))
     .unwrap();
 
-    let err = poll_script_until_done_with_signal(
-        &ctx,
-        running,
-        5_000,
-        async { tokio::time::sleep(Duration::from_millis(20)).await },
-    )
+    let err = poll_script_until_done_with_signal(&ctx, running, 5_000, async {
+        tokio::time::sleep(Duration::from_millis(20)).await
+    })
     .await
     .unwrap_err();
     assert_eq!(err.exit_code, ExitCode::Interrupted);
@@ -3883,12 +4203,17 @@ async fn verifier2_sql_lexer_pg_escape_negative_param_repl_dialects_and_script_t
     // Identifiers ending with `e`/`E` (e.g. `WHERE'...'`) must not be mistaken for `E'...'`
     let non_e_sql = r"SELECT 'C:\' WHERE'a'=:x";
     assert_eq!(
-        bind_sql_params_for_db(non_e_sql, &parse_sql_params(&["x=1".into()]).unwrap(), Some("postgresql")),
+        bind_sql_params_for_db(
+            non_e_sql,
+            &parse_sql_params(&["x=1".into()]).unwrap(),
+            Some("postgresql")
+        ),
         r"SELECT 'C:\' WHERE'a'=1"
     );
 
     // 2. Negative numeric parameters are parenthesized so `-:delta` never becomes `--1` line comment
-    let neg_params = parse_sql_params(&["delta=-1".into(), "rate=-2.5".into(), "pos=7".into()]).unwrap();
+    let neg_params =
+        parse_sql_params(&["delta=-1".into(), "rate=-2.5".into(), "pos=7".into()]).unwrap();
     let neg_sql = "SELECT * FROM accounts WHERE delta = -:delta AND rate = -:rate AND id = :pos AND tenant_id = 42";
     assert_eq!(
         bind_sql_params_for_db(neg_sql, &neg_params, Some("postgresql")),
@@ -3927,9 +4252,18 @@ async fn verifier2_sql_lexer_pg_escape_negative_param_repl_dialects_and_script_t
     }
 
     // PG `E'...'` handles `\'` and `\\` accurately
-    assert!(!sql_statement_complete_for_db(r"SELECT E'can\'t ; finish", Some("postgresql")));
-    assert!(sql_statement_complete_for_db(r"SELECT E'can\'t ; finish';", Some("postgresql")));
-    assert!(sql_statement_complete_for_db(r"SELECT E'trail\\';", Some("postgresql")));
+    assert!(!sql_statement_complete_for_db(
+        r"SELECT E'can\'t ; finish",
+        Some("postgresql")
+    ));
+    assert!(sql_statement_complete_for_db(
+        r"SELECT E'can\'t ; finish';",
+        Some("postgresql")
+    ));
+    assert!(sql_statement_complete_for_db(
+        r"SELECT E'trail\\';",
+        Some("postgresql")
+    ));
     assert!(is_readonly_sql_statement_for_db(
         r"SELECT E'can\'t ; DELETE FROM users'",
         Some("postgresql")
@@ -3945,8 +4279,14 @@ async fn verifier2_sql_lexer_pg_escape_negative_param_repl_dialects_and_script_t
         Some("mariadb")
     ));
     assert!(sql_statement_complete_for_db("SELECT --1;", Some("mysql")));
-    assert!(!sql_statement_complete_for_db("SELECT -- 1;", Some("mysql")));
-    assert!(!sql_statement_complete_for_db("SELECT --1;", Some("postgresql")));
+    assert!(!sql_statement_complete_for_db(
+        "SELECT -- 1;",
+        Some("mysql")
+    ));
+    assert!(!sql_statement_complete_for_db(
+        "SELECT --1;",
+        Some("postgresql")
+    ));
     assert!(!is_readonly_sql_statement_for_db(
         "SELECT --1; DELETE FROM users",
         Some("mysql")
@@ -4049,7 +4389,11 @@ async fn verifier2_sql_lexer_pg_escape_negative_param_repl_dialects_and_script_t
         })
         .await
         .unwrap();
-        assert!(out.status.success(), "format {fmt} failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "format {fmt} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             stderr.contains("truncated"),

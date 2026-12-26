@@ -189,10 +189,11 @@ pub fn order_within_layers(
                 let mut cnt = 0usize;
                 for e in edges {
                     if norm(&e.from) == name
-                        && let Some(&pos) = order.get(&norm(&e.to)) {
-                            sum += pos as f64;
-                            cnt += 1;
-                        }
+                        && let Some(&pos) = order.get(&norm(&e.to))
+                    {
+                        sum += pos as f64;
+                        cnt += 1;
+                    }
                 }
                 let bary = if cnt > 0 {
                     sum / (cnt as f64)
@@ -248,15 +249,12 @@ pub fn build_er_model(diagram: &SchemaDiagram) -> ErModel {
 
     let mut sorted_indices: Vec<usize> = (0..nodes.len()).collect();
     sorted_indices.sort_by(|&a, &b| {
-        nodes[a]
-            .layer
-            .cmp(&nodes[b].layer)
-            .then_with(|| {
-                order
-                    .get(&norm(&nodes[a].name))
-                    .unwrap_or(&0)
-                    .cmp(order.get(&norm(&nodes[b].name)).unwrap_or(&0))
-            })
+        nodes[a].layer.cmp(&nodes[b].layer).then_with(|| {
+            order
+                .get(&norm(&nodes[a].name))
+                .unwrap_or(&0)
+                .cmp(order.get(&norm(&nodes[b].name)).unwrap_or(&0))
+        })
     });
 
     let mut col_tops: HashMap<usize, f32> = HashMap::new();
@@ -304,16 +302,32 @@ pub fn build_er_model(diagram: &SchemaDiagram) -> ErModel {
                     columns: rel.columns,
                     self_reference: true,
                     points: vec![
-                        Point { x: right, y: y - 8.0 },
-                        Point { x: right + NODE_GAP, y: y - 8.0 },
-                        Point { x: right + NODE_GAP, y: y + 8.0 },
-                        Point { x: right, y: y + 8.0 },
+                        Point {
+                            x: right,
+                            y: y - 8.0,
+                        },
+                        Point {
+                            x: right + NODE_GAP,
+                            y: y - 8.0,
+                        },
+                        Point {
+                            x: right + NODE_GAP,
+                            y: y + 8.0,
+                        },
+                        Point {
+                            x: right,
+                            y: y + 8.0,
+                        },
                     ],
                 };
             }
             let from_right = from.x <= to.x;
             let start = Point {
-                x: if from_right { from.x + from.width } else { from.x },
+                x: if from_right {
+                    from.x + from.width
+                } else {
+                    from.x
+                },
                 y: from.y + from.height / 2.0,
             };
             let end = Point {
@@ -333,22 +347,22 @@ pub fn build_er_model(diagram: &SchemaDiagram) -> ErModel {
                 self_reference: false,
                 points: vec![
                     start,
-                    Point { x: channel_x, y: start.y },
-                    Point { x: channel_x, y: end.y },
+                    Point {
+                        x: channel_x,
+                        y: start.y,
+                    },
+                    Point {
+                        x: channel_x,
+                        y: end.y,
+                    },
                     end,
                 ],
             }
         })
         .collect();
 
-    let max_x = nodes
-        .iter()
-        .map(|n| n.x + n.width)
-        .fold(0.0_f32, f32::max);
-    let max_y = nodes
-        .iter()
-        .map(|n| n.y + n.height)
-        .fold(0.0_f32, f32::max);
+    let max_x = nodes.iter().map(|n| n.x + n.width).fold(0.0_f32, f32::max);
+    let max_y = nodes.iter().map(|n| n.y + n.height).fold(0.0_f32, f32::max);
 
     ErModel {
         nodes,
@@ -405,6 +419,11 @@ mod tests {
         assert_eq!(users.layer, 0);
         assert_eq!(orders.layer, 1);
         assert!(users.x < orders.x);
-        assert!(model.edges.iter().any(|e| e.self_reference && e.from == "categories"));
+        assert!(
+            model
+                .edges
+                .iter()
+                .any(|e| e.self_reference && e.from == "categories")
+        );
     }
 }

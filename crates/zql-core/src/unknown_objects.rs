@@ -94,9 +94,10 @@ pub fn find_unknown_objects(sql: &str, known: &KnownSchemaObjects) -> Vec<Unknow
             continue;
         }
         if let Some(ref s) = r.schema_name
-            && fold(s) != active_schema {
-                continue;
-            }
+            && fold(s) != active_schema
+        {
+            continue;
+        }
         if r.followed_by_paren {
             continue;
         }
@@ -171,8 +172,10 @@ pub fn find_sql_object_ref_at_offset(sql: &str, offset: usize) -> Option<SqlObje
         if r.schema_name.is_none() && folded == "dual" {
             return None;
         }
-        let allow_paren_after =
-            matches!(r.source_keyword.as_str(), "INTO" | "CALL" | "EXEC" | "EXECUTE");
+        let allow_paren_after = matches!(
+            r.source_keyword.as_str(),
+            "INTO" | "CALL" | "EXEC" | "EXECUTE"
+        );
         if !allow_paren_after && r.followed_by_paren {
             return None;
         }
@@ -646,7 +649,18 @@ fn extract_table_refs(tokens: &[Token], include_ddl_and_calls: bool) -> Vec<Tabl
 fn is_non_table_keyword(word: &str) -> bool {
     matches!(
         word.to_ascii_uppercase().as_str(),
-        "SELECT" | "WHERE" | "SET" | "VALUES" | "ON" | "AS" | "INNER" | "LEFT" | "RIGHT" | "FULL" | "OUTER" | "CROSS"
+        "SELECT"
+            | "WHERE"
+            | "SET"
+            | "VALUES"
+            | "ON"
+            | "AS"
+            | "INNER"
+            | "LEFT"
+            | "RIGHT"
+            | "FULL"
+            | "OUTER"
+            | "CROSS"
     )
 }
 
@@ -688,20 +702,18 @@ fn scan_oracle_q_literal(sql: &str, start: usize) -> Option<usize> {
     if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
         return None;
     }
-    let delim_pos = if matches!(bytes[start], b'q' | b'Q')
-        && start + 2 < len
-        && bytes[start + 1] == b'\''
-    {
-        start + 2
-    } else if matches!(bytes[start], b'n' | b'N')
-        && start + 3 < len
-        && matches!(bytes[start + 1], b'q' | b'Q')
-        && bytes[start + 2] == b'\''
-    {
-        start + 3
-    } else {
-        return None;
-    };
+    let delim_pos =
+        if matches!(bytes[start], b'q' | b'Q') && start + 2 < len && bytes[start + 1] == b'\'' {
+            start + 2
+        } else if matches!(bytes[start], b'n' | b'N')
+            && start + 3 < len
+            && matches!(bytes[start + 1], b'q' | b'Q')
+            && bytes[start + 2] == b'\''
+        {
+            start + 3
+        } else {
+            return None;
+        };
     let open_ch = sql[delim_pos..].chars().next()?;
     if open_ch.is_ascii_whitespace() {
         return None;
@@ -795,18 +807,27 @@ mod tests {
     fn skips_dual_plsql_select_into_and_for_update() {
         let k = known(&["orders"]);
         assert!(find_unknown_objects("SELECT 1 FROM DUAL", &k).is_empty());
-        assert!(find_unknown_objects("SELECT id INTO v_id FROM orders FOR UPDATE NOWAIT", &k).is_empty());
+        assert!(
+            find_unknown_objects("SELECT id INTO v_id FROM orders FOR UPDATE NOWAIT", &k)
+                .is_empty()
+        );
     }
 
     #[test]
     fn object_ref_at_offset_resolves_tables_views_qualified_names_and_skips_non_objects() {
         for (sql, target) in [
-            ("SELECT * FROM ififiqsjk_report_plan", "ififiqsjk_report_plan"),
+            (
+                "SELECT * FROM ififiqsjk_report_plan",
+                "ififiqsjk_report_plan",
+            ),
             ("select * from account_view", "account_view"),
             ("update users set active = 1", "users"),
             ("insert into audit_log(message) values ('ok')", "audit_log"),
             ("delete from old_sessions where expired = 1", "old_sessions"),
-            ("select * from orders o, customers c where o.cid = c.id", "customers"),
+            (
+                "select * from orders o, customers c where o.cid = c.id",
+                "customers",
+            ),
         ] {
             let off = sql.find(target).unwrap() + 1;
             let resolved = find_sql_object_ref_at_offset(sql, off).expect(sql);
@@ -814,7 +835,8 @@ mod tests {
             assert_eq!(&sql[resolved.start..resolved.end], target);
         }
 
-        let qualified = r#"select * from "Trade"."Order" o join [dbo].[User] u on u.id = o.user_id"#;
+        let qualified =
+            r#"select * from "Trade"."Order" o join [dbo].[User] u on u.id = o.user_id"#;
         let order =
             find_sql_object_ref_at_offset(qualified, qualified.find("Order").unwrap() + 1).unwrap();
         assert_eq!(order.schema_name.as_deref(), Some("Trade"));
@@ -824,8 +846,14 @@ mod tests {
         assert_eq!(user.schema_name.as_deref(), Some("dbo"));
         assert_eq!(user.name, "User");
         // Schema prefix and alias must not resolve as object links
-        assert!(find_sql_object_ref_at_offset(qualified, qualified.find("Trade").unwrap() + 1).is_none());
-        assert!(find_sql_object_ref_at_offset(qualified, qualified.find("o.user_id").unwrap()).is_none());
+        assert!(
+            find_sql_object_ref_at_offset(qualified, qualified.find("Trade").unwrap() + 1)
+                .is_none()
+        );
+        assert!(
+            find_sql_object_ref_at_offset(qualified, qualified.find("o.user_id").unwrap())
+                .is_none()
+        );
 
         // Statement-scoped CTEs, comments, strings, fields, aliases, and subqueries
         let complex = [
@@ -848,11 +876,23 @@ mod tests {
                 .name,
             "users"
         );
-        assert!(find_sql_object_ref_at_offset(&complex, complex.find("recent r").unwrap() + 1).is_none());
+        assert!(
+            find_sql_object_ref_at_offset(&complex, complex.find("recent r").unwrap() + 1)
+                .is_none()
+        );
         assert!(find_sql_object_ref_at_offset(&complex, complex.find("r.id").unwrap()).is_none());
-        assert!(find_sql_object_ref_at_offset(&complex, complex.find("recent_text").unwrap() + 2).is_none());
-        assert!(find_sql_object_ref_at_offset(&complex, complex.find("ignored_table").unwrap() + 2).is_none());
-        assert!(find_sql_object_ref_at_offset(&complex, complex.find("string_table").unwrap() + 2).is_none());
+        assert!(
+            find_sql_object_ref_at_offset(&complex, complex.find("recent_text").unwrap() + 2)
+                .is_none()
+        );
+        assert!(
+            find_sql_object_ref_at_offset(&complex, complex.find("ignored_table").unwrap() + 2)
+                .is_none()
+        );
+        assert!(
+            find_sql_object_ref_at_offset(&complex, complex.find("string_table").unwrap() + 2)
+                .is_none()
+        );
         // In the second statement `recent` is no longer shadowed by the first statement's CTE
         assert_eq!(
             find_sql_object_ref_at_offset(&complex, complex.rfind("recent").unwrap() + 2)

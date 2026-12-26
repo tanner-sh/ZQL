@@ -12,6 +12,8 @@ use gpui_kit::{
     },
     div, px,
 };
+use std::collections::HashMap;
+use std::rc::Rc;
 use zql_core::CellValue;
 use zql_core::i18n::{Locale, current_locale};
 use zql_ui_shell::{
@@ -19,8 +21,6 @@ use zql_ui_shell::{
     OverlayCloseCallback, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
     WorkbenchEvent, null_pill,
 };
-use std::collections::HashMap;
-use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParamValueType {
@@ -353,10 +353,9 @@ impl Render for SqlParameterModal {
                                     candidate.glyph(),
                                     candidate.label_for(locale)
                                 );
-                                menu = menu.item(
-                                    PopupMenuItem::new(label)
-                                        .checked(checked)
-                                        .on_click(move |_, _, cx| {
+                                menu =
+                                    menu.item(PopupMenuItem::new(label).checked(checked).on_click(
+                                        move |_, _, cx| {
                                             let next_type = candidate.clone();
                                             ent.update(cx, |this, cx| {
                                                 if let Some(e) = this.entries.get_mut(ix) {
@@ -364,8 +363,8 @@ impl Render for SqlParameterModal {
                                                     cx.notify();
                                                 }
                                             });
-                                        }),
-                                );
+                                        },
+                                    ));
                             }
                             menu
                         }),
@@ -407,13 +406,7 @@ impl Render for SqlParameterModal {
                     .min_h_0()
                     .max_h(px(300.0))
                     .overflow_y_scrollbar()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_MD))
-                            .children(rows),
-                    ),
+                    .child(div().flex().flex_col().gap(px(SPACE_MD)).children(rows)),
             );
 
         let footer_right = div()
@@ -442,14 +435,18 @@ impl Render for SqlParameterModal {
             let _ = close_weak.update(cx, |this, cx| this.close(cx));
         });
 
-        ModalShell::new("sql-param-modal", IconName::Braces, ParamsMsg::ModalTitle.get(locale))
-            .locale(locale)
-            .width(MODAL_FORM_WIDTH)
-            .focus_handle(self.focus_handle.clone())
-            .body(body)
-            .footer(None, Some(footer_right))
-            .on_close(on_close)
-            .render(window, &tokens)
-            .into_any_element()
+        ModalShell::new(
+            "sql-param-modal",
+            IconName::Braces,
+            ParamsMsg::ModalTitle.get(locale),
+        )
+        .locale(locale)
+        .width(MODAL_FORM_WIDTH)
+        .focus_handle(self.focus_handle.clone())
+        .body(body)
+        .footer(None, Some(footer_right))
+        .on_close(on_close)
+        .render(window, &tokens)
+        .into_any_element()
     }
 }

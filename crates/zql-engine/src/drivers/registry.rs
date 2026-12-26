@@ -1,3 +1,4 @@
+use super::{AgentProbeInfo, ConnectParams, agent::AgentSession, uses_postgres_wire_protocol};
 use crate::i18n::drivers::{
     DriverMsg, format_action_hint_missing_companions, format_action_hint_prepare_or_import_jar,
     format_endpoint_note, format_external_agent_not_found, format_h2_pg_compat_hint,
@@ -5,7 +6,6 @@ use crate::i18n::drivers::{
     format_summary_external_agent_detected, format_summary_jdbc_missing_companions,
     format_summary_jdbc_ready,
 };
-use super::{AgentProbeInfo, ConnectParams, agent::AgentSession, uses_postgres_wire_protocol};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -148,14 +148,19 @@ pub fn find_java_bin(drivers_root: &Path) -> Option<PathBuf> {
     }
     let mut pending = vec![drivers_root.join("jre")];
     while let Some(dir) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
                 pending.push(path);
             } else if path.file_name().and_then(|name| name.to_str())
                 == Some(if cfg!(windows) { "java.exe" } else { "java" })
-                && path.parent().and_then(|parent| parent.file_name()).and_then(|name| name.to_str())
+                && path
+                    .parent()
+                    .and_then(|parent| parent.file_name())
+                    .and_then(|name| name.to_str())
                     == Some("bin")
             {
                 return Some(path);
@@ -229,7 +234,12 @@ pub fn find_jdbc_agent_jar(drivers_root: &Path) -> Option<PathBuf> {
         candidates.push(exe_dir.join("agents").join("zql-jdbc-agent.jar"));
         candidates.push(exe_dir.join("zql-jdbc-agent.jar"));
         if let Some(parent) = exe_dir.parent() {
-            candidates.push(parent.join("Resources").join("agents").join("zql-jdbc-agent.jar"));
+            candidates.push(
+                parent
+                    .join("Resources")
+                    .join("agents")
+                    .join("zql-jdbc-agent.jar"),
+            );
             candidates.push(parent.join("agents").join("zql-jdbc-agent.jar"));
         }
     }
@@ -398,13 +408,15 @@ pub fn matches_jdbc_jar(db_type: DbType, path: &Path) -> bool {
         DbType::ClickHouse => &["clickhouse-jdbc"],
     };
 
-    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
-        let lower = name.to_ascii_lowercase();
-        lower.ends_with(".jar")
-            && !lower.ends_with("-sources.jar")
-            && !lower.ends_with("-javadoc.jar")
-            && patterns.iter().any(|pat| lower.contains(pat))
-    })
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".jar")
+                && !lower.ends_with("-sources.jar")
+                && !lower.ends_with("-javadoc.jar")
+                && patterns.iter().any(|pat| lower.contains(pat))
+        })
 }
 
 pub fn matches_companion_jdbc_jar(db_type: DbType, artifact_id: &str, path: &Path) -> bool {
@@ -413,13 +425,15 @@ pub fn matches_companion_jdbc_jar(db_type: DbType, artifact_id: &str, path: &Pat
         _ => return false,
     };
 
-    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
-        let lower = name.to_ascii_lowercase();
-        lower.ends_with(".jar")
-            && !lower.ends_with("-sources.jar")
-            && !lower.ends_with("-javadoc.jar")
-            && patterns.iter().any(|pat| lower.contains(pat))
-    })
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".jar")
+                && !lower.ends_with("-sources.jar")
+                && !lower.ends_with("-javadoc.jar")
+                && patterns.iter().any(|pat| lower.contains(pat))
+        })
 }
 
 pub fn missing_companion_artifacts(
@@ -588,7 +602,9 @@ pub fn resolve_driver_route(params: &ConnectParams) -> ZqlResult<DriverRoute> {
                 ))
             }
         }
-        DriverMode::JdbcAgent => resolve_jdbc_route(params.db_type, &params.jdbc_url, &drivers_root),
+        DriverMode::JdbcAgent => {
+            resolve_jdbc_route(params.db_type, &params.jdbc_url, &drivers_root)
+        }
         DriverMode::Auto => {
             if native_ok {
                 return Ok(DriverRoute::NativeBuiltin);
@@ -596,7 +612,9 @@ pub fn resolve_driver_route(params: &ConnectParams) -> ZqlResult<DriverRoute> {
             if params.db_type == DbType::H2 && !is_h2_pg_agent_url(&params.jdbc_url) {
                 // Embedded H2 (`jdbc:h2:mem:` / `jdbc:h2:file:`) prefers JDBC Agent over `zql-agent-h2`
                 // because `zql-agent-h2` speaks H2 PostgreSQL Wire Server protocol.
-                if let Ok(route) = resolve_jdbc_route(params.db_type, &params.jdbc_url, &drivers_root) {
+                if let Ok(route) =
+                    resolve_jdbc_route(params.db_type, &params.jdbc_url, &drivers_root)
+                {
                     return Ok(route);
                 }
                 if let Some(binary_path) = find_external_agent_bin(params.db_type, &drivers_root) {
@@ -644,7 +662,11 @@ pub fn inspect_driver_overview(explicit_drivers_dir: Option<&Path>) -> DriverRun
     let all_jars = collect_jdbc_jars(&drivers_root);
     let installed_jdbc_jars: Vec<String> = all_jars
         .iter()
-        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(ToString::to_string))
+        .filter_map(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(ToString::to_string)
+        })
         .collect();
     let installed_external_agents = list_installed_external_agents(&drivers_root);
 
@@ -673,7 +695,12 @@ pub fn inspect_driver_overview(explicit_drivers_dir: Option<&Path>) -> DriverRun
                 DbType::PostgreSql => DriverMsg::SummaryNativePostgreSql.text().to_string(),
                 _ => DriverMsg::SummaryNativeMySql.text().to_string(),
             };
-            (DriverMode::Native, DriverRuntimeStatus::Ready, summary, None)
+            (
+                DriverMode::Native,
+                DriverRuntimeStatus::Ready,
+                summary,
+                None,
+            )
         } else if let Some(ref agent_path) = external_agent {
             (
                 DriverMode::ExternalAgent,
@@ -791,7 +818,9 @@ mod tests {
 
     #[test]
     fn agent_needs_real_java_17_or_newer() {
-        assert!(supports_agent_java(r#"openjdk version "17.0.15" 2025-04-15"#));
+        assert!(supports_agent_java(
+            r#"openjdk version "17.0.15" 2025-04-15"#
+        ));
         assert!(supports_agent_java(r#"java version "21" 2023-09-19 LTS"#));
         assert!(!supports_agent_java(r#"java version "1.8.0_202""#));
         assert!(!supports_agent_java("Unable to locate a Java Runtime."));
@@ -816,9 +845,18 @@ mod tests {
                 assert!(companion.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
             }
         }
-        assert!(!matches_jdbc_jar(DbType::OceanBaseOracle, Path::new("ojdbc11.jar")));
-        assert!(!matches_jdbc_jar(DbType::MySql, Path::new("oceanbase-client.jar")));
-        assert!(!matches_jdbc_jar(DbType::H2, Path::new("h2-2.2.224-sources.jar")));
+        assert!(!matches_jdbc_jar(
+            DbType::OceanBaseOracle,
+            Path::new("ojdbc11.jar")
+        ));
+        assert!(!matches_jdbc_jar(
+            DbType::MySql,
+            Path::new("oceanbase-client.jar")
+        ));
+        assert!(!matches_jdbc_jar(
+            DbType::H2,
+            Path::new("h2-2.2.224-sources.jar")
+        ));
         assert!(matches_companion_jdbc_jar(
             DbType::Oracle,
             "orai18n",
@@ -840,7 +878,10 @@ mod tests {
             DriverMode::Auto,
             dir.clone(),
         );
-        assert_eq!(resolve_driver_route(&sqlite).unwrap(), DriverRoute::NativeBuiltin);
+        assert_eq!(
+            resolve_driver_route(&sqlite).unwrap(),
+            DriverRoute::NativeBuiltin
+        );
 
         #[cfg(feature = "driver-postgres")]
         {
@@ -850,7 +891,10 @@ mod tests {
                 DriverMode::Auto,
                 dir.clone(),
             );
-            assert_eq!(resolve_driver_route(&pg).unwrap(), DriverRoute::NativeBuiltin);
+            assert_eq!(
+                resolve_driver_route(&pg).unwrap(),
+                DriverRoute::NativeBuiltin
+            );
 
             let h2_pg = sample_params(
                 DbType::H2,
@@ -858,7 +902,10 @@ mod tests {
                 DriverMode::Auto,
                 dir.clone(),
             );
-            assert_eq!(resolve_driver_route(&h2_pg).unwrap(), DriverRoute::NativeBuiltin);
+            assert_eq!(
+                resolve_driver_route(&h2_pg).unwrap(),
+                DriverRoute::NativeBuiltin
+            );
         }
 
         let oracle_native = sample_params(
@@ -880,11 +927,22 @@ mod tests {
         let tools = dir.join("tools");
         let binaries = dir.join("native-agent/target/release");
         let root = dir.join("drivers");
-        for directory in [&tools, &binaries, &root.join("jre/bin"), &root.join("jdbc"), &root.join("agents")] {
+        for directory in [
+            &tools,
+            &binaries,
+            &root.join("jre/bin"),
+            &root.join("jdbc"),
+            &root.join("agents"),
+        ] {
             std::fs::create_dir_all(directory).unwrap();
         }
-        for file in ["agents/zql-jdbc-agent.jar", "jre/bin/java", "jdbc/ojdbc11.jar",
-            "jdbc/orai18n.jar", "jdbc/DmJdbcDriver18.jar"] {
+        for file in [
+            "agents/zql-jdbc-agent.jar",
+            "jre/bin/java",
+            "jdbc/ojdbc11.jar",
+            "jdbc/orai18n.jar",
+            "jdbc/DmJdbcDriver18.jar",
+        ] {
             std::fs::write(root.join(file), b"test").unwrap();
         }
         std::fs::write(binaries.join("zql-native-agent"), b"test").unwrap();
@@ -892,24 +950,47 @@ mod tests {
         std::fs::write(&cargo, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
         let script = dir.join("install_agents.sh");
-        std::fs::write(&script, include_str!("../../../../agents/install_agents.sh")).unwrap();
+        std::fs::write(
+            &script,
+            include_str!("../../../../agents/install_agents.sh"),
+        )
+        .unwrap();
         let install = |extra: &[&str]| {
-            let output = Command::new("sh").arg(&script).arg("--skip-jdbc").args(extra)
+            let output = Command::new("sh")
+                .arg(&script)
+                .arg("--skip-jdbc")
+                .args(extra)
                 .env_remove("CARGO_TARGET_DIR")
                 .env("PATH", format!("{}:/bin:/usr/bin", tools.display()))
                 .env("ZQL_HOME", &dir)
-                .output().unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         };
         install(&[]);
         for db in [DbType::Oracle, DbType::Dameng] {
             let params = sample_params(db, db.default_url(), DriverMode::Auto, root.clone());
-            assert!(matches!(resolve_driver_route(&params).unwrap(), DriverRoute::JdbcAgent { .. }));
+            assert!(matches!(
+                resolve_driver_route(&params).unwrap(),
+                DriverRoute::JdbcAgent { .. }
+            ));
         }
         install(&["--features", "oci,dpi"]);
         for db in [DbType::Oracle, DbType::Dameng] {
-            let params = sample_params(db, db.default_url(), DriverMode::ExternalAgent, root.clone());
-            assert!(matches!(resolve_driver_route(&params).unwrap(), DriverRoute::ExternalBinaryAgent { .. }));
+            let params = sample_params(
+                db,
+                db.default_url(),
+                DriverMode::ExternalAgent,
+                root.clone(),
+            );
+            assert!(matches!(
+                resolve_driver_route(&params).unwrap(),
+                DriverRoute::ExternalBinaryAgent { .. }
+            ));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -963,16 +1044,32 @@ mod tests {
 
         let ov = inspect_driver_overview(Some(&dir));
         assert_eq!(ov.entries.len(), DbType::ALL.len());
-        let dm = ov.entries.iter().find(|e| e.db_type == DbType::Dameng).unwrap();
+        let dm = ov
+            .entries
+            .iter()
+            .find(|e| e.db_type == DbType::Dameng)
+            .unwrap();
         assert_eq!(dm.matched_jdbc_jars, vec!["DmJdbcDriver18.jar"]);
-        let ora = ov.entries.iter().find(|e| e.db_type == DbType::Oracle).unwrap();
+        let ora = ov
+            .entries
+            .iter()
+            .find(|e| e.db_type == DbType::Oracle)
+            .unwrap();
         assert_eq!(ora.matched_jdbc_jars, vec!["ojdbc11.jar"]);
-        let sqlite = ov.entries.iter().find(|e| e.db_type == DbType::Sqlite).unwrap();
+        let sqlite = ov
+            .entries
+            .iter()
+            .find(|e| e.db_type == DbType::Sqlite)
+            .unwrap();
         assert_eq!(sqlite.status, DriverRuntimeStatus::Ready);
         assert_eq!(sqlite.tier, DriverTier::Native);
         #[cfg(feature = "driver-postgres")]
         {
-            let pg = ov.entries.iter().find(|e| e.db_type == DbType::PostgreSql).unwrap();
+            let pg = ov
+                .entries
+                .iter()
+                .find(|e| e.db_type == DbType::PostgreSql)
+                .unwrap();
             assert_eq!(pg.status, DriverRuntimeStatus::Ready);
             assert_eq!(pg.tier, DriverTier::Native);
         }
@@ -995,14 +1092,22 @@ mod tests {
         std::fs::write(jdbc_dir.join("ojdbc11-23.26.4.0.0.jar"), b"fake-ojdbc").unwrap();
 
         let ov = inspect_driver_overview(Some(&dir));
-        let ora = ov.entries.iter().find(|e| e.db_type == DbType::Oracle).unwrap();
+        let ora = ov
+            .entries
+            .iter()
+            .find(|e| e.db_type == DbType::Oracle)
+            .unwrap();
         assert_eq!(ora.status, DriverRuntimeStatus::MissingDriverJar);
         assert_eq!(ora.matched_jdbc_jars, vec!["ojdbc11-23.26.4.0.0.jar"]);
         assert!(ora.summary.contains("orai18n"));
 
         std::fs::write(jdbc_dir.join("orai18n-23.26.4.0.0.jar"), b"fake-orai18n").unwrap();
         let ov2 = inspect_driver_overview(Some(&dir));
-        let ora2 = ov2.entries.iter().find(|e| e.db_type == DbType::Oracle).unwrap();
+        let ora2 = ov2
+            .entries
+            .iter()
+            .find(|e| e.db_type == DbType::Oracle)
+            .unwrap();
         assert_eq!(ora2.status, DriverRuntimeStatus::Ready);
         assert_eq!(
             ora2.matched_jdbc_jars,
@@ -1024,10 +1129,17 @@ mod tests {
         std::fs::write(&h2_bin, b"placeholder").unwrap();
 
         // Dameng Auto routes to Tier 2 zql-agent-dm when installed
-        let dm = sample_params(DbType::Dameng, "jdbc:dm://localhost:5236", DriverMode::Auto, dir.clone());
+        let dm = sample_params(
+            DbType::Dameng,
+            "jdbc:dm://localhost:5236",
+            DriverMode::Auto,
+            dir.clone(),
+        );
         assert_eq!(
             resolve_driver_route(&dm).unwrap(),
-            DriverRoute::ExternalBinaryAgent { binary_path: dm_bin.clone() }
+            DriverRoute::ExternalBinaryAgent {
+                binary_path: dm_bin.clone()
+            }
         );
 
         // H2 `jdbc:h2:pg://` Auto routes to Tier 2 zql-agent-h2
@@ -1039,7 +1151,9 @@ mod tests {
         );
         assert_eq!(
             resolve_driver_route(&h2_pg_agent).unwrap(),
-            DriverRoute::ExternalBinaryAgent { binary_path: h2_bin.clone() }
+            DriverRoute::ExternalBinaryAgent {
+                binary_path: h2_bin.clone()
+            }
         );
 
         // H2 explicit ExternalAgent mode always routes to zql-agent-h2
@@ -1051,13 +1165,27 @@ mod tests {
         );
         assert_eq!(
             resolve_driver_route(&h2_ext).unwrap(),
-            DriverRoute::ExternalBinaryAgent { binary_path: h2_bin }
+            DriverRoute::ExternalBinaryAgent {
+                binary_path: h2_bin
+            }
         );
 
         let ov = inspect_driver_overview(Some(&dir));
-        assert!(ov.installed_external_agents.iter().any(|n| n.starts_with("zql-agent-dm")));
-        assert!(ov.installed_external_agents.iter().any(|n| n.starts_with("zql-agent-h2")));
-        let dm_entry = ov.entries.iter().find(|e| e.db_type == DbType::Dameng).unwrap();
+        assert!(
+            ov.installed_external_agents
+                .iter()
+                .any(|n| n.starts_with("zql-agent-dm"))
+        );
+        assert!(
+            ov.installed_external_agents
+                .iter()
+                .any(|n| n.starts_with("zql-agent-h2"))
+        );
+        let dm_entry = ov
+            .entries
+            .iter()
+            .find(|e| e.db_type == DbType::Dameng)
+            .unwrap();
         assert_eq!(dm_entry.effective_mode, DriverMode::ExternalAgent);
         assert_eq!(dm_entry.status, DriverRuntimeStatus::Ready);
 

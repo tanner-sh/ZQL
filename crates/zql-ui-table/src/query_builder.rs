@@ -132,10 +132,7 @@ pub fn quote_sql_preview_literal(raw: &str) -> String {
 
 /// Format a single `TableFilterRule` into a readable SQL predicate preview fragment,
 /// optionally consulting column metadata so textual columns are always quoted.
-pub fn format_filter_rule_sql_with_type(
-    rule: &TableFilterRule,
-    col_type: Option<&str>,
-) -> String {
+pub fn format_filter_rule_sql_with_type(rule: &TableFilterRule, col_type: Option<&str>) -> String {
     let col = rule.column.trim();
     if col.is_empty() {
         return String::new();
@@ -143,7 +140,10 @@ pub fn format_filter_rule_sql_with_type(
     let val = rule.value.as_deref().unwrap_or("");
     match rule.operator {
         FilterOperator::Eq => {
-            format!("{col} = {}", quote_sql_preview_literal_for_type(val, col_type))
+            format!(
+                "{col} = {}",
+                quote_sql_preview_literal_for_type(val, col_type)
+            )
         }
         FilterOperator::Ne => {
             format!(
@@ -156,7 +156,10 @@ pub fn format_filter_rule_sql_with_type(
         FilterOperator::StartsWith => format!("{col} LIKE '{}%'", val.replace('\'', "''")),
         FilterOperator::EndsWith => format!("{col} LIKE '%{}'", val.replace('\'', "''")),
         FilterOperator::Gt => {
-            format!("{col} > {}", quote_sql_preview_literal_for_type(val, col_type))
+            format!(
+                "{col} > {}",
+                quote_sql_preview_literal_for_type(val, col_type)
+            )
         }
         FilterOperator::Gte => {
             format!(
@@ -165,7 +168,10 @@ pub fn format_filter_rule_sql_with_type(
             )
         }
         FilterOperator::Lt => {
-            format!("{col} < {}", quote_sql_preview_literal_for_type(val, col_type))
+            format!(
+                "{col} < {}",
+                quote_sql_preview_literal_for_type(val, col_type)
+            )
         }
         FilterOperator::Lte => {
             format!(
@@ -374,7 +380,10 @@ impl SearchableListItem for FilterOpSelectItem {
     }
 }
 
-fn build_column_items(columns: &[String], selected: &str) -> (Vec<ColumnSelectItem>, Option<IndexPath>) {
+fn build_column_items(
+    columns: &[String],
+    selected: &str,
+) -> (Vec<ColumnSelectItem>, Option<IndexPath>) {
     let mut items: Vec<ColumnSelectItem> = columns
         .iter()
         .cloned()
@@ -965,17 +974,9 @@ impl Render for TableQueryBuilderDrawer {
                 .gap(px(SPACE_SM));
 
             if idx > 0 {
-                card = card.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_XS))
-                        .child(tinted_badge(
-                            if is_and { "AND" } else { "OR" },
-                            logic_accent,
-                            &tokens,
-                        )),
-                );
+                card = card.child(div().flex().items_center().gap(px(SPACE_XS)).child(
+                    tinted_badge(if is_and { "AND" } else { "OR" }, logic_accent, &tokens),
+                ));
             }
 
             card = card.child(
@@ -1281,7 +1282,9 @@ impl Render for TableQueryBuilderDrawer {
                     .child(if has_sql_preview {
                         sql_preview
                     } else {
-                        QueryBuilderMsg::SqlPreviewEmptyComment.get(locale).to_string()
+                        QueryBuilderMsg::SqlPreviewEmptyComment
+                            .get(locale)
+                            .to_string()
                     }),
             );
 
@@ -1316,7 +1319,11 @@ impl Render for TableQueryBuilderDrawer {
                                             zql_tool_button(
                                                 "qb-add-filter",
                                                 IconName::Plus,
-                                                Some(QueryBuilderMsg::BtnAddFilter.get(locale).into()),
+                                                Some(
+                                                    QueryBuilderMsg::BtnAddFilter
+                                                        .get(locale)
+                                                        .into(),
+                                                ),
                                             )
                                             .disabled(self.columns.is_empty())
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1344,7 +1351,9 @@ impl Render for TableQueryBuilderDrawer {
                                             zql_tool_button(
                                                 "qb-add-sort",
                                                 IconName::Plus,
-                                                Some(QueryBuilderMsg::BtnAddSort.get(locale).into()),
+                                                Some(
+                                                    QueryBuilderMsg::BtnAddSort.get(locale).into(),
+                                                ),
                                             )
                                             .disabled(self.columns.is_empty())
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1418,11 +1427,26 @@ mod tests {
     #[test]
     fn all_14_filter_operators_are_covered_with_arity_and_labels() {
         assert_eq!(ALL_FILTER_OPERATORS.len(), 14);
-        assert_eq!(filter_operator_arity(FilterOperator::IsNull), FilterValueArity::None);
-        assert_eq!(filter_operator_arity(FilterOperator::IsNotNull), FilterValueArity::None);
-        assert_eq!(filter_operator_arity(FilterOperator::Between), FilterValueArity::Between);
-        assert_eq!(filter_operator_arity(FilterOperator::In), FilterValueArity::List);
-        assert_eq!(filter_operator_arity(FilterOperator::Contains), FilterValueArity::Single);
+        assert_eq!(
+            filter_operator_arity(FilterOperator::IsNull),
+            FilterValueArity::None
+        );
+        assert_eq!(
+            filter_operator_arity(FilterOperator::IsNotNull),
+            FilterValueArity::None
+        );
+        assert_eq!(
+            filter_operator_arity(FilterOperator::Between),
+            FilterValueArity::Between
+        );
+        assert_eq!(
+            filter_operator_arity(FilterOperator::In),
+            FilterValueArity::List
+        );
+        assert_eq!(
+            filter_operator_arity(FilterOperator::Contains),
+            FilterValueArity::Single
+        );
         for &op in ALL_FILTER_OPERATORS {
             assert!(!filter_operator_label(op).is_empty());
             for &loc in Locale::ALL {
@@ -1444,7 +1468,10 @@ mod tests {
             let localized = FilterOpSelectItem::all_for(loc);
             assert_eq!(localized.len(), ALL_FILTER_OPERATORS.len());
             for (i, &op) in ALL_FILTER_OPERATORS.iter().enumerate() {
-                assert_eq!(localized[i].title().as_ref(), filter_operator_label_for(op, loc));
+                assert_eq!(
+                    localized[i].title().as_ref(),
+                    filter_operator_label_for(op, loc)
+                );
             }
         }
 

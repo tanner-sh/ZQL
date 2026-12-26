@@ -310,15 +310,28 @@ async fn jdbc_agent_real_h2_end_to_end_query_metadata_tx_and_guard() {
         ..Default::default()
     };
     assert!(hub.sql.execute(&write, false).await.is_err());
-    assert!(hub.sql.begin_transaction(dev_conn.id, write.schema_name.clone(), "tester", None).await.is_err());
-    assert!(hub.sql.execute_script(&SqlScriptRequest {
-        connection_id: dev_conn.id,
-        schema_name: write.schema_name.clone(),
-        script: write.sql.clone(),
-        ..Default::default()
-    }).await.is_err());
+    assert!(
+        hub.sql
+            .begin_transaction(dev_conn.id, write.schema_name.clone(), "tester", None)
+            .await
+            .is_err()
+    );
+    assert!(
+        hub.sql
+            .execute_script(&SqlScriptRequest {
+                connection_id: dev_conn.id,
+                schema_name: write.schema_name.clone(),
+                script: write.sql.clone(),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+    );
     write.schema_name = Some("OTHER".into());
-    assert_eq!(hub.sql.execute(&write, false).await.unwrap().affected_rows, 1);
+    assert_eq!(
+        hub.sql.execute(&write, false).await.unwrap().affected_rows,
+        1
+    );
     let counts = hub.sql.execute(&SqlExecuteRequest {
         connection_id: dev_conn.id,
         sql: "SELECT (SELECT COUNT(*) FROM departments), (SELECT COUNT(*) FROM OTHER.departments)".into(),
@@ -373,7 +386,12 @@ async fn jdbc_agent_real_h2_end_to_end_query_metadata_tx_and_guard() {
     assert_eq!(detail.primary_keys, vec!["ID"]);
     assert_eq!(detail.foreign_keys.len(), 1);
     assert_eq!(detail.foreign_keys[0].referenced_table, "DEPARTMENTS");
-    assert!(detail.indexes.iter().any(|idx| idx.name.eq_ignore_ascii_case("IDX_EMP_DEPT")));
+    assert!(
+        detail
+            .indexes
+            .iter()
+            .any(|idx| idx.name.eq_ignore_ascii_case("IDX_EMP_DEPT"))
+    );
     let ddl = hub
         .metadata
         .object_ddl(dev_conn.id, Some("PUBLIC"), "EMPLOYEES")
@@ -456,7 +474,10 @@ async fn jdbc_agent_real_h2_end_to_end_query_metadata_tx_and_guard() {
         )
         .await
         .unwrap_err();
-    assert_eq!(unscoped_err.code, ErrorCode::UnscopedMutationConfirmationRequired);
+    assert_eq!(
+        unscoped_err.code,
+        ErrorCode::UnscopedMutationConfirmationRequired
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

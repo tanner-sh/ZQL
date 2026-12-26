@@ -63,8 +63,9 @@ pub(super) async fn post_restore_upload(
     let (name, bytes, db) = if let Some(name) = q.filename {
         (name, body, q.source_db_type)
     } else {
-        let req: JsonUpload = serde_json::from_slice(&body)
-            .map_err(|_| ZqlError::bad_request(ApiMsg::RestoreUploadRequiresFilenameOrJson.text()))?;
+        let req: JsonUpload = serde_json::from_slice(&body).map_err(|_| {
+            ZqlError::bad_request(ApiMsg::RestoreUploadRequiresFilenameOrJson.text())
+        })?;
         let raw = BASE64
             .decode(req.content_base64.trim())
             .map_err(|_| ZqlError::bad_request(ApiMsg::RestoreUploadInvalidBase64.text()))?;
@@ -164,9 +165,7 @@ fn validate_native_connect_name(
     if trimmed.len() > 256
         || trimmed.starts_with('-')
         || trimmed.bytes().any(|b| {
-            b.is_ascii_control()
-                || b.is_ascii_whitespace()
-                || b"\"'@=();&|`$<>".contains(&b)
+            b.is_ascii_control() || b.is_ascii_whitespace() || b"\"'@=();&|`$<>".contains(&b)
         })
     {
         return Err(ZqlError::bad_request(ApiMsg::RestoreInvalidNativeConnectName.text()).into());
@@ -196,9 +195,9 @@ fn validate_native_connect_name(
             };
             (addr, port)
         } else if let Some((h, p)) = host_port.split_once(':') {
-            let port = p
-                .parse::<u16>()
-                .map_err(|_| ZqlError::bad_request(ApiMsg::RestoreInvalidNativeConnectName.text()))?;
+            let port = p.parse::<u16>().map_err(|_| {
+                ZqlError::bad_request(ApiMsg::RestoreInvalidNativeConnectName.text())
+            })?;
             (h, Some(port))
         } else {
             (host_port, None)
@@ -287,7 +286,11 @@ impl RestoreRequest {
             (Some(src), None, None, None) => (src.kind.as_str(), src.id),
             (None, Some(id), None, None) => ("UPLOAD", id),
             (None, None, Some(kind), Some(id)) => (kind.as_str(), id),
-            _ => return Err(ZqlError::bad_request(ApiMsg::RestoreSingleSourceRequired.text()).into()),
+            _ => {
+                return Err(
+                    ZqlError::bad_request(ApiMsg::RestoreSingleSourceRequired.text()).into(),
+                );
+            }
         };
         let owner = ctx.user.as_ref().map(|u| u.id);
         let materialized = None;
@@ -336,9 +339,10 @@ impl RestoreRequest {
                 ("HISTORY", name, path, file.checksum_sha256)
             }
             _ => {
-                return Err(
-                    ZqlError::bad_request(ApiMsg::RestoreSourceMustBeUploadOrHistory.text()).into(),
-                );
+                return Err(ZqlError::bad_request(
+                    ApiMsg::RestoreSourceMustBeUploadOrHistory.text(),
+                )
+                .into());
             }
         };
         let root = store
@@ -382,7 +386,9 @@ impl RestoreRequest {
             actor: Some(ctx.actor.clone()),
         };
         let target = store.get_connection(self.target_connection_id)?;
-        if !explicit_native && format_requires_native_tool(self.file_format.as_deref(), Some(&request.source_name)) {
+        if !explicit_native
+            && format_requires_native_tool(self.file_format.as_deref(), Some(&request.source_name))
+        {
             ctx.require_non_pat()?;
             ctx.require_admin()?;
         }
@@ -499,12 +505,7 @@ pub(super) async fn post_restore_start(
         .services
         .ops
         .restore
-        .submit_with_options(
-            &request,
-            req.unscoped_mutation_confirmed,
-            native_opts,
-            file,
-        )
+        .submit_with_options(&request, req.unscoped_mutation_confirmed, native_opts, file)
         .await?;
     Ok((StatusCode::ACCEPTED, Json(public_job(&job))))
 }

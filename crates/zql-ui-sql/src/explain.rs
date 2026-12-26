@@ -37,9 +37,14 @@ pub fn classify_explain_operator_for(
             let t = val.as_display_string();
             let up = t.trim().to_ascii_uppercase();
             match up.as_str() {
-                "ALL" => return Some((ExplainMsg::OpAllFullTable.get(locale), ExplainOpRisk::High)),
+                "ALL" => {
+                    return Some((ExplainMsg::OpAllFullTable.get(locale), ExplainOpRisk::High));
+                }
                 "INDEX" => {
-                    return Some((ExplainMsg::OpIndexFullScan.get(locale), ExplainOpRisk::Medium));
+                    return Some((
+                        ExplainMsg::OpIndexFullScan.get(locale),
+                        ExplainOpRisk::Medium,
+                    ));
                 }
                 "CONST" | "SYSTEM" => return Some(("CONST", ExplainOpRisk::Efficient)),
                 "EQ_REF" => return Some(("EQ_REF", ExplainOpRisk::Efficient)),
@@ -47,7 +52,10 @@ pub fn classify_explain_operator_for(
                     return Some((ExplainMsg::OpRefIndex.get(locale), ExplainOpRisk::Efficient));
                 }
                 "RANGE" => {
-                    return Some((ExplainMsg::OpRangeIndex.get(locale), ExplainOpRisk::Efficient));
+                    return Some((
+                        ExplainMsg::OpRangeIndex.get(locale),
+                        ExplainOpRisk::Efficient,
+                    ));
                 }
                 _ => {}
             }
@@ -88,7 +96,9 @@ pub fn classify_explain_operator_for(
         Some(("INDEX SCAN", ExplainOpRisk::Efficient))
     } else if up.contains("HASH JOIN") {
         Some(("HASH JOIN", ExplainOpRisk::Medium))
-    } else if up.starts_with("SORT") || up.contains("->  SORT") || up.contains("PHYSICALOP=\"SORT\"")
+    } else if up.starts_with("SORT")
+        || up.contains("->  SORT")
+        || up.contains("PHYSICALOP=\"SORT\"")
     {
         Some(("SORT", ExplainOpRisk::Medium))
     } else {
@@ -146,7 +156,14 @@ pub fn extract_explain_row_metric(columns: &[ResultColumn], row: &[CellValue]) -
     }
 
     // 2. Tabular EXPLAIN columns (`cost`, `total_cost`, `subtree_cost`, `rows`, `cardinality`)
-    for target in ["cost", "total_cost", "subtree_cost", "est_rows", "rows", "cardinality"] {
+    for target in [
+        "cost",
+        "total_cost",
+        "subtree_cost",
+        "est_rows",
+        "rows",
+        "cardinality",
+    ] {
         for (ci, col) in columns.iter().enumerate() {
             if col.label.eq_ignore_ascii_case(target)
                 && let Some(val) = row.get(ci)
@@ -222,10 +239,7 @@ impl Render for ExplainInsightsView {
             .iter()
             .map(|r| extract_explain_row_metric(&resp.result.columns, r))
             .collect();
-        let max_metric = metrics
-            .iter()
-            .filter_map(|m| *m)
-            .fold(0.0_f64, f64::max);
+        let max_metric = metrics.iter().filter_map(|m| *m).fold(0.0_f64, f64::max);
         let show_heat_col = max_metric > 0.0;
         let high_risk_count = resp
             .result
@@ -277,13 +291,15 @@ impl Render for ExplainInsightsView {
                             &tokens,
                         )
                     }))
-                    .children((high_risk_count == 0 && !resp.result.rows.is_empty()).then(|| {
-                        tinted_badge(
-                            ExplainMsg::IndexPathFriendly.get(locale),
-                            tokens.success,
-                            &tokens,
-                        )
-                    })),
+                    .children(
+                        (high_risk_count == 0 && !resp.result.rows.is_empty()).then(|| {
+                            tinted_badge(
+                                ExplainMsg::IndexPathFriendly.get(locale),
+                                tokens.success,
+                                &tokens,
+                            )
+                        }),
+                    ),
             )
             .child(
                 div()
@@ -418,7 +434,7 @@ impl Render for ExplainInsightsView {
                 .filter(|_| max_metric > 0.0)
                 .map(|m| ((m / max_metric) as f32).clamp(0.0, 1.0));
             let is_bottleneck = ratio.is_some_and(|r| r >= 0.75)
-                || ( !show_heat_col && matches!(op_badge, Some((_, ExplainOpRisk::High))) );
+                || (!show_heat_col && matches!(op_badge, Some((_, ExplainOpRisk::High))));
 
             let bg = if is_bottleneck {
                 ThemeTokens::color_alpha(tokens.danger, if is_dark { 0.09 } else { 0.05 })
@@ -463,16 +479,16 @@ impl Render for ExplainInsightsView {
                 // Attach scan-type semantic badge on the first primary plan text column
                 if ((single_col_plan && cix == 0)
                     || (!single_col_plan
-                        && resp
-                            .result
-                            .columns
-                            .get(cix)
-                            .is_some_and(|c| {
-                                matches!(
-                                    c.label.to_ascii_lowercase().as_str(),
-                                    "type" | "operation" | "detail" | "query plan" | "plan_table_output"
-                                )
-                            })))
+                        && resp.result.columns.get(cix).is_some_and(|c| {
+                            matches!(
+                                c.label.to_ascii_lowercase().as_str(),
+                                "type"
+                                    | "operation"
+                                    | "detail"
+                                    | "query plan"
+                                    | "plan_table_output"
+                            )
+                        })))
                     && let Some((tag, risk)) = op_badge
                 {
                     let accent = match risk {
@@ -553,14 +569,12 @@ impl Render for ExplainInsightsView {
                         .items_center()
                         .justify_end()
                         .gap(px(SPACE_SM))
-                        .child(
-                            div().w(px(72.0)).flex_shrink_0().child(progress_bar(
-                                SharedString::from(format!("explain-heat-{rix}")),
-                                Some((r * 100.0).max(4.0)),
-                                bar_hex,
-                                6.0,
-                            )),
-                        )
+                        .child(div().w(px(72.0)).flex_shrink_0().child(progress_bar(
+                            SharedString::from(format!("explain-heat-{rix}")),
+                            Some((r * 100.0).max(4.0)),
+                            bar_hex,
+                            6.0,
+                        )))
                         .child(
                             div()
                                 .w(px(34.0))
@@ -672,11 +686,17 @@ mod tests {
         ];
         assert_eq!(
             classify_explain_operator_for(&mysql_cols, &mysql_all, Locale::ZhCn),
-            Some((ExplainMsg::OpAllFullTable.get(Locale::ZhCn), ExplainOpRisk::High))
+            Some((
+                ExplainMsg::OpAllFullTable.get(Locale::ZhCn),
+                ExplainOpRisk::High
+            ))
         );
         assert_eq!(
             classify_explain_operator_for(&mysql_cols, &mysql_all, Locale::ZhTw),
-            Some((ExplainMsg::OpAllFullTable.get(Locale::ZhTw), ExplainOpRisk::High))
+            Some((
+                ExplainMsg::OpAllFullTable.get(Locale::ZhTw),
+                ExplainOpRisk::High
+            ))
         );
         assert_eq!(
             classify_explain_operator_for(&mysql_cols, &mysql_all, Locale::En),

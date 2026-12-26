@@ -103,7 +103,11 @@ impl IpRule {
             let prefix: u32 = prefix_part.trim().parse().ok()?;
             match ip {
                 IpAddr::V4(v4) if prefix <= 32 => {
-                    let mask = if prefix == 0 { 0 } else { !0u32 << (32 - prefix) };
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        !0u32 << (32 - prefix)
+                    };
                     let net = u32::from(v4) & mask;
                     Some(Self::V4 { net, mask })
                 }
@@ -445,15 +449,12 @@ pub async fn host_and_origin_guard_middleware(
                 .into_response();
             }
         },
-        (None, _) => req
-            .uri()
-            .authority()
-            .map(|a| a.as_str().trim().to_string()),
+        (None, _) => req.uri().authority().map(|a| a.as_str().trim().to_string()),
     };
 
     // 1. Loopback Host validation (DNS Rebinding defense)
-    let bypass_for_trusted_proxy = cfg.mode == ServerMode::Web
-        && peer_ip.is_some_and(|ip| cfg.trusted_proxies.is_trusted(ip));
+    let bypass_for_trusted_proxy =
+        cfg.mode == ServerMode::Web && peer_ip.is_some_and(|ip| cfg.trusted_proxies.is_trusted(ip));
     if cfg.loopback_only && !bypass_for_trusted_proxy {
         if let Some(ref host) = host_header {
             if !is_allowed_loopback_host(host) {
@@ -477,10 +478,7 @@ pub async fn host_and_origin_guard_middleware(
     // 2. Server-side Origin / Sec-Fetch-Site enforcement for non-safe `/api/*` requests
     let path = req.uri().path();
     let is_api_path = path == "/api" || path.starts_with("/api/");
-    let is_unsafe_method = !matches!(
-        *req.method(),
-        Method::GET | Method::HEAD | Method::OPTIONS
-    );
+    let is_unsafe_method = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if is_api_path && is_unsafe_method {
         let mut sfs_values = req.headers().get_all("sec-fetch-site").iter();
         let sec_fetch_site = match (sfs_values.next(), sfs_values.next()) {
@@ -704,7 +702,12 @@ impl RateBucketMap {
         }
     }
 
-    fn count_and_oldest(&mut self, key: &str, now: Instant, window: Duration) -> (usize, Option<Instant>) {
+    fn count_and_oldest(
+        &mut self,
+        key: &str,
+        now: Instant,
+        window: Duration,
+    ) -> (usize, Option<Instant>) {
         let oldest = self.prune_key(key, now, window);
         let count = self.entries.get(key).map_or(0, VecDeque::len);
         (count, oldest)
@@ -888,7 +891,8 @@ mod tests {
         let trusted_peer: IpAddr = "10.1.2.3".parse().unwrap();
         let untrusted_peer: IpAddr = "203.0.113.5".parse().unwrap();
 
-        let (remote, xff) = proxies.resolve_client(Some(trusted_peer), Some("198.51.100.7, 10.0.0.2"));
+        let (remote, xff) =
+            proxies.resolve_client(Some(trusted_peer), Some("198.51.100.7, 10.0.0.2"));
         assert_eq!(remote.as_deref(), Some("198.51.100.7"));
         assert_eq!(xff.as_deref(), Some("198.51.100.7, 10.0.0.2"));
 
@@ -898,16 +902,12 @@ mod tests {
 
         // R-18: port stripping works AND encountering an invalid token right-to-left immediately
         // stops traversal and falls back to peer_ip instead of skipping malformed tokens.
-        let (remote_port, _) = proxies.resolve_client(
-            Some(trusted_peer),
-            Some("198.51.100.9:54321, [::1]:8080"),
-        );
+        let (remote_port, _) =
+            proxies.resolve_client(Some(trusted_peer), Some("198.51.100.9:54321, [::1]:8080"));
         assert_eq!(remote_port.as_deref(), Some("198.51.100.9"));
 
-        let (remote_invalid, _) = proxies.resolve_client(
-            Some(trusted_peer),
-            Some("198.51.100.7, unknown, 10.0.0.2"),
-        );
+        let (remote_invalid, _) =
+            proxies.resolve_client(Some(trusted_peer), Some("198.51.100.7, unknown, 10.0.0.2"));
         assert_eq!(remote_invalid.as_deref(), Some("10.1.2.3"));
     }
 
@@ -921,25 +921,43 @@ mod tests {
         assert!(is_allowed_loopback_host("[::1]:15173"));
 
         assert!(!is_allowed_loopback_host("rebind.attacker.example:15173"));
-        assert!(!is_allowed_loopback_host("localhost.attacker.example:15173"));
+        assert!(!is_allowed_loopback_host(
+            "localhost.attacker.example:15173"
+        ));
         assert!(!is_allowed_loopback_host("127.0.0.1.attacker.example"));
         assert!(!is_allowed_loopback_host("user@127.0.0.1:15173"));
         assert!(!is_allowed_loopback_host("127.0.0.1:notaport"));
         assert!(!is_allowed_loopback_host("0.0.0.0:15173"));
 
-        assert!(origin_matches_host("http://127.0.0.1:15173", "127.0.0.1:15173"));
-        assert!(origin_matches_host("http://localhost:8080", "LOCALHOST:8080"));
+        assert!(origin_matches_host(
+            "http://127.0.0.1:15173",
+            "127.0.0.1:15173"
+        ));
+        assert!(origin_matches_host(
+            "http://localhost:8080",
+            "LOCALHOST:8080"
+        ));
         assert!(origin_matches_host("http://[::1]:8080", "[::1]:8080"));
-        assert!(!origin_matches_host("http://127.0.0.1:3000", "127.0.0.1:15173"));
-        assert!(!origin_matches_host("https://evil.example", "127.0.0.1:15173"));
+        assert!(!origin_matches_host(
+            "http://127.0.0.1:3000",
+            "127.0.0.1:15173"
+        ));
+        assert!(!origin_matches_host(
+            "https://evil.example",
+            "127.0.0.1:15173"
+        ));
     }
 
     #[test]
     fn cors_rejects_wildcard_in_web_or_local_mode() {
         assert!(build_cors_layer(ServerMode::Web, AuthMode::Local, &["*".into()]).is_err());
         assert!(
-            build_cors_layer(ServerMode::Web, AuthMode::Local, &["https://*.example.com".into()])
-                .is_err()
+            build_cors_layer(
+                ServerMode::Web,
+                AuthMode::Local,
+                &["https://*.example.com".into()]
+            )
+            .is_err()
         );
         assert!(
             build_cors_layer(

@@ -1,14 +1,14 @@
 use crate::i18n::coordinator as i18n;
 use crate::i18n::coordinator::CoordMsg;
 use chrono::Utc;
-use zql_core::{ErrorCode, ZqlError, ZqlResult};
-use zql_store::Store;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 use tokio_util::sync::CancellationToken;
+use zql_core::{ErrorCode, ZqlError, ZqlResult};
+use zql_store::Store;
 
 /// Default worker pool bounds (matching ZQL's bounded background executors).
 pub const DEFAULT_BACKUP_WORKERS: usize = 2;
@@ -175,7 +175,9 @@ impl BackgroundTaskCoordinator {
             active: RwLock::new(HashMap::new()),
             backup_sem: Arc::new(Semaphore::new(backup_workers.max(1))),
             sql_file_sem: Arc::new(Semaphore::new(sql_file_workers.max(1))),
-            migration_sem: Arc::new(Semaphore::new(migration_workers.clamp(1, MAX_MIGRATION_WORKERS))),
+            migration_sem: Arc::new(Semaphore::new(
+                migration_workers.clamp(1, MAX_MIGRATION_WORKERS),
+            )),
             driver_install_sem: Arc::new(Semaphore::new(1)),
             events,
         }
@@ -264,15 +266,8 @@ impl BackgroundTaskCoordinator {
         title: impl Into<String>,
         progress_total: u64,
     ) -> ZqlResult<OperationGuard> {
-        self.register_guarded_for_connections(
-            id,
-            kind,
-            connection_id,
-            &[],
-            title,
-            progress_total,
-        )
-        .await
+        self.register_guarded_for_connections(id, kind, connection_id, &[], title, progress_total)
+            .await
     }
 
     /// Like [`Self::register_guarded`], also associating additional connection IDs (e.g. source
@@ -356,10 +351,9 @@ impl BackgroundTaskCoordinator {
 
         if let Some(cid) = connection_id {
             if is_heavy_connection_op(kind) {
-                if let Some(existing) = guard
-                    .values()
-                    .find(|op| op.item.connection_id == Some(cid) && is_heavy_connection_op(op.item.kind))
-                {
+                if let Some(existing) = guard.values().find(|op| {
+                    op.item.connection_id == Some(cid) && is_heavy_connection_op(op.item.kind)
+                }) {
                     return Err(heavy_op_conflict_error(kind, &existing.item));
                 }
             } else if is_script_op(kind) {
@@ -514,7 +508,10 @@ impl BackgroundTaskCoordinator {
 
     /// Returns all active background operations currently using `connection_id`,
     /// sorted by `started_at` (R-11).
-    pub async fn active_tasks_for_connection(&self, connection_id: i64) -> Vec<ActiveOperationItem> {
+    pub async fn active_tasks_for_connection(
+        &self,
+        connection_id: i64,
+    ) -> Vec<ActiveOperationItem> {
         let guard = self
             .active
             .read()
@@ -568,9 +565,9 @@ impl ActiveOperationsSnapshot {
             match it.kind {
                 OperationKind::Backup => snap.backups += 1,
                 OperationKind::Restore => snap.restores += 1,
-                OperationKind::SqlFile | OperationKind::CommandWindow | OperationKind::DataTransfer => {
-                    snap.sql_files += 1
-                }
+                OperationKind::SqlFile
+                | OperationKind::CommandWindow
+                | OperationKind::DataTransfer => snap.sql_files += 1,
                 OperationKind::ScheduledQuery => snap.scheduled_queries += 1,
                 OperationKind::Migration => snap.migrations += 1,
                 // 驱动安装只计入总数和任务列表，保留现有快照字段。
@@ -851,7 +848,13 @@ mod tests {
             store, tx, 2, 4, 2,
         ));
         let guard = coord
-            .register_guarded("op-throttle", OperationKind::SqlFile, Some(1), "big.sql", 1000)
+            .register_guarded(
+                "op-throttle",
+                OperationKind::SqlFile,
+                Some(1),
+                "big.sql",
+                1000,
+            )
             .await
             .unwrap();
 
@@ -859,28 +862,41 @@ mod tests {
         assert!(rx.try_recv().is_ok());
 
         // Phase change from PREPARING -> STREAMING broadcasts immediately
-        guard.update_progress(Some("STREAMING"), 1, Some(1000)).await;
+        guard
+            .update_progress(Some("STREAMING"), 1, Some(1000))
+            .await;
         assert!(rx.try_recv().is_ok());
 
         // Rapid same-phase updates within 150ms update in-memory state without broadcasting
         for i in 2..=50 {
-            guard.update_progress(Some("STREAMING"), i, Some(1000)).await;
+            guard
+                .update_progress(Some("STREAMING"), i, Some(1000))
+                .await;
         }
-        assert!(rx.try_recv().is_err(), "same-phase updates <150ms must be throttled");
+        assert!(
+            rx.try_recv().is_err(),
+            "same-phase updates <150ms must be throttled"
+        );
         let snap = coord.snapshot(None).await;
         assert_eq!(snap.items[0].progress_current, 50);
 
         // After 150ms window, next update broadcasts immediately
         tokio::time::sleep(Duration::from_millis(160)).await;
-        guard.update_progress(Some("STREAMING"), 51, Some(1000)).await;
+        guard
+            .update_progress(Some("STREAMING"), 51, Some(1000))
+            .await;
         assert!(rx.try_recv().is_ok());
 
         // Phase change broadcasts immediately even right after a broadcast
-        guard.update_progress(Some("COMMITTING"), 51, Some(1000)).await;
+        guard
+            .update_progress(Some("COMMITTING"), 51, Some(1000))
+            .await;
         assert!(rx.try_recv().is_ok());
 
         // Reaching progress_total broadcasts immediately
-        guard.update_progress(Some("COMMITTING"), 1000, Some(1000)).await;
+        guard
+            .update_progress(Some("COMMITTING"), 1000, Some(1000))
+            .await;
         assert!(rx.try_recv().is_ok());
 
         guard.finish();

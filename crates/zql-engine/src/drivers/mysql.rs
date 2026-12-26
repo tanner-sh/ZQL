@@ -1,24 +1,24 @@
+use super::{
+    ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult, parse_endpoint,
+    sanitize_jdbc_url_for_display,
+};
 use crate::i18n::drivers::{
     DriverMsg, format_mysql_connect_failed, format_mysql_exec_failed,
     format_mysql_parse_url_failed, format_mysql_tls_connect_failed, format_sql_timeout,
 };
-use super::{
-    parse_endpoint, sanitize_jdbc_url_for_display, ConnectParams, DatabaseServerInfo, DbSession,
-    RawObjectSummary, RawQueryResult,
-};
 use async_trait::async_trait;
-use zql_core::{
-    CellValue, ColumnInfo, DbType, ErrorCode, ExtraResultSet, ForeignKeyInfo, IndexInfo,
-    ResultColumn, ZqlError, ZqlResult,
-};
 use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Column, Conn, OptsBuilder, Params, Row, SslOpts, Value as MysqlValue};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+use zql_core::{
+    CellValue, ColumnInfo, DbType, ErrorCode, ExtraResultSet, ForeignKeyInfo, IndexInfo,
+    ResultColumn, ZqlError, ZqlResult,
+};
 
 const MAX_EXTRA_RESULT_SETS: usize = 20;
 
@@ -89,7 +89,9 @@ fn build_mysql_ssl_opts(pref: MySqlSslPreference) -> Option<SslOpts> {
                 .with_danger_accept_invalid_certs(true)
                 .with_danger_skip_domain_validation(true),
         ),
-        MySqlSslPreference::VerifyCa => Some(SslOpts::default().with_danger_skip_domain_validation(true)),
+        MySqlSslPreference::VerifyCa => {
+            Some(SslOpts::default().with_danger_skip_domain_validation(true))
+        }
         MySqlSslPreference::VerifyIdentity => Some(SslOpts::default()),
     }
 }
@@ -133,8 +135,16 @@ impl MySqlSession {
         let mut base_builder = OptsBuilder::default()
             .ip_or_hostname(ep.host)
             .tcp_port(ep.port)
-            .user(if params.username.is_empty() { None } else { Some(params.username.clone()) })
-            .pass(if params.password.is_empty() { None } else { Some(params.password.clone()) });
+            .user(if params.username.is_empty() {
+                None
+            } else {
+                Some(params.username.clone())
+            })
+            .pass(if params.password.is_empty() {
+                None
+            } else {
+                Some(params.password.clone())
+            });
         if !ep.database.is_empty() {
             base_builder = base_builder.db_name(Some(ep.database));
         }
@@ -450,19 +460,39 @@ pub(crate) fn format_mysql_wire_type(
         ColumnType::MYSQL_TYPE_GEOMETRY => "geometry",
         ColumnType::MYSQL_TYPE_VECTOR => "vector",
         ColumnType::MYSQL_TYPE_TINY_BLOB => {
-            if is_binary_charset { "tinyblob" } else { "tinytext" }
+            if is_binary_charset {
+                "tinyblob"
+            } else {
+                "tinytext"
+            }
         }
         ColumnType::MYSQL_TYPE_MEDIUM_BLOB => {
-            if is_binary_charset { "mediumblob" } else { "mediumtext" }
+            if is_binary_charset {
+                "mediumblob"
+            } else {
+                "mediumtext"
+            }
         }
         ColumnType::MYSQL_TYPE_LONG_BLOB => {
-            if is_binary_charset { "longblob" } else { "longtext" }
+            if is_binary_charset {
+                "longblob"
+            } else {
+                "longtext"
+            }
         }
         ColumnType::MYSQL_TYPE_BLOB => {
-            if is_binary_charset { "blob" } else { "text" }
+            if is_binary_charset {
+                "blob"
+            } else {
+                "text"
+            }
         }
         ColumnType::MYSQL_TYPE_VARCHAR | ColumnType::MYSQL_TYPE_VAR_STRING => {
-            if is_binary_charset { "varbinary" } else { "varchar" }
+            if is_binary_charset {
+                "varbinary"
+            } else {
+                "varchar"
+            }
         }
         ColumnType::MYSQL_TYPE_STRING => {
             if flags.contains(ColumnFlags::ENUM_FLAG) {
@@ -533,13 +563,11 @@ fn build_mysql_columns(cols: &[Column]) -> Vec<ResultColumn> {
 /// Lightweight MySQL / MariaDB / OceanBase-MySQL object listing SQL:
 /// avoids selecting `TABLE_COMMENT` / dynamic statistics columns so MySQL can stay on its
 /// fast metadata path without opening table definitions or InnoDB stats for large schemas.
-pub(crate) const MYSQL_LIST_OBJECTS_SQL: &str =
-    "SELECT TABLE_SCHEMA, TABLE_NAME, CASE TABLE_TYPE WHEN 'VIEW' THEN 'VIEW' ELSE 'TABLE' END \
+pub(crate) const MYSQL_LIST_OBJECTS_SQL: &str = "SELECT TABLE_SCHEMA, TABLE_NAME, CASE TABLE_TYPE WHEN 'VIEW' THEN 'VIEW' ELSE 'TABLE' END \
      FROM information_schema.TABLES WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) ORDER BY TABLE_TYPE, TABLE_NAME";
 
 /// On-demand batch table/view remarks query for MySQL-compatible dialects.
-pub(crate) const MYSQL_LIST_OBJECT_REMARKS_SQL: &str =
-    "SELECT TABLE_NAME, TABLE_COMMENT \
+pub(crate) const MYSQL_LIST_OBJECT_REMARKS_SQL: &str = "SELECT TABLE_NAME, TABLE_COMMENT \
      FROM information_schema.TABLES \
      WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_COMMENT IS NOT NULL AND TABLE_COMMENT <> ''";
 
@@ -931,7 +959,11 @@ impl DbSession for MySqlSession {
             Ok(Err(e)) => Err(mysql_err(e)),
             Err(_) => {
                 self.broken.store(true, Ordering::Release);
-                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(15)))
+                Err(ZqlError::new(
+                    408,
+                    ErrorCode::SqlTimeout,
+                    format_sql_timeout(15),
+                ))
             }
         }
     }
@@ -948,7 +980,11 @@ impl DbSession for MySqlSession {
             Ok(Err(e)) => Err(mysql_err(e)),
             Err(_) => {
                 self.broken.store(true, Ordering::Release);
-                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(30)))
+                Err(ZqlError::new(
+                    408,
+                    ErrorCode::SqlTimeout,
+                    format_sql_timeout(30),
+                ))
             }
         }
     }
@@ -968,14 +1004,21 @@ impl DbSession for MySqlSession {
             }
             Err(_) => {
                 self.broken.store(true, Ordering::Release);
-                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(15)))
+                Err(ZqlError::new(
+                    408,
+                    ErrorCode::SqlTimeout,
+                    format_sql_timeout(15),
+                ))
             }
         }
     }
 
     async fn current_namespace(&self) -> ZqlResult<Option<String>> {
         let mut conn = self.conn.lock().await;
-        let db: Option<Option<String>> = conn.query_first("SELECT DATABASE()").await.map_err(mysql_err)?;
+        let db: Option<Option<String>> = conn
+            .query_first("SELECT DATABASE()")
+            .await
+            .map_err(mysql_err)?;
         Ok(db.flatten())
     }
 
@@ -1023,7 +1066,11 @@ impl DbSession for MySqlSession {
             .collect())
     }
 
-    async fn inspect_columns(&self, namespace: Option<&str>, table: &str) -> ZqlResult<Vec<ColumnInfo>> {
+    async fn inspect_columns(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> ZqlResult<Vec<ColumnInfo>> {
         let mut conn = self.conn.lock().await;
         let rows: Vec<(String, String, String, Option<String>, String, String, Option<String>)> = conn
             .exec(
@@ -1036,22 +1083,28 @@ impl DbSession for MySqlSession {
             .map_err(mysql_err)?;
         Ok(rows
             .into_iter()
-            .map(|(name, ty, nullable, dflt, key, extra, comment)| ColumnInfo {
-                name,
-                type_name: ty,
-                column_size: None,
-                decimal_digits: None,
-                nullable: nullable.eq_ignore_ascii_case("YES"),
-                default_value: dflt,
-                primary_key: key.eq_ignore_ascii_case("PRI"),
-                auto_increment: extra.to_ascii_lowercase().contains("auto_increment"),
-                remarks: comment.filter(|c| !c.is_empty()),
-                extra: if extra.is_empty() { None } else { Some(extra) },
-            })
+            .map(
+                |(name, ty, nullable, dflt, key, extra, comment)| ColumnInfo {
+                    name,
+                    type_name: ty,
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: nullable.eq_ignore_ascii_case("YES"),
+                    default_value: dflt,
+                    primary_key: key.eq_ignore_ascii_case("PRI"),
+                    auto_increment: extra.to_ascii_lowercase().contains("auto_increment"),
+                    remarks: comment.filter(|c| !c.is_empty()),
+                    extra: if extra.is_empty() { None } else { Some(extra) },
+                },
+            )
             .collect())
     }
 
-    async fn inspect_indexes(&self, namespace: Option<&str>, table: &str) -> ZqlResult<Vec<IndexInfo>> {
+    async fn inspect_indexes(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> ZqlResult<Vec<IndexInfo>> {
         let mut conn = self.conn.lock().await;
         let rows: Vec<(String, i64, String, String)> = conn
             .exec(
@@ -1083,7 +1136,11 @@ impl DbSession for MySqlSession {
         Ok(order.into_iter().filter_map(|k| map.remove(&k)).collect())
     }
 
-    async fn inspect_foreign_keys(&self, namespace: Option<&str>, table: &str) -> ZqlResult<Vec<ForeignKeyInfo>> {
+    async fn inspect_foreign_keys(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> ZqlResult<Vec<ForeignKeyInfo>> {
         let mut conn = self.conn.lock().await;
         let rows: Vec<(String, String, String, String, String)> = conn
             .exec(
@@ -1133,18 +1190,21 @@ impl DbSession for MySqlSession {
 
         let mut cols_by_table: HashMap<String, Vec<ColumnInfo>> = HashMap::new();
         for (table_name, name, ty, nullable, dflt, key, extra, comment) in col_rows {
-            cols_by_table.entry(table_name).or_default().push(ColumnInfo {
-                name,
-                type_name: ty,
-                column_size: None,
-                decimal_digits: None,
-                nullable: nullable.eq_ignore_ascii_case("YES"),
-                default_value: dflt,
-                primary_key: key.eq_ignore_ascii_case("PRI"),
-                auto_increment: extra.to_ascii_lowercase().contains("auto_increment"),
-                remarks: comment.filter(|c| !c.is_empty()),
-                extra: if extra.is_empty() { None } else { Some(extra) },
-            });
+            cols_by_table
+                .entry(table_name)
+                .or_default()
+                .push(ColumnInfo {
+                    name,
+                    type_name: ty,
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: nullable.eq_ignore_ascii_case("YES"),
+                    default_value: dflt,
+                    primary_key: key.eq_ignore_ascii_case("PRI"),
+                    auto_increment: extra.to_ascii_lowercase().contains("auto_increment"),
+                    remarks: comment.filter(|c| !c.is_empty()),
+                    extra: if extra.is_empty() { None } else { Some(extra) },
+                });
         }
 
         let fk_rows: Vec<(String, String, String, String, String, String)> = conn
@@ -1160,22 +1220,33 @@ impl DbSession for MySqlSession {
 
         let mut fks_by_table: HashMap<String, Vec<ForeignKeyInfo>> = HashMap::new();
         for (table_name, n, col, rs, rt, rc) in fk_rows {
-            fks_by_table.entry(table_name).or_default().push(ForeignKeyInfo {
-                name: Some(n),
-                column: col,
-                referenced_schema: Some(rs),
-                referenced_table: rt,
-                referenced_column: rc,
-            });
+            fks_by_table
+                .entry(table_name)
+                .or_default()
+                .push(ForeignKeyInfo {
+                    name: Some(n),
+                    column: col,
+                    referenced_schema: Some(rs),
+                    referenced_table: rt,
+                    referenced_column: rc,
+                });
         }
 
         Ok(Some((cols_by_table, fks_by_table)))
     }
 
-    async fn inspect_ddl(&self, namespace: Option<&str>, object_name: &str) -> ZqlResult<Option<String>> {
+    async fn inspect_ddl(
+        &self,
+        namespace: Option<&str>,
+        object_name: &str,
+    ) -> ZqlResult<Option<String>> {
         let mut conn = self.conn.lock().await;
         let q = match namespace.filter(|s| !s.is_empty()) {
-            Some(ns) => format!("SHOW CREATE TABLE `{}`.`{}`", ns.replace('`', "``"), object_name.replace('`', "``")),
+            Some(ns) => format!(
+                "SHOW CREATE TABLE `{}`.`{}`",
+                ns.replace('`', "``"),
+                object_name.replace('`', "``")
+            ),
             None => format!("SHOW CREATE TABLE `{}`", object_name.replace('`', "``")),
         };
         let row: Option<Row> = conn.query_first(q).await.map_err(mysql_err)?;
@@ -1194,27 +1265,63 @@ mod tests {
     #[test]
     fn text_protocol_restores_mysql_ints_floats_bits_and_keeps_decimals_exact() {
         assert_eq!(
-            from_mysql_bytes_typed(b"42".to_vec(), Some(ColumnType::MYSQL_TYPE_LONG), None, Some(63), None),
+            from_mysql_bytes_typed(
+                b"42".to_vec(),
+                Some(ColumnType::MYSQL_TYPE_LONG),
+                None,
+                Some(63),
+                None
+            ),
             CellValue::Int(42)
         );
         assert_eq!(
-            from_mysql_bytes_typed(b"-9000000000".to_vec(), Some(ColumnType::MYSQL_TYPE_LONGLONG), None, Some(63), None),
+            from_mysql_bytes_typed(
+                b"-9000000000".to_vec(),
+                Some(ColumnType::MYSQL_TYPE_LONGLONG),
+                None,
+                Some(63),
+                None
+            ),
             CellValue::Int(-9_000_000_000)
         );
         assert_eq!(
-            from_mysql_bytes_typed(b"3.5".to_vec(), Some(ColumnType::MYSQL_TYPE_DOUBLE), None, Some(63), None),
+            from_mysql_bytes_typed(
+                b"3.5".to_vec(),
+                Some(ColumnType::MYSQL_TYPE_DOUBLE),
+                None,
+                Some(63),
+                None
+            ),
             CellValue::Float(3.5)
         );
         assert_eq!(
-            from_mysql_bytes_typed(vec![1u8], Some(ColumnType::MYSQL_TYPE_BIT), Some(1), Some(63), None),
+            from_mysql_bytes_typed(
+                vec![1u8],
+                Some(ColumnType::MYSQL_TYPE_BIT),
+                Some(1),
+                Some(63),
+                None
+            ),
             CellValue::Bool(true)
         );
         assert_eq!(
-            from_mysql_bytes_typed(vec![0u8], Some(ColumnType::MYSQL_TYPE_BIT), Some(1), Some(63), None),
+            from_mysql_bytes_typed(
+                vec![0u8],
+                Some(ColumnType::MYSQL_TYPE_BIT),
+                Some(1),
+                Some(63),
+                None
+            ),
             CellValue::Bool(false)
         );
         assert_eq!(
-            from_mysql_bytes_typed(b"123.45".to_vec(), Some(ColumnType::MYSQL_TYPE_NEWDECIMAL), None, Some(63), None),
+            from_mysql_bytes_typed(
+                b"123.45".to_vec(),
+                Some(ColumnType::MYSQL_TYPE_NEWDECIMAL),
+                None,
+                Some(63),
+                None
+            ),
             CellValue::String("123.45".into())
         );
     }
@@ -1348,19 +1455,31 @@ mod tests {
         assert_eq!(parse_mysql_ssl_preference(&p), MySqlSslPreference::VerifyCa);
 
         p.insert("sslMode".into(), "VERIFY_IDENTITY".into());
-        assert_eq!(parse_mysql_ssl_preference(&p), MySqlSslPreference::VerifyIdentity);
+        assert_eq!(
+            parse_mysql_ssl_preference(&p),
+            MySqlSslPreference::VerifyIdentity
+        );
 
         p.insert("sslMode".into(), "PREFERRED".into());
-        assert_eq!(parse_mysql_ssl_preference(&p), MySqlSslPreference::Preferred);
+        assert_eq!(
+            parse_mysql_ssl_preference(&p),
+            MySqlSslPreference::Preferred
+        );
 
         p.insert("sslMode".into(), "DISABLED".into());
         assert_eq!(parse_mysql_ssl_preference(&p), MySqlSslPreference::Disabled);
 
         let mut legacy = HashMap::new();
         legacy.insert("useSSL".into(), "true".into());
-        assert_eq!(parse_mysql_ssl_preference(&legacy), MySqlSslPreference::VerifyIdentity);
+        assert_eq!(
+            parse_mysql_ssl_preference(&legacy),
+            MySqlSslPreference::VerifyIdentity
+        );
         legacy.insert("verifyServerCertificate".into(), "false".into());
-        assert_eq!(parse_mysql_ssl_preference(&legacy), MySqlSslPreference::Required);
+        assert_eq!(
+            parse_mysql_ssl_preference(&legacy),
+            MySqlSslPreference::Required
+        );
 
         assert!(should_skip_show_warnings("  show warnings;"));
         assert!(should_skip_show_warnings("SHOW ERRORS"));
@@ -1370,8 +1489,13 @@ mod tests {
     #[test]
     fn formats_mysql_wire_column_types_instead_of_debug_enum_prefix() {
         assert_eq!(
-            format_mysql_wire_type(ColumnType::MYSQL_TYPE_VAR_STRING, ColumnFlags::empty(), 45, 255)
-                .as_deref(),
+            format_mysql_wire_type(
+                ColumnType::MYSQL_TYPE_VAR_STRING,
+                ColumnFlags::empty(),
+                45,
+                255
+            )
+            .as_deref(),
             Some("varchar")
         );
         assert_eq!(
@@ -1390,13 +1514,23 @@ mod tests {
             Some("tinyint(1)")
         );
         assert_eq!(
-            format_mysql_wire_type(ColumnType::MYSQL_TYPE_BLOB, ColumnFlags::BLOB_FLAG, 45, 65535)
-                .as_deref(),
+            format_mysql_wire_type(
+                ColumnType::MYSQL_TYPE_BLOB,
+                ColumnFlags::BLOB_FLAG,
+                45,
+                65535
+            )
+            .as_deref(),
             Some("text")
         );
         assert_eq!(
-            format_mysql_wire_type(ColumnType::MYSQL_TYPE_BLOB, ColumnFlags::BLOB_FLAG, 63, 65535)
-                .as_deref(),
+            format_mysql_wire_type(
+                ColumnType::MYSQL_TYPE_BLOB,
+                ColumnFlags::BLOB_FLAG,
+                63,
+                65535
+            )
+            .as_deref(),
             Some("blob")
         );
         assert_eq!(

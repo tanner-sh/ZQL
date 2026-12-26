@@ -1,19 +1,19 @@
 use crate::i18n::settings::SettingsMsg;
 use gpui_kit::{AsyncWindowContext, Entity, WeakEntity, Window};
+use rusqlite::{OptionalExtension, params};
+use std::future::Future;
+use std::sync::OnceLock;
+use tokio::runtime::{Handle, Runtime};
 use zql_core::{
     AuditLogEntry, ConnectionPermission, ConnectionProfile, Environment, ZqlError, ZqlResult,
     i18n::current_locale,
 };
 use zql_store::{
-    AppAccessTokenRecord, ConnectionAccessGrantRecord, ConnectionAccessPolicyRecord,
-    NewAuditEvent, RestoreJobRecord, ScheduledQueryRecord, ScheduledQueryRunRecord,
-    SchemaSnapshotTargetRecord, Store,
+    AppAccessTokenRecord, ConnectionAccessGrantRecord, ConnectionAccessPolicyRecord, NewAuditEvent,
+    RestoreJobRecord, ScheduledQueryRecord, ScheduledQueryRunRecord, SchemaSnapshotTargetRecord,
+    Store,
 };
 use zql_ui_shell::{AppState, ConfirmationPrompt, ConfirmationResult};
-use rusqlite::{OptionalExtension, params};
-use std::future::Future;
-use std::sync::OnceLock;
-use tokio::runtime::{Handle, Runtime};
 
 static FALLBACK_RT: OnceLock<Runtime> = OnceLock::new();
 
@@ -62,13 +62,10 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    tokio_handle()
-        .spawn_blocking(f)
-        .await
-        .map_err(|join_err| {
-            eprintln!("[zql-ui-mgmt] blocking management task join error: {join_err}");
-            ZqlError::internal(SettingsMsg::RuntimeBackgroundTaskFailed.get(current_locale()))
-        })
+    tokio_handle().spawn_blocking(f).await.map_err(|join_err| {
+        eprintln!("[zql-ui-mgmt] blocking management task join error: {join_err}");
+        ZqlError::internal(SettingsMsg::RuntimeBackgroundTaskFailed.get(current_locale()))
+    })
 }
 
 pub async fn request_confirmation(
@@ -171,8 +168,11 @@ pub fn list_restore_jobs(store: &Store, limit: usize) -> ZqlResult<Vec<RestoreJo
 
 pub fn delete_backup_history(store: &Store, history_id: i64) -> ZqlResult<()> {
     store.with_conn(|conn| {
-        conn.execute("DELETE FROM backup_history WHERE id = ?1", params![history_id])
-            .map_err(|e| ZqlError::internal(e.to_string()))?;
+        conn.execute(
+            "DELETE FROM backup_history WHERE id = ?1",
+            params![history_id],
+        )
+        .map_err(|e| ZqlError::internal(e.to_string()))?;
         Ok(())
     })
 }
@@ -471,11 +471,7 @@ pub fn update_user_role_and_enabled(
         .map(|_| ())
 }
 
-pub fn reset_local_user_password(
-    store: &Store,
-    user_id: i64,
-    new_password: &str,
-) -> ZqlResult<()> {
+pub fn reset_local_user_password(store: &Store, user_id: i64, new_password: &str) -> ZqlResult<()> {
     store
         .reset_local_user_password(user_id, new_password, Some("desktop"))
         .map(|_| ())
@@ -537,9 +533,9 @@ pub fn list_connection_access_grants(
         for row in rows {
             let (cid, gtype, gid, perm_str, created_at) =
                 row.map_err(|e| ZqlError::internal(e.to_string()))?;
-            if let Ok(permission) = serde_json::from_str::<ConnectionPermission>(&format!(
-                "\"{perm_str}\""
-            )) {
+            if let Ok(permission) =
+                serde_json::from_str::<ConnectionPermission>(&format!("\"{perm_str}\""))
+            {
                 out.push(ConnectionAccessGrantRecord {
                     connection_id: cid,
                     grantee_type: gtype,
@@ -653,7 +649,9 @@ mod tests {
             .expect("create conn");
         assert!(!connection_has_saved_password(&store, conn.id));
 
-        let grp = store.create_user_group("ops-team", None).expect("create group");
+        let grp = store
+            .create_user_group("ops-team", None)
+            .expect("create group");
         store
             .grant_connection_permission(conn.id, "GROUP", grp.id, ConnectionPermission::Query)
             .expect("grant");

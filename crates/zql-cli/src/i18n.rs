@@ -772,13 +772,13 @@ fn parse_lang_token(raw: &str, system_locale: Locale) -> Option<Locale> {
     Locale::from_bcp47_tag(trimmed)
 }
 
-fn parse_explicit_locale(raw: &str, system_locale: Locale, err_locale: Locale) -> CliResult<Locale> {
-    parse_lang_token(raw, system_locale).ok_or_else(|| {
-        CliError::usage(
-            "INVALID_LOCALE",
-            format_invalid_locale(raw, err_locale),
-        )
-    })
+fn parse_explicit_locale(
+    raw: &str,
+    system_locale: Locale,
+    err_locale: Locale,
+) -> CliResult<Locale> {
+    parse_lang_token(raw, system_locale)
+        .ok_or_else(|| CliError::usage("INVALID_LOCALE", format_invalid_locale(raw, err_locale)))
 }
 
 // ── Shared hint concatenation helper ─────────────────────────────────────────
@@ -834,12 +834,12 @@ pub fn format_invalid_output_format(other: &str) -> String {
 
 pub fn format_invalid_export_format(other: &str) -> String {
     match current_locale() {
-        Locale::ZhCn => format!(
-            "不支持的导出格式 '{other}'（可选：csv、json、sql、xml、markdown、xlsx）。"
-        ),
-        Locale::ZhTw => format!(
-            "不支援的匯出格式 '{other}'（可選：csv、json、sql、xml、markdown、xlsx）。"
-        ),
+        Locale::ZhCn => {
+            format!("不支持的导出格式 '{other}'（可选：csv、json、sql、xml、markdown、xlsx）。")
+        }
+        Locale::ZhTw => {
+            format!("不支援的匯出格式 '{other}'（可選：csv、json、sql、xml、markdown、xlsx）。")
+        }
         Locale::En => format!(
             "Unsupported export format '{other}' (expected: csv, json, sql, xml, markdown, xlsx)."
         ),
@@ -858,9 +858,15 @@ pub fn format_invalid_server_url(raw: &str, locale: Locale) -> String {
 
 pub fn format_server_url_scheme_required(raw: &str) -> String {
     match current_locale() {
-        Locale::ZhCn => format!("服务端 URL 必须使用 http:// 或 https:// 并包含有效主机名：'{raw}'。"),
-        Locale::ZhTw => format!("伺服器 URL 必須使用 http:// 或 https:// 並包含有效主機名稱：'{raw}'。"),
-        Locale::En => format!("Server URL must use http:// or https:// with a valid host: '{raw}'."),
+        Locale::ZhCn => {
+            format!("服务端 URL 必须使用 http:// 或 https:// 并包含有效主机名：'{raw}'。")
+        }
+        Locale::ZhTw => {
+            format!("伺服器 URL 必須使用 http:// 或 https:// 並包含有效主機名稱：'{raw}'。")
+        }
+        Locale::En => {
+            format!("Server URL must use http:// or https:// with a valid host: '{raw}'.")
+        }
     }
 }
 
@@ -940,7 +946,9 @@ pub fn format_endpoint_not_desktop(url: &str, mode: &str, locale: Locale) -> Str
     match locale {
         Locale::ZhCn => format!("端点 {url} 不是 ZQL 桌面端（mode={mode}），请先启动 ZQL 桌面端。"),
         Locale::ZhTw => format!("端點 {url} 不是 ZQL 桌面版（mode={mode}），請先啟動 ZQL 桌面版。"),
-        Locale::En => format!("Endpoint {url} is not ZQL Desktop (mode={mode}). Start ZQL Desktop first."),
+        Locale::En => {
+            format!("Endpoint {url} is not ZQL Desktop (mode={mode}). Start ZQL Desktop first.")
+        }
     }
 }
 
@@ -967,7 +975,9 @@ pub fn format_warn_version_mismatch(cli_ver: &str, server_ver: &str, locale: Loc
     match locale {
         Locale::ZhCn => format!("警告：CLI 版本（{cli_ver}）与服务端版本（{server_ver}）不一致。"),
         Locale::ZhTw => format!("警告：CLI 版本（{cli_ver}）與伺服器版本（{server_ver}）不一致。"),
-        Locale::En => format!("Warning: CLI version ({cli_ver}) differs from server version ({server_ver})."),
+        Locale::En => {
+            format!("Warning: CLI version ({cli_ver}) differs from server version ({server_ver}).")
+        }
     }
 }
 
@@ -1013,7 +1023,9 @@ pub fn format_missing_basic_auth_env(var_name: &str, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("Basic Auth 密码环境变量 '{var_name}' 未设置或为空。"),
         Locale::ZhTw => format!("Basic Auth 密碼環境變數 '{var_name}' 未設定或為空。"),
-        Locale::En => format!("Basic auth password environment variable '{var_name}' is not set or empty."),
+        Locale::En => {
+            format!("Basic auth password environment variable '{var_name}' is not set or empty.")
+        }
     }
 }
 
@@ -1157,7 +1169,9 @@ pub fn format_empty_env_var_header(raw: &str, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("请求头值 '{raw}' 必须指定非空的环境变量名。"),
         Locale::ZhTw => format!("標頭值 '{raw}' 必須指定非空的環境變數名稱。"),
-        Locale::En => format!("Header value '{raw}' must specify a non-empty environment variable name."),
+        Locale::En => {
+            format!("Header value '{raw}' must specify a non-empty environment variable name.")
+        }
     }
 }
 
@@ -1175,7 +1189,9 @@ pub fn format_invalid_profile_name(raw: &str) -> String {
     match current_locale() {
         Locale::ZhCn => format!("无效的配置名称 '{raw}'（仅允许 1-64 位 A-Za-z0-9._-）。"),
         Locale::ZhTw => format!("無效的設定檔名稱 '{raw}'（僅允許 1-64 位 A-Za-z0-9._-）。"),
-        Locale::En => format!("Invalid profile name '{raw}' (allowed: 1-64 chars of A-Za-z0-9._-)."),
+        Locale::En => {
+            format!("Invalid profile name '{raw}' (allowed: 1-64 chars of A-Za-z0-9._-).")
+        }
     }
 }
 
@@ -1219,9 +1235,9 @@ pub fn format_missing_conn_and_target(target_label: &str) -> String {
         Locale::ZhTw => format!(
             "缺少參數，需要 <conn> <{target_label}>（或 --connection <conn> <{target_label}>）。"
         ),
-        Locale::En => format!(
-            "Expected <conn> <{target_label}> (or --connection <conn> <{target_label}>)."
-        ),
+        Locale::En => {
+            format!("Expected <conn> <{target_label}> (or --connection <conn> <{target_label}>).")
+        }
     }
 }
 
@@ -1230,7 +1246,9 @@ pub fn format_connection_not_found(name: &str, locale: Locale) -> String {
         Locale::ZhCn => format!("未找到连接 '{name}'，请运行 `zql conn ls` 查看可用连接。"),
         Locale::ZhTw => format!("找不到連線 '{name}'，請執行 `zql conn ls` 檢視可用連線。"),
         Locale::En => {
-            format!("Connection '{name}' not found. Run `zql conn ls` to inspect available connections.")
+            format!(
+                "Connection '{name}' not found. Run `zql conn ls` to inspect available connections."
+            )
         }
     }
 }
@@ -1337,7 +1355,9 @@ pub fn format_api_path_no_full_url(api_path: &str) -> String {
     match current_locale() {
         Locale::ZhCn => format!("`zql api` 仅接受相对 /api/ 路径，不接受完整 URL：'{api_path}'。"),
         Locale::ZhTw => format!("`zql api` 僅接受相對 /api/ 路徑，不接受完整 URL：'{api_path}'。"),
-        Locale::En => format!("`zql api` only accepts relative /api/ paths, not full URLs: '{api_path}'."),
+        Locale::En => {
+            format!("`zql api` only accepts relative /api/ paths, not full URLs: '{api_path}'.")
+        }
     }
 }
 
@@ -1371,9 +1391,9 @@ pub fn format_api_path_traversal(api_path: &str) -> String {
     match current_locale() {
         Locale::ZhCn => format!("`zql api` 路径不能包含路径穿越段（'..'）：'{api_path}'。"),
         Locale::ZhTw => format!("`zql api` 路徑不能包含路徑遍歷區段（'..'）：'{api_path}'。"),
-        Locale::En => format!(
-            "`zql api` path must not contain path traversal segments ('..'): '{api_path}'."
-        ),
+        Locale::En => {
+            format!("`zql api` path must not contain path traversal segments ('..'): '{api_path}'.")
+        }
     }
 }
 
@@ -1382,7 +1402,9 @@ pub fn format_api_path_traversal(api_path: &str) -> String {
 pub fn format_saved_profile_auth_disabled(name: &str, url: &str, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("已保存配置 \"{name}\"（{url}，已禁用鉴权）并设为当前活动配置。"),
-        Locale::ZhTw => format!("已儲存設定檔 \"{name}\"（{url}，已停用驗證）並設為目前活動設定檔。"),
+        Locale::ZhTw => {
+            format!("已儲存設定檔 \"{name}\"（{url}，已停用驗證）並設為目前活動設定檔。")
+        }
         Locale::En => format!("Saved profile \"{name}\" ({url}, auth disabled) and set as active."),
     }
 }
@@ -1411,9 +1433,15 @@ pub fn format_logged_in_profile(
 ) -> String {
     let role_suffix = role.map(|r| format!(", {r}")).unwrap_or_default();
     match locale {
-        Locale::ZhCn => format!("已以 {user}{role_suffix} 身份登录配置 \"{name}\" 并设为当前活动配置。"),
-        Locale::ZhTw => format!("已以 {user}{role_suffix} 身分登入設定檔 \"{name}\" 並設為目前活動設定檔。"),
-        Locale::En => format!("Logged into \"{name}\" as {user}{role_suffix} and set as active profile."),
+        Locale::ZhCn => {
+            format!("已以 {user}{role_suffix} 身份登录配置 \"{name}\" 并设为当前活动配置。")
+        }
+        Locale::ZhTw => {
+            format!("已以 {user}{role_suffix} 身分登入設定檔 \"{name}\" 並設為目前活動設定檔。")
+        }
+        Locale::En => {
+            format!("Logged into \"{name}\" as {user}{role_suffix} and set as active profile.")
+        }
     }
 }
 
@@ -1461,7 +1489,11 @@ pub fn format_unexpected_export_content(media_type: &str, fmt: &str, locale: Loc
     }
 }
 
-pub fn format_export_create_dir_failed(path: impl Display, err: impl Display, locale: Locale) -> String {
+pub fn format_export_create_dir_failed(
+    path: impl Display,
+    err: impl Display,
+    locale: Locale,
+) -> String {
     match locale {
         Locale::ZhCn => format!("创建目录 {path} 失败：{err}"),
         Locale::ZhTw => format!("建立目錄 {path} 失敗：{err}"),
@@ -1509,7 +1541,9 @@ pub fn format_export_symlink_loop(path: impl Display, locale: Locale) -> String 
     match locale {
         Locale::ZhCn => format!("导出目标符号链接层级过深或存在循环：{path}"),
         Locale::ZhTw => format!("匯出目標符號連結層級過深或存在循環：{path}"),
-        Locale::En => format!("Export target symlink has too many levels or contains a loop: {path}"),
+        Locale::En => {
+            format!("Export target symlink has too many levels or contains a loop: {path}")
+        }
     }
 }
 
@@ -1551,9 +1585,9 @@ pub fn format_invalid_tx_uuid(id: &str, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("无效的事务 UUID '{id}'（请使用 `zql sql tx begin` 返回的 ID）。"),
         Locale::ZhTw => format!("無效的交易 UUID '{id}'（請使用 `zql sql tx begin` 回傳的 ID）。"),
-        Locale::En => format!(
-            "Invalid transaction UUID '{id}' (use the ID returned by `zql sql tx begin`)."
-        ),
+        Locale::En => {
+            format!("Invalid transaction UUID '{id}' (use the ID returned by `zql sql tx begin`).")
+        }
     }
 }
 
@@ -1689,7 +1723,9 @@ pub fn format_repl_unknown_meta_command(other: &str) -> String {
     match current_locale() {
         Locale::ZhCn => format!("未知的元命令 '{other}'，输入 \\help 查看可用命令。"),
         Locale::ZhTw => format!("未知的中繼命令 '{other}'，輸入 \\help 檢視可用命令。"),
-        Locale::En => format!("Unknown meta-command '{other}'. Type \\help for available commands."),
+        Locale::En => {
+            format!("Unknown meta-command '{other}'. Type \\help for available commands.")
+        }
     }
 }
 
@@ -1825,11 +1861,15 @@ pub fn format_repl_tx_active(
     locale: Locale,
 ) -> String {
     match locale {
-        Locale::ZhCn => format!("活动事务：{tx_id}（已执行语句：{statement_count}，Schema：{schema}）"),
-        Locale::ZhTw => format!("活動交易：{tx_id}（已執行陳述式：{statement_count}，Schema：{schema}）"),
-        Locale::En => format!(
-            "Active transaction: {tx_id} (statements: {statement_count}, schema: {schema})"
-        ),
+        Locale::ZhCn => {
+            format!("活动事务：{tx_id}（已执行语句：{statement_count}，Schema：{schema}）")
+        }
+        Locale::ZhTw => {
+            format!("活動交易：{tx_id}（已執行陳述式：{statement_count}，Schema：{schema}）")
+        }
+        Locale::En => {
+            format!("Active transaction: {tx_id} (statements: {statement_count}, schema: {schema})")
+        }
     }
 }
 
@@ -2048,7 +2088,10 @@ mod tests {
                 ];
 
                 for sample in samples {
-                    assert!(!sample.trim().is_empty(), "empty formatted sample for {loc}");
+                    assert!(
+                        !sample.trim().is_empty(),
+                        "empty formatted sample for {loc}"
+                    );
                     if loc == Locale::En {
                         assert!(
                             !contains_cjk(&sample),

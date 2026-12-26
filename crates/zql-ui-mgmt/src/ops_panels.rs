@@ -9,8 +9,8 @@ use crate::runtime::{
     ensure_production_confirmation, request_confirmation, run_on_tokio_result, update_weak,
 };
 use gpui_kit::{
-    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, Styled as _, Subscription, UniformListScrollHandle, Window,
+    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    Styled as _, Subscription, UniformListScrollHandle, Window,
     assets::IconName,
     component::{
         Sizable as _,
@@ -50,7 +50,10 @@ enum SessionStateTone {
 }
 
 fn classify_session_state(state: Option<&str>) -> (&str, SessionStateTone) {
-    let raw = state.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("-");
+    let raw = state
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("-");
     let up = raw.to_ascii_uppercase();
     let tone = if up.contains("IDLE IN TRANSACTION") || up.contains("ABORT") {
         SessionStateTone::IdleInTx
@@ -382,7 +385,11 @@ impl SessionsPanelView {
                             .overflow_hidden()
                             .child(tinted_badge(
                                 format!("SID {}", node.session_id),
-                                if is_root { tokens.danger } else { tokens.warning },
+                                if is_root {
+                                    tokens.danger
+                                } else {
+                                    tokens.warning
+                                },
                                 tokens,
                             ))
                             .when(is_root, |d| {
@@ -741,17 +748,11 @@ impl Render for SessionsPanelView {
                                         .id("sess-blocking-scroll")
                                         .max_h(px(180.0))
                                         .overflow_y_scrollbar()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(SPACE_XS))
-                                                .children(blocking.trees.iter().map(|n| {
-                                                    Self::render_blocking_node(
-                                                        n, 0, locale, &tokens,
-                                                    )
-                                                })),
-                                        ),
+                                        .child(div().flex().flex_col().gap(px(SPACE_XS)).children(
+                                            blocking.trees.iter().map(|n| {
+                                                Self::render_blocking_node(n, 0, locale, &tokens)
+                                            }),
+                                        )),
                                 )
                             }),
                     )
@@ -868,8 +869,10 @@ impl ServerInfoPanelView {
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let res =
-                run_on_tokio_result(async move { services.engine.capability_report(conn_id).await })
-                    .await;
+                run_on_tokio_result(
+                    async move { services.engine.capability_report(conn_id).await },
+                )
+                .await;
             update_weak(&weak, cx, |this, _, cx| {
                 if this.reload_gen != reload_rev {
                     return;
@@ -973,105 +976,108 @@ impl Render for ServerInfoPanelView {
                 .child(
                     centered_content()
                         .child(
-                            form_section(OpsMsg::ServerInfoOverviewTitle.get(locale), None, &tokens)
-                                .child(
-                                    form_row()
-                                        .child(
-                                            form_cell()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(FONT_SM))
-                                                        .text_color(ThemeTokens::color(
-                                                            tokens.text_muted,
-                                                        ))
-                                                        .child(
-                                                            OpsMsg::ServerInfoDialectLabel
-                                                                .get(locale),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(SPACE_SM))
-                                                        .min_w_0()
-                                                        .child(db_type_badge_for(
-                                                            rep.db_type,
-                                                            locale,
-                                                            &tokens,
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .min_w_0()
-                                                                .overflow_hidden()
-                                                                .truncate()
-                                                                .text_size(px(FONT_MD))
-                                                                .font_weight(
-                                                                    gpui_kit::FontWeight::MEDIUM,
-                                                                )
-                                                                .text_color(ThemeTokens::color(
-                                                                    tokens.text,
-                                                                ))
-                                                                .child(rep.db_type.label_for(locale)),
-                                                        ),
-                                                ),
-                                        )
-                                        .child(kv_cell(
-                                            OpsMsg::ServerInfoProductName.get(locale),
-                                            si.map(|s| s.product_name.clone())
-                                                .filter(|s| !s.is_empty())
-                                                .unwrap_or_else(|| "-".into()),
-                                        )),
-                                )
-                                .child(
-                                    form_row()
-                                        .child(kv_cell(
-                                            OpsMsg::ServerInfoVersion.get(locale),
-                                            si.map(|s| s.product_version.clone())
-                                                .filter(|s| !s.is_empty())
-                                                .unwrap_or_else(|| "-".into()),
-                                        ))
-                                        .child(kv_cell(
-                                            OpsMsg::ServerInfoDriverRuntime.get(locale),
-                                            si.map(|s| s.driver_name.clone())
-                                                .filter(|s| !s.is_empty())
-                                                .unwrap_or_else(|| "-".into()),
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(SPACE_XS))
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                                .child(OpsMsg::ServerInfoCoreCaps.get(locale)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .gap(px(SPACE_SM))
-                                                .child(bool_pill(
-                                                    OpsMsg::ServerInfoCapBrowse.get(locale),
-                                                    caps.table_browse,
-                                                ))
-                                                .child(bool_pill(
-                                                    OpsMsg::ServerInfoCapEdit.get(locale),
-                                                    caps.table_edit,
-                                                ))
-                                                .child(bool_pill(
-                                                    OpsMsg::ServerInfoCapDesign.get(locale),
-                                                    caps.table_design,
-                                                ))
-                                                .child(bool_pill(
-                                                    OpsMsg::ServerInfoCapExplain.get(locale),
-                                                    caps.explain,
-                                                )),
-                                        ),
-                                ),
+                            form_section(
+                                OpsMsg::ServerInfoOverviewTitle.get(locale),
+                                None,
+                                &tokens,
+                            )
+                            .child(
+                                form_row()
+                                    .child(
+                                        form_cell()
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_SM))
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_muted,
+                                                    ))
+                                                    .child(
+                                                        OpsMsg::ServerInfoDialectLabel.get(locale),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(SPACE_SM))
+                                                    .min_w_0()
+                                                    .child(db_type_badge_for(
+                                                        rep.db_type,
+                                                        locale,
+                                                        &tokens,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .truncate()
+                                                            .text_size(px(FONT_MD))
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::MEDIUM,
+                                                            )
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text,
+                                                            ))
+                                                            .child(rep.db_type.label_for(locale)),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(kv_cell(
+                                        OpsMsg::ServerInfoProductName.get(locale),
+                                        si.map(|s| s.product_name.clone())
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or_else(|| "-".into()),
+                                    )),
+                            )
+                            .child(
+                                form_row()
+                                    .child(kv_cell(
+                                        OpsMsg::ServerInfoVersion.get(locale),
+                                        si.map(|s| s.product_version.clone())
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or_else(|| "-".into()),
+                                    ))
+                                    .child(kv_cell(
+                                        OpsMsg::ServerInfoDriverRuntime.get(locale),
+                                        si.map(|s| s.driver_name.clone())
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or_else(|| "-".into()),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(SPACE_XS))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
+                                            .child(OpsMsg::ServerInfoCoreCaps.get(locale)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(SPACE_SM))
+                                            .child(bool_pill(
+                                                OpsMsg::ServerInfoCapBrowse.get(locale),
+                                                caps.table_browse,
+                                            ))
+                                            .child(bool_pill(
+                                                OpsMsg::ServerInfoCapEdit.get(locale),
+                                                caps.table_edit,
+                                            ))
+                                            .child(bool_pill(
+                                                OpsMsg::ServerInfoCapDesign.get(locale),
+                                                caps.table_design,
+                                            ))
+                                            .child(bool_pill(
+                                                OpsMsg::ServerInfoCapExplain.get(locale),
+                                                caps.explain,
+                                            )),
+                                    ),
+                            ),
                         )
                         .child(
                             form_section(
@@ -1268,9 +1274,10 @@ mod tests {
         assert!(is_sessions_panel_visible(&state));
 
         // Switching sub-section to ServerInfo pauses background polling.
-        state
-            .tool_sections
-            .insert(WorkspaceToolKind::Diagnostics, ManagementSection::ServerInfo);
+        state.tool_sections.insert(
+            WorkspaceToolKind::Diagnostics,
+            ManagementSection::ServerInfo,
+        );
         assert!(!is_sessions_panel_visible(&state));
 
         // Switching away to another tab pauses background polling.

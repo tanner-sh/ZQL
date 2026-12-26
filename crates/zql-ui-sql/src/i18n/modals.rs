@@ -218,6 +218,8 @@ pub fn warning_mentions_cell_truncation(warning: &str) -> bool {
             || low.contains("value")
             || low.contains("buffer")))
         || (warning.contains("截断")
-            && (warning.contains("单元格") || warning.contains("缓冲区") || warning.contains("超长")))
+            && (warning.contains("单元格")
+                || warning.contains("缓冲区")
+                || warning.contains("超长")))
         || (warning.contains("截斷") && (warning.contains("儲存格") || warning.contains("緩衝區")))
 }

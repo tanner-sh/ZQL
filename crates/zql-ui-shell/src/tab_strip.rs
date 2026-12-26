@@ -17,9 +17,9 @@ use gpui_kit::{
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
         tooltip::Tooltip,
     },
-    div,
+    div, point,
     prelude::FluentBuilder as _,
-    point, px,
+    px,
 };
 use std::{
     cell::Cell,
@@ -713,11 +713,11 @@ impl Render for DocumentTabStripView {
                         for (idx, ct_title) in closed_titles.into_iter().enumerate() {
                             let st = state_for_menu.clone();
                             menu = menu.item(
-                                PopupMenuItem::new(ct_title)
-                                    .icon(IconName::Clock)
-                                    .on_click(move |_, _, cx| {
+                                PopupMenuItem::new(ct_title).icon(IconName::Clock).on_click(
+                                    move |_, _, cx| {
                                         st.update(cx, |s, cx| s.reopen_closed_tab(idx, cx));
-                                    }),
+                                    },
+                                ),
                             );
                         }
                     }

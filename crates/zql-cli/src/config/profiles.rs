@@ -82,7 +82,11 @@ fn acquire_profiles_exclusive_lock(path: &Path) -> CliResult<File> {
 
     let lock_path = profiles_lock_path(path);
     let mut open_opts = OpenOptions::new();
-    open_opts.read(true).write(true).create(true).truncate(false);
+    open_opts
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

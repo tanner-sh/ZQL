@@ -20,9 +20,9 @@ use crate::{
         NotificationKind, NotificationTab, WorkbenchEvent,
     },
     theme::{
-        BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_SM, SHELL_INSET,
-        SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, STATUS_BAR_HEIGHT, ThemeMode,
-        ThemeTokens, active_mono_font,
+        BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_SM, SHELL_INSET, SPACE_2XS,
+        SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, STATUS_BAR_HEIGHT, ThemeMode, ThemeTokens,
+        active_mono_font,
     },
 };
 use gpui_kit::{
@@ -134,7 +134,10 @@ fn task_kind_accent(kind: &str, locale: Locale, tokens: &ThemeTokens) -> (u32, &
         "SCHEDULED_QUERY" => (tokens.env_test, StatusBarMsg::TaskExport.get(locale)),
         "DRIVER_INSTALL" => (tokens.object_routine, StatusBarMsg::TaskDriver.get(locale)),
         "SQL_FILE" => (tokens.primary, StatusBarMsg::TaskScript.get(locale)),
-        "COMMAND_WINDOW" => (tokens.object_sequence, StatusBarMsg::TaskCommandWindow.get(locale)),
+        "COMMAND_WINDOW" => (
+            tokens.object_sequence,
+            StatusBarMsg::TaskCommandWindow.get(locale),
+        ),
         _ => (tokens.primary, StatusBarMsg::TaskGeneric.get(locale)),
     }
 }
@@ -228,13 +231,7 @@ impl Render for WorkspaceStatusBarView {
                                 s.open_management(ManagementSection::Connections, cx);
                             });
                         }))
-                        .child(
-                            div()
-                                .size(px(5.0))
-                                .rounded(px(99.0))
-                                .bg(fg)
-                                .flex_shrink_0(),
-                        )
+                        .child(div().size(px(5.0)).rounded(px(99.0)).bg(fg).flex_shrink_0())
                         .child("PROD"),
                 );
             } else if is_staging {
@@ -319,12 +316,8 @@ impl Render for WorkspaceStatusBarView {
         }
 
         if let Some(cursor) = editor_cursor {
-            let pos_text = format_cursor_position(
-                cursor.line,
-                cursor.column,
-                cursor.selected_chars,
-                locale,
-            );
+            let pos_text =
+                format_cursor_position(cursor.line, cursor.column, cursor.selected_chars, locale);
             left = left.child(
                 div()
                     .flex_shrink_0()
@@ -356,11 +349,8 @@ impl Render for WorkspaceStatusBarView {
         // Clickable amber manual transaction status pill (Commit / Rollback directly from status bar)
         if let Some(tx) = active_tx {
             let st_tx = self.app_state.clone();
-            let tx_label = format_active_tx_badge(
-                tx.statement_count,
-                tx.schema_name.as_deref(),
-                locale,
-            );
+            let tx_label =
+                format_active_tx_badge(tx.statement_count, tx.schema_name.as_deref(), locale);
             let (tx_fg, tx_bg, tx_border) = tokens.badge_tint(tokens.warning);
             let commit_label = StatusBarMsg::TxCommit.get(locale);
             let rollback_label = StatusBarMsg::TxRollback.get(locale);
@@ -600,7 +590,11 @@ impl Render for WorkspaceStatusBarView {
 
         let theme_btn = zql_icon_button(
             "status-theme-toggle",
-            if is_dark { IconName::Sun } else { IconName::Moon },
+            if is_dark {
+                IconName::Sun
+            } else {
+                IconName::Moon
+            },
         )
         .tooltip(if is_dark {
             StatusBarMsg::SwitchToLightTheme.get(locale)
@@ -611,18 +605,15 @@ impl Render for WorkspaceStatusBarView {
             this.app_state.update(cx, |s, cx| s.toggle_theme(cx));
         }));
 
-        let settings_tip = format_shortcut_tooltip(ShellMsg::SettingsTitle.get(locale), &settings_sc);
+        let settings_tip =
+            format_shortcut_tooltip(ShellMsg::SettingsTitle.get(locale), &settings_sc);
         let settings_btn = zql_icon_button("status-settings", IconName::Settings)
             .tooltip(settings_tip)
             .on_click(cx.listener(|this, _, _, cx| {
-                this.app_state
-                    .update(cx, |s, cx| s.open_settings(None, cx));
+                this.app_state.update(cx, |s, cx| s.open_settings(None, cx));
             }));
 
-        right = right
-            .child(bell_btn)
-            .child(theme_btn)
-            .child(settings_btn);
+        right = right.child(bell_btn).child(theme_btn).child(settings_btn);
 
         div()
             .w_full()
@@ -734,18 +725,24 @@ impl Render for BackgroundTasksPopoverView {
                     .md()
                     .full_width()
                     .item(
-                        SegmentedOption::new("notif-tab-all", StatusBarMsg::NotifTabAll.get(locale))
-                            .selected(active_tab == NotificationTab::All)
-                            .on_select(move |_, cx| {
-                                st_tab_all.update(cx, |s, cx| {
-                                    s.set_notification_tab(NotificationTab::All, cx);
-                                });
-                            }),
+                        SegmentedOption::new(
+                            "notif-tab-all",
+                            StatusBarMsg::NotifTabAll.get(locale),
+                        )
+                        .selected(active_tab == NotificationTab::All)
+                        .on_select(move |_, cx| {
+                            st_tab_all.update(cx, |s, cx| {
+                                s.set_notification_tab(NotificationTab::All, cx);
+                            });
+                        }),
                     )
                     .item(
                         SegmentedOption::new(
                             "notif-tab-tasks",
-                            format_notif_tab_label(StatusBarMsg::NotifTabTasks.get(locale), task_count),
+                            format_notif_tab_label(
+                                StatusBarMsg::NotifTabTasks.get(locale),
+                                task_count,
+                            ),
                         )
                         .selected(active_tab == NotificationTab::Tasks)
                         .on_select(move |_, cx| {
@@ -757,7 +754,10 @@ impl Render for BackgroundTasksPopoverView {
                     .item(
                         SegmentedOption::new(
                             "notif-tab-errors",
-                            format_notif_tab_label(StatusBarMsg::NotifTabErrors.get(locale), error_count),
+                            format_notif_tab_label(
+                                StatusBarMsg::NotifTabErrors.get(locale),
+                                error_count,
+                            ),
                         )
                         .selected(active_tab == NotificationTab::Errors)
                         .tone(if error_count > 0 {
@@ -774,7 +774,10 @@ impl Render for BackgroundTasksPopoverView {
                     .item(
                         SegmentedOption::new(
                             "notif-tab-system",
-                            format_notif_tab_label(StatusBarMsg::NotifTabSystem.get(locale), system_count),
+                            format_notif_tab_label(
+                                StatusBarMsg::NotifTabSystem.get(locale),
+                                system_count,
+                            ),
                         )
                         .selected(active_tab == NotificationTab::System)
                         .on_select(move |_, cx| {
@@ -1104,137 +1107,134 @@ impl Render for BackgroundTasksPopoverView {
                 )
         };
 
-        let body = match active_tab {
-            NotificationTab::Tasks => {
-                if tasks.is_empty() {
-                    PanelEmpty::render(
-                        IconName::CircleCheck,
-                        StatusBarMsg::NotifNoTasks.get(locale),
-                        None,
-                        &tokens,
-                    )
-                    .into_any_element()
-                } else {
-                    let cards = render_task_cards(&tasks, &tokens, cx);
-                    div()
-                        .id("notif-tasks-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(SPACE_MD))
-                                .p(px(SPACE_LG))
-                                .children(cards),
+        let body =
+            match active_tab {
+                NotificationTab::Tasks => {
+                    if tasks.is_empty() {
+                        PanelEmpty::render(
+                            IconName::CircleCheck,
+                            StatusBarMsg::NotifNoTasks.get(locale),
+                            None,
+                            &tokens,
                         )
                         .into_any_element()
+                    } else {
+                        let cards = render_task_cards(&tasks, &tokens, cx);
+                        div()
+                            .id("notif-tasks-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(SPACE_MD))
+                                    .p(px(SPACE_LG))
+                                    .children(cards),
+                            )
+                            .into_any_element()
+                    }
                 }
-            }
-            NotificationTab::Errors => {
-                let err_items: Vec<_> = notifications
-                    .iter()
-                    .filter(|n| n.kind == NotificationKind::Error)
-                    .collect();
-                if err_items.is_empty() {
-                    PanelEmpty::render(
-                        IconName::CircleCheck,
-                        StatusBarMsg::NotifNoErrors.get(locale),
-                        None,
-                        &tokens,
-                    )
-                    .into_any_element()
-                } else {
-                    let total = err_items.len();
-                    div()
-                        .id("notif-errors-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .child(
-                            div().flex().flex_col().children(
-                                err_items
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(ix, e)| render_notif_row(ix, e, ix + 1 == total, &tokens)),
-                            ),
+                NotificationTab::Errors => {
+                    let err_items: Vec<_> = notifications
+                        .iter()
+                        .filter(|n| n.kind == NotificationKind::Error)
+                        .collect();
+                    if err_items.is_empty() {
+                        PanelEmpty::render(
+                            IconName::CircleCheck,
+                            StatusBarMsg::NotifNoErrors.get(locale),
+                            None,
+                            &tokens,
                         )
                         .into_any_element()
-                }
-            }
-            NotificationTab::System => {
-                let sys_items: Vec<_> = notifications
-                    .iter()
-                    .filter(|n| n.kind != NotificationKind::Error)
-                    .collect();
-                if sys_items.is_empty() {
-                    PanelEmpty::render(
-                        IconName::Bell,
-                        StatusBarMsg::NotifNoSystemTitle.get(locale),
-                        Some(StatusBarMsg::NotifNoSystemSubtitle.get(locale).into()),
-                        &tokens,
-                    )
-                    .into_any_element()
-                } else {
-                    let total = sys_items.len();
-                    div()
-                        .id("notif-system-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .child(
-                            div().flex().flex_col().children(
-                                sys_items
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(ix, e)| render_notif_row(ix, e, ix + 1 == total, &tokens)),
-                            ),
-                        )
-                        .into_any_element()
-                }
-            }
-            NotificationTab::All => {
-                if tasks.is_empty() && notifications.is_empty() {
-                    PanelEmpty::render(
-                        IconName::CircleCheck,
-                        StatusBarMsg::NotifAllEmptyTitle.get(locale),
-                        Some(StatusBarMsg::NotifAllEmptySubtitle.get(locale).into()),
-                        &tokens,
-                    )
-                    .into_any_element()
-                } else {
-                    let cards = render_task_cards(&tasks, &tokens, cx);
-                    let total = notifications.len();
-                    div()
-                        .id("notif-all-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .when(!cards.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(SPACE_SM))
-                                            .p(px(SPACE_LG))
-                                            .border_b_1()
-                                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                                            .children(cards),
-                                    )
-                                })
-                                .children(notifications.iter().enumerate().map(|(ix, e)| {
+                    } else {
+                        let total = err_items.len();
+                        div()
+                            .id("notif-errors-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .child(div().flex().flex_col().children(
+                                err_items.into_iter().enumerate().map(|(ix, e)| {
                                     render_notif_row(ix, e, ix + 1 == total, &tokens)
-                                })),
+                                }),
+                            ))
+                            .into_any_element()
+                    }
+                }
+                NotificationTab::System => {
+                    let sys_items: Vec<_> = notifications
+                        .iter()
+                        .filter(|n| n.kind != NotificationKind::Error)
+                        .collect();
+                    if sys_items.is_empty() {
+                        PanelEmpty::render(
+                            IconName::Bell,
+                            StatusBarMsg::NotifNoSystemTitle.get(locale),
+                            Some(StatusBarMsg::NotifNoSystemSubtitle.get(locale).into()),
+                            &tokens,
                         )
                         .into_any_element()
+                    } else {
+                        let total = sys_items.len();
+                        div()
+                            .id("notif-system-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .child(div().flex().flex_col().children(
+                                sys_items.into_iter().enumerate().map(|(ix, e)| {
+                                    render_notif_row(ix, e, ix + 1 == total, &tokens)
+                                }),
+                            ))
+                            .into_any_element()
+                    }
                 }
-            }
-        };
+                NotificationTab::All => {
+                    if tasks.is_empty() && notifications.is_empty() {
+                        PanelEmpty::render(
+                            IconName::CircleCheck,
+                            StatusBarMsg::NotifAllEmptyTitle.get(locale),
+                            Some(StatusBarMsg::NotifAllEmptySubtitle.get(locale).into()),
+                            &tokens,
+                        )
+                        .into_any_element()
+                    } else {
+                        let cards = render_task_cards(&tasks, &tokens, cx);
+                        let total = notifications.len();
+                        div()
+                            .id("notif-all-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .when(!cards.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(SPACE_SM))
+                                                .p(px(SPACE_LG))
+                                                .border_b_1()
+                                                .border_color(ThemeTokens::color(
+                                                    tokens.border_subtle,
+                                                ))
+                                                .children(cards),
+                                        )
+                                    })
+                                    .children(notifications.iter().enumerate().map(|(ix, e)| {
+                                        render_notif_row(ix, e, ix + 1 == total, &tokens)
+                                    })),
+                            )
+                            .into_any_element()
+                    }
+                }
+            };
 
         let mcp_footer = trailing.map(|t| {
             let url = t.trim_start_matches("MCP/CLI: ").to_string();

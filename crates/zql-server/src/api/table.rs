@@ -118,7 +118,9 @@ impl ChangeRequest {
         let mut batch = self.batch;
         if let Some(changes) = self.changes {
             if !batch.inserts.is_empty() || !batch.updates.is_empty() || !batch.deletes.is_empty() {
-                return Err(ZqlError::bad_request(ApiMsg::TableChangeCannotMixFormats.text()).into());
+                return Err(
+                    ZqlError::bad_request(ApiMsg::TableChangeCannotMixFormats.text()).into(),
+                );
             }
             for change in changes {
                 match change.kind.to_ascii_uppercase().as_str() {
@@ -143,16 +145,14 @@ impl ChangeRequest {
                     }
                     _ => {
                         return Err(
-                            ZqlError::bad_request(ApiMsg::TableChangeUnknownType.text()).into(),
+                            ZqlError::bad_request(ApiMsg::TableChangeUnknownType.text()).into()
                         );
                     }
                 }
             }
         }
         if batch.inserts.is_empty() && batch.updates.is_empty() && batch.deletes.is_empty() {
-            return Err(
-                ZqlError::bad_request(ApiMsg::TableChangeAtLeastOneRequired.text()).into(),
-            );
+            return Err(ZqlError::bad_request(ApiMsg::TableChangeAtLeastOneRequired.text()).into());
         }
         if batch.inserts.iter().any(HashMap::is_empty)
             || batch

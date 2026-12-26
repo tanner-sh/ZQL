@@ -6,13 +6,13 @@ use crate::{
 };
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use chrono::{DateTime, Duration, Utc};
-use zql_core::{ConnectionPermission, ErrorCode, ZqlError, ZqlResult};
 use rand::Rng;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::OnceLock;
 use std::time::{Duration as StdDuration, Instant};
+use zql_core::{ConnectionPermission, ErrorCode, ZqlError, ZqlResult};
 
 pub const DEFAULT_LOCKOUT_THRESHOLD: i32 = 5;
 pub const DEFAULT_LOCKOUT_MINUTES: i64 = 15;
@@ -1018,9 +1018,7 @@ pub fn hash_password_argon2(password: &str) -> ZqlResult<String> {
     rand::rng().fill_bytes(&mut salt_bytes);
     let hash = Argon2::default()
         .hash_password_with_salt(password.as_bytes(), &salt_bytes)
-        .map_err(|e| {
-            ZqlError::new(500, ErrorCode::InternalError, format!("Argon2 hash: {e}"))
-        })?;
+        .map_err(|e| ZqlError::new(500, ErrorCode::InternalError, format!("Argon2 hash: {e}")))?;
     Ok(hash.to_string())
 }
 
@@ -1155,7 +1153,10 @@ mod perf_phase1_tests {
             .verify_access_token(&created.plaintext, Some("127.0.0.1"))
             .unwrap()
             .expect("second verify succeeds");
-        assert_eq!(second.token.last_used_at.as_deref(), Some(first_ts.as_str()));
+        assert_eq!(
+            second.token.last_used_at.as_deref(),
+            Some(first_ts.as_str())
+        );
 
         // Verify from a different IP must immediately persist the updated IP and timestamp.
         let third = store

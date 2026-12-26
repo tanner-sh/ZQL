@@ -1,17 +1,20 @@
 use crate::i18n::{
-    ShellMsg,
-    explorer::format_table_structure_tab_title,
-    shell::format_sql_tab_title,
+    ShellMsg, explorer::format_table_structure_tab_title, shell::format_sql_tab_title,
 };
 use crate::shortcuts::{
     effective_shortcut_raw, format_keystroke_for_display, normalize_binding_str,
     register_keybindings_with_overrides, shortcut_descriptor,
 };
-use crate::theme::{
-    FONT_MONO, ThemeMode, ThemeTokens, sync_gpui_theme_with_typography,
-};
+use crate::theme::{FONT_MONO, ThemeMode, ThemeTokens, sync_gpui_theme_with_typography};
 use chrono::Utc;
 use gpui_kit::{Context, EventEmitter};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 use zql_core::i18n::{LanguagePreference, Locale, current_locale, set_default_locale};
 use zql_core::{
     ConnectionProfile, DbType, ManagementSection, SchemaObjectKind, StatusKind, WorkspaceStatus,
@@ -20,13 +23,6 @@ use zql_store::{
     MAX_RECENT_COMMANDS, MAX_RECENT_OBJECTS, ObjectRef, PreferencesStore, SqlSessionTab,
     UserPreferences,
 };
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
 
 /// 偏好文件后台防抖写入时间窗：将连续状态更新（切标签、改设置、松手持久化等）合并为一次原子写盘。
 const PREFS_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -502,10 +498,7 @@ impl WorkspaceToolKind {
         match self {
             Self::Connections => &[ManagementSection::Connections],
             Self::Backups => &[ManagementSection::Backups],
-            Self::Diagnostics => &[
-                ManagementSection::Sessions,
-                ManagementSection::ServerInfo,
-            ],
+            Self::Diagnostics => &[ManagementSection::Sessions, ManagementSection::ServerInfo],
             Self::Compare => &[
                 ManagementSection::SchemaDiff,
                 ManagementSection::SchemaSnapshots,
@@ -2053,11 +2046,7 @@ impl AppState {
         removed_shared || removed_legacy || removed_ns
     }
 
-    pub fn invalidate_connection_catalogs(
-        &mut self,
-        connection_id: i64,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn invalidate_connection_catalogs(&mut self, connection_id: i64, cx: &mut Context<Self>) {
         if self.apply_invalidate_connection_catalogs(connection_id) {
             cx.notify();
         }
@@ -2136,10 +2125,13 @@ impl AppState {
             t.id.is_connection_scoped()
                 && t.connection_id == connection_id
                 && (t.dirty
-                    || (matches!(t.id, DocumentTabId::Sql(_) | DocumentTabId::CommandWindow(_))
-                        && t.initial_sql
-                            .as_deref()
-                            .is_some_and(|sql| !sql.trim().is_empty())))
+                    || (matches!(
+                        t.id,
+                        DocumentTabId::Sql(_) | DocumentTabId::CommandWindow(_)
+                    ) && t
+                        .initial_sql
+                        .as_deref()
+                        .is_some_and(|sql| !sql.trim().is_empty())))
         })
     }
 
@@ -2150,7 +2142,9 @@ impl AppState {
         from_connection_id: i64,
         to_connection_id: i64,
     ) -> Vec<WorkbenchEvent> {
-        if from_connection_id == to_connection_id || self.connection_by_id(to_connection_id).is_none() {
+        if from_connection_id == to_connection_id
+            || self.connection_by_id(to_connection_id).is_none()
+        {
             return Vec::new();
         }
         let target_schema = self.connection_by_id(to_connection_id).and_then(|c| {
@@ -2160,7 +2154,10 @@ impl AppState {
         let mut events = Vec::new();
         for tab in &mut self.tabs {
             if tab.connection_id == from_connection_id
-                && matches!(tab.id, DocumentTabId::Sql(_) | DocumentTabId::CommandWindow(_))
+                && matches!(
+                    tab.id,
+                    DocumentTabId::Sql(_) | DocumentTabId::CommandWindow(_)
+                )
             {
                 tab.connection_id = to_connection_id;
                 tab.execution_schema = target_schema.clone();
@@ -2199,7 +2196,10 @@ impl AppState {
     /// Pure connection-list reconciliation: updates active connection, schema,
     /// cleans up deleted-connection caches/tabs (preserving non-empty SQL/CommandWindow drafts
     /// into `closed_tabs` when a fallback connection remains), and returns events to emit.
-    pub fn apply_set_connections(&mut self, connections: Vec<ConnectionProfile>) -> Vec<WorkbenchEvent> {
+    pub fn apply_set_connections(
+        &mut self,
+        connections: Vec<ConnectionProfile>,
+    ) -> Vec<WorkbenchEvent> {
         let mut events = Vec::new();
         let prev_active = self.active_connection_id;
         let prev_active_tab = self.active_tab_id.clone();
@@ -2296,11 +2296,13 @@ impl AppState {
             // surviving active connection) so deleting a connection never destroys unsaved scripts.
             if let Some(target_cid) = fallback_conn {
                 for tab in removed_tabs.iter().rev() {
-                    if matches!(tab.id, DocumentTabId::Sql(_) | DocumentTabId::CommandWindow(_))
-                        && tab
-                            .initial_sql
-                            .as_deref()
-                            .is_some_and(|sql| !sql.trim().is_empty())
+                    if matches!(
+                        tab.id,
+                        DocumentTabId::Sql(_) | DocumentTabId::CommandWindow(_)
+                    ) && tab
+                        .initial_sql
+                        .as_deref()
+                        .is_some_and(|sql| !sql.trim().is_empty())
                     {
                         let mut recoverable = tab.clone();
                         recoverable.connection_id = target_cid;
@@ -2342,9 +2344,7 @@ impl AppState {
             self.persist_preferences();
         }
 
-        if active_conn_changed
-            && let Some(next_cid) = self.active_connection_id
-        {
+        if active_conn_changed && let Some(next_cid) = self.active_connection_id {
             events.push(WorkbenchEvent::SelectConnection(next_cid));
         } else if !active_conn_changed
             && schema_config_changed
@@ -2446,7 +2446,12 @@ impl AppState {
         events
     }
 
-    pub fn set_catalog(&mut self, connection_id: i64, catalog: SchemaCatalog, cx: &mut Context<Self>) {
+    pub fn set_catalog(
+        &mut self,
+        connection_id: i64,
+        catalog: SchemaCatalog,
+        cx: &mut Context<Self>,
+    ) {
         for ev in self.apply_set_catalog(connection_id, catalog) {
             cx.emit(ev);
         }
@@ -2608,7 +2613,10 @@ impl AppState {
     /// Pure language preference transition: updates cached `locale` & `language`, refreshes default
     /// ready status and non-connection-scoped tab titles, syncs core + gpui-component locale, and
     /// persists preferences. Returns `(state_changed, effective_locale_changed)`.
-    pub fn apply_language_preference(&mut self, pref: LanguagePreference) -> (bool, Option<Locale>) {
+    pub fn apply_language_preference(
+        &mut self,
+        pref: LanguagePreference,
+    ) -> (bool, Option<Locale>) {
         let next_locale = match pref {
             LanguagePreference::System => self.system_locale,
             LanguagePreference::ZhCn => Locale::ZhCn,
@@ -2825,10 +2833,7 @@ impl AppState {
             if matches!(id, DocumentTabId::Sql(_) | DocumentTabId::CommandWindow(_)) {
                 self.saved_sql_baselines.insert(
                     id.clone(),
-                    tab.initial_sql
-                        .as_deref()
-                        .unwrap_or_default()
-                        .to_string(),
+                    tab.initial_sql.as_deref().unwrap_or_default().to_string(),
                 );
             }
             self.tabs.push(tab.clone());
@@ -2925,7 +2930,11 @@ impl AppState {
         ent
     }
 
-    pub fn set_editor_cursor(&mut self, cursor: Option<EditorCursorStatus>, cx: &mut Context<Self>) {
+    pub fn set_editor_cursor(
+        &mut self,
+        cursor: Option<EditorCursorStatus>,
+        cx: &mut Context<Self>,
+    ) {
         if self.editor_cursor != cursor {
             self.editor_cursor = cursor.clone();
             if let Some(ent) = self.editor_cursor_entity.clone() {
@@ -3389,7 +3398,10 @@ impl AppState {
         let Some(tab) = self.tabs.iter_mut().find(|t| &t.id == id) else {
             return (false, false);
         };
-        if !matches!(tab.id, DocumentTabId::Sql(_) | DocumentTabId::CommandWindow(_)) {
+        if !matches!(
+            tab.id,
+            DocumentTabId::Sql(_) | DocumentTabId::CommandWindow(_)
+        ) {
             return (false, false);
         }
         let current = tab.initial_sql.as_deref().unwrap_or("");
@@ -3834,7 +3846,8 @@ impl AppState {
     /// Remove all registered view-local blocking overlays matching `prefix` (e.g. on tab close).
     pub fn clear_local_modals_with_prefix(&mut self, prefix: &str) -> usize {
         let before = self.active_local_overlays.len();
-        self.active_local_overlays.retain(|k| !k.starts_with(prefix));
+        self.active_local_overlays
+            .retain(|k| !k.starts_with(prefix));
         before - self.active_local_overlays.len()
     }
 
@@ -3917,7 +3930,11 @@ impl AppState {
     }
 
     /// Register or unregister a global (non-tab-scoped) running close/quit guard.
-    pub fn set_global_running_guard(&mut self, guard_key: impl Into<String>, running: bool) -> bool {
+    pub fn set_global_running_guard(
+        &mut self,
+        guard_key: impl Into<String>,
+        running: bool,
+    ) -> bool {
         let key = guard_key.into();
         if running {
             self.running_global_guards.insert(key)
@@ -4330,7 +4347,10 @@ mod session_tests {
         }
         let reloaded = AppState::new(Some(store.clone()));
         assert_eq!(reloaded.active_tab_id, Some(id));
-        assert_eq!(reloaded.tabs[0].initial_sql.as_deref(), Some("SELECT '你好';\n-- 未保存"));
+        assert_eq!(
+            reloaded.tabs[0].initial_sql.as_deref(),
+            Some("SELECT '你好';\n-- 未保存")
+        );
         assert!(store.load().unwrap().sql_session_tabs[0].pinned);
         let _ = std::fs::remove_dir_all(dir);
     }

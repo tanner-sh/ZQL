@@ -1,9 +1,8 @@
 use super::*;
 use crate::auth::AuthContext;
 use crate::i18n::api::{
-    format_flush_sql_file_failed, format_publish_sql_file_failed,
-    format_read_upload_stream_failed, format_update_sql_file_mode_failed,
-    format_write_sql_file_failed,
+    format_flush_sql_file_failed, format_publish_sql_file_failed, format_read_upload_stream_failed,
+    format_update_sql_file_mode_failed, format_write_sql_file_failed,
 };
 use axum::body::{Body, Bytes};
 use futures::StreamExt;
@@ -347,10 +346,7 @@ pub(super) async fn upload_sql_file(
         .filter(|v| !v.is_empty())
         .map(ToOwned::to_owned);
     if let Some(ref schema_ns) = uploaded_schema {
-        let mut schemas = s
-            .sql_file_schemas
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut schemas = s.sql_file_schemas.lock().unwrap_or_else(|e| e.into_inner());
         schemas.insert(rec.id, schema_ns.clone());
     }
     let mut view = file_view(&rec);
@@ -504,7 +500,9 @@ pub(super) async fn start_file(
     let rec = store.get_sql_file_execution(id)?;
     check_file(&s, &ctx, &rec)?;
     if rec.status != "READY" || rec.actor != ctx.actor || rec.cancel_requested {
-        return Err(ZqlError::conflict(ErrorCode::SqlFileNotReady, ApiMsg::TaskCannotStart.text()).into());
+        return Err(
+            ZqlError::conflict(ErrorCode::SqlFileNotReady, ApiMsg::TaskCannotStart.text()).into(),
+        );
     }
     if req.transaction_mode == ScriptTransactionMode::Script {
         ctx.require_permissions(store, rec.connection_id, &[Perm::DataWrite])?;
@@ -516,7 +514,9 @@ pub(super) async fn start_file(
     // Re-read after acquiring claim guard to confirm still READY
     let rec = store.get_sql_file_execution(id)?;
     if rec.status != "READY" || rec.cancel_requested {
-        return Err(ZqlError::conflict(ErrorCode::SqlFileNotReady, ApiMsg::TaskCannotStart.text()).into());
+        return Err(
+            ZqlError::conflict(ErrorCode::SqlFileNotReady, ApiMsg::TaskCannotStart.text()).into(),
+        );
     }
 
     let path = std::path::Path::new(&rec.file_path).to_path_buf();
@@ -598,7 +598,10 @@ pub(super) async fn start_file(
     }
 
     {
-        let mut fin = s.finalizing_sql_files.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fin = s
+            .finalizing_sql_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         fin.insert(id);
     }
 
@@ -652,7 +655,12 @@ pub(super) async fn start_file(
                 .services
                 .ops
                 .sql_file
-                .execute_existing(id, prod_confirm.as_deref(), unscoped_confirmed, Some(&actor))
+                .execute_existing(
+                    id,
+                    prod_confirm.as_deref(),
+                    unscoped_confirmed,
+                    Some(&actor),
+                )
                 .await
         };
 
@@ -785,7 +793,12 @@ async fn execute_claimed_file_with_schema(
     let use_tx = tx_mode == ScriptTransactionMode::Script;
 
     let setup_res: ZqlResult<(_, _, StreamingSqlFileReader)> = async {
-        let (session, tunnel) = state.services.engine.pools.open_dedicated(profile.id).await?;
+        let (session, tunnel) = state
+            .services
+            .engine
+            .pools
+            .open_dedicated(profile.id)
+            .await?;
         state.services.engine.pools.ensure_current(&profile)?;
         session.activate_namespace(schema_name).await?;
         if use_tx {
@@ -872,7 +885,9 @@ async fn execute_claimed_file_with_schema(
             } else if profile.db_type == DbType::SqlServer {
                 SqlSplitter::split(&stmt.sql, profile.db_type, Some(";"))
                     .into_iter()
-                    .find(|sub| SqlClassifier::classify(&sub.sql, profile.db_type).is_unscoped_mutation)
+                    .find(|sub| {
+                        SqlClassifier::classify(&sub.sql, profile.db_type).is_unscoped_mutation
+                    })
                     .map(|sub| sub.sql)
             } else {
                 None
@@ -881,10 +896,12 @@ async fn execute_claimed_file_with_schema(
             None
         };
         if let Some(offending_sql) = unscoped_offender {
-            let err =
-                ExecutionGuard::check_unscoped_mutations(std::slice::from_ref(&offending_sql), false)
-                    .err()
-                    .unwrap_or_else(|| ZqlError::bad_request(ApiMsg::ExecutionFailed.text()));
+            let err = ExecutionGuard::check_unscoped_mutations(
+                std::slice::from_ref(&offending_sql),
+                false,
+            )
+            .err()
+            .unwrap_or_else(|| ZqlError::bad_request(ApiMsg::ExecutionFailed.text()));
             failed = true;
             failed_count += 1;
             first_failed_index.get_or_insert(stmt_done + 1);
@@ -1097,7 +1114,10 @@ async fn execute_claimed_file_with_schema(
         _ => "SQL_FILE_FAILED",
     };
     let audit_detail = if let Some(ref outcome) = rec.transaction_outcome {
-        format!("schema={}, status={}, outcome={}", schema_name, rec.status, outcome)
+        format!(
+            "schema={}, status={}, outcome={}",
+            schema_name, rec.status, outcome
+        )
     } else {
         format!("schema={}, status={}", schema_name, rec.status)
     };
@@ -1209,7 +1229,13 @@ pub(super) async fn post_command_window(
     Json(req): Json<CommandWindowBody>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&s, &h, true)?;
-    authorize_sql(&s, &ctx, req.connection_id, &req.script, req.delimiter.as_deref())?;
+    authorize_sql(
+        &s,
+        &ctx,
+        req.connection_id,
+        &req.script,
+        req.delimiter.as_deref(),
+    )?;
     let prod_confirm = req
         .production_confirmation
         .or_else(|| extract_production_confirmation(&h));

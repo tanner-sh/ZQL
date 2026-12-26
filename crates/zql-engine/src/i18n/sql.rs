@@ -187,9 +187,9 @@ zql_core::define_messages! {
 
 pub(crate) fn format_script_too_many_statements(max_statements: usize) -> String {
     match current_locale() {
-        Locale::ZhCn => format!(
-            "单次脚本最多允许 {max_statements} 条语句，大脚本请使用「大文件执行」。"
-        ),
+        Locale::ZhCn => {
+            format!("单次脚本最多允许 {max_statements} 条语句，大脚本请使用「大文件执行」。")
+        }
         Locale::ZhTw => format!(
             "單次指令碼最多允許 {max_statements} 條陳述式，大型指令碼請使用「大檔案執行」。"
         ),
@@ -211,12 +211,8 @@ pub(crate) fn format_explain_unsupported(db_type: DbType) -> String {
 
 pub(crate) fn format_manual_tx_statement_rejected(kind: impl Debug) -> String {
     match current_locale() {
-        Locale::ZhCn => format!(
-            "手动事务内仅允许执行查询与普通 DML（已拒绝 {kind:?} 语句）。"
-        ),
-        Locale::ZhTw => format!(
-            "手動交易內僅允許執行查詢與一般 DML（已拒絕 {kind:?} 陳述式）。"
-        ),
+        Locale::ZhCn => format!("手动事务内仅允许执行查询与普通 DML（已拒绝 {kind:?} 语句）。"),
+        Locale::ZhTw => format!("手動交易內僅允許執行查詢與一般 DML（已拒絕 {kind:?} 陳述式）。"),
         Locale::En => format!(
             "Only queries and standard DML statements are permitted inside a manual transaction (rejected {kind:?} statement)."
         ),
@@ -240,7 +236,9 @@ pub(crate) fn format_read_active_sessions_failed(err_msg: &str) -> String {
         Locale::ZhCn => format!("未能读取活动会话（可能缺少系统视图查询权限）：{err_msg}"),
         Locale::ZhTw => format!("無法讀取活動工作階段（可能缺少系統檢視表查詢權限）：{err_msg}"),
         Locale::En => {
-            format!("Failed to read active sessions (system view privileges may be missing): {err_msg}")
+            format!(
+                "Failed to read active sessions (system view privileges may be missing): {err_msg}"
+            )
         }
     }
 }
@@ -250,7 +248,9 @@ pub(crate) fn format_read_blocking_sessions_failed(err_msg: &str) -> String {
         Locale::ZhCn => format!("未能读取锁阻塞关系（可能缺少视图权限）：{err_msg}"),
         Locale::ZhTw => format!("無法讀取鎖定阻塞關係（可能缺少檢視表權限）：{err_msg}"),
         Locale::En => {
-            format!("Failed to read lock blocking relationships (view privileges may be missing): {err_msg}")
+            format!(
+                "Failed to read lock blocking relationships (view privileges may be missing): {err_msg}"
+            )
         }
     }
 }
@@ -293,9 +293,9 @@ pub(crate) fn format_kill_session_failed(session_id: &str, err_msg: &str) -> Str
 
 pub(crate) fn format_kill_session_no_effect(session_id: &str) -> String {
     match current_locale() {
-        Locale::ZhCn => format!(
-            "终止会话 {session_id} 未生效：目标会话可能已结束或当前账号无权终止该会话。"
-        ),
+        Locale::ZhCn => {
+            format!("终止会话 {session_id} 未生效：目标会话可能已结束或当前账号无权终止该会话。")
+        }
         Locale::ZhTw => format!(
             "終止工作階段 {session_id} 未生效：目標工作階段可能已結束或目前帳號無權終止該工作階段。"
         ),

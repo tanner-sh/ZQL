@@ -1,3 +1,4 @@
+use crate::drivers::{QueryBatch, uses_postgres_wire_protocol};
 use crate::i18n::ops::{
     OpsMsg, format_binary_column_not_editable, format_commit_changes_exceeded,
     format_empty_string_non_char_column, format_filter_between_bounds,
@@ -6,11 +7,20 @@ use crate::i18n::ops::{
     format_update_conflict,
 };
 use crate::i18n::sql::SqlMsg;
-use crate::drivers::{QueryBatch, uses_postgres_wire_protocol};
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
 use crate::sql::{classify_sql_batch, sanitize_error_for_history};
-use zql_core::codec::{CursorDirection, RowLocatorCodec, RowLocatorPayload, TableCursorCodec, TableCursorPayload};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokio_util::sync::CancellationToken;
+use zql_core::codec::{
+    CursorDirection, RowLocatorCodec, RowLocatorPayload, TableCursorCodec, TableCursorPayload,
+};
 use zql_core::sql_export::{
     ExportOptions, export_result_with_dialect, unique_xml_tags, write_xml_row_into,
 };
@@ -22,14 +32,6 @@ use zql_core::{
 };
 use zql_dialects::{DialectRegistry, SqlResultPushdown};
 use zql_store::{NewAuditEvent, Store};
-use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::io::{BufWriter, Write};
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tokio_util::sync::CancellationToken;
 
 const EXPORT_STREAM_BATCH_SIZE: usize = 2_000;
 const EXPORT_WRITER_BUF_BYTES: usize = 256 * 1024;
@@ -264,7 +266,9 @@ impl DataEditService {
         lazy_locators: bool,
     ) -> ZqlResult<TablePage> {
         let profile = self.store.get_connection(req.connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let detail = self
             .metadata
             .object_detail(profile.id, req.schema_name.as_deref(), &req.table_name)
@@ -274,29 +278,54 @@ impl DataEditService {
         let hmac_key = self.store.crypto().key_bytes();
 
         use sha2::{Digest, Sha256};
-        let query_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&req.query)
-            .map_err(|_| ZqlError::bad_request(OpsMsg::CannotSerializePagination.text()))?));
-        let cursor = req.cursor.as_deref().map(|token| TableCursorCodec::decode(token, hmac_key)).transpose()?;
+        let query_hash = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&req.query)
+                    .map_err(|_| ZqlError::bad_request(OpsMsg::CannotSerializePagination.text()))?
+            )
+        );
+        let cursor = req
+            .cursor
+            .as_deref()
+            .map(|token| TableCursorCodec::decode(token, hmac_key))
+            .transpose()?;
         if let Some(cur) = &cursor
-            && (cur.connection_id != profile.id || cur.table_name != req.table_name
+            && (cur.connection_id != profile.id
+                || cur.table_name != req.table_name
                 || cur.schema_name != req.schema_name
-                || cur.query_hash.as_ref().is_some_and(|hash| hash != &query_hash))
+                || cur
+                    .query_hash
+                    .as_ref()
+                    .is_some_and(|hash| hash != &query_hash))
         {
             return Err(ZqlError::bad_request(OpsMsg::CursorMismatch.text()));
         }
         let mut effective_query = req.query.clone();
         let by_pk = effective_query.sorts.is_empty() && !detail.primary_keys.is_empty();
-        let seek = cursor.as_ref().filter(|cur| !cur.boundary_values.is_empty());
+        let seek = cursor
+            .as_ref()
+            .filter(|cur| !cur.boundary_values.is_empty());
         let backwards = seek.is_some_and(|c| c.direction == CursorDirection::Prev);
-        let effective_offset = cursor.as_ref().and_then(|c| c.offset).or(req.offset).unwrap_or(0);
+        let effective_offset = cursor
+            .as_ref()
+            .and_then(|c| c.offset)
+            .or(req.offset)
+            .unwrap_or(0);
         if seek.is_none() && effective_offset > 1_000_000 {
             return Err(ZqlError::bad_request(SqlMsg::PageOffsetExceeded.text()));
         }
         if by_pk {
-            effective_query.sorts.extend(detail.primary_keys.iter().map(|pk| TableSortRule {
-                column: pk.clone(),
-                direction: if backwards { SortDirection::Desc } else { SortDirection::Asc },
-            }));
+            effective_query
+                .sorts
+                .extend(detail.primary_keys.iter().map(|pk| TableSortRule {
+                    column: pk.clone(),
+                    direction: if backwards {
+                        SortDirection::Desc
+                    } else {
+                        SortDirection::Asc
+                    },
+                }));
         }
         let qualified = dialect.qualified_name(req.schema_name.as_deref(), &req.table_name);
         let select_cols = if detail.columns.is_empty() {
@@ -313,20 +342,40 @@ impl DataEditService {
         let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
         let mut bind_vals = Vec::new();
         if let Some(cur) = seek {
-            if !by_pk || cur.boundary_values.iter().map(|(name, _)| name).ne(detail.primary_keys.iter())
-                || cur.boundary_values.iter().any(|(_,v)| v.is_null())
+            if !by_pk
+                || cur
+                    .boundary_values
+                    .iter()
+                    .map(|(name, _)| name)
+                    .ne(detail.primary_keys.iter())
+                || cur.boundary_values.iter().any(|(_, v)| v.is_null())
             {
-                return Err(ZqlError::bad_request(OpsMsg::PaginationPrimaryKeyChanged.text()));
+                return Err(ZqlError::bad_request(
+                    OpsMsg::PaginationPrimaryKeyChanged.text(),
+                ));
             }
             // 展开复合主键的字典序比较，兼容不支持元组比较的方言。
             let mut alternatives = Vec::new();
             for end in 0..cur.boundary_values.len() {
                 let mut terms = Vec::new();
-                for (i,(key,val)) in cur.boundary_values[..=end].iter().enumerate() {
-                    let op = if i < end { "=" } else if backwards { "<" } else { ">" };
+                for (i, (key, val)) in cur.boundary_values[..=end].iter().enumerate() {
+                    let op = if i < end {
+                        "="
+                    } else if backwards {
+                        "<"
+                    } else {
+                        ">"
+                    };
                     bind_vals.push(val.clone());
-                    let placeholder = if numbered { format!("${}", bind_vals.len()) } else { "?".into() };
-                    terms.push(format!("{} {op} {placeholder}", dialect.quote_identifier(key)));
+                    let placeholder = if numbered {
+                        format!("${}", bind_vals.len())
+                    } else {
+                        "?".into()
+                    };
+                    terms.push(format!(
+                        "{} {op} {placeholder}",
+                        dialect.quote_identifier(key)
+                    ));
                 }
                 alternatives.push(format!("({})", terms.join(" AND ")));
             }
@@ -349,7 +398,13 @@ impl DataEditService {
         self.pools.ensure_current(&profile)?;
         let mut raw = pooled
             .session()
-            .execute_query(&paged_sql, &bind_vals, page_size + 1, 60, CancellationToken::new())
+            .execute_query(
+                &paged_sql,
+                &bind_vals,
+                page_size + 1,
+                60,
+                CancellationToken::new(),
+            )
             .await?;
 
         if let Some(helper) = dialect.pagination_helper_column()
@@ -357,18 +412,26 @@ impl DataEditService {
                 .columns
                 .iter()
                 .position(|c| c.label.eq_ignore_ascii_case(helper))
-            {
-                raw.columns.remove(pos);
-                raw.rows.remove_column(pos);
-            }
+        {
+            raw.columns.remove(pos);
+            raw.rows.remove_column(pos);
+        }
 
         let extra = raw.rows.len() > page_size;
         raw.rows.truncate(page_size);
         if backwards {
             raw.rows.reverse();
         }
-        let has_more = if backwards { !raw.rows.is_empty() } else { extra };
-        let has_prev = if backwards { extra } else { effective_offset > 0 || seek.is_some() };
+        let has_more = if backwards {
+            !raw.rows.is_empty()
+        } else {
+            extra
+        };
+        let has_prev = if backwards {
+            extra
+        } else {
+            effective_offset > 0 || seek.is_some()
+        };
 
         let (editable, edit_disabled_reason) = if profile.readonly {
             (false, Some(OpsMsg::EditDisabledReadonly.text().into()))
@@ -414,26 +477,54 @@ impl DataEditService {
             vec![None; raw.rows.len()]
         };
 
-        let keyset = by_pk && pk_indices.len() == detail.primary_keys.len()
-            && raw.rows.iter().all(|row| pk_indices.iter().all(|(_,i)| row.get(*i).is_some_and(|v| !v.is_null())));
+        let keyset = by_pk
+            && pk_indices.len() == detail.primary_keys.len()
+            && raw.rows.iter().all(|row| {
+                pk_indices
+                    .iter()
+                    .all(|(_, i)| row.get(*i).is_some_and(|v| !v.is_null()))
+            });
         let make_cursor = |direction, row: Option<&[CellValue]>, offset| {
-            let boundary_values = row.filter(|_| keyset).map(|row| {
-                pk_indices.iter().map(|(name,i)| (name.clone(), row[*i].clone())).collect()
-            }).unwrap_or_default();
-            TableCursorCodec::encode(&TableCursorPayload {
-                connection_id: profile.id,
-                schema_name: req.schema_name.clone(),
-                table_name: req.table_name.clone(),
-                direction,
-                query_hash: Some(query_hash.clone()),
-                boundary_values,
-                offset: Some(offset),
-            }, hmac_key)
+            let boundary_values = row
+                .filter(|_| keyset)
+                .map(|row| {
+                    pk_indices
+                        .iter()
+                        .map(|(name, i)| (name.clone(), row[*i].clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            TableCursorCodec::encode(
+                &TableCursorPayload {
+                    connection_id: profile.id,
+                    schema_name: req.schema_name.clone(),
+                    table_name: req.table_name.clone(),
+                    direction,
+                    query_hash: Some(query_hash.clone()),
+                    boundary_values,
+                    offset: Some(offset),
+                },
+                hmac_key,
+            )
         };
-        let next_cursor = has_more.then(|| make_cursor(CursorDirection::Next, raw.rows.last(),
-            effective_offset.saturating_add(page_size))).transpose()?;
-        let prev_cursor = has_prev.then(|| make_cursor(CursorDirection::Prev, raw.rows.first(),
-            effective_offset.saturating_sub(page_size))).transpose()?;
+        let next_cursor = has_more
+            .then(|| {
+                make_cursor(
+                    CursorDirection::Next,
+                    raw.rows.last(),
+                    effective_offset.saturating_add(page_size),
+                )
+            })
+            .transpose()?;
+        let prev_cursor = has_prev
+            .then(|| {
+                make_cursor(
+                    CursorDirection::Prev,
+                    raw.rows.first(),
+                    effective_offset.saturating_sub(page_size),
+                )
+            })
+            .transpose()?;
 
         let actor = req.actor.as_deref().unwrap_or("desktop");
         if self.should_record_table_view_audit(
@@ -446,8 +537,14 @@ impl DataEditService {
                 actor: actor.into(),
                 action: "TABLE_VIEW".into(),
                 connection_id: Some(profile.id),
-                target: Some(format!("connection:{} table:{}", profile.id, req.table_name)),
-                detail: Some(format!("offset={effective_offset}, rows={}", raw.rows.len())),
+                target: Some(format!(
+                    "connection:{} table:{}",
+                    profile.id, req.table_name
+                )),
+                detail: Some(format!(
+                    "offset={effective_offset}, rows={}",
+                    raw.rows.len()
+                )),
                 ..Default::default()
             });
         }
@@ -489,7 +586,9 @@ impl DataEditService {
             .await?;
         validate_change_batch(batch, &detail.columns)?;
 
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let qualified = dialect.qualified_name(batch.schema_name.as_deref(), &batch.table_name);
         let hmac_key = self.store.crypto().key_bytes();
 
@@ -507,7 +606,9 @@ impl DataEditService {
                 .map(|c| dialect.literal(&ins[*c]))
                 .collect::<Vec<_>>()
                 .join(", ");
-            statements.push(format!("INSERT INTO {qualified} ({col_sql}) VALUES ({val_sql});"));
+            statements.push(format!(
+                "INSERT INTO {qualified} ({col_sql}) VALUES ({val_sql});"
+            ));
         }
 
         for upd in &batch.updates {
@@ -516,7 +617,13 @@ impl DataEditService {
             cols.sort();
             let set_sql = cols
                 .iter()
-                .map(|c| format!("{} = {}", dialect.quote_identifier(c), dialect.literal(&upd.updates[*c])))
+                .map(|c| {
+                    format!(
+                        "{} = {}",
+                        dialect.quote_identifier(c),
+                        dialect.literal(&upd.updates[*c])
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             let where_sql = loc
@@ -525,7 +632,9 @@ impl DataEditService {
                 .map(|(k, v)| format!("{} = {}", dialect.quote_identifier(k), dialect.literal(v)))
                 .collect::<Vec<_>>()
                 .join(" AND ");
-            statements.push(format!("UPDATE {qualified} SET {set_sql} WHERE {where_sql};"));
+            statements.push(format!(
+                "UPDATE {qualified} SET {set_sql} WHERE {where_sql};"
+            ));
         }
 
         for del in &batch.deletes {
@@ -557,7 +666,9 @@ impl DataEditService {
         actor: &str,
     ) -> ZqlResult<Option<HashMap<String, CellValue>>> {
         let profile = self.store.get_connection(connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let hmac_key = self.store.crypto().key_bytes();
         let loc = RowLocatorCodec::decode(row_locator, hmac_key)?;
         if loc.connection_id != connection_id
@@ -575,10 +686,17 @@ impl DataEditService {
         let mut binds = Vec::new();
         for (k, v) in &loc.keys {
             binds.push(v.clone());
-            let p = if numbered { format!("${}", binds.len()) } else { "?".into() };
+            let p = if numbered {
+                format!("${}", binds.len())
+            } else {
+                "?".into()
+            };
             where_parts.push(format!("{} = {p}", dialect.quote_identifier(k)));
         }
-        let sql = format!("SELECT * FROM {qualified} WHERE {}", where_parts.join(" AND "));
+        let sql = format!(
+            "SELECT * FROM {qualified} WHERE {}",
+            where_parts.join(" AND ")
+        );
         let pooled = self.pools.borrow(connection_id).await?;
         self.pools.ensure_current(&profile)?;
         let raw = pooled
@@ -622,7 +740,9 @@ impl DataEditService {
             .await?;
         validate_change_batch(batch, &detail.columns)?;
 
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let qualified = dialect.qualified_name(batch.schema_name.as_deref(), &batch.table_name);
         let hmac_key = self.store.crypto().key_bytes();
         let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
@@ -645,7 +765,11 @@ impl DataEditService {
                 let mut placeholders = Vec::with_capacity(cols.len());
                 for c in &cols {
                     binds.push(ins[*c].clone());
-                    placeholders.push(if numbered { format!("${}", binds.len()) } else { "?".into() });
+                    placeholders.push(if numbered {
+                        format!("${}", binds.len())
+                    } else {
+                        "?".into()
+                    });
                 }
                 let col_sql = cols
                     .iter()
@@ -674,14 +798,22 @@ impl DataEditService {
                 let mut set_parts = Vec::with_capacity(upd_cols.len());
                 for c in upd_cols {
                     binds.push(upd.updates[c].clone());
-                    let p = if numbered { format!("${}", binds.len()) } else { "?".into() };
+                    let p = if numbered {
+                        format!("${}", binds.len())
+                    } else {
+                        "?".into()
+                    };
                     set_parts.push(format!("{} = {p}", dialect.quote_identifier(c)));
                 }
 
                 let mut where_parts = Vec::new();
                 for (k, v) in &loc.keys {
                     binds.push(v.clone());
-                    let p = if numbered { format!("${}", binds.len()) } else { "?".into() };
+                    let p = if numbered {
+                        format!("${}", binds.len())
+                    } else {
+                        "?".into()
+                    };
                     where_parts.push(format!("{} = {p}", dialect.quote_identifier(k)));
                 }
                 // Optimistic concurrency: verify every original column still matches original_values
@@ -729,7 +861,11 @@ impl DataEditService {
                 let mut where_parts = Vec::new();
                 for (k, v) in &loc.keys {
                     binds.push(v.clone());
-                    let p = if numbered { format!("${}", binds.len()) } else { "?".into() };
+                    let p = if numbered {
+                        format!("${}", binds.len())
+                    } else {
+                        "?".into()
+                    };
                     where_parts.push(format!("{} = {p}", dialect.quote_identifier(k)));
                 }
                 // Optimistic concurrency on DELETE: verify original_values match before deleting
@@ -744,7 +880,10 @@ impl DataEditService {
                     &mut binds,
                     &mut where_parts,
                 );
-                let sql = format!("DELETE FROM {qualified} WHERE {}", where_parts.join(" AND "));
+                let sql = format!(
+                    "DELETE FROM {qualified} WHERE {}",
+                    where_parts.join(" AND ")
+                );
                 let affected = session
                     .execute_update(&sql, &binds, 30, CancellationToken::new())
                     .await?;
@@ -777,8 +916,13 @@ impl DataEditService {
                     actor: actor.into(),
                     action: "DATA_COMMIT".into(),
                     connection_id: Some(profile.id),
-                    target: Some(format!("connection:{} table:{}", profile.id, batch.table_name)),
-                    detail: Some(format!("inserted={inserted}, updated={updated}, deleted={deleted}")),
+                    target: Some(format!(
+                        "connection:{} table:{}",
+                        profile.id, batch.table_name
+                    )),
+                    detail: Some(format!(
+                        "inserted={inserted}, updated={updated}, deleted={deleted}"
+                    )),
                     ..Default::default()
                 });
                 Ok(DataCommitResponse {
@@ -805,7 +949,9 @@ impl DataEditService {
     pub async fn export_table(&self, req: &TableExportRequest) -> ZqlResult<ExportArtifact> {
         let profile = self.store.get_connection(req.connection_id)?;
         ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let detail = self
             .metadata
             .object_detail(profile.id, req.schema_name.as_deref(), &req.table_name)
@@ -889,7 +1035,10 @@ impl DataEditService {
             actor: actor.into(),
             action: "SQL_EXPORT".into(),
             connection_id: Some(profile.id),
-            target: Some(format!("connection:{} table:{}", profile.id, req.table_name)),
+            target: Some(format!(
+                "connection:{} table:{}",
+                profile.id, req.table_name
+            )),
             detail: Some(format!("format={:?}, rows={}", req.format, row_count)),
             ..Default::default()
         });
@@ -913,7 +1062,9 @@ impl DataEditService {
     ) -> ZqlResult<FileExportSummary> {
         let profile = self.store.get_connection(req.connection_id)?;
         ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let detail = self
             .metadata
             .object_detail_shared(profile.id, req.schema_name.as_deref(), &req.table_name)
@@ -992,8 +1143,14 @@ impl DataEditService {
             actor: actor.into(),
             action: "SQL_EXPORT".into(),
             connection_id: Some(profile.id),
-            target: Some(format!("connection:{} table:{}", profile.id, req.table_name)),
-            detail: Some(format!("format={:?}, rows={}", req.format, summary.row_count)),
+            target: Some(format!(
+                "connection:{} table:{}",
+                profile.id, req.table_name
+            )),
+            detail: Some(format!(
+                "format={:?}, rows={}",
+                req.format, summary.row_count
+            )),
             ..Default::default()
         });
 
@@ -1002,7 +1159,8 @@ impl DataEditService {
 
     /// Export a single read-only SQL query in any of the 6 formats.
     pub async fn export_query(&self, req: &QueryExportRequest) -> ZqlResult<ExportArtifact> {
-        self.export_query_cancellable(req, CancellationToken::new()).await
+        self.export_query_cancellable(req, CancellationToken::new())
+            .await
     }
 
     /// Export a single read-only parameterized SQL query (`:param` bindings) in any of the 6 formats.
@@ -1016,13 +1174,17 @@ impl DataEditService {
     }
 
     pub async fn export_query_cancellable(
-        &self, req: &QueryExportRequest, cancel: CancellationToken,
+        &self,
+        req: &QueryExportRequest,
+        cancel: CancellationToken,
     ) -> ZqlResult<ExportArtifact> {
         self.export_bound_query(req, None, cancel).await
     }
 
     pub async fn export_bound_query(
-        &self, req: &QueryExportRequest, params: Option<&HashMap<String, CellValue>>,
+        &self,
+        req: &QueryExportRequest,
+        params: Option<&HashMap<String, CellValue>>,
         cancel: CancellationToken,
     ) -> ZqlResult<ExportArtifact> {
         let profile = self.store.get_connection(req.connection_id)?;
@@ -1047,7 +1209,9 @@ impl DataEditService {
                 )
             })
             .transpose()?;
-        let (sql, values) = bound.as_ref().map_or((sql_trimmed, &[][..]), |b| (b.sql.as_str(), b.values.as_slice()));
+        let (sql, values) = bound.as_ref().map_or((sql_trimmed, &[][..]), |b| {
+            (b.sql.as_str(), b.values.as_slice())
+        });
         let max_rows = req.max_rows.unwrap_or(10_000).clamp(1, 100_000);
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let started = Instant::now();
@@ -1184,9 +1348,9 @@ impl DataEditService {
                 )
             })
             .transpose()?;
-        let (sql, values) = bound
-            .as_ref()
-            .map_or((sql_trimmed, &[][..]), |b| (b.sql.as_str(), b.values.as_slice()));
+        let (sql, values) = bound.as_ref().map_or((sql_trimmed, &[][..]), |b| {
+            (b.sql.as_str(), b.values.as_slice())
+        });
         let max_rows = req.max_rows.unwrap_or(10_000).clamp(1, 100_000);
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let started = Instant::now();
@@ -1247,7 +1411,10 @@ impl DataEditService {
             action: "SQL_EXPORT".into(),
             connection_id: Some(profile.id),
             target: Some(format!("connection:{}", profile.id)),
-            detail: Some(format!("format={:?}, rows={}", req.format, summary.row_count)),
+            detail: Some(format!(
+                "format={:?}, rows={}",
+                req.format, summary.row_count
+            )),
             ..Default::default()
         });
 
@@ -1307,8 +1474,7 @@ async fn stream_query_export_to_file(
     }
 
     let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<QueryBatch>(4);
-    let (finish_tx, finish_rx) =
-        tokio::sync::oneshot::channel::<Result<Vec<ResultColumn>, ()>>();
+    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<Result<Vec<ResultColumn>, ()>>();
 
     let dest_owned = destination.to_path_buf();
     let locale = zql_core::i18n::current_locale();
@@ -1329,10 +1495,8 @@ async fn stream_query_export_to_file(
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            let part_path = parent.join(format!(
-                ".{stem}.{}.{nanos}.{seq}.part",
-                std::process::id()
-            ));
+            let part_path =
+                parent.join(format!(".{stem}.{}.{nanos}.{seq}.part", std::process::id()));
 
             let outcome = (|| -> ZqlResult<Option<u64>> {
                 let file = std::fs::File::create(&part_path).map_err(|e| {
@@ -1356,9 +1520,7 @@ async fn stream_query_export_to_file(
                     ZqlError::internal(crate::i18n::ops::format_export_flush_failed(e))
                 })?;
                 let file = buf_writer.into_inner().map_err(|e| {
-                    ZqlError::internal(
-                        crate::i18n::ops::format_export_finalize_tmp_failed(e),
-                    )
+                    ZqlError::internal(crate::i18n::ops::format_export_finalize_tmp_failed(e))
                 })?;
                 let len = file.metadata().map(|m| m.len()).unwrap_or(0);
                 drop(file);
@@ -1518,7 +1680,9 @@ impl StreamingExportSink {
         self.state = match self.format {
             ExportFormat::Csv => {
                 if self.options.csv_bom {
-                    writer.write_all(&[0xEF, 0xBB, 0xBF]).map_err(Self::map_io)?;
+                    writer
+                        .write_all(&[0xEF, 0xBB, 0xBF])
+                        .map_err(Self::map_io)?;
                 }
                 let mut line = String::with_capacity(256);
                 for (i, col) in columns.iter().enumerate() {
@@ -1540,9 +1704,7 @@ impl StreamingExportSink {
                 let mut key_literals = Vec::with_capacity(keys.len());
                 for key in &keys {
                     let encoded = serde_json::to_string(key).map_err(|e| {
-                        ZqlError::internal(
-                            crate::i18n::ops::format_export_json_key_failed(e),
-                        )
+                        ZqlError::internal(crate::i18n::ops::format_export_json_key_failed(e))
                     })?;
                     key_literals.push(encoded);
                 }
@@ -1663,9 +1825,7 @@ impl StreamingExportSink {
                 wrote_any_row,
             } => {
                 let map_json_io = |e: std::io::Error| {
-                    ZqlError::internal(
-                        crate::i18n::ops::format_export_json_write_failed(e),
-                    )
+                    ZqlError::internal(crate::i18n::ops::format_export_json_write_failed(e))
                 };
                 for row in rows {
                     if !*wrote_any_row {
@@ -1694,9 +1854,7 @@ impl StreamingExportSink {
                                 CellValue::Int(n) => {
                                     serde_json::to_writer(&mut *row_buf, n).map_err(|e| {
                                         ZqlError::internal(
-                                            crate::i18n::ops::format_export_json_num_failed(
-                                                e,
-                                            ),
+                                            crate::i18n::ops::format_export_json_num_failed(e),
                                         )
                                     })?;
                                 }
@@ -1721,9 +1879,7 @@ impl StreamingExportSink {
                                 CellValue::String(s) => {
                                     serde_json::to_writer(&mut *row_buf, s).map_err(|e| {
                                         ZqlError::internal(
-                                            crate::i18n::ops::format_export_json_str_failed(
-                                                e,
-                                            ),
+                                            crate::i18n::ops::format_export_json_str_failed(e),
                                         )
                                     })?;
                                 }
@@ -1815,9 +1971,7 @@ impl StreamingExportSink {
             } => {
                 let tail: &[u8] = if wrote_any_row { b"\n]" } else { b"[]" };
                 writer.write_all(tail).map_err(|e| {
-                    ZqlError::internal(
-                        crate::i18n::ops::format_export_json_write_failed(e),
-                    )
+                    ZqlError::internal(crate::i18n::ops::format_export_json_write_failed(e))
                 })?;
                 Ok(writer)
             }
@@ -1997,11 +2151,7 @@ pub(crate) enum ColumnFilterKind {
 
 pub(crate) fn classify_column_filter_kind(type_name: &str) -> ColumnFilterKind {
     let lower = type_name.trim().to_ascii_lowercase();
-    let base = lower
-        .split(['(', ' '])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let base = lower.split(['(', ' ']).next().unwrap_or("").trim();
     match base {
         "int" | "integer" | "bigint" | "smallint" | "tinyint" | "mediumint" | "int2" | "int4"
         | "int8" | "serial" | "bigserial" | "smallserial" | "uint8" | "uint16" | "uint32"
@@ -2011,7 +2161,10 @@ pub(crate) fn classify_column_filter_kind(type_name: &str) -> ColumnFilterKind {
         "decimal" | "numeric" | "dec" | "money" | "smallmoney" => ColumnFilterKind::Decimal,
         "number" => {
             // Oracle NUMBER(p,0) is integer; NUMBER(p,s) or bare NUMBER is decimal
-            if let Some(inner) = lower.split_once('(').and_then(|(_, r)| r.split_once(')')).map(|(i, _)| i)
+            if let Some(inner) = lower
+                .split_once('(')
+                .and_then(|(_, r)| r.split_once(')'))
+                .map(|(i, _)| i)
                 && let Some((_, scale)) = inner.split_once(',')
                 && scale.trim() == "0"
             {
@@ -2254,7 +2407,11 @@ pub(crate) fn build_typed_table_pushdown(
             numbered_placeholders,
             param_offset,
         )?;
-        let binds = pushed.bind_values.into_iter().map(CellValue::from).collect();
+        let binds = pushed
+            .bind_values
+            .into_iter()
+            .map(CellValue::from)
+            .collect();
         return Ok((pushed.sql, binds));
     }
 
@@ -2353,7 +2510,9 @@ pub(crate) fn build_typed_table_pushdown(
                 format!("{lower_expr} LIKE {p}{like_escape_clause}")
             }
             FilterOperator::Eq => {
-                if let Some(typed) = parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)? {
+                if let Some(typed) =
+                    parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)?
+                {
                     let p = next_placeholder(&mut binds, typed);
                     format!("{col_q} = {p}")
                 } else {
@@ -2362,7 +2521,9 @@ pub(crate) fn build_typed_table_pushdown(
                 }
             }
             FilterOperator::Ne => {
-                if let Some(typed) = parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)? {
+                if let Some(typed) =
+                    parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)?
+                {
                     let p = next_placeholder(&mut binds, typed);
                     format!("({col_q} IS NULL OR {col_q} <> {p})")
                 } else {
@@ -2371,7 +2532,9 @@ pub(crate) fn build_typed_table_pushdown(
                 }
             }
             FilterOperator::Gt => {
-                if let Some(typed) = parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)? {
+                if let Some(typed) =
+                    parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)?
+                {
                     let p = next_placeholder(&mut binds, typed);
                     format!("{col_q} > {p}")
                 } else {
@@ -2380,7 +2543,9 @@ pub(crate) fn build_typed_table_pushdown(
                 }
             }
             FilterOperator::Gte => {
-                if let Some(typed) = parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)? {
+                if let Some(typed) =
+                    parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)?
+                {
                     let p = next_placeholder(&mut binds, typed);
                     format!("{col_q} >= {p}")
                 } else {
@@ -2389,7 +2554,9 @@ pub(crate) fn build_typed_table_pushdown(
                 }
             }
             FilterOperator::Lt => {
-                if let Some(typed) = parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)? {
+                if let Some(typed) =
+                    parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)?
+                {
                     let p = next_placeholder(&mut binds, typed);
                     format!("{col_q} < {p}")
                 } else {
@@ -2398,7 +2565,9 @@ pub(crate) fn build_typed_table_pushdown(
                 }
             }
             FilterOperator::Lte => {
-                if let Some(typed) = parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)? {
+                if let Some(typed) =
+                    parse_typed_filter_value(&rule.column, kind, val, numbered_placeholders)?
+                {
                     let p = next_placeholder(&mut binds, typed);
                     format!("{col_q} <= {p}")
                 } else {
@@ -2442,7 +2611,8 @@ pub(crate) fn build_typed_table_pushdown(
                 let mut typed_items = Vec::with_capacity(items.len());
                 let mut all_typed = true;
                 for item in &items {
-                    match parse_typed_filter_value(&rule.column, kind, item, numbered_placeholders)? {
+                    match parse_typed_filter_value(&rule.column, kind, item, numbered_placeholders)?
+                    {
                         Some(tv) => typed_items.push(tv),
                         None => {
                             all_typed = false;
@@ -2782,10 +2952,16 @@ mod tests {
             build_typed_table_pushdown(pg.as_ref(), "SELECT * FROM items", &query, &cols, true, 0)
                 .unwrap();
         assert!(sql.contains("\"price\" > $1"), "sql={sql}");
-        assert!(!sql.contains("CAST(\"price\""), "numeric filter must not CAST to text: {sql}");
+        assert!(
+            !sql.contains("CAST(\"price\""),
+            "numeric filter must not CAST to text: {sql}"
+        );
         assert!(sql.contains("\"active\" = $2"), "sql={sql}");
         assert!(sql.contains("\"created_at\" >= $3"), "sql={sql}");
-        assert!(sql.contains("LOWER(CAST(\"note\" AS TEXT)) LIKE $4"), "sql={sql}");
+        assert!(
+            sql.contains("LOWER(CAST(\"note\" AS TEXT)) LIKE $4"),
+            "sql={sql}"
+        );
         assert_eq!(
             binds,
             vec![
@@ -2803,7 +2979,8 @@ mod tests {
     }
 
     #[test]
-    fn validate_change_batch_rejects_empty_string_on_non_character_columns_and_decimal_filter_keeps_precision() {
+    fn validate_change_batch_rejects_empty_string_on_non_character_columns_and_decimal_filter_keeps_precision()
+     {
         let cols = vec![
             ColumnInfo {
                 name: "age".into(),
@@ -2970,10 +3147,7 @@ mod tests {
         );
         assert_eq!(
             parts,
-            vec![
-                "[data] = CONVERT(VARBINARY(MAX), ?, 2)",
-                "[note] = ?",
-            ]
+            vec!["[data] = CONVERT(VARBINARY(MAX), ?, 2)", "[note] = ?",]
         );
         assert_eq!(
             binds,
@@ -3054,8 +3228,16 @@ mod tests {
         let lazy_page = svc.browse_table_lazy(&req).await.unwrap();
         assert_eq!(lazy_page.columns.len(), 4);
         assert_eq!(lazy_page.rows[0].len(), 4);
-        let val_pos = lazy_page.columns.iter().position(|c| c.name == "val").unwrap();
-        let id_pos = lazy_page.columns.iter().position(|c| c.name == "id").unwrap();
+        let val_pos = lazy_page
+            .columns
+            .iter()
+            .position(|c| c.name == "val")
+            .unwrap();
+        let id_pos = lazy_page
+            .columns
+            .iter()
+            .position(|c| c.name == "id")
+            .unwrap();
         assert_eq!(lazy_page.rows[0][val_pos], CellValue::Int(92));
         assert_eq!(lazy_page.rows[0][id_pos], CellValue::Int(1));
         assert!(is_generated_column(&lazy_page.columns[0]));

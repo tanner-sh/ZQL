@@ -2,15 +2,15 @@ use crate::i18n::drivers::{
     DriverMsg, format_ssh_auth_failed, format_ssh_bind_local_port_failed,
     format_ssh_connect_failed, format_ssh_connect_timeout, format_ssh_read_local_port_failed,
 };
-use zql_core::{ErrorCode, ZqlError, ZqlResult, SshAuthMode, SshTunnelConfig};
 use russh::client::{self, AuthResult, Config, Handle};
-use russh::keys::{decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use zql_core::{ErrorCode, SshAuthMode, SshTunnelConfig, ZqlError, ZqlResult};
 
 pub const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_SSH_AUTH_TIMEOUT_SECS: u64 = 10;
@@ -157,22 +157,19 @@ impl SshTunnelManager {
             )
         })?;
 
-        let auth_result = tokio::time::timeout(
-            Duration::from_secs(DEFAULT_SSH_AUTH_TIMEOUT_SECS),
-            async {
+        let auth_result =
+            tokio::time::timeout(Duration::from_secs(DEFAULT_SSH_AUTH_TIMEOUT_SECS), async {
                 match ssh.auth_mode {
                     SshAuthMode::Password => {
                         let pwd = ssh.password.as_deref().unwrap_or("");
                         handle.authenticate_password(&ssh.username, pwd).await
                     }
                     SshAuthMode::PrivateKey => {
-                        let pem = ssh.private_key.as_deref().ok_or_else(|| {
-                            russh::Error::NotAuthenticated
-                        })?;
-                        let pass = ssh
-                            .passphrase
+                        let pem = ssh
+                            .private_key
                             .as_deref()
-                            .filter(|s| !s.is_empty());
+                            .ok_or_else(|| russh::Error::NotAuthenticated)?;
+                        let pass = ssh.passphrase.as_deref().filter(|s| !s.is_empty());
                         let key = decode_secret_key(pem, pass)
                             .map_err(|_| russh::Error::NotAuthenticated)?;
                         let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
@@ -184,23 +181,22 @@ impl SshTunnelManager {
                             .await
                     }
                 }
-            },
-        )
-        .await
-        .map_err(|_| {
-            ZqlError::new(
-                504,
-                ErrorCode::ConnectionTestFailed,
-                DriverMsg::SshAuthTimeout.text(),
-            )
-        })?
-        .map_err(|e| {
-            ZqlError::new(
-                502,
-                ErrorCode::ConnectionTestFailed,
-                format_ssh_auth_failed(e),
-            )
-        })?;
+            })
+            .await
+            .map_err(|_| {
+                ZqlError::new(
+                    504,
+                    ErrorCode::ConnectionTestFailed,
+                    DriverMsg::SshAuthTimeout.text(),
+                )
+            })?
+            .map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::ConnectionTestFailed,
+                    format_ssh_auth_failed(e),
+                )
+            })?;
 
         if !matches!(auth_result, AuthResult::Success) {
             return Err(ZqlError::new(
@@ -210,9 +206,9 @@ impl SshTunnelManager {
             ));
         }
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
-            ZqlError::internal(format_ssh_bind_local_port_failed(e))
-        })?;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| ZqlError::internal(format_ssh_bind_local_port_failed(e)))?;
         let local_port = listener
             .local_addr()
             .map_err(|e| ZqlError::internal(format_ssh_read_local_port_failed(e)))?

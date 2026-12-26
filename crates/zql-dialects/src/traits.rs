@@ -1,8 +1,8 @@
-use zql_core::{
-    CellValue, DbType, ImportConflictMode, ZqlResult, NamespaceKind, ObjectDetail,
-    SchemaObjectKind, SchemaObjectOperation, TableDesignRequest,
-};
 use serde::{Deserialize, Serialize};
+use zql_core::{
+    CellValue, DbType, ImportConflictMode, NamespaceKind, ObjectDetail, SchemaObjectKind,
+    SchemaObjectOperation, TableDesignRequest, ZqlResult,
+};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -90,12 +90,7 @@ pub trait SchemaObjectSql: Send + Sync {
     fn refresh_sql(&self, _ns: Option<&str>, _name: &str) -> Option<String> {
         None
     }
-    fn toggle_trigger_sql(
-        &self,
-        _ns: Option<&str>,
-        _name: &str,
-        _enable: bool,
-    ) -> Option<String> {
+    fn toggle_trigger_sql(&self, _ns: Option<&str>, _name: &str, _enable: bool) -> Option<String> {
         None
     }
     /// 按目标表名生成触发器启停语句（PostgreSQL / SQL Server 必需表名）。
@@ -135,7 +130,12 @@ impl SchemaObjectSql for EmptySchemaObjectSql {
     fn detail_sql(&self, _kind: SchemaObjectKind) -> Option<&'static str> {
         None
     }
-    fn template_ddl(&self, _kind: SchemaObjectKind, _ns: Option<&str>, _name: &str) -> Option<String> {
+    fn template_ddl(
+        &self,
+        _kind: SchemaObjectKind,
+        _ns: Option<&str>,
+        _name: &str,
+    ) -> Option<String> {
         None
     }
     fn drop_sql(&self, _kind: SchemaObjectKind, _ns: Option<&str>, _name: &str) -> Option<String> {
@@ -161,7 +161,11 @@ pub trait DatabaseDialect: Send + Sync {
 
     fn qualified_name(&self, ns: Option<&str>, object_name: &str) -> String {
         match ns.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(s) => format!("{}.{}", self.quote_identifier(s), self.quote_identifier(object_name)),
+            Some(s) => format!(
+                "{}.{}",
+                self.quote_identifier(s),
+                self.quote_identifier(object_name)
+            ),
             None => self.quote_identifier(object_name),
         }
     }
@@ -397,7 +401,10 @@ impl SchemaObjectCapabilities {
                 ops.push(op);
             }
         }
-        SchemaObjectCapability { kind, operations: ops }
+        SchemaObjectCapability {
+            kind,
+            operations: ops,
+        }
     }
 
     pub fn h2() -> Vec<SchemaObjectCapability> {

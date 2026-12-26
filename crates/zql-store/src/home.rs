@@ -1,5 +1,5 @@
-use zql_core::{ErrorCode, ZqlError, ZqlResult};
 use std::path::{Path, PathBuf};
+use zql_core::{ErrorCode, ZqlError, ZqlResult};
 
 /// Desktop application home directory and standard subdirectories.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,10 +71,7 @@ impl AppHome {
                     "HOME environment variable is not set",
                 )
             })?;
-            Ok(PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("zql"))
+            Ok(PathBuf::from(home).join(".local").join("share").join("zql"))
         }
     }
 

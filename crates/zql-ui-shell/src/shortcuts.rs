@@ -438,12 +438,24 @@ pub fn normalize_binding_str(raw: &str) -> String {
 /// Convert a captured GPUI `Keystroke` from the shortcut recorder into a validated canonical
 /// GPUI binding string (requiring a modifier or function key so plain typing is never hijacked),
 /// returning localized validation errors for the requested [`Locale`].
-pub fn keystroke_to_binding_str_for(ks: &Keystroke, locale: Locale) -> Result<String, &'static str> {
+pub fn keystroke_to_binding_str_for(
+    ks: &Keystroke,
+    locale: Locale,
+) -> Result<String, &'static str> {
     let key = ks.key.trim().to_ascii_lowercase();
     if key.is_empty()
         || matches!(
             key.as_str(),
-            "shift" | "control" | "ctrl" | "alt" | "option" | "platform" | "cmd" | "super" | "meta" | "capslock"
+            "shift"
+                | "control"
+                | "ctrl"
+                | "alt"
+                | "option"
+                | "platform"
+                | "cmd"
+                | "super"
+                | "meta"
+                | "capslock"
         )
     {
         return Err(ShortcutMsg::ErrIncompleteCombo.get(locale));
@@ -507,7 +519,9 @@ pub fn format_keystroke_for_display(raw: &str) -> String {
                 "left" => out.push('←'),
                 "right" => out.push('→'),
                 other if other.len() == 1 => out.push_str(&other.to_ascii_uppercase()),
-                other if other.starts_with('f') && other[1..].chars().all(|c| c.is_ascii_digit()) => {
+                other
+                    if other.starts_with('f') && other[1..].chars().all(|c| c.is_ascii_digit()) =>
+                {
                     out.push_str(&other.to_ascii_uppercase())
                 }
                 other => out.push_str(other),
@@ -528,7 +542,9 @@ pub fn format_keystroke_for_display(raw: &str) -> String {
                 "escape" => "Esc".to_string(),
                 "space" => "Space".to_string(),
                 other if other.len() == 1 => other.to_ascii_uppercase(),
-                other if other.starts_with('f') && other[1..].chars().all(|c| c.is_ascii_digit()) => {
+                other
+                    if other.starts_with('f') && other[1..].chars().all(|c| c.is_ascii_digit()) =>
+                {
                     other.to_ascii_uppercase()
                 }
                 other => other.to_string(),
@@ -610,7 +626,8 @@ pub fn register_keybindings_with_overrides(overrides: &BTreeMap<String, String>,
     };
 
     let mut fallback_bindings: Vec<KeyBinding> = Vec::with_capacity(1);
-    let mut shell_bindings: Vec<KeyBinding> = Vec::with_capacity(ALL_SHORTCUT_DESCRIPTORS.len() + 1);
+    let mut shell_bindings: Vec<KeyBinding> =
+        Vec::with_capacity(ALL_SHORTCUT_DESCRIPTORS.len() + 1);
     for desc in ALL_SHORTCUT_DESCRIPTORS {
         let raw = effective_shortcut_raw(desc.id, overrides);
         if raw.is_empty() {

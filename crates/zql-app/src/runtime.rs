@@ -1,13 +1,7 @@
 use crate::i18n::{self, AppMsg};
 use chrono::{DateTime, Utc};
-use zql_core::cron_eval::CronSchedule;
-use std::collections::HashMap;
-use zql_core::i18n::{Locale, current_locale, with_locale};
-use zql_core::{ErrorCode, ZqlError, ZqlResult};
-use zql_ops::{AppServices, InterruptedRecoveryReport, parse_timezone};
-use zql_server::{ZqlServer, ServerHandle};
-use zql_store::{AppHome, ScheduledQueryRecord, SchemaSnapshotTargetRecord};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -19,6 +13,12 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, fmt};
+use zql_core::cron_eval::CronSchedule;
+use zql_core::i18n::{Locale, current_locale, with_locale};
+use zql_core::{ErrorCode, ZqlError, ZqlResult};
+use zql_ops::{AppServices, InterruptedRecoveryReport, parse_timezone};
+use zql_server::{ServerHandle, ZqlServer};
+use zql_store::{AppHome, ScheduledQueryRecord, SchemaSnapshotTargetRecord};
 
 const DEFAULT_DESKTOP_PORT: u16 = 15173;
 const CRON_SWEEP_INTERVAL_SECS: u64 = 30;
@@ -131,9 +131,7 @@ pub fn init_logging(home: &AppHome) {
                 .ok()
                 .map(Mutex::new);
 
-        let stderr_layer = fmt::layer()
-            .with_target(true)
-            .with_writer(std::io::stderr);
+        let stderr_layer = fmt::layer().with_target(true).with_writer(std::io::stderr);
 
         if let Some(file_mutex) = file_writer {
             let file_layer = fmt::layer()
@@ -197,7 +195,10 @@ impl InstanceLock {
                     target: "zql_app",
                     "Allowing multiple instances in the same data directory per ZQL_ALLOW_MULTI_INSTANCE"
                 );
-                return Ok(Self { path: lock_path, guard: None });
+                return Ok(Self {
+                    path: lock_path,
+                    guard: None,
+                });
             }
             Err(std::fs::TryLockError::WouldBlock) => {
                 return Err(ZqlError::new(
@@ -207,10 +208,9 @@ impl InstanceLock {
                 ));
             }
             Err(std::fs::TryLockError::Error(err)) => {
-                return Err(ZqlError::internal(i18n::format_runtime_acquire_lock_failed(
-                    err,
-                    current_locale(),
-                )));
+                return Err(ZqlError::internal(
+                    i18n::format_runtime_acquire_lock_failed(err, current_locale()),
+                ));
             }
         }
 
@@ -237,9 +237,15 @@ impl InstanceLock {
         File::create_new(&lock_path)
             .and_then(|mut f| f.write_all(&bytes))
             .map_err(|err| {
-                ZqlError::internal(i18n::format_runtime_write_lock_failed(err, current_locale()))
+                ZqlError::internal(i18n::format_runtime_write_lock_failed(
+                    err,
+                    current_locale(),
+                ))
             })?;
-        Ok(Self { path: lock_path, guard: Some(guard) })
+        Ok(Self {
+            path: lock_path,
+            guard: Some(guard),
+        })
     }
 
     #[cfg(test)]
@@ -425,11 +431,7 @@ pub struct DesktopShutdownHandle {
 /// called from outside Tokio or inside an entered Tokio runtime (avoiding `block_on` panic and
 /// unbounded `.join()` stalls on hung requests or child-process teardown).
 /// Returns `true` if `fut` finished before `timeout`, or `false` if the hard timeout tripped.
-pub(crate) fn run_shutdown_with_hard_timeout<F>(
-    rt: Arc<Runtime>,
-    timeout: Duration,
-    fut: F,
-) -> bool
+pub(crate) fn run_shutdown_with_hard_timeout<F>(rt: Arc<Runtime>, timeout: Duration, fut: F) -> bool
 where
     F: Future<Output = ()> + Send + 'static,
 {
@@ -438,9 +440,8 @@ where
         let spawn_res = std::thread::Builder::new()
             .name("zql-desktop-shutdown".into())
             .spawn(move || {
-                let completed = rt.block_on(async move {
-                    tokio::time::timeout(timeout, fut).await.is_ok()
-                });
+                let completed =
+                    rt.block_on(async move { tokio::time::timeout(timeout, fut).await.is_ok() });
                 let _ = tx.send(completed);
             });
         match spawn_res {
@@ -1235,9 +1236,20 @@ mod schedule_tests {
         assert_eq!(sweep.active.len(), 1);
         sweep.drain_active().await;
 
-        let remaining = services.ops.snapshots.timeline(db.id, Some("main"), 10).unwrap();
-        assert_eq!(remaining.len(), 1, "run_target 应按 keep_snapshots=1 自动裁剪旧快照");
-        let updated_target = services.store.get_schema_snapshot_target(target.id).unwrap();
+        let remaining = services
+            .ops
+            .snapshots
+            .timeline(db.id, Some("main"), 10)
+            .unwrap();
+        assert_eq!(
+            remaining.len(),
+            1,
+            "run_target 应按 keep_snapshots=1 自动裁剪旧快照"
+        );
+        let updated_target = services
+            .store
+            .get_schema_snapshot_target(target.id)
+            .unwrap();
         assert_eq!(updated_target.last_status.as_deref(), Some("SUCCESS"));
         assert!(updated_target.last_run_at.is_some());
 
@@ -1346,8 +1358,11 @@ mod schedule_tests {
         let home = AppHome::new(dir.clone());
         home.ensure_dirs().unwrap();
         let services = AppServices::from_store(Arc::new(
-            Store::open_with_crypto(home.clone(), Arc::new(CryptoService::new("async-sweep-key")))
-                .unwrap(),
+            Store::open_with_crypto(
+                home.clone(),
+                Arc::new(CryptoService::new("async-sweep-key")),
+            )
+            .unwrap(),
         ));
 
         let orphan_part = home.backups_dir().join("orphan.part");
@@ -1383,7 +1398,10 @@ mod schedule_tests {
             Locale::En,
         );
         rt.block_on(active_handle).unwrap();
-        assert!(!orphan_part.exists(), "async sweep must remove orphan .part");
+        assert!(
+            !orphan_part.exists(),
+            "async sweep must remove orphan .part"
+        );
         assert!(keep_file.exists(), "async sweep must preserve valid files");
 
         drop(services);

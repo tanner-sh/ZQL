@@ -1,16 +1,16 @@
 use crate::diff::{SchemaDiffResponse, compare_snapshot_drift};
 use crate::i18n::diff_transfer as i18n;
 use crate::i18n::diff_transfer::DiffTransferMsg;
-use zql_core::{AuditLogEntry, ErrorCode, ZqlError, ZqlResult, ObjectDetail};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use zql_core::{AuditLogEntry, ErrorCode, ObjectDetail, ZqlError, ZqlResult};
 use zql_engine::EngineHub;
 use zql_store::{
     AuditLogQuery, NewAuditEvent, SchemaSnapshotCaptureResult, SchemaSnapshotRecord,
     SchemaSnapshotTargetRecord, Store,
 };
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -44,7 +44,11 @@ impl SchemaSnapshotService {
         }
     }
 
-    fn capture_lock_for(&self, connection_id: i64, schema_name: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn capture_lock_for(
+        &self,
+        connection_id: i64,
+        schema_name: &str,
+    ) -> Arc<tokio::sync::Mutex<()>> {
         let key = (connection_id, schema_name.trim().to_ascii_lowercase());
         let mut locks = self
             .capture_locks
@@ -149,9 +153,9 @@ impl SchemaSnapshotService {
                         pruned,
                     )
                 };
-                let _ = self
-                    .store
-                    .record_schema_snapshot_target_run(target.id, "SUCCESS", Some(&msg));
+                let _ =
+                    self.store
+                        .record_schema_snapshot_target_run(target.id, "SUCCESS", Some(&msg));
                 Ok((res, warnings, pruned))
             }
             Err(err) => {
@@ -229,7 +233,11 @@ impl SchemaSnapshotService {
     }
 
     pub async fn drift_to(
-        &self, connection_id: i64, baseline_id: i64, target_id: Option<i64>, actor: &str,
+        &self,
+        connection_id: i64,
+        baseline_id: i64,
+        target_id: Option<i64>,
+        actor: &str,
     ) -> ZqlResult<SchemaDriftResponse> {
         let baseline = self.store.get_schema_snapshot(baseline_id)?;
         if baseline.connection_id != connection_id {
@@ -237,7 +245,9 @@ impl SchemaSnapshotService {
                 DiffTransferMsg::SnapshotBaselineWrongConnection.text(),
             ));
         }
-        let target = target_id.map(|id| self.store.get_schema_snapshot(id)).transpose()?;
+        let target = target_id
+            .map(|id| self.store.get_schema_snapshot(id))
+            .transpose()?;
         let baseline_tables: Vec<ObjectDetail> = serde_json::from_str(&baseline.content)
             .map_err(|e| ZqlError::internal(i18n::format_snapshot_parse_failed(e)))?;
         let (live_tables, warnings) = if let Some(other) = &target {
@@ -251,7 +261,8 @@ impl SchemaSnapshotService {
             })?;
             (tables, Vec::new())
         } else {
-            self.read_sorted_details(connection_id, &baseline.schema_name).await?
+            self.read_sorted_details(connection_id, &baseline.schema_name)
+                .await?
         };
         // Chronological comparison: baseline -> current (live/target), intentionally emitting NO rollback DDL!
         let diff = compare_snapshot_drift(&baseline_tables, &live_tables);
@@ -308,16 +319,25 @@ impl SchemaSnapshotService {
         connection_id: i64,
         schema_name: &str,
     ) -> ZqlResult<(Vec<ObjectDetail>, Vec<String>)> {
-        let ns = if schema_name.is_empty() { None } else { Some(schema_name) };
-        let objs = self.engine.metadata.list_all_objects(connection_id, ns).await?;
+        let ns = if schema_name.is_empty() {
+            None
+        } else {
+            Some(schema_name)
+        };
+        let objs = self
+            .engine
+            .metadata
+            .list_all_objects(connection_id, ns)
+            .await?;
         let base: Vec<_> = objs
             .into_iter()
             .filter(|o| o.object_type.eq_ignore_ascii_case("TABLE"))
             .collect();
         if base.len() > 500 {
             return Err(
-                ZqlError::bad_request(DiffTransferMsg::SnapshotTooManyTables.text())
-                    .with_details(serde_json::json!({ "code": ErrorCode::SchemaSnapshotTooManyTables })),
+                ZqlError::bad_request(DiffTransferMsg::SnapshotTooManyTables.text()).with_details(
+                    serde_json::json!({ "code": ErrorCode::SchemaSnapshotTooManyTables }),
+                ),
             );
         }
 
@@ -393,13 +413,28 @@ mod tests {
         let l3 = svc.capture_lock_for(7, "analytics");
         let l4 = svc.capture_lock_for(8, "public");
 
-        assert!(Arc::ptr_eq(&l1, &l2), "same connection+schema (case-insensitive) must share lock");
-        assert!(!Arc::ptr_eq(&l1, &l3), "different schemas must not block each other");
-        assert!(!Arc::ptr_eq(&l1, &l4), "different connections must not block each other");
+        assert!(
+            Arc::ptr_eq(&l1, &l2),
+            "same connection+schema (case-insensitive) must share lock"
+        );
+        assert!(
+            !Arc::ptr_eq(&l1, &l3),
+            "different schemas must not block each other"
+        );
+        assert!(
+            !Arc::ptr_eq(&l1, &l4),
+            "different connections must not block each other"
+        );
 
         let guard = l1.lock().await;
-        assert!(l2.try_lock().is_err(), "second caller on same key must wait");
-        assert!(l3.try_lock().is_ok(), "distinct schema must acquire immediately");
+        assert!(
+            l2.try_lock().is_err(),
+            "second caller on same key must wait"
+        );
+        assert!(
+            l3.try_lock().is_ok(),
+            "distinct schema must acquire immediately"
+        );
         drop(guard);
         assert!(l2.try_lock().is_ok(), "released lock becomes acquirable");
     }

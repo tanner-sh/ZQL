@@ -198,9 +198,9 @@ impl SqlHighlightHandle {
     pub fn factory(&self) -> InputHighlighterFactory {
         let cell = self.db_type.clone();
         Rc::new(move |language| {
-            language.eq_ignore_ascii_case("sql").then(|| {
-                Box::new(ZqlSqlHighlighter::new(cell.get())) as Box<dyn InputHighlighter>
-            })
+            language
+                .eq_ignore_ascii_case("sql")
+                .then(|| Box::new(ZqlSqlHighlighter::new(cell.get())) as Box<dyn InputHighlighter>)
         })
     }
 
@@ -700,7 +700,11 @@ impl InputHighlighter for ZqlSqlHighlighter {
             return emitter.finish();
         }
 
-        let start_row = self.text.offset_to_point(clamped_start).row.min(num_lines - 1);
+        let start_row = self
+            .text
+            .offset_to_point(clamped_start)
+            .row
+            .min(num_lines - 1);
         let end_probe = clamped_end.saturating_sub(1).max(clamped_start);
         let end_row = self.text.offset_to_point(end_probe).row.min(num_lines - 1);
 
@@ -1172,7 +1176,9 @@ fn advance_line_state(
                     i += 1;
                     continue;
                 }
-                if policy.bracket_identifiers && b == b'[' && !(db_type.is_none() && prev_ident_or_closer)
+                if policy.bracket_identifiers
+                    && b == b'['
+                    && !(db_type.is_none() && prev_ident_or_closer)
                 {
                     // 仅 SQL Server 允许方括号标识符跨行；其他模式单行内未闭合不污染后续行。
                     let mut j = i + 1;
@@ -1370,10 +1376,8 @@ fn tokenize_line(
                 while i < len {
                     if backslash_escape && bytes[i] == b'\\' {
                         if i > seg_start {
-                            emitter.emit(
-                                (line_offset + seg_start)..(line_offset + i),
-                                palette.string,
-                            );
+                            emitter
+                                .emit((line_offset + seg_start)..(line_offset + i), palette.string);
                         }
                         let esc_end = if i + 1 < len {
                             next_utf8_char_end(bytes, i + 1)
@@ -1402,10 +1406,8 @@ fn tokenize_line(
                             seg_start = i;
                         } else {
                             i += 1;
-                            emitter.emit(
-                                (line_offset + seg_start)..(line_offset + i),
-                                palette.string,
-                            );
+                            emitter
+                                .emit((line_offset + seg_start)..(line_offset + i), palette.string);
                             seg_start = i;
                             state = LineState::Normal;
                             prev_sig = PrevSig::ValueOrIdent;
@@ -1417,10 +1419,7 @@ fn tokenize_line(
                     }
                 }
                 if i > seg_start {
-                    emitter.emit(
-                        (line_offset + seg_start)..(line_offset + i),
-                        palette.string,
-                    );
+                    emitter.emit((line_offset + seg_start)..(line_offset + i), palette.string);
                 }
             }
             LineState::DollarQuote { tag_hash, tag_len } => {
@@ -1435,10 +1434,7 @@ fn tokenize_line(
                     }
                     i = next_utf8_char_end(bytes, i);
                 }
-                emitter.emit(
-                    (line_offset + seg_start)..(line_offset + i),
-                    palette.string,
-                );
+                emitter.emit((line_offset + seg_start)..(line_offset + i), palette.string);
             }
             LineState::OracleQQuote { close_byte } => {
                 let seg_start = i;
@@ -1452,10 +1448,7 @@ fn tokenize_line(
                     }
                     i = next_utf8_char_end(bytes, i);
                 }
-                emitter.emit(
-                    (line_offset + seg_start)..(line_offset + i),
-                    palette.string,
-                );
+                emitter.emit((line_offset + seg_start)..(line_offset + i), palette.string);
             }
             LineState::DoubleQuoteIdent => {
                 let seg_start = i;
@@ -2050,8 +2043,22 @@ fn scan_operator_end(bytes: &[u8], start: usize) -> usize {
     while j < bytes.len()
         && matches!(
             bytes[j],
-            b'=' | b'<' | b'>' | b'!' | b'+' | b'-' | b'*' | b'/' | b'%' | b'|' | b'&' | b'^'
-                | b'~' | b'?' | b'@' | b'#' | b':'
+            b'=' | b'<'
+                | b'>'
+                | b'!'
+                | b'+'
+                | b'-'
+                | b'*'
+                | b'/'
+                | b'%'
+                | b'|'
+                | b'&'
+                | b'^'
+                | b'~'
+                | b'?'
+                | b'@'
+                | b'#'
+                | b':'
         )
     {
         // 不吞掉紧随运算符之后的注释或绑定参数起始符。
@@ -2460,12 +2467,12 @@ fn compute_line_fold_sig(
     if prev_end_kw {
         10u8.hash(&mut h);
     }
-    let exit_state = if matches!(state, LineState::BracketIdent) && db_type != Some(DbType::SqlServer)
-    {
-        LineState::Normal
-    } else {
-        state
-    };
+    let exit_state =
+        if matches!(state, LineState::BracketIdent) && db_type != Some(DbType::SqlServer) {
+            LineState::Normal
+        } else {
+            state
+        };
     exit_state.hash(&mut h);
     h.finish()
 }
@@ -2928,13 +2935,7 @@ fn parse_region_directive(comment_body: &[u8]) -> Option<bool> {
 
 /// 后接目标对象标识符（即使后接 `(` 也不作为函数调用染色）的前导关键字。
 static OBJECT_TARGET_KEYWORDS: &[&str] = &[
-    "INDEX",
-    "INTO",
-    "TABLE",
-    "TRIGGER",
-    "UPDATE",
-    "VIEW",
-    "WITH",
+    "INDEX", "INTO", "TABLE", "TRIGGER", "UPDATE", "VIEW", "WITH",
 ];
 
 /// 无参内置函数与会话时间伪列。
@@ -3642,8 +3643,8 @@ static SQL_KEYWORDS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{FontStyle, FontWeight, Hsla, hsla};
     use gpui_kit::component::input::Point;
+    use gpui_kit::{FontStyle, FontWeight, Hsla, hsla};
 
     struct TestResolver;
 
@@ -3705,7 +3706,9 @@ mod tests {
         let (_, style) = runs
             .iter()
             .find(|(r, _)| r.start <= start && end <= r.end)
-            .unwrap_or_else(|| panic!("片段 {needle:?} ({start}..{end}) 未被单一样式覆盖: {runs:?}"));
+            .unwrap_or_else(|| {
+                panic!("片段 {needle:?} ({start}..{end}) 未被单一样式覆盖: {runs:?}")
+            });
         style.color
     }
 
@@ -3772,7 +3775,10 @@ mod tests {
             let runs = hl.styles(&(0..sql.len()), &TestResolver);
             assert_full_contiguous_coverage(&runs, 0..sql.len(), sql);
             assert_eq!(style_color_at(&runs, sql, "SELECT"), Some(TestResolver::KW));
-            assert_eq!(style_color_at(&runs, sql, "'C:\\temp\\'"), Some(TestResolver::STR));
+            assert_eq!(
+                style_color_at(&runs, sql, "'C:\\temp\\'"),
+                Some(TestResolver::STR)
+            );
             assert_eq!(style_color_at(&runs, sql, "COUNT"), Some(TestResolver::FN));
             assert_eq!(style_color_at(&runs, sql, "FROM"), Some(TestResolver::KW));
             assert_eq!(style_color_at(&runs, sql, "TRUE"), Some(TestResolver::BOOL));
@@ -3796,8 +3802,14 @@ mod tests {
         pg_hl.rebuild_all(&pg_e_rope);
         let pg_runs = pg_hl.styles(&(0..pg_e_sql.len()), &TestResolver);
         assert_full_contiguous_coverage(&pg_runs, 0..pg_e_sql.len(), pg_e_sql);
-        assert_eq!(style_color_at(&pg_runs, pg_e_sql, "\\'"), Some(TestResolver::ESC));
-        assert_eq!(style_color_at(&pg_runs, pg_e_sql, "MAX"), Some(TestResolver::FN));
+        assert_eq!(
+            style_color_at(&pg_runs, pg_e_sql, "\\'"),
+            Some(TestResolver::ESC)
+        );
+        assert_eq!(
+            style_color_at(&pg_runs, pg_e_sql, "MAX"),
+            Some(TestResolver::FN)
+        );
     }
 
     #[test]
@@ -3819,21 +3831,36 @@ mod tests {
         // `VALUES (` 是语法子句关键字而非函数。
         assert_eq!(style_color_at(&runs, sql, "VALUES"), Some(TestResolver::KW));
         // `:user_id` 与 `$1` 是绑定参数，而 `::` 是类型强转运算符、`varchar` 是数据类型。
-        assert_eq!(style_color_at(&runs, sql, ":user_id"), Some(TestResolver::VAR));
+        assert_eq!(
+            style_color_at(&runs, sql, ":user_id"),
+            Some(TestResolver::VAR)
+        );
         assert_eq!(style_color_at(&runs, sql, "$1"), Some(TestResolver::VAR));
         assert_eq!(style_color_at(&runs, sql, "::"), Some(TestResolver::OP));
-        assert_eq!(style_color_at(&runs, sql, "varchar"), Some(TestResolver::TYP));
+        assert_eq!(
+            style_color_at(&runs, sql, "varchar"),
+            Some(TestResolver::TYP)
+        );
         // `COALESCE(...)` 与限定函数 `pkg.format_mail(...)` 为函数色，而限定列 `u.date` 为普通标识符色。
-        assert_eq!(style_color_at(&runs, sql, "COALESCE"), Some(TestResolver::FN));
-        assert_eq!(style_color_at(&runs, sql, "format_mail"), Some(TestResolver::FN));
+        assert_eq!(
+            style_color_at(&runs, sql, "COALESCE"),
+            Some(TestResolver::FN)
+        );
+        assert_eq!(
+            style_color_at(&runs, sql, "format_mail"),
+            Some(TestResolver::FN)
+        );
         assert_eq!(style_color_at(&runs, sql, "date"), None);
     }
 
     #[test]
-    fn incremental_line_state_early_stops_on_single_line_edit_and_converges_on_multiline_open_close() {
+    fn incremental_line_state_early_stops_on_single_line_edit_and_converges_on_multiline_open_close()
+     {
         let mut lines = Vec::new();
         for idx in 0..200 {
-            lines.push(format!("SELECT id, '中文名称_{idx}' FROM table_{idx} WHERE id = {idx};"));
+            lines.push(format!(
+                "SELECT id, '中文名称_{idx}' FROM table_{idx} WHERE id = {idx};"
+            ));
         }
         let initial = lines.join("\n");
         let mut rope = Rope::from(initial.as_str());
@@ -3871,8 +3898,14 @@ mod tests {
             scanned_block, 5,
             "粘贴覆盖 50..=54 共 5 行的闭合 $$ 块应仅扫描这 5 行后立即早停"
         );
-        assert!(matches!(hl.line_states()[51], LineState::DollarQuote { .. }));
-        assert!(matches!(hl.line_states()[53], LineState::DollarQuote { .. }));
+        assert!(matches!(
+            hl.line_states()[51],
+            LineState::DollarQuote { .. }
+        ));
+        assert!(matches!(
+            hl.line_states()[53],
+            LineState::DollarQuote { .. }
+        ));
         assert_eq!(hl.line_states()[54], LineState::Normal);
 
         // 3. 在已闭合的多行块内部修改单行文本：依然 1 行早停！
@@ -3922,27 +3955,33 @@ mod tests {
         assert_full_contiguous_coverage(&tsql_runs, 0..tsql.len(), tsql);
         assert_eq!(style_color_at(&tsql_runs, tsql, "[Order Details]"), None);
         assert_eq!(style_color_at(&tsql_runs, tsql, "#temp"), None);
-        assert_eq!(style_color_at(&tsql_runs, tsql, "@uid"), Some(TestResolver::VAR));
-        assert_eq!(style_color_at(&tsql_runs, tsql, "GO"), Some(TestResolver::KW));
+        assert_eq!(
+            style_color_at(&tsql_runs, tsql, "@uid"),
+            Some(TestResolver::VAR)
+        );
+        assert_eq!(
+            style_color_at(&tsql_runs, tsql, "GO"),
+            Some(TestResolver::KW)
+        );
     }
 
     #[test]
     fn fold_ranges_cover_parens_blocks_comments_and_regions() {
         let sql = [
-            "-- #region 用户表结构",      // 0
-            "/* 多行说明",               // 1
-            "   第二行",                 // 2
-            "*/",                        // 3
-            "CREATE TABLE users (",      // 4
-            "    id BIGINT PRIMARY KEY,",// 5
-            "    status VARCHAR(32)",    // 6
-            ");",                        // 7
-            "-- #endregion",             // 8
-            "BEGIN",                     // 9
-            "    SELECT CASE",           // 10
+            "-- #region 用户表结构",        // 0
+            "/* 多行说明",                  // 1
+            "   第二行",                    // 2
+            "*/",                           // 3
+            "CREATE TABLE users (",         // 4
+            "    id BIGINT PRIMARY KEY,",   // 5
+            "    status VARCHAR(32)",       // 6
+            ");",                           // 7
+            "-- #endregion",                // 8
+            "BEGIN",                        // 9
+            "    SELECT CASE",              // 10
             "        WHEN 1 = 1 THEN 'ok'", // 11
-            "    END;",                  // 12
-            "END;",                      // 13
+            "    END;",                     // 12
+            "END;",                         // 13
         ]
         .join("\n");
         let rope = Rope::from(sql.as_str());
@@ -3955,11 +3994,11 @@ mod tests {
         assert_eq!(
             folds,
             vec![
-                (0, 9),  // -- #region .. -- #endregion
-                (1, 4),  // /* .. */
-                (4, 7),  // CREATE TABLE users ( .. );
-                (9, 13), // BEGIN .. END;
-                (10, 12) // CASE .. END;
+                (0, 9),   // -- #region .. -- #endregion
+                (1, 4),   // /* .. */
+                (4, 7),   // CREATE TABLE users ( .. );
+                (9, 13),  // BEGIN .. END;
+                (10, 12)  // CASE .. END;
             ]
         );
     }
@@ -4004,7 +4043,9 @@ mod tests {
         );
         let touched = hl.fold_ranges_for_edit(insert_at..(insert_at + 3), &rope);
         assert!(
-            touched.iter().any(|r| r.start_line == edit_row && r.end_line == edit_row + 4),
+            touched
+                .iter()
+                .any(|r| r.start_line == edit_row && r.end_line == edit_row + 4),
             "编辑行起点上的既有折叠标记必须完整保留返回，防止 merge_candidates_for_edit 误删"
         );
         assert_eq!(

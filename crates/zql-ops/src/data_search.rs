@@ -1,14 +1,14 @@
 use crate::diff::is_binary_or_lob;
 use crate::i18n::diff_transfer as i18n;
 use crate::i18n::diff_transfer::DiffTransferMsg;
-use zql_core::{CellValue, DbType, ErrorCode, ExecutionGuard, ZqlError, ZqlResult};
-use zql_dialects::{DialectRegistry, SqlResultPushdown};
-use zql_engine::{uses_postgres_wire_protocol, EngineHub};
-use zql_store::{NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 pub use tokio_util::sync::CancellationToken;
+use zql_core::{CellValue, DbType, ErrorCode, ExecutionGuard, ZqlError, ZqlResult};
+use zql_dialects::{DialectRegistry, SqlResultPushdown};
+use zql_engine::{EngineHub, uses_postgres_wire_protocol};
+use zql_store::{NewAuditEvent, Store};
 
 pub const DEFAULT_SEARCH_MAX_TABLES: usize = 100;
 pub const DEFAULT_SEARCH_ROWS_PER_TABLE: usize = 20;
@@ -71,11 +71,7 @@ pub struct DataSearchService {
 }
 
 impl DataSearchService {
-    pub fn new(
-        store: Arc<Store>,
-        engine: Arc<EngineHub>,
-        dialects: Arc<DialectRegistry>,
-    ) -> Self {
+    pub fn new(store: Arc<Store>, engine: Arc<EngineHub>, dialects: Arc<DialectRegistry>) -> Self {
         Self {
             store,
             engine,
@@ -110,15 +106,17 @@ impl DataSearchService {
             ));
         }
         if needle.chars().count() > MAX_SEARCH_KEYWORD_CHARS {
-            return Err(ZqlError::bad_request(
-                i18n::format_search_keyword_too_long(MAX_SEARCH_KEYWORD_CHARS),
-            ));
+            return Err(ZqlError::bad_request(i18n::format_search_keyword_too_long(
+                MAX_SEARCH_KEYWORD_CHARS,
+            )));
         }
         let profile = self.store.get_connection(req.connection_id)?;
         // Full-schema search scans many tables; require production confirmation!
         ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
 
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let objects = self
             .engine
             .metadata
@@ -276,10 +274,7 @@ impl DataSearchService {
             let mut drill_predicates = Vec::with_capacity(table.searchable_cols.len());
             let mut binds = Vec::with_capacity(table.searchable_cols.len());
             let literal_pat = if profile.db_type == DbType::ClickHouse {
-                format!(
-                    "'{}'",
-                    like_pat.replace('\\', "\\\\").replace('\'', "\\'")
-                )
+                format!("'{}'", like_pat.replace('\\', "\\\\").replace('\'', "\\'"))
             } else {
                 dialect.script_literal(&CellValue::from(like_pat.as_str()))
             };
@@ -288,7 +283,11 @@ impl DataSearchService {
                 let qcol = dialect.quote_identifier(col);
                 let text_expr = SqlResultPushdown::text_expression(dialect.as_ref(), &qcol);
                 binds.push(CellValue::from(like_pat.as_str()));
-                let p = if numbered { format!("${}", binds.len()) } else { "?".into() };
+                let p = if numbered {
+                    format!("${}", binds.len())
+                } else {
+                    "?".into()
+                };
                 predicates.push(format!("LOWER({text_expr}) LIKE {p}{escape_clause}"));
                 drill_predicates.push(format!(
                     "LOWER({text_expr}) LIKE {literal_pat}{escape_clause}"
@@ -341,7 +340,11 @@ impl DataSearchService {
                                 r.get(ci)
                                     .map(|v| {
                                         let value = v.as_display_string().to_lowercase();
-                                        if exact { value == needle_lower } else { value.contains(&needle_lower) }
+                                        if exact {
+                                            value == needle_lower
+                                        } else {
+                                            value.contains(&needle_lower)
+                                        }
                                     })
                                     .unwrap_or(false)
                             }) {
@@ -446,14 +449,22 @@ pub(crate) fn build_search_like_pattern_mode(
             .replace('\\', "\\\\")
             .replace('%', "\\%")
             .replace('_', "\\_");
-        let pat = if exact { escaped } else { format!("%{escaped}%") };
+        let pat = if exact {
+            escaped
+        } else {
+            format!("%{escaped}%")
+        };
         (pat, "")
     } else {
         let escaped = needle_lower
             .replace('!', "!!")
             .replace('%', "!%")
             .replace('_', "!_");
-        let pat = if exact { escaped } else { format!("%{escaped}%") };
+        let pat = if exact {
+            escaped
+        } else {
+            format!("%{escaped}%")
+        };
         (pat, " ESCAPE '!'")
     }
 }
@@ -464,7 +475,8 @@ mod tests {
 
     #[test]
     fn builds_dialect_safe_like_patterns_for_mysql_clickhouse_and_standard_sql() {
-        let (ch_pat, ch_esc) = build_search_like_pattern_mode(DbType::ClickHouse, "50%_a\\b", false);
+        let (ch_pat, ch_esc) =
+            build_search_like_pattern_mode(DbType::ClickHouse, "50%_a\\b", false);
         assert_eq!(ch_pat, "%50\\%\\_a\\\\b%");
         assert_eq!(ch_esc, "");
         let (ch_exact, _) = build_search_like_pattern_mode(DbType::ClickHouse, "50%_a\\b", true);

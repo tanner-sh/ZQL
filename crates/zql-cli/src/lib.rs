@@ -128,9 +128,7 @@ async fn dispatch_cli(
                     let fmt = resolve_cli_format(cli.format.as_deref(), is_stdout_tty)?;
                     handle_profile_ls(fmt, &profiles_path)
                 }
-                ProfileCommand::Use { name } => {
-                    handle_profile_use(name, &profiles_path, cli.quiet)
-                }
+                ProfileCommand::Use { name } => handle_profile_use(name, &profiles_path, cli.quiet),
                 ProfileCommand::Rm { name } => handle_profile_rm(name, &profiles_path, cli.quiet),
                 ProfileCommand::Set(args) => handle_profile_set(args, &profiles_path, cli.quiet),
             };

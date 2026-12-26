@@ -2,6 +2,15 @@ use crate::coordinator::{BackgroundTaskCoordinator, OperationKind};
 use crate::i18n::coordinator as i18n;
 use crate::i18n::coordinator::CoordMsg;
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 use zql_core::{
     CellValue, CompilationError, DbType, ExecutionGuard, ScriptEofAction, ScriptTransactionMode,
     StatementKind, ZqlError, ZqlResult,
@@ -15,15 +24,6 @@ use zql_store::{
     NewAuditEvent, NewSqlCommandLog, SqlCommandJobRecord, SqlCommandLogRecord,
     SqlFileExecutionRecord, Store,
 };
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, VecDeque};
-use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Instant;
-use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -198,18 +198,16 @@ impl DecodedLineReader {
                 let mut units = Vec::new();
                 let mut saw_any = false;
                 loop {
-                    while self.utf16_buf.len().saturating_sub(self.utf16_pos) < 2 && !self.utf16_eof {
+                    while self.utf16_buf.len().saturating_sub(self.utf16_pos) < 2 && !self.utf16_eof
+                    {
                         if self.utf16_pos > 0 {
                             self.utf16_buf.drain(..self.utf16_pos);
                             self.utf16_pos = 0;
                         }
                         let mut tmp = [0u8; 8192];
-                        let n = self
-                            .reader
-                            .read(&mut tmp)
-                            .map_err(|e| {
-                                ZqlError::bad_request(i18n::format_sql_file_read_utf16_failed(e))
-                            })?;
+                        let n = self.reader.read(&mut tmp).map_err(|e| {
+                            ZqlError::bad_request(i18n::format_sql_file_read_utf16_failed(e))
+                        })?;
                         if n == 0 {
                             self.utf16_eof = true;
                         } else {
@@ -290,7 +288,11 @@ pub struct StreamingSqlFileReader {
 }
 
 impl StreamingSqlFileReader {
-    pub fn open(path: &Path, db_type: DbType, custom_delimiter: Option<&str>) -> ZqlResult<(Self, String)> {
+    pub fn open(
+        path: &Path,
+        db_type: DbType,
+        custom_delimiter: Option<&str>,
+    ) -> ZqlResult<(Self, String)> {
         Self::open_inner(path, db_type, custom_delimiter, false)
     }
 
@@ -311,7 +313,11 @@ impl StreamingSqlFileReader {
         compute_sha256: bool,
     ) -> ZqlResult<(Self, String)> {
         let (lines, charset) = DecodedLineReader::open(path, compute_sha256)?;
-        let default_delim = if db_type == DbType::SqlServer { "GO" } else { ";" };
+        let default_delim = if db_type == DbType::SqlServer {
+            "GO"
+        } else {
+            ";"
+        };
         let delimiter = custom_delimiter
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -501,7 +507,10 @@ impl StreamingSqlFileReader {
                 if ch == '\\'
                     && matches!(
                         self.db_type,
-                        DbType::MySql | DbType::MariaDb | DbType::OceanBaseMySql | DbType::ClickHouse
+                        DbType::MySql
+                            | DbType::MariaDb
+                            | DbType::OceanBaseMySql
+                            | DbType::ClickHouse
                     )
                     && i + 1 < len
                     && let Some(next) = line[i + 1..].chars().next()
@@ -785,8 +794,7 @@ impl StreamingSqlFileReader {
                 let stripped_before = strip_leading_comments_and_ws(before_word).trim();
                 let is_tx_begin = stripped_before.is_empty() && !self.is_oracle_family();
                 if !is_tx_begin
-                    && (self.is_oracle_family()
-                        || has_non_oracle_routine_header(stripped_before))
+                    && (self.is_oracle_family() || has_non_oracle_routine_header(stripped_before))
                 {
                     self.plsql_depth += 1;
                     if self.is_oracle_family() {
@@ -998,7 +1006,10 @@ impl SqlFileExecutionService {
     }
 
     /// Execute a large SQL file from disk via streaming chunk reader without holding the entire file in memory.
-    pub async fn execute_file(&self, req: &SqlFileSubmitRequest) -> ZqlResult<SqlFileExecutionRecord> {
+    pub async fn execute_file(
+        &self,
+        req: &SqlFileSubmitRequest,
+    ) -> ZqlResult<SqlFileExecutionRecord> {
         let profile = self.store.get_connection(req.connection_id)?;
         ExecutionGuard::check_execution(
             &profile,
@@ -1018,20 +1029,21 @@ impl SqlFileExecutionService {
         let tx_mode = req.transaction_mode;
         let unscoped_confirmed = req.unscoped_mutation_confirmed;
         let locale = zql_core::i18n::current_locale();
-        let (checksum, charset) = tokio::task::spawn_blocking(move || -> ZqlResult<(String, String)> {
-            zql_core::i18n::with_locale(locale, || {
-                // Single-pass streaming SHA-256 + charset detection + preflight scan.
-                preflight_file_with_checksum(
-                    &path_owned,
-                    db_type,
-                    delim.as_deref(),
-                    tx_mode,
-                    unscoped_confirmed,
-                )
+        let (checksum, charset) =
+            tokio::task::spawn_blocking(move || -> ZqlResult<(String, String)> {
+                zql_core::i18n::with_locale(locale, || {
+                    // Single-pass streaming SHA-256 + charset detection + preflight scan.
+                    preflight_file_with_checksum(
+                        &path_owned,
+                        db_type,
+                        delim.as_deref(),
+                        tx_mode,
+                        unscoped_confirmed,
+                    )
+                })
             })
-        })
-        .await
-        .map_err(|e| ZqlError::internal(format!("SQL file preflight task failed: {e}")))??;
+            .await
+            .map_err(|e| ZqlError::internal(format!("SQL file preflight task failed: {e}")))??;
 
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let now = Utc::now().to_rfc3339();
@@ -1125,15 +1137,14 @@ impl SqlFileExecutionService {
             action: "SQL_FILE_START".into(),
             connection_id: Some(profile.id),
             target: Some(format!("connection:{} file:{}", profile.id, rec.file_name)),
-            detail: Some(format!(
-                "bytes={file_size}, mode={:?}",
-                transaction_mode
-            )),
+            detail: Some(format!("bytes={file_size}, mode={:?}", transaction_mode)),
             ..Default::default()
         });
 
         let path = Path::new(&rec.file_path).to_path_buf();
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let use_tx = transaction_mode == ScriptTransactionMode::Script;
 
         let setup_res: ZqlResult<(_, _, StreamingSqlFileReader)> = async {
@@ -1180,8 +1191,10 @@ impl SqlFileExecutionService {
         let mut processed_bytes: i64 = 0;
         let mut stmt_done: i64 = 0;
         let mut failed = false;
-        let mut compile_errors_by_object: BTreeMap<(String, String, String), Vec<CompilationError>> =
-            BTreeMap::new();
+        let mut compile_errors_by_object: BTreeMap<
+            (String, String, String),
+            Vec<CompilationError>,
+        > = BTreeMap::new();
 
         loop {
             let next_stmt = match stream_reader.next_statement() {
@@ -1263,13 +1276,9 @@ impl SqlFileExecutionService {
             // Collect Oracle / OB-Oracle ALL_ERRORS compilation diagnostics after CREATE/ALTER DDL
             // keyed by (owner, name, type) so a clean recompile clears stale errors (R-21).
             if let Some(err_sql) = dialect.compilation_errors_sql()
-                && let Some((key, errs)) = collect_oracle_compilation_errors(
-                    &session,
-                    err_sql,
-                    &stmt.sql,
-                    classified,
-                )
-                .await
+                && let Some((key, errs)) =
+                    collect_oracle_compilation_errors(&session, err_sql, &stmt.sql, classified)
+                        .await
             {
                 apply_compilation_errors_snapshot(&mut compile_errors_by_object, key, errs);
             }
@@ -1338,10 +1347,8 @@ impl SqlFileExecutionService {
             }
         }
 
-        let collected_compile_errors: Vec<CompilationError> = compile_errors_by_object
-            .into_values()
-            .flatten()
-            .collect();
+        let collected_compile_errors: Vec<CompilationError> =
+            compile_errors_by_object.into_values().flatten().collect();
         if !collected_compile_errors.is_empty() {
             rec.compilation_errors = serde_json::to_string(&collected_compile_errors).ok();
         } else {
@@ -1416,7 +1423,10 @@ impl SqlFileExecutionService {
     }
 
     /// Execute a Command Window script writing live `sql_command_log` lines with `STOP` / `CONTINUE` policy.
-    pub async fn run_command_window(&self, req: &CommandWindowRequest) -> ZqlResult<CommandWindowView> {
+    pub async fn run_command_window(
+        &self,
+        req: &CommandWindowRequest,
+    ) -> ZqlResult<CommandWindowView> {
         let profile = self.store.get_connection(req.connection_id)?;
         let spans = SqlSplitter::split(&req.script, profile.db_type, req.delimiter.as_deref());
         if spans.is_empty() {
@@ -1451,42 +1461,44 @@ impl SqlFileExecutionService {
 
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let now = Utc::now().to_rfc3339();
-        let mut rec = self.store.create_sql_file_execution(&SqlFileExecutionRecord {
-            id: 0,
-            connection_id: profile.id,
-            connection_name: profile.name.clone(),
-            target_db_type: profile.db_type.code().into(),
-            file_name: "command-window.sql".into(),
-            file_path: file_path.display().to_string(),
-            file_size: req.script.len() as i64,
-            checksum_sha256: format!("{:x}", Sha256::digest(req.script.as_bytes())),
-            detected_charset: "UTF-8".into(),
-            statement_delimiter: req.delimiter.clone(),
-            transaction_mode: "AUTOCOMMIT".into(),
-            end_of_file_action: "COMMIT".into(),
-            transaction_control_count: 0,
-            opaque_count: 0,
-            commit_count: 0,
-            rollback_count: 0,
-            last_commit_index: None,
-            transaction_outcome: None,
-            status: "RUNNING".into(),
-            phase: Some("EXECUTING".into()),
-            processed_bytes: 0,
-            statement_total: spans.len() as i64,
-            statement_done: 0,
-            failed_start_line: None,
-            failed_end_line: None,
-            failed_sql: None,
-            compilation_errors: None,
-            message: None,
-            cancel_requested: false,
-            actor: actor.into(),
-            owner_agent_id: None,
-            started_at: Some(now.clone()),
-            finished_at: None,
-            created_at: now,
-        })?;
+        let mut rec = self
+            .store
+            .create_sql_file_execution(&SqlFileExecutionRecord {
+                id: 0,
+                connection_id: profile.id,
+                connection_name: profile.name.clone(),
+                target_db_type: profile.db_type.code().into(),
+                file_name: "command-window.sql".into(),
+                file_path: file_path.display().to_string(),
+                file_size: req.script.len() as i64,
+                checksum_sha256: format!("{:x}", Sha256::digest(req.script.as_bytes())),
+                detected_charset: "UTF-8".into(),
+                statement_delimiter: req.delimiter.clone(),
+                transaction_mode: "AUTOCOMMIT".into(),
+                end_of_file_action: "COMMIT".into(),
+                transaction_control_count: 0,
+                opaque_count: 0,
+                commit_count: 0,
+                rollback_count: 0,
+                last_commit_index: None,
+                transaction_outcome: None,
+                status: "RUNNING".into(),
+                phase: Some("EXECUTING".into()),
+                processed_bytes: 0,
+                statement_total: spans.len() as i64,
+                statement_done: 0,
+                failed_start_line: None,
+                failed_end_line: None,
+                failed_sql: None,
+                compilation_errors: None,
+                message: None,
+                cancel_requested: false,
+                actor: actor.into(),
+                owner_agent_id: None,
+                started_at: Some(now.clone()),
+                finished_at: None,
+                created_at: now,
+            })?;
 
         let on_error = if req.on_error.eq_ignore_ascii_case("CONTINUE") {
             "CONTINUE"
@@ -1520,7 +1532,11 @@ impl SqlFileExecutionService {
         };
         let cancel = op_guard.cancel_token();
 
-        let opened = self.engine.pools.open_dedicated(profile.id).await
+        let opened = self
+            .engine
+            .pools
+            .open_dedicated(profile.id)
+            .await
             .and_then(|pair| self.engine.pools.ensure_current(&profile).map(|()| pair));
         let (session, _tunnel) = match opened {
             Ok(v) => v,
@@ -1535,11 +1551,15 @@ impl SqlFileExecutionService {
                 return Err(err);
             }
         };
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let mut done = 0i64;
         let mut failed_count = 0i64;
-        let mut compile_errors_by_object: BTreeMap<(String, String, String), Vec<CompilationError>> =
-            BTreeMap::new();
+        let mut compile_errors_by_object: BTreeMap<
+            (String, String, String),
+            Vec<CompilationError>,
+        > = BTreeMap::new();
 
         struct PendingCmdLog {
             kind: &'static str,
@@ -1616,13 +1636,9 @@ impl SqlFileExecutionService {
                     });
                     if let Some(err_sql) = dialect.compilation_errors_sql() {
                         let c = SqlClassifier::classify(&span.sql, profile.db_type);
-                        if let Some((key, errs)) = collect_oracle_compilation_errors(
-                            &session,
-                            err_sql,
-                            &span.sql,
-                            &c,
-                        )
-                        .await
+                        if let Some((key, errs)) =
+                            collect_oracle_compilation_errors(&session, err_sql, &span.sql, &c)
+                                .await
                         {
                             for ce in &errs {
                                 pending_logs.push(PendingCmdLog {
@@ -1682,15 +1698,17 @@ impl SqlFileExecutionService {
                 }
             }
             op_guard
-                .update_progress(Some("EXECUTING"), (done + failed_count) as u64, Some(spans.len() as u64))
+                .update_progress(
+                    Some("EXECUTING"),
+                    (done + failed_count) as u64,
+                    Some(spans.len() as u64),
+                )
                 .await;
         }
         flush_logs(&self.store, rec.id, &mut pending_logs);
 
-        let collected_compile_errors: Vec<CompilationError> = compile_errors_by_object
-            .into_values()
-            .flatten()
-            .collect();
+        let collected_compile_errors: Vec<CompilationError> =
+            compile_errors_by_object.into_values().flatten().collect();
         if !collected_compile_errors.is_empty() {
             rec.compilation_errors = serde_json::to_string(&collected_compile_errors).ok();
         } else {
@@ -1829,8 +1847,7 @@ async fn collect_oracle_compilation_errors(
     sql: &str,
     classified: &ClassifiedStatement,
 ) -> Option<((String, String, String), Vec<CompilationError>)> {
-    let (schema, obj_name, obj_type) =
-        extract_oracle_ddl_object_from_classified(sql, classified)?;
+    let (schema, obj_name, obj_type) = extract_oracle_ddl_object_from_classified(sql, classified)?;
     let owner_upper = schema
         .as_deref()
         .map(str::to_ascii_uppercase)
@@ -1875,7 +1892,10 @@ async fn collect_oracle_compilation_errors(
 }
 
 #[cfg(test)]
-fn extract_oracle_ddl_object(sql: &str, db_type: DbType) -> Option<(Option<String>, String, String)> {
+fn extract_oracle_ddl_object(
+    sql: &str,
+    db_type: DbType,
+) -> Option<(Option<String>, String, String)> {
     let classified = SqlClassifier::classify(sql, db_type);
     extract_oracle_ddl_object_from_classified(sql, &classified)
 }
@@ -1902,7 +1922,9 @@ fn extract_oracle_ddl_object_from_classified(
     }
     if tokens[0].eq_ignore_ascii_case("CREATE") {
         let mut idx = 1;
-        if tokens.get(idx).is_some_and(|t| t.eq_ignore_ascii_case("OR"))
+        if tokens
+            .get(idx)
+            .is_some_and(|t| t.eq_ignore_ascii_case("OR"))
             && tokens
                 .get(idx + 1)
                 .is_some_and(|t| t.eq_ignore_ascii_case("REPLACE"))
@@ -1915,19 +1937,29 @@ fn extract_oracle_ddl_object_from_classified(
         {
             idx += 1;
         }
-        let kind = if tokens.get(idx).is_some_and(|t| t.eq_ignore_ascii_case("MATERIALIZED"))
-            && tokens.get(idx + 1).is_some_and(|t| t.eq_ignore_ascii_case("VIEW"))
+        let kind = if tokens
+            .get(idx)
+            .is_some_and(|t| t.eq_ignore_ascii_case("MATERIALIZED"))
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|t| t.eq_ignore_ascii_case("VIEW"))
         {
             idx += 2;
             "MATERIALIZED VIEW"
-        } else if tokens.get(idx).is_some_and(|t| t.eq_ignore_ascii_case("VIEW")) {
+        } else if tokens
+            .get(idx)
+            .is_some_and(|t| t.eq_ignore_ascii_case("VIEW"))
+        {
             idx += 1;
             "VIEW"
         } else {
             return None;
         };
         let raw = tokens.get(idx)?;
-        let unq = |s: &str| s.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']')).to_string();
+        let unq = |s: &str| {
+            s.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'))
+                .to_string()
+        };
         let (sch, name) = match raw.split_once('.') {
             Some((s, n)) => (Some(unq(s)), unq(n)),
             None => (None, unq(raw)),
@@ -2060,7 +2092,11 @@ mod tests {
         );
         assert_eq!(
             pkg,
-            Some((Some("SALES".into()), "pkg_inv".into(), "PACKAGE BODY".into()))
+            Some((
+                Some("SALES".into()),
+                "pkg_inv".into(),
+                "PACKAGE BODY".into()
+            ))
         );
 
         let view = extract_oracle_ddl_object(
@@ -2081,10 +2117,7 @@ mod tests {
             Some((None, "mv_daily".into(), "MATERIALIZED VIEW".into()))
         );
 
-        let alt = extract_oracle_ddl_object(
-            "ALTER FUNCTION hr.fn_tax COMPILE",
-            DbType::Oracle,
-        );
+        let alt = extract_oracle_ddl_object("ALTER FUNCTION hr.fn_tax COMPILE", DbType::Oracle);
         assert_eq!(
             alt,
             Some((Some("hr".into()), "fn_tax".into(), "FUNCTION".into()))
@@ -2108,7 +2141,10 @@ mod tests {
             for u in sql.encode_utf16() {
                 bytes.extend_from_slice(&if le { u.to_le_bytes() } else { u.to_be_bytes() });
             }
-            assert!(bytes.len() > 20_000, "fixture must span multiple 8 KiB chunks");
+            assert!(
+                bytes.len() > 20_000,
+                "fixture must span multiple 8 KiB chunks"
+            );
             let tmp = tempfile::NamedTempFile::new().unwrap();
             std::fs::write(tmp.path(), &bytes).unwrap();
             let (mut reader, charset) =
@@ -2191,7 +2227,11 @@ SELECT 2;
 GO
 "#;
         let stmts = read_all_stmts(tsql, DbType::SqlServer, None);
-        assert_eq!(stmts.len(), 2, "expected 2 GO-delimited batches, got: {stmts:?}");
+        assert_eq!(
+            stmts.len(),
+            2,
+            "expected 2 GO-delimited batches, got: {stmts:?}"
+        );
         assert!(stmts[0].contains("CREATE PROCEDURE dbo.[proc; -- 'GO' a]]b]"));
         assert!(stmts[0].contains("UPDATE dbo.t1 SET v = 1 WHERE id = 1;"));
         assert_eq!(stmts[1], "SELECT 2;");

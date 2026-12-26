@@ -35,9 +35,7 @@ use zql_core::{
     DbType, ForeignKeyInfo, ObjectDetail, StatusKind, WorkspaceStatus,
     i18n::{Locale, current_locale},
 };
-use zql_engine::{
-    EngineHub, MySqlTableProperties, MySqlTablePropertiesChange, OracleTableStorage,
-};
+use zql_engine::{EngineHub, MySqlTableProperties, MySqlTablePropertiesChange, OracleTableStorage};
 use zql_ui_shell::{
     AppState, CONTROL_SM, ConfirmationPrompt, DockBadgeTone, DocumentTab, DocumentTabId,
     ErrorBanner, FONT_MD, FONT_SM, FONT_XS, HeaderDockAction, HeaderDockState, ICON_SM, PanelEmpty,
@@ -453,7 +451,8 @@ impl ObjectDetailWorkspaceView {
 
     fn sync_tab_dirty(&self, dirty: bool, cx: &mut Context<Self>) {
         let id = self.tab_id();
-        self.app_state.update(cx, |s, cx| s.set_tab_dirty(&id, dirty, cx));
+        self.app_state
+            .update(cx, |s, cx| s.set_tab_dirty(&id, dirty, cx));
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -555,7 +554,13 @@ impl ObjectDetailWorkspaceView {
                     None
                 };
 
-                Ok::<_, zql_core::ZqlError>((detail, ddl, incoming_fks, oracle_storage, mysql_props))
+                Ok::<_, zql_core::ZqlError>((
+                    detail,
+                    ddl,
+                    incoming_fks,
+                    oracle_storage,
+                    mysql_props,
+                ))
             })
             .await;
 
@@ -756,9 +761,9 @@ impl ObjectDetailWorkspaceView {
         let form = self.mysql_props.as_ref()?;
         let locale = self.app_state.read(cx).locale();
         if !form.loaded_ok {
-            return Some(Err(
-                ObjectDetailMsg::MysqlPropsLoadFailedHint.get(locale).into()
-            ));
+            return Some(Err(ObjectDetailMsg::MysqlPropsLoadFailedHint
+                .get(locale)
+                .into()));
         }
         Some(build_mysql_props_change_checked(
             self.schema_name.clone(),
@@ -800,7 +805,9 @@ impl ObjectDetailWorkspaceView {
         {
             Ok(resp) => {
                 let sql = if resp.statements.is_empty() {
-                    ObjectDetailMsg::MysqlNoChangeComment.get(locale).to_string()
+                    ObjectDetailMsg::MysqlNoChangeComment
+                        .get(locale)
+                        .to_string()
                 } else {
                     resp.statements.join(";\n") + ";"
                 };
@@ -1000,7 +1007,8 @@ impl ObjectDetailWorkspaceView {
             dirty: false,
             initial_sql: None,
         };
-        self.app_state.update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
+        self.app_state
+            .update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
     }
 
     fn open_table_detail(&self, schema: Option<String>, table: String, cx: &mut Context<Self>) {
@@ -1019,7 +1027,8 @@ impl ObjectDetailWorkspaceView {
             dirty: false,
             initial_sql: None,
         };
-        self.app_state.update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
+        self.app_state
+            .update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
     }
 
     fn open_ddl_in_sql(&self, cx: &mut Context<Self>) {
@@ -1310,11 +1319,7 @@ impl ObjectDetailWorkspaceView {
             .into_any_element()
     }
 
-    fn render_oracle_storage_tab(
-        &self,
-        tokens: &ThemeTokens,
-        locale: Locale,
-    ) -> impl IntoElement {
+    fn render_oracle_storage_tab(&self, tokens: &ThemeTokens, locale: Locale) -> impl IntoElement {
         let Some(ref st) = self.oracle_storage else {
             return PanelEmpty::render(
                 IconName::Database,
@@ -1375,7 +1380,10 @@ impl ObjectDetailWorkspaceView {
             ),
         ];
         if let Some(ref owner) = st.owner {
-            kv.insert(0, (ObjectDetailMsg::OracleKvOwner.get(locale), owner.clone()));
+            kv.insert(
+                0,
+                (ObjectDetailMsg::OracleKvOwner.get(locale), owner.clone()),
+            );
         }
         if st.partitioned
             || st.partitioning_type.is_some()
@@ -1389,7 +1397,10 @@ impl ObjectDetailWorkspaceView {
             if let Some(ref sub) = st.subpartitioning_type
                 && !sub.eq_ignore_ascii_case("NONE")
             {
-                kv.push((ObjectDetailMsg::OracleKvSubpartType.get(locale), sub.clone()));
+                kv.push((
+                    ObjectDetailMsg::OracleKvSubpartType.get(locale),
+                    sub.clone(),
+                ));
             }
             kv.push((
                 ObjectDetailMsg::OracleKvPartCount.get(locale),
@@ -1521,7 +1532,11 @@ impl ObjectDetailWorkspaceView {
                     .items_center()
                     .gap(px(SPACE_XS))
                     .child(tinted_badge(
-                        if st.partitioned { "PARTITIONED" } else { "NON-PART" },
+                        if st.partitioned {
+                            "PARTITIONED"
+                        } else {
+                            "NON-PART"
+                        },
                         if st.partitioned {
                             tokens.object_matview
                         } else {
@@ -1684,14 +1699,10 @@ impl ObjectDetailWorkspaceView {
                                                         ),
                                                 )
                                                 .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .child(
-                                                            ObjectDetailMsg::PartHeaderHighValue
-                                                                .get(locale),
-                                                        ),
+                                                    div().flex_1().min_w_0().truncate().child(
+                                                        ObjectDetailMsg::PartHeaderHighValue
+                                                            .get(locale),
+                                                    ),
                                                 ),
                                         )
                                         .children(partition_rows)
@@ -1851,78 +1862,75 @@ impl ObjectDetailWorkspaceView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let render_fk_list = |prefix: &'static str, fks: &[ForeignKeyInfo], inbound: bool| {
-            let items = fks.iter().enumerate().map(|(i, fk)| {
-                let target_schema = fk.referenced_schema.clone();
-                let target_table = fk.referenced_table.clone();
-                let target_table_for_data = target_table.clone();
-                let target_schema_for_data = target_schema.clone();
-                let (lhs_text, rhs_text) = if inbound {
-                    (
-                        format!("{}.{}", fk.referenced_table, fk.referenced_column),
-                        format!("{}.{}", detail.name, fk.column),
-                    )
-                } else {
-                    (
-                        format!("{}.{}", detail.name, fk.column),
-                        format!("{}.{}", fk.referenced_table, fk.referenced_column),
-                    )
-                };
-                div()
-                    .py(px(SPACE_MD))
-                    .border_b_1()
-                    .border_color(ThemeTokens::color(tokens.border_subtle))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(SPACE_MD))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_XS))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(SPACE_XS))
-                                    .child(key_badge("FK", tokens))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_family(active_mono_font())
-                                            .text_size(px(FONT_MD))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(ThemeTokens::color(tokens.primary))
-                                            .child(lhs_text),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_SM))
-                                            .text_color(ThemeTokens::color(tokens.text_muted))
-                                            .child("→"),
-                                    )
-                                    .child(key_badge("PK", tokens))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_family(active_mono_font())
-                                            .text_size(px(FONT_MD))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(ThemeTokens::color(tokens.warning))
-                                            .child(rhs_text),
-                                    ),
-                            )
-                            .when_some(fk.name.clone(), |d, cname| {
-                                d.child(
+            let items =
+                fks.iter().enumerate().map(|(i, fk)| {
+                    let target_schema = fk.referenced_schema.clone();
+                    let target_table = fk.referenced_table.clone();
+                    let target_table_for_data = target_table.clone();
+                    let target_schema_for_data = target_schema.clone();
+                    let (lhs_text, rhs_text) = if inbound {
+                        (
+                            format!("{}.{}", fk.referenced_table, fk.referenced_column),
+                            format!("{}.{}", detail.name, fk.column),
+                        )
+                    } else {
+                        (
+                            format!("{}.{}", detail.name, fk.column),
+                            format!("{}.{}", fk.referenced_table, fk.referenced_column),
+                        )
+                    };
+                    div()
+                        .py(px(SPACE_MD))
+                        .border_b_1()
+                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(SPACE_MD))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(SPACE_XS))
+                                .child(
                                     div()
+                                        .min_w_0()
                                         .flex()
+                                        .flex_wrap()
                                         .items_center()
                                         .gap(px(SPACE_XS))
+                                        .child(key_badge("FK", tokens))
                                         .child(
+                                            div()
+                                                .truncate()
+                                                .font_family(active_mono_font())
+                                                .text_size(px(FONT_MD))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(ThemeTokens::color(tokens.primary))
+                                                .child(lhs_text),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_SM))
+                                                .text_color(ThemeTokens::color(tokens.text_muted))
+                                                .child("→"),
+                                        )
+                                        .child(key_badge("PK", tokens))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_family(active_mono_font())
+                                                .text_size(px(FONT_MD))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(ThemeTokens::color(tokens.warning))
+                                                .child(rhs_text),
+                                        ),
+                                )
+                                .when_some(fk.name.clone(), |d, cname| {
+                                    d.child(
+                                        div().flex().items_center().gap(px(SPACE_XS)).child(
                                             div()
                                                 .px(px(SPACE_XS))
                                                 .rounded(ThemeTokens::radius_xs())
@@ -1934,17 +1942,19 @@ impl ObjectDetailWorkspaceView {
                                                 ))
                                                 .child(cname),
                                         ),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_XS))
-                            .child(
-                                Button::new(gpui_kit::SharedString::from(format!("{prefix}-data-{i}")))
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_XS))
+                                .child(
+                                    Button::new(gpui_kit::SharedString::from(format!(
+                                        "{prefix}-data-{i}"
+                                    )))
                                     .ghost()
                                     .small()
                                     .icon(IconName::Table2)
@@ -1956,9 +1966,11 @@ impl ObjectDetailWorkspaceView {
                                             cx,
                                         );
                                     })),
-                            )
-                            .child(
-                                Button::new(gpui_kit::SharedString::from(format!("{prefix}-struct-{i}")))
+                                )
+                                .child(
+                                    Button::new(gpui_kit::SharedString::from(format!(
+                                        "{prefix}-struct-{i}"
+                                    )))
                                     .ghost()
                                     .small()
                                     .icon(IconName::ExternalLink)
@@ -1970,9 +1982,9 @@ impl ObjectDetailWorkspaceView {
                                             cx,
                                         );
                                     })),
-                            ),
-                    )
-            });
+                                ),
+                        )
+                });
 
             div().flex().flex_col().children(items)
         };
@@ -2020,7 +2032,8 @@ impl ObjectDetailWorkspaceView {
                                     .child(ObjectDetailMsg::EmptyOutboundFk.get(locale))
                                     .into_any_element()
                             } else {
-                                render_fk_list("fk-out", &detail.foreign_keys, false).into_any_element()
+                                render_fk_list("fk-out", &detail.foreign_keys, false)
+                                    .into_any_element()
                             }),
                     )
                     .child(
@@ -2035,11 +2048,7 @@ impl ObjectDetailWorkspaceView {
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_SM))
-                                    .child(tinted_badge(
-                                        "↙ INBOUND",
-                                        tokens.object_matview,
-                                        tokens,
-                                    ))
+                                    .child(tinted_badge("↙ INBOUND", tokens.object_matview, tokens))
                                     .child(
                                         div()
                                             .text_size(px(FONT_MD))
@@ -2111,7 +2120,8 @@ impl ObjectDetailWorkspaceView {
                                     IconName::Copy,
                                     Some(ObjectDetailMsg::BtnCopyDdl.get(locale).into()),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         let loc = this.app_state.read(cx).locale();
                                         let tab_id = this.tab_id();
                                         cx.write_to_clipboard(ClipboardItem::new_string(
@@ -2130,7 +2140,8 @@ impl ObjectDetailWorkspaceView {
                                                 cx,
                                             );
                                         });
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
                                 Button::new("od-open-sql-ddl")
@@ -2389,72 +2400,73 @@ impl Render for ObjectDetailWorkspaceView {
                 )
         };
 
-        let tab_bar = div()
-            .flex()
-            .items_center()
-            .gap(px(SPACE_XS))
-            .children(tabs.iter().enumerate().map(|(ix, &t)| {
-                let active = t == self.active_tab;
-                let (tab_icon, tab_title, tab_cnt, tab_accent) = match t {
-                    ObjectDetailTab::Columns => (
-                        Some(IconName::Table2),
-                        ObjectDetailMsg::TabColumns.get(locale),
-                        col_count,
-                        tokens.object_table,
-                    ),
-                    ObjectDetailTab::Indexes => (
-                        Some(IconName::Key),
-                        ObjectDetailMsg::TabIndexes.get(locale),
-                        idx_count,
-                        tokens.object_routine,
-                    ),
-                    ObjectDetailTab::OracleStorage => (
-                        Some(IconName::Database),
-                        ObjectDetailMsg::TabOracleStorage.get(locale),
-                        None,
-                        tokens.object_trigger,
-                    ),
-                    ObjectDetailTab::MySqlProperties => (
-                        Some(IconName::Settings),
-                        ObjectDetailMsg::TabMySqlProperties.get(locale),
-                        None,
-                        tokens.object_matview,
-                    ),
-                    ObjectDetailTab::Relations => (
-                        Some(IconName::Link),
-                        ObjectDetailMsg::TabRelations.get(locale),
-                        rel_count,
-                        tokens.primary,
-                    ),
-                    ObjectDetailTab::Ddl => (
-                        Some(IconName::FileCode),
-                        ObjectDetailMsg::TabDdl.get(locale),
-                        None,
-                        tokens.code_keyword,
-                    ),
-                    ObjectDetailTab::Designer => (
-                        Some(IconName::Pencil),
-                        ObjectDetailMsg::TabDesigner.get(locale),
-                        None,
-                        tokens.primary,
-                    ),
-                };
-                accent_sub_tab_pill(
-                    ("object-detail-tab", ix),
-                    tab_icon,
-                    tab_title,
-                    tab_cnt,
-                    t == ObjectDetailTab::Designer && designer_dirty,
-                    active,
-                    tab_accent,
-                    &tokens,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.active_tab = t;
-                    this.sync_header_dock(cx);
-                    cx.notify();
-                }))
-            }));
+        let tab_bar =
+            div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_XS))
+                .children(tabs.iter().enumerate().map(|(ix, &t)| {
+                    let active = t == self.active_tab;
+                    let (tab_icon, tab_title, tab_cnt, tab_accent) = match t {
+                        ObjectDetailTab::Columns => (
+                            Some(IconName::Table2),
+                            ObjectDetailMsg::TabColumns.get(locale),
+                            col_count,
+                            tokens.object_table,
+                        ),
+                        ObjectDetailTab::Indexes => (
+                            Some(IconName::Key),
+                            ObjectDetailMsg::TabIndexes.get(locale),
+                            idx_count,
+                            tokens.object_routine,
+                        ),
+                        ObjectDetailTab::OracleStorage => (
+                            Some(IconName::Database),
+                            ObjectDetailMsg::TabOracleStorage.get(locale),
+                            None,
+                            tokens.object_trigger,
+                        ),
+                        ObjectDetailTab::MySqlProperties => (
+                            Some(IconName::Settings),
+                            ObjectDetailMsg::TabMySqlProperties.get(locale),
+                            None,
+                            tokens.object_matview,
+                        ),
+                        ObjectDetailTab::Relations => (
+                            Some(IconName::Link),
+                            ObjectDetailMsg::TabRelations.get(locale),
+                            rel_count,
+                            tokens.primary,
+                        ),
+                        ObjectDetailTab::Ddl => (
+                            Some(IconName::FileCode),
+                            ObjectDetailMsg::TabDdl.get(locale),
+                            None,
+                            tokens.code_keyword,
+                        ),
+                        ObjectDetailTab::Designer => (
+                            Some(IconName::Pencil),
+                            ObjectDetailMsg::TabDesigner.get(locale),
+                            None,
+                            tokens.primary,
+                        ),
+                    };
+                    accent_sub_tab_pill(
+                        ("object-detail-tab", ix),
+                        tab_icon,
+                        tab_title,
+                        tab_cnt,
+                        t == ObjectDetailTab::Designer && designer_dirty,
+                        active,
+                        tab_accent,
+                        &tokens,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.active_tab = t;
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    }))
+                }));
 
         let content = if self.loading {
             PanelLoading::render(ObjectDetailMsg::LoadingStructure.get(locale), &tokens)
@@ -2487,9 +2499,7 @@ impl Render for ObjectDetailWorkspaceView {
                 ObjectDetailTab::Relations => self
                     .render_relations_tab(&detail, &tokens, locale, cx)
                     .into_any_element(),
-                ObjectDetailTab::Ddl => self
-                    .render_ddl_tab(&tokens, locale, cx)
-                    .into_any_element(),
+                ObjectDetailTab::Ddl => self.render_ddl_tab(&tokens, locale, cx).into_any_element(),
                 ObjectDetailTab::Designer => {
                     if let Some(ref designer) = self.designer {
                         designer.clone().into_any_element()

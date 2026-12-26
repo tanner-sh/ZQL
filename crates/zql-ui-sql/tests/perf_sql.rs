@@ -77,7 +77,8 @@ fn result(rows: usize) -> SqlResult {
                 // 与两种行数互质，保证排序输入乱序且唯一。
                 let rank = row * 3571 % rows;
                 let mut cells = vec![CellValue::Int(row as i64)];
-                cells.extend((1..8).map(|col| CellValue::from_string(format!("r{rank:05}-c{col}"))));
+                cells
+                    .extend((1..8).map(|col| CellValue::from_string(format!("r{rank:05}-c{col}"))));
                 cells
             })
             .collect::<CellRows>(),

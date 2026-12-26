@@ -2,8 +2,8 @@ use crate::error::{ZqlError, ZqlResult};
 use crate::i18n::{CoreMsg, messages};
 use crate::models::{CellRowSource, CellValue, ResultColumn};
 use chrono::{Duration, NaiveDate, NaiveDateTime};
-use quick_xml::events::Event;
 use quick_xml::Reader;
+use quick_xml::events::Event;
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Seek, Write};
 use zip::write::SimpleFileOptions;
@@ -103,7 +103,9 @@ impl<W: Write + Seek> XlsxStreamWriter<W> {
 
     pub fn write_row(&mut self, row: &[CellValue]) -> ZqlResult<()> {
         if self.row_count + 2 > XLSX_MAX_ROWS {
-            return Err(ZqlError::bad_request(CoreMsg::XlsxExportRowsExceeded.text()));
+            return Err(ZqlError::bad_request(
+                CoreMsg::XlsxExportRowsExceeded.text(),
+            ));
         }
         let row_num = self.row_count + 2;
         self.row_count += 1;
@@ -158,7 +160,9 @@ pub fn write_xlsx_to_writer<W: Write + Seek, R: CellRowSource + ?Sized>(
     rows: &R,
 ) -> ZqlResult<()> {
     if rows.row_len() + 1 > XLSX_MAX_ROWS {
-        return Err(ZqlError::bad_request(CoreMsg::XlsxExportRowsExceeded.text()));
+        return Err(ZqlError::bad_request(
+            CoreMsg::XlsxExportRowsExceeded.text(),
+        ));
     }
     let mut stream = XlsxStreamWriter::new(writer, sheet_name, columns)?;
     stream.write_batch(rows)?;
@@ -233,7 +237,11 @@ pub fn sanitize_sheet_name(name: &str) -> String {
         })
         .take(31)
         .collect();
-    if cleaned.is_empty() { "Sheet1".into() } else { cleaned }
+    if cleaned.is_empty() {
+        "Sheet1".into()
+    } else {
+        cleaned
+    }
 }
 
 fn column_letters(col_one_based: usize) -> String {
@@ -261,7 +269,9 @@ fn parse_col_index(cell_ref: &str) -> Option<usize> {
     for b in cell_ref.bytes() {
         if b.is_ascii_alphabetic() {
             seen = true;
-            col = col.saturating_mul(26).saturating_add((b.to_ascii_uppercase() - b'A') as usize + 1);
+            col = col
+                .saturating_mul(26)
+                .saturating_add((b.to_ascii_uppercase() - b'A') as usize + 1);
         } else {
             break;
         }
@@ -477,8 +487,8 @@ fn parse_workbook_meta(xml: &str) -> ZqlResult<WorkbookMeta> {
                             && let Ok(val) = attr.unescape_value()
                         {
                             let trimmed = val.trim();
-                            meta.use_1904_date_system = trimmed == "1"
-                                || trimmed.eq_ignore_ascii_case("true");
+                            meta.use_1904_date_system =
+                                trimmed == "1" || trimmed.eq_ignore_ascii_case("true");
                         }
                     }
                 }
@@ -500,7 +510,11 @@ fn parse_workbook_meta(xml: &str) -> ZqlResult<WorkbookMeta> {
                 _ => {}
             },
             Ok(Event::Eof) => break,
-            Err(e) => return Err(ZqlError::bad_request(messages::format_xlsx_parse_workbook_failed(e))),
+            Err(e) => {
+                return Err(ZqlError::bad_request(
+                    messages::format_xlsx_parse_workbook_failed(e),
+                ));
+            }
             _ => {}
         }
         buf.clear();
@@ -532,7 +546,9 @@ fn parse_workbook_rels(xml: &str) -> ZqlResult<HashMap<String, String>> {
             }
             Ok(Event::Eof) => break,
             Err(e) => {
-                return Err(ZqlError::bad_request(messages::format_xlsx_parse_rels_failed(e)));
+                return Err(ZqlError::bad_request(
+                    messages::format_xlsx_parse_rels_failed(e),
+                ));
             }
             _ => {}
         }
@@ -600,9 +616,9 @@ fn parse_shared_strings(xml: &str) -> ZqlResult<Vec<String>> {
                 _ => {}
             },
             Ok(Event::Text(e)) if in_si && in_t && !in_rph => {
-                let text = e
-                    .unescape()
-                    .map_err(|err| ZqlError::bad_request(messages::format_xlsx_parse_shared_strings_failed(err)))?;
+                let text = e.unescape().map_err(|err| {
+                    ZqlError::bad_request(messages::format_xlsx_parse_shared_strings_failed(err))
+                })?;
                 current.push_str(&text);
             }
             Ok(Event::End(e)) => match e.local_name().as_ref() {
@@ -616,7 +632,11 @@ fn parse_shared_strings(xml: &str) -> ZqlResult<Vec<String>> {
                 _ => {}
             },
             Ok(Event::Eof) => break,
-            Err(e) => return Err(ZqlError::bad_request(messages::format_xlsx_parse_shared_strings_xml_failed(e))),
+            Err(e) => {
+                return Err(ZqlError::bad_request(
+                    messages::format_xlsx_parse_shared_strings_xml_failed(e),
+                ));
+            }
             _ => {}
         }
         buf.clear();
@@ -724,7 +744,9 @@ fn parse_date_style_indices(xml: &str) -> ZqlResult<HashMap<usize, ExcelDateStyl
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
                             b"numFmtId" => {
-                                id = std::str::from_utf8(&attr.value).ok().and_then(|v| v.parse::<u32>().ok());
+                                id = std::str::from_utf8(&attr.value)
+                                    .ok()
+                                    .and_then(|v| v.parse::<u32>().ok());
                             }
                             b"formatCode" => {
                                 code = attr.unescape_value().ok().map(|v| v.into_owned());
@@ -767,7 +789,11 @@ fn parse_date_style_indices(xml: &str) -> ZqlResult<HashMap<usize, ExcelDateStyl
                 in_cell_xfs = false;
             }
             Ok(Event::Eof) => break,
-            Err(e) => return Err(ZqlError::bad_request(messages::format_xlsx_parse_styles_failed(e))),
+            Err(e) => {
+                return Err(ZqlError::bad_request(
+                    messages::format_xlsx_parse_styles_failed(e),
+                ));
+            }
             _ => {}
         }
         buf.clear();
@@ -845,11 +871,7 @@ fn excel_serial_to_time_iso(serial: f64) -> Option<String> {
     Some(format!("{hours:02}:{mins:02}:{secs:02}"))
 }
 
-fn decode_excel_date_cell(
-    serial: f64,
-    style: ExcelDateStyle,
-    use_1904: bool,
-) -> Option<String> {
+fn decode_excel_date_cell(serial: f64, style: ExcelDateStyle, use_1904: bool) -> Option<String> {
     match style {
         ExcelDateStyle::TimeOnly if (0.0..1.0).contains(&serial) => {
             excel_serial_to_time_iso(serial)
@@ -956,9 +978,9 @@ fn parse_sheet_rows(
                 _ => {}
             },
             Ok(Event::Text(e)) if in_row && (in_v || in_is_t) => {
-                let text = e
-                    .unescape()
-                    .map_err(|err| ZqlError::bad_request(messages::format_xlsx_parse_cell_failed(err)))?;
+                let text = e.unescape().map_err(|err| {
+                    ZqlError::bad_request(messages::format_xlsx_parse_cell_failed(err))
+                })?;
                 cur_val.push_str(&text);
             }
             Ok(Event::End(e)) => match e.local_name().as_ref() {
@@ -971,7 +993,11 @@ fn parse_sheet_rows(
                             .parse::<usize>()
                             .ok()
                             .and_then(|idx| shared_strings.get(idx).cloned()),
-                        "b" => Some(if cur_val.trim() == "1" { "true".into() } else { "false".into() }),
+                        "b" => Some(if cur_val.trim() == "1" {
+                            "true".into()
+                        } else {
+                            "false".into()
+                        }),
                         "inlineStr" | "str" => Some(cur_val.clone()),
                         _ => {
                             if cur_val.is_empty() {
@@ -992,10 +1018,15 @@ fn parse_sheet_rows(
                             }
                         }
                     };
-                    cells = cells.saturating_add(cur_col_idx.saturating_add(1).saturating_sub(cur_row.len()));
-                    text_bytes = text_bytes.saturating_add(resolved.as_ref().map_or(0,String::len));
+                    cells = cells.saturating_add(
+                        cur_col_idx.saturating_add(1).saturating_sub(cur_row.len()),
+                    );
+                    text_bytes =
+                        text_bytes.saturating_add(resolved.as_ref().map_or(0, String::len));
                     if cur_col_idx >= 16_384 || cells > 4_000_000 || text_bytes > 64 * 1024 * 1024 {
-                        return Err(ZqlError::bad_request(CoreMsg::XlsxImportLimitExceeded.text()));
+                        return Err(ZqlError::bad_request(
+                            CoreMsg::XlsxImportLimitExceeded.text(),
+                        ));
                     }
                     if cur_row.len() <= cur_col_idx {
                         cur_row.resize(cur_col_idx + 1, None);
@@ -1013,7 +1044,11 @@ fn parse_sheet_rows(
                 _ => {}
             },
             Ok(Event::Eof) => break,
-            Err(e) => return Err(ZqlError::bad_request(messages::format_xlsx_parse_sheet_xml_failed(e))),
+            Err(e) => {
+                return Err(ZqlError::bad_request(
+                    messages::format_xlsx_parse_sheet_xml_failed(e),
+                ));
+            }
             _ => {}
         }
         buf.clear();
@@ -1059,10 +1094,15 @@ mod tests {
         // Confirm snowflake integer was written as inlineStr (not numeric `t="n"`)
         let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
         let sheet_xml = read_zip_text(&mut archive, "xl/worksheets/sheet1.xml").unwrap();
-        assert!(sheet_xml.contains(&format!("<c r=\"A2\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{snowflake}</t></is></c>")));
+        assert!(sheet_xml.contains(&format!(
+            "<c r=\"A2\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{snowflake}</t></is></c>"
+        )));
 
         let table = read_xlsx(&bytes).unwrap();
-        assert_eq!(table.headers, vec!["snowflake_id", "title", "flag", "empty"]);
+        assert_eq!(
+            table.headers,
+            vec!["snowflake_id", "title", "flag", "empty"]
+        );
         assert_eq!(table.rows.len(), 1);
         assert_eq!(table.rows[0][0].as_deref(), Some("1823456789012345678"));
         assert_eq!(table.rows[0][1].as_deref(), Some("订单😀𠀀"));
@@ -1108,7 +1148,8 @@ mod tests {
     }
 
     #[test]
-    fn resolves_first_sheet_via_workbook_rels_and_normalizes_numbers_dates_and_trailing_empty_rows() {
+    fn resolves_first_sheet_via_workbook_rels_and_normalizes_numbers_dates_and_trailing_empty_rows()
+    {
         let mut buf = Cursor::new(Vec::new());
         {
             let mut zip = ZipWriter::new(&mut buf);
@@ -1142,7 +1183,10 @@ mod tests {
             zip.finish().unwrap();
         }
         let parsed = read_xlsx(&buf.into_inner()).unwrap();
-        assert_eq!(parsed.headers, vec!["id", "amount", "biz_date", "code_text"]);
+        assert_eq!(
+            parsed.headers,
+            vec!["id", "amount", "biz_date", "code_text"]
+        );
         assert_eq!(parsed.rows.len(), 2, "trailing empty rows must be trimmed");
         assert_eq!(parsed.rows[0][0].as_deref(), Some("1"));
         assert_eq!(parsed.rows[0][1].as_deref(), Some("12.50"));
@@ -1271,7 +1315,10 @@ mod tests {
         assert_eq!(excel_serial_to_iso(f64::INFINITY), None);
         assert_eq!(excel_serial_to_iso(f64::NAN), None);
         assert_eq!(excel_serial_to_iso(-5.0), None);
-        assert_eq!(excel_serial_to_iso(2_958_465.0).as_deref(), Some("9999-12-31"));
+        assert_eq!(
+            excel_serial_to_iso(2_958_465.0).as_deref(),
+            Some("9999-12-31")
+        );
 
         // Malicious worksheet with date-styled `<v>1e20</v>` gracefully falls back to raw text
         let mut date_styles = HashMap::new();
@@ -1301,7 +1348,12 @@ mod tests {
 
     #[test]
     fn workbook_date1904_system_datetime_pure_time_and_leap_boundaries() {
-        fn build_date_workbook(date1904_attr: Option<&str>, day_serial: &str, dt_serial: &str, time_serial: &str) -> Vec<u8> {
+        fn build_date_workbook(
+            date1904_attr: Option<&str>,
+            day_serial: &str,
+            dt_serial: &str,
+            time_serial: &str,
+        ) -> Vec<u8> {
             let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
             let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
             let wb_pr = match date1904_attr {
@@ -1329,9 +1381,17 @@ mod tests {
             zip.finish().unwrap().into_inner()
         }
 
-        let wb_1900 = read_xlsx(&build_date_workbook(Some("0"), "45292", "45292.5", "0.25")).unwrap();
-        let wb_1904_num = read_xlsx(&build_date_workbook(Some("1"), "43830", "43830.5", "0.25")).unwrap();
-        let wb_1904_bool = read_xlsx(&build_date_workbook(Some("true"), "43830", "43830.5", "0.25")).unwrap();
+        let wb_1900 =
+            read_xlsx(&build_date_workbook(Some("0"), "45292", "45292.5", "0.25")).unwrap();
+        let wb_1904_num =
+            read_xlsx(&build_date_workbook(Some("1"), "43830", "43830.5", "0.25")).unwrap();
+        let wb_1904_bool = read_xlsx(&build_date_workbook(
+            Some("true"),
+            "43830",
+            "43830.5",
+            "0.25",
+        ))
+        .unwrap();
         let wb_default = read_xlsx(&build_date_workbook(None, "45292", "45292.5", "0.25")).unwrap();
 
         assert_eq!(wb_1900.rows[0][0].as_deref(), Some("2024-01-01"));
@@ -1342,12 +1402,33 @@ mod tests {
         assert_eq!(wb_default.rows, wb_1900.rows);
 
         // 1904 epoch start & real 1904 leap day vs 1900 boundary
-        assert_eq!(excel_serial_to_iso_with_date_system(0.0, true).as_deref(), Some("1904-01-01"));
-        assert_eq!(excel_serial_to_iso_with_date_system(59.0, true).as_deref(), Some("1904-02-29"));
-        assert_eq!(excel_serial_to_iso_with_date_system(60.0, true).as_deref(), Some("1904-03-01"));
-        assert_eq!(excel_serial_to_iso_with_date_system(43830.999999, true).as_deref(), Some("2024-01-02 00:00:00"));
-        assert_eq!(excel_serial_to_iso_with_date_system(59.0, false).as_deref(), Some("1900-02-28"));
-        assert_eq!(excel_serial_to_iso_with_date_system(61.0, false).as_deref(), Some("1900-03-01"));
-        assert_eq!(excel_serial_to_iso_with_date_system(0.5, false).as_deref(), Some("12:00:00"));
+        assert_eq!(
+            excel_serial_to_iso_with_date_system(0.0, true).as_deref(),
+            Some("1904-01-01")
+        );
+        assert_eq!(
+            excel_serial_to_iso_with_date_system(59.0, true).as_deref(),
+            Some("1904-02-29")
+        );
+        assert_eq!(
+            excel_serial_to_iso_with_date_system(60.0, true).as_deref(),
+            Some("1904-03-01")
+        );
+        assert_eq!(
+            excel_serial_to_iso_with_date_system(43830.999999, true).as_deref(),
+            Some("2024-01-02 00:00:00")
+        );
+        assert_eq!(
+            excel_serial_to_iso_with_date_system(59.0, false).as_deref(),
+            Some("1900-02-28")
+        );
+        assert_eq!(
+            excel_serial_to_iso_with_date_system(61.0, false).as_deref(),
+            Some("1900-03-01")
+        );
+        assert_eq!(
+            excel_serial_to_iso_with_date_system(0.5, false).as_deref(),
+            Some("12:00:00")
+        );
     }
 }

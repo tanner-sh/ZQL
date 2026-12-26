@@ -1,11 +1,11 @@
 use crate::{crypto::CryptoService, home::AppHome, migrations};
-use zql_core::{ErrorCode, ZqlError, ZqlResult};
 use rusqlite::{Connection, OpenFlags};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
+use zql_core::{ErrorCode, ZqlError, ZqlResult};
 
 pub(crate) type PatLastUsedCache = HashMap<String, (Instant, Option<String>)>;
 
@@ -175,9 +175,8 @@ impl Store {
         configure_connection(&mut conn, false, false)?;
         migrations::run_migrations(&mut conn)?;
         let crypto = Arc::new(CryptoService::new(master_key));
-        let temp_home = AppHome::new(
-            std::env::temp_dir().join(format!("zql-mem-{}", uuid::Uuid::new_v4())),
-        );
+        let temp_home =
+            AppHome::new(std::env::temp_dir().join(format!("zql-mem-{}", uuid::Uuid::new_v4())));
         Ok(Self {
             writer: Arc::new(Mutex::new(conn)),
             readers: None,
@@ -202,11 +201,7 @@ impl Store {
     /// Acquire the exclusive SQLite writer connection lock (used for writes and atomic transactions).
     pub fn lock_conn(&self) -> ZqlResult<MutexGuard<'_, Connection>> {
         self.writer.lock().map_err(|_| {
-            ZqlError::new(
-                500,
-                ErrorCode::InternalError,
-                "SQLite store mutex poisoned",
-            )
+            ZqlError::new(500, ErrorCode::InternalError, "SQLite store mutex poisoned")
         })
     }
 
@@ -448,7 +443,11 @@ pub(crate) fn verify_stored_secrets_count(
 }
 
 pub(crate) fn sqlite_err(err: rusqlite::Error) -> ZqlError {
-    ZqlError::new(500, ErrorCode::InternalError, format!("SQLite error: {err}"))
+    ZqlError::new(
+        500,
+        ErrorCode::InternalError,
+        format!("SQLite error: {err}"),
+    )
 }
 
 pub(crate) fn clamp_sqlite_limit(limit: usize, max_limit: usize) -> i64 {

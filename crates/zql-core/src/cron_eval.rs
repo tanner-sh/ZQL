@@ -1,6 +1,8 @@
 use crate::error::{ZqlError, ZqlResult};
 use crate::i18n::messages;
-use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
+use chrono::{
+    DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc,
+};
 
 /// Pure timezone offset and local-civil-time resolution contract for [`CronSchedule`].
 ///
@@ -202,7 +204,9 @@ impl CronSchedule {
             5 => ("0", parts[0], parts[1], parts[2], parts[3], parts[4]),
             6 => (parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]),
             _ => {
-                return Err(ZqlError::bad_request(messages::format_cron_invalid_expr(expr)));
+                return Err(ZqlError::bad_request(messages::format_cron_invalid_expr(
+                    expr,
+                )));
             }
         };
 
@@ -357,15 +361,15 @@ fn parse_field(field: &str, min: u32, max: u32, is_dow: bool, spring: bool) -> Z
     for segment in field.split(',') {
         let seg = segment.trim();
         if seg.is_empty() {
-            return Err(ZqlError::bad_request(messages::format_cron_invalid_field(field)));
+            return Err(ZqlError::bad_request(messages::format_cron_invalid_field(
+                field,
+            )));
         }
         let (range_part, step) = match seg.split_once('/') {
             Some((r, s)) => {
-                let st = s
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|&v| v > 0)
-                    .ok_or_else(|| ZqlError::bad_request(messages::format_cron_invalid_step(seg)))?;
+                let st = s.parse::<u32>().ok().filter(|&v| v > 0).ok_or_else(|| {
+                    ZqlError::bad_request(messages::format_cron_invalid_step(seg))
+                })?;
                 (r, st)
             }
             None => (seg, 1),
@@ -385,13 +389,17 @@ fn parse_field(field: &str, min: u32, max: u32, is_dow: bool, spring: bool) -> Z
             let sa = if is_dow && spring && sa == 7 { 0 } else { sa };
             let sb = atom(b)?;
             if sa > sb || sa < min || sb > max {
-                return Err(ZqlError::bad_request(messages::format_cron_invalid_range(seg)));
+                return Err(ZqlError::bad_request(messages::format_cron_invalid_range(
+                    seg,
+                )));
             }
             (sa, sb)
         } else {
             let v = atom(range_part)?;
             if v < min || v > max {
-                return Err(ZqlError::bad_request(messages::format_cron_out_of_range(seg)));
+                return Err(ZqlError::bad_request(messages::format_cron_out_of_range(
+                    seg,
+                )));
             }
             if seg.contains('/') {
                 (v, upper)
@@ -413,7 +421,9 @@ fn parse_field(field: &str, min: u32, max: u32, is_dow: bool, spring: bool) -> Z
     values.sort_unstable();
     values.dedup();
     if values.is_empty() {
-        return Err(ZqlError::bad_request(messages::format_cron_empty_field(field)));
+        return Err(ZqlError::bad_request(messages::format_cron_empty_field(
+            field,
+        )));
     }
     Ok(values)
 }
@@ -458,8 +468,14 @@ mod tests {
         fn earliest_local_to_utc(&self, local: NaiveDateTime) -> Option<DateTime<Utc>> {
             let edt = FixedOffset::east_opt(-4 * 3600)?;
             let est = FixedOffset::east_opt(-5 * 3600)?;
-            let cand_edt = edt.from_local_datetime(&local).single()?.with_timezone(&Utc);
-            let cand_est = est.from_local_datetime(&local).single()?.with_timezone(&Utc);
+            let cand_edt = edt
+                .from_local_datetime(&local)
+                .single()?
+                .with_timezone(&Utc);
+            let cand_est = est
+                .from_local_datetime(&local)
+                .single()?
+                .with_timezone(&Utc);
             let edt_valid = self.offset_seconds_at(cand_edt) == -4 * 3600;
             let est_valid = self.offset_seconds_at(cand_est) == -5 * 3600;
             match (edt_valid, est_valid) {
@@ -583,20 +599,32 @@ mod tests {
         let sched31 = CronSchedule::parse("0 0 0 31W * ?").unwrap();
         let after_mar = Utc.with_ymd_and_hms(2026, 3, 31, 0, 0, 0).unwrap();
         let may_run = sched31.next_after(after_mar, &Utc).unwrap();
-        assert_eq!((may_run.year(), may_run.month(), may_run.day()), (2026, 5, 29));
+        assert_eq!(
+            (may_run.year(), may_run.month(), may_run.day()),
+            (2026, 5, 29)
+        );
         let jul_run = sched31.next_after(may_run, &Utc).unwrap();
-        assert_eq!((jul_run.year(), jul_run.month(), jul_run.day()), (2026, 7, 31));
+        assert_eq!(
+            (jul_run.year(), jul_run.month(), jul_run.day()),
+            (2026, 7, 31)
+        );
 
         // 2027-02-28 is Sunday (last day of Feb) -> 28W must fire on Friday 2027-02-26
         let sched28 = CronSchedule::parse("0 0 0 28W * ?").unwrap();
         let feb_start = Utc.with_ymd_and_hms(2027, 2, 1, 0, 0, 0).unwrap();
         let feb_run = sched28.next_after(feb_start, &Utc).unwrap();
-        assert_eq!((feb_run.year(), feb_run.month(), feb_run.day()), (2027, 2, 26));
+        assert_eq!(
+            (feb_run.year(), feb_run.month(), feb_run.day()),
+            (2027, 2, 26)
+        );
 
         // 2025-11-30 is Sunday (last day of Nov) -> 30W must fire on Friday 2025-11-28
         let sched30 = CronSchedule::parse("0 0 0 30W * ?").unwrap();
         let nov_start = Utc.with_ymd_and_hms(2025, 11, 1, 0, 0, 0).unwrap();
         let nov_run = sched30.next_after(nov_start, &Utc).unwrap();
-        assert_eq!((nov_run.year(), nov_run.month(), nov_run.day()), (2025, 11, 28));
+        assert_eq!(
+            (nov_run.year(), nov_run.month(), nov_run.day()),
+            (2025, 11, 28)
+        );
     }
 }

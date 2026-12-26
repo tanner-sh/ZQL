@@ -1,6 +1,6 @@
 use crate::drivers::{
-    open_session, parse_endpoint, rewrite_url_for_tunnel, sanitize_jdbc_url_for_display,
-    ConnectParams, DbSession,
+    ConnectParams, DbSession, open_session, parse_endpoint, rewrite_url_for_tunnel,
+    sanitize_jdbc_url_for_display,
 };
 use crate::i18n::drivers::{
     DriverMsg, format_max_active_pools_reached, format_pool_exhausted,
@@ -8,16 +8,14 @@ use crate::i18n::drivers::{
 };
 use crate::ssh::{SshTunnelGuard, SshTunnelManager};
 use chrono::Utc;
-use zql_core::{
-    ConnectionProfile, DbType, ErrorCode, ZqlError, ZqlResult, SshTunnelConfig,
-};
-use zql_store::{ConnectionSecrets, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
+use zql_core::{ConnectionProfile, DbType, ErrorCode, SshTunnelConfig, ZqlError, ZqlResult};
+use zql_store::{ConnectionSecrets, Store};
 
 pub const DEFAULT_MAX_POOLS: usize = 50;
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
@@ -154,7 +152,10 @@ impl PooledSession {
 
     /// 切换前标记会话，取消、提前返回、恢复失败时一律不再复用。
     /// 若未指定目标或会话已处于目标命名空间，跳过冗余的 `USE` 与恢复往返。
-    pub(crate) async fn select_namespace(&mut self, target: Option<&str>) -> ZqlResult<Option<String>> {
+    pub(crate) async fn select_namespace(
+        &mut self,
+        target: Option<&str>,
+    ) -> ZqlResult<Option<String>> {
         let Some(ns) = target.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
@@ -292,12 +293,9 @@ impl PoolRegistry {
                     flag.store(false, Ordering::Release);
                     break;
                 };
-                let _ = reap_idle_entries(
-                    &pools_arc,
-                    DEFAULT_IDLE_SESSION_TTL,
-                    DEFAULT_IDLE_POOL_TTL,
-                )
-                .await;
+                let _ =
+                    reap_idle_entries(&pools_arc, DEFAULT_IDLE_SESSION_TTL, DEFAULT_IDLE_POOL_TTL)
+                        .await;
                 let empty = pools_arc.read().await.is_empty();
                 drop(pools_arc);
                 if empty {
@@ -442,7 +440,9 @@ impl PoolRegistry {
                         drop(guard);
                         let refreshed = self.get_or_create_entry(connection_id).await?;
                         self.ensure_entry_current(&refreshed)?;
-                        let sess = open_session(&refreshed.connect_params).await.map_err(|_| err)?;
+                        let sess = open_session(&refreshed.connect_params)
+                            .await
+                            .map_err(|_| err)?;
                         self.ensure_entry_current(&refreshed)?;
                         Ok((sess, refreshed.ssh_tunnel.clone()))
                     }
@@ -456,12 +456,9 @@ impl PoolRegistry {
                 let profile = self.store.get_connection(connection_id)?;
                 let secrets = self.store.get_connection_secrets(connection_id)?;
                 self.ensure_current_since(&profile, ver)?;
-                let (params, tunnel) = build_connect_params(
-                    &profile,
-                    &secrets,
-                    Some(self.store.home().drivers_dir()),
-                )
-                .await?;
+                let (params, tunnel) =
+                    build_connect_params(&profile, &secrets, Some(self.store.home().drivers_dir()))
+                        .await?;
                 self.ensure_current_since(&profile, ver)?;
                 let sess = open_session(&params).await?;
                 self.ensure_current_since(&profile, ver)?;
@@ -560,7 +557,8 @@ impl PoolRegistry {
         let mut guard = self.pools.write().await;
         self.ensure_current_since(&profile, profile_ver)?;
         if let Some(existing) = guard.get(&connection_id).cloned()
-            && existing.profile == profile && !existing.has_dead_ssh_tunnel()
+            && existing.profile == profile
+            && !existing.has_dead_ssh_tunnel()
         {
             return Ok(existing);
         }
@@ -705,7 +703,8 @@ async fn reap_idle_entries(
                     && (cur.has_dead_ssh_tunnel()
                         || (cur.active_count.load(Ordering::Acquire) == 0
                             && cur.waiting_count.load(Ordering::Acquire) == 0
-                            && now_mono.saturating_sub(cur.last_used_mono_ms.load(Ordering::Acquire))
+                            && now_mono
+                                .saturating_sub(cur.last_used_mono_ms.load(Ordering::Acquire))
                                 >= pool_ttl_ms
                             && cur.idle.try_lock().is_ok_and(|g| g.is_empty())))
             });
@@ -748,7 +747,8 @@ pub async fn build_connect_params(
             skip_host_key_check: profile.ssh.skip_host_key_check,
         };
         let guard = SshTunnelManager::open_tunnel(&ssh_cfg, &ep.host, ep.port).await?;
-        effective_url = rewrite_url_for_tunnel(profile.db_type, &profile.jdbc_url, guard.local_port());
+        effective_url =
+            rewrite_url_for_tunnel(profile.db_type, &profile.jdbc_url, guard.local_port());
         tunnel = Some(guard);
     }
 
@@ -901,11 +901,8 @@ mod tests {
         let pools = PoolRegistry::new(store);
         let held = pools.borrow(conn.id).await.unwrap();
         for _ in 0..3 {
-            let timed_out = tokio::time::timeout(
-                Duration::from_millis(40),
-                pools.borrow(conn.id),
-            )
-            .await;
+            let timed_out =
+                tokio::time::timeout(Duration::from_millis(40), pools.borrow(conn.id)).await;
             assert!(timed_out.is_err());
         }
         assert_eq!(pools.overview().await.pools[0].waiting, 0);

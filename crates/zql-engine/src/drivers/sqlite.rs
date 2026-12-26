@@ -1,25 +1,25 @@
-use crate::i18n::drivers::{
-    DriverMsg, format_sql_timeout, format_sqlite_exec_failed, format_sqlite_open_failed,
-    format_sqlite_spawn_worker_failed,
-};
 use super::{
     ConnectParams, DatabaseServerInfo, DbSession, QueryBatch, QueryBatchSummary, RawObjectSummary,
     RawQueryResult,
 };
-use async_trait::async_trait;
-use std::sync::Arc;
-use zql_core::i18n::{Locale, current_locale, with_locale};
-use zql_core::{
-    CellValue, ColumnInfo, DbType, ErrorCode, ForeignKeyInfo, IndexInfo, ZqlError, ZqlResult,
-    ResultColumn,
+use crate::i18n::drivers::{
+    DriverMsg, format_sql_timeout, format_sqlite_exec_failed, format_sqlite_open_failed,
+    format_sqlite_spawn_worker_failed,
 };
+use async_trait::async_trait;
 use rusqlite::types::{Value as SqliteValue, ValueRef};
 use rusqlite::{Connection, InterruptHandle, OpenFlags};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+use zql_core::i18n::{Locale, current_locale, with_locale};
+use zql_core::{
+    CellValue, ColumnInfo, DbType, ErrorCode, ForeignKeyInfo, IndexInfo, ResultColumn, ZqlError,
+    ZqlResult,
+};
 
 enum SqliteCmd {
     Ping(oneshot::Sender<ZqlResult<()>>),
@@ -49,15 +49,34 @@ enum SqliteCmd {
         reply: oneshot::Sender<ZqlResult<()>>,
     },
     ListNamespaces(oneshot::Sender<ZqlResult<Vec<String>>>),
-    ListObjects(Option<String>, oneshot::Sender<ZqlResult<Vec<RawObjectSummary>>>),
-    InspectColumns(Option<String>, String, oneshot::Sender<ZqlResult<Vec<ColumnInfo>>>),
-    InspectIndexes(Option<String>, String, oneshot::Sender<ZqlResult<Vec<IndexInfo>>>),
-    InspectForeignKeys(Option<String>, String, oneshot::Sender<ZqlResult<Vec<ForeignKeyInfo>>>),
+    ListObjects(
+        Option<String>,
+        oneshot::Sender<ZqlResult<Vec<RawObjectSummary>>>,
+    ),
+    InspectColumns(
+        Option<String>,
+        String,
+        oneshot::Sender<ZqlResult<Vec<ColumnInfo>>>,
+    ),
+    InspectIndexes(
+        Option<String>,
+        String,
+        oneshot::Sender<ZqlResult<Vec<IndexInfo>>>,
+    ),
+    InspectForeignKeys(
+        Option<String>,
+        String,
+        oneshot::Sender<ZqlResult<Vec<ForeignKeyInfo>>>,
+    ),
     InspectSchemaColumnsAndFks(
         Option<String>,
         oneshot::Sender<ZqlResult<super::SchemaColumnsAndFks>>,
     ),
-    InspectDdl(Option<String>, String, oneshot::Sender<ZqlResult<Option<String>>>),
+    InspectDdl(
+        Option<String>,
+        String,
+        oneshot::Sender<ZqlResult<Option<String>>>,
+    ),
 }
 
 struct ScopedSqliteCmd {
@@ -263,7 +282,9 @@ fn handle_cmd(conn: &Connection, cmd: SqliteCmd) {
         }
         SqliteCmd::ListNamespaces(reply) => {
             let res = (|| {
-                let mut stmt = conn.prepare("PRAGMA database_list").map_err(map_sqlite_error)?;
+                let mut stmt = conn
+                    .prepare("PRAGMA database_list")
+                    .map_err(map_sqlite_error)?;
                 let rows = stmt
                     .query_map([], |r| r.get::<_, String>(1))
                     .map_err(map_sqlite_error)?;
@@ -405,13 +426,18 @@ fn inspect_sqlite_ddl(
          ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END \
          LIMIT 1"
     );
-    let found: Option<(String, String, String)> = match conn.query_row(&obj_sql, [object_name], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-    }) {
-        Ok(row) => Some(row),
-        Err(rusqlite::Error::QueryReturnedNoRows) => None,
-        Err(err) => return Err(map_sqlite_error(err)),
-    };
+    let found: Option<(String, String, String)> =
+        match conn.query_row(&obj_sql, [object_name], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            Ok(row) => Some(row),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(err) => return Err(map_sqlite_error(err)),
+        };
     let Some((obj_type, actual_name, raw_ddl)) = found else {
         return Ok(None);
     };
@@ -517,7 +543,9 @@ fn inspect_sqlite_table_fks(
             let id: i64 = r.get(0)?;
             let ref_table: String = r.get(2)?;
             let from_col: String = r.get(3)?;
-            let to_col: String = r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "id".into());
+            let to_col: String = r
+                .get::<_, Option<String>>(4)?
+                .unwrap_or_else(|| "id".into());
             Ok(ForeignKeyInfo {
                 name: Some(format!("fk_{table}_{id}")),
                 column: from_col,
@@ -858,21 +886,30 @@ impl DbSession for SqliteSession {
 
     async fn begin_transaction(&self) -> ZqlResult<()> {
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(SqliteCmd::ExecRaw { sql: "BEGIN TRANSACTION".into(), reply: tx })?;
+        self.send_cmd(SqliteCmd::ExecRaw {
+            sql: "BEGIN TRANSACTION".into(),
+            reply: tx,
+        })?;
         rx.await
             .map_err(|_| ZqlError::internal(DriverMsg::SqliteTxChannelClosed.text()))?
     }
 
     async fn commit_transaction(&self) -> ZqlResult<()> {
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(SqliteCmd::ExecRaw { sql: "COMMIT".into(), reply: tx })?;
+        self.send_cmd(SqliteCmd::ExecRaw {
+            sql: "COMMIT".into(),
+            reply: tx,
+        })?;
         rx.await
             .map_err(|_| ZqlError::internal(DriverMsg::SqliteTxChannelClosed.text()))?
     }
 
     async fn rollback_transaction(&self) -> ZqlResult<()> {
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(SqliteCmd::ExecRaw { sql: "ROLLBACK".into(), reply: tx })?;
+        self.send_cmd(SqliteCmd::ExecRaw {
+            sql: "ROLLBACK".into(),
+            reply: tx,
+        })?;
         rx.await
             .map_err(|_| ZqlError::internal(DriverMsg::SqliteTxChannelClosed.text()))?
     }
@@ -906,21 +943,37 @@ impl DbSession for SqliteSession {
 
     async fn inspect_columns(&self, ns: Option<&str>, table: &str) -> ZqlResult<Vec<ColumnInfo>> {
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(SqliteCmd::InspectColumns(ns.map(Into::into), table.to_string(), tx))?;
+        self.send_cmd(SqliteCmd::InspectColumns(
+            ns.map(Into::into),
+            table.to_string(),
+            tx,
+        ))?;
         rx.await
             .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))?
     }
 
     async fn inspect_indexes(&self, ns: Option<&str>, table: &str) -> ZqlResult<Vec<IndexInfo>> {
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(SqliteCmd::InspectIndexes(ns.map(Into::into), table.to_string(), tx))?;
+        self.send_cmd(SqliteCmd::InspectIndexes(
+            ns.map(Into::into),
+            table.to_string(),
+            tx,
+        ))?;
         rx.await
             .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))?
     }
 
-    async fn inspect_foreign_keys(&self, ns: Option<&str>, table: &str) -> ZqlResult<Vec<ForeignKeyInfo>> {
+    async fn inspect_foreign_keys(
+        &self,
+        ns: Option<&str>,
+        table: &str,
+    ) -> ZqlResult<Vec<ForeignKeyInfo>> {
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(SqliteCmd::InspectForeignKeys(ns.map(Into::into), table.to_string(), tx))?;
+        self.send_cmd(SqliteCmd::InspectForeignKeys(
+            ns.map(Into::into),
+            table.to_string(),
+            tx,
+        ))?;
         rx.await
             .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))?
     }
@@ -930,7 +983,10 @@ impl DbSession for SqliteSession {
         ns: Option<&str>,
     ) -> ZqlResult<Option<super::SchemaColumnsAndFks>> {
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(SqliteCmd::InspectSchemaColumnsAndFks(ns.map(Into::into), tx))?;
+        self.send_cmd(SqliteCmd::InspectSchemaColumnsAndFks(
+            ns.map(Into::into),
+            tx,
+        ))?;
         let batch = rx
             .await
             .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))??;
@@ -939,7 +995,11 @@ impl DbSession for SqliteSession {
 
     async fn inspect_ddl(&self, ns: Option<&str>, object_name: &str) -> ZqlResult<Option<String>> {
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(SqliteCmd::InspectDdl(ns.map(Into::into), object_name.to_string(), tx))?;
+        self.send_cmd(SqliteCmd::InspectDdl(
+            ns.map(Into::into),
+            object_name.to_string(),
+            tx,
+        ))?;
         rx.await
             .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))?
     }
@@ -1076,34 +1136,58 @@ mod tests {
         assert!(namespaces.iter().any(|n| n == "aux"));
 
         let aux_objs = sess.list_objects(Some("aux")).await.unwrap();
-        assert!(aux_objs.iter().any(|o| o.name == "shared_tbl" && o.object_type == "TABLE"));
-        assert!(aux_objs.iter().any(|o| o.name == "v_aux_shared" && o.object_type == "VIEW"));
+        assert!(
+            aux_objs
+                .iter()
+                .any(|o| o.name == "shared_tbl" && o.object_type == "TABLE")
+        );
+        assert!(
+            aux_objs
+                .iter()
+                .any(|o| o.name == "v_aux_shared" && o.object_type == "VIEW")
+        );
 
         // Column inspection distinguishes `main.shared_tbl` vs `aux.shared_tbl`
-        let main_cols = sess.inspect_columns(Some("main"), "shared_tbl").await.unwrap();
+        let main_cols = sess
+            .inspect_columns(Some("main"), "shared_tbl")
+            .await
+            .unwrap();
         let main_col_names: Vec<&str> = main_cols.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(main_col_names, vec!["main_id", "main_label"]);
 
-        let aux_cols = sess.inspect_columns(Some("aux"), "shared_tbl").await.unwrap();
+        let aux_cols = sess
+            .inspect_columns(Some("aux"), "shared_tbl")
+            .await
+            .unwrap();
         let aux_col_names: Vec<&str> = aux_cols.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(aux_col_names, vec!["aux_id", "parent_id", "aux_code"]);
         assert!(aux_cols[0].primary_key);
 
         // Index, foreign key, and DDL inspection honor attached schema too
-        let aux_indexes = sess.inspect_indexes(Some("aux"), "shared_tbl").await.unwrap();
+        let aux_indexes = sess
+            .inspect_indexes(Some("aux"), "shared_tbl")
+            .await
+            .unwrap();
         assert!(
             aux_indexes
                 .iter()
                 .any(|idx| idx.name == "idx_shared_code" && idx.columns == vec!["aux_code"])
         );
 
-        let aux_fks = sess.inspect_foreign_keys(Some("aux"), "shared_tbl").await.unwrap();
+        let aux_fks = sess
+            .inspect_foreign_keys(Some("aux"), "shared_tbl")
+            .await
+            .unwrap();
         assert_eq!(aux_fks.len(), 1);
         assert_eq!(aux_fks[0].referenced_schema.as_deref(), Some("aux"));
         assert_eq!(aux_fks[0].referenced_table, "parent_ref");
         assert_eq!(aux_fks[0].column, "parent_id");
 
-        let aux_ddl = sess.inspect_ddl(Some("aux"), "shared_tbl").await.unwrap().unwrap();
+        let aux_ddl = sess
+            .inspect_ddl(Some("aux"), "shared_tbl")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(aux_ddl.contains("aux_code"));
         assert!(!aux_ddl.contains("main_label"));
     }
@@ -1235,8 +1319,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!("zql-ro-{}.db", uuid::Uuid::new_v4()));
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1);")
-                .unwrap();
+            conn.execute_batch(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1);",
+            )
+            .unwrap();
         }
 
         let params = ConnectParams {
@@ -1256,13 +1342,21 @@ mod tests {
             .execute_query("SELECT id FROM items", &[], 10, 5, CancellationToken::new())
             .await
             .unwrap();
-        assert_eq!(res.rows, zql_core::CellRows::from(vec![vec![CellValue::Int(1)]]));
+        assert_eq!(
+            res.rows,
+            zql_core::CellRows::from(vec![vec![CellValue::Int(1)]])
+        );
 
         // Even direct driver-level writes & write PRAGMAs must fail on a read-only SQLite session
         assert!(
-            sess.execute_update("INSERT INTO items VALUES (2)", &[], 5, CancellationToken::new())
-                .await
-                .is_err()
+            sess.execute_update(
+                "INSERT INTO items VALUES (2)",
+                &[],
+                5,
+                CancellationToken::new()
+            )
+            .await
+            .is_err()
         );
         assert!(
             sess.execute_update("PRAGMA user_version = 42", &[], 5, CancellationToken::new())
@@ -1300,28 +1394,47 @@ mod tests {
                 .unwrap();
         }
 
-        let ddl = sess.inspect_ddl(Some("main"), "users").await.unwrap().unwrap();
+        let ddl = sess
+            .inspect_ddl(Some("main"), "users")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(ddl.contains("CREATE TABLE users"), "ddl:\n{ddl}");
-        assert!(ddl.contains("CREATE UNIQUE INDEX users_by_code ON users(code);"), "ddl:\n{ddl}");
         assert!(
-            ddl.contains("CREATE INDEX users_active_lower ON users(lower(code), active) WHERE active = 1;"),
+            ddl.contains("CREATE UNIQUE INDEX users_by_code ON users(code);"),
+            "ddl:\n{ddl}"
+        );
+        assert!(
+            ddl.contains(
+                "CREATE INDEX users_active_lower ON users(lower(code), active) WHERE active = 1;"
+            ),
             "ddl:\n{ddl}"
         );
         assert!(!ddl.contains("sqlite_autoindex"), "ddl:\n{ddl}");
 
         // View DDL still resolves cleanly without emitting index queries
-        let view_ddl = sess.inspect_ddl(Some("main"), "v_users").await.unwrap().unwrap();
+        let view_ddl = sess
+            .inspect_ddl(Some("main"), "v_users")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(view_ddl.contains("CREATE VIEW v_users"));
 
         // Replaying returned DDL on a fresh database recreates table & enforces standalone unique index
         let fresh = Connection::open_in_memory().unwrap();
         fresh.execute_batch(&ddl).unwrap();
         fresh
-            .execute("INSERT INTO users (id, email, code, active) VALUES (1, 'a@x', 'C1', 1)", [])
+            .execute(
+                "INSERT INTO users (id, email, code, active) VALUES (1, 'a@x', 'C1', 1)",
+                [],
+            )
             .unwrap();
         assert!(
             fresh
-                .execute("INSERT INTO users (id, email, code, active) VALUES (2, 'b@x', 'C1', 1)", [])
+                .execute(
+                    "INSERT INTO users (id, email, code, active) VALUES (2, 'b@x', 'C1', 1)",
+                    []
+                )
                 .is_err(),
             "replayed DDL must preserve standalone unique constraint on code"
         );

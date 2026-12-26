@@ -69,7 +69,9 @@ pub fn format_connection_admin_denied(connection_id: i64) -> String {
         Locale::ZhCn => format!("当前账号无权管理连接 #{connection_id}。"),
         Locale::ZhTw => format!("目前帳號無權管理連線 #{connection_id}。"),
         Locale::En => {
-            format!("Current account does not have permission to administer connection #{connection_id}.")
+            format!(
+                "Current account does not have permission to administer connection #{connection_id}."
+            )
         }
     }
 }
@@ -89,7 +91,9 @@ pub fn format_connection_operation_denied(connection_id: i64) -> String {
         Locale::ZhCn => format!("当前账号无权对连接 #{connection_id} 执行此操作。"),
         Locale::ZhTw => format!("目前帳號無權對連線 #{connection_id} 執行此操作。"),
         Locale::En => {
-            format!("Current account is not authorized to perform this operation on connection #{connection_id}.")
+            format!(
+                "Current account is not authorized to perform this operation on connection #{connection_id}."
+            )
         }
     }
 }
@@ -120,7 +124,9 @@ pub fn format_connection_missing_any_permission(connection_id: i64) -> String {
         Locale::ZhCn => format!("当前用户对连接 #{connection_id} 缺少所需访问权限。"),
         Locale::ZhTw => format!("目前使用者對連線 #{connection_id} 缺少所需存取權限。"),
         Locale::En => {
-            format!("Current user lacks the required access permissions for connection #{connection_id}.")
+            format!(
+                "Current user lacks the required access permissions for connection #{connection_id}."
+            )
         }
     }
 }

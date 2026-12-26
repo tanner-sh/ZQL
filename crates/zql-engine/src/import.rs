@@ -7,6 +7,10 @@ use crate::i18n::ops::{
 };
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 use zql_core::xlsx::read_xlsx;
 use zql_core::{
     CellValue, ColumnInfo, ExecutionGuard, ImportConflictMode, StatementKind, ZqlError, ZqlResult,
@@ -15,10 +19,6 @@ use zql_dialects::{
     DatabaseDialect, DetailedStatementKind, DialectRegistry, SqlClassifier, SqlSplitter,
 };
 use zql_store::{NewAuditEvent, Store};
-use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::sync::Arc;
-use tokio_util::sync::CancellationToken;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -78,9 +78,14 @@ impl DataImportService {
     }
 
     /// Generate dialect-aware import SQL statements from CSV/JSON/XLSX/SQL bytes.
-    pub async fn generate_import_statements(&self, req: &ImportRequest) -> ZqlResult<(Vec<String>, usize)> {
+    pub async fn generate_import_statements(
+        &self,
+        req: &ImportRequest,
+    ) -> ZqlResult<(Vec<String>, usize)> {
         let profile = self.store.get_connection(req.connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
 
         if req.format == ImportFormat::Sql {
             let payload = req.payload.clone();
@@ -103,37 +108,41 @@ impl DataImportService {
         let payload = req.payload.clone();
         let format = req.format;
         let locale = zql_core::i18n::current_locale();
-        let (headers, rows) = tokio::task::spawn_blocking(move || -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)> {
-            zql_core::i18n::with_locale(locale, || match format {
-                ImportFormat::Csv => parse_csv_rows(&payload),
-                ImportFormat::Json => parse_json_rows(&payload),
-                ImportFormat::Xlsx => {
-                    let tbl = read_xlsx(&payload)?;
-                    let headers: Vec<String> = tbl
-                        .headers
-                        .into_iter()
-                        .map(|h| h.trim().to_string())
-                        .collect();
-                    let mut rows: Vec<Vec<CellValue>> = Vec::with_capacity(tbl.rows.len());
-                    for (row_idx, r) in tbl.rows.into_iter().enumerate() {
-                        if r.len() != headers.len() {
-                            return Err(ZqlError::bad_request(format_xlsx_row_column_mismatch(
-                                row_idx + 1,
-                                r.len(),
-                                headers.len(),
-                            )));
+        let (headers, rows) = tokio::task::spawn_blocking(
+            move || -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)> {
+                zql_core::i18n::with_locale(locale, || match format {
+                    ImportFormat::Csv => parse_csv_rows(&payload),
+                    ImportFormat::Json => parse_json_rows(&payload),
+                    ImportFormat::Xlsx => {
+                        let tbl = read_xlsx(&payload)?;
+                        let headers: Vec<String> = tbl
+                            .headers
+                            .into_iter()
+                            .map(|h| h.trim().to_string())
+                            .collect();
+                        let mut rows: Vec<Vec<CellValue>> = Vec::with_capacity(tbl.rows.len());
+                        for (row_idx, r) in tbl.rows.into_iter().enumerate() {
+                            if r.len() != headers.len() {
+                                return Err(ZqlError::bad_request(
+                                    format_xlsx_row_column_mismatch(
+                                        row_idx + 1,
+                                        r.len(),
+                                        headers.len(),
+                                    ),
+                                ));
+                            }
+                            rows.push(
+                                r.into_iter()
+                                    .map(|opt| opt.map(CellValue::from).unwrap_or(CellValue::Null))
+                                    .collect(),
+                            );
                         }
-                        rows.push(
-                            r.into_iter()
-                                .map(|opt| opt.map(CellValue::from).unwrap_or(CellValue::Null))
-                                .collect(),
-                        );
+                        Ok((headers, rows))
                     }
-                    Ok((headers, rows))
-                }
-                ImportFormat::Sql => unreachable!(),
-            })
-        })
+                    ImportFormat::Sql => unreachable!(),
+                })
+            },
+        )
         .await
         .map_err(|e| ZqlError::internal(format!("Import parse task failed: {e}")))??;
 
@@ -163,7 +172,11 @@ impl DataImportService {
             .collect::<Vec<_>>()
             .join(", ");
 
-        let batch_size = if dialect.supports_multi_row_values() { 100 } else { 1 };
+        let batch_size = if dialect.supports_multi_row_values() {
+            100
+        } else {
+            1
+        };
         let total_rows = rows.len();
         let mut statements = Vec::new();
 
@@ -198,9 +211,14 @@ impl DataImportService {
     /// `script_statement_separator()` (e.g. `\nGO\n` for SQL Server, `;\n` for others).
     pub async fn generate_import_script(&self, req: &ImportRequest) -> ZqlResult<(String, usize)> {
         let profile = self.store.get_connection(req.connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let (statements, total_rows) = self.generate_import_statements(req).await?;
-        Ok((join_import_script(dialect.as_ref(), &statements), total_rows))
+        Ok((
+            join_import_script(dialect.as_ref(), &statements),
+            total_rows,
+        ))
     }
 
     /// Execute CSV/JSON/XLSX/SQL import inside a transaction with ExecutionGuard and audit.
@@ -212,7 +230,9 @@ impl DataImportService {
         ExecutionGuard::check_readonly(&profile, StatementKind::Mutation)?;
         ExecutionGuard::check_production(&profile, req.production_confirmation.as_deref())?;
 
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let use_tx = dialect.supports_transactions();
 
         if req.format == ImportFormat::Sql {
@@ -286,7 +306,10 @@ impl DataImportService {
                 actor: actor.into(),
                 action: "DATA_IMPORT_UPLOAD".into(),
                 connection_id: Some(profile.id),
-                target: Some(format!("connection:{} table:{}", profile.id, req.table_name)),
+                target: Some(format!(
+                    "connection:{} table:{}",
+                    profile.id, req.table_name
+                )),
                 detail: Some(format!(
                     "format={:?}, conflict={:?}, rows={row_count}",
                     req.format, req.conflict_mode
@@ -323,11 +346,13 @@ impl DataImportService {
                         let mut rows: Vec<Vec<CellValue>> = Vec::with_capacity(tbl.rows.len());
                         for (row_idx, r) in tbl.rows.into_iter().enumerate() {
                             if r.len() != headers.len() {
-                                return Err(ZqlError::bad_request(format_xlsx_row_column_mismatch(
-                                    row_idx + 1,
-                                    r.len(),
-                                    headers.len(),
-                                )));
+                                return Err(ZqlError::bad_request(
+                                    format_xlsx_row_column_mismatch(
+                                        row_idx + 1,
+                                        r.len(),
+                                        headers.len(),
+                                    ),
+                                ));
                             }
                             rows.push(
                                 r.into_iter()
@@ -380,7 +405,11 @@ impl DataImportService {
         } else {
             format!(" {}", conflict.conflict_clause)
         };
-        let batch_size = if dialect.supports_multi_row_values() { 100 } else { 1 };
+        let batch_size = if dialect.supports_multi_row_values() {
+            100
+        } else {
+            1
+        };
         let rows_read = rows.len();
 
         let (session, _tunnel) = self.pools.open_dedicated(profile.id).await?;
@@ -442,7 +471,8 @@ impl DataImportService {
             };
             let chunk_len = chunk.len();
             // ClickHouse HTTP INSERT 恒返 0；JDBC 未知行数返回负值；MySQL UPSERT/REPLACE 更新可能计 2，故按批大小封顶。
-            let batch_imported = if profile.db_type == zql_core::DbType::ClickHouse || affected < 0 {
+            let batch_imported = if profile.db_type == zql_core::DbType::ClickHouse || affected < 0
+            {
                 chunk_len
             } else {
                 (affected as usize).min(chunk_len)
@@ -556,8 +586,8 @@ fn parse_csv_rows(bytes: &[u8]) -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)>
         .collect();
     let mut rows = Vec::new();
     for (idx, rec) in rdr.records().enumerate() {
-        let record = rec
-            .map_err(|e| ZqlError::bad_request(format_csv_row_parse_failed(idx + 1, e)))?;
+        let record =
+            rec.map_err(|e| ZqlError::bad_request(format_csv_row_parse_failed(idx + 1, e)))?;
         if record.len() != headers.len() {
             return Err(ZqlError::bad_request(format_csv_row_column_mismatch(
                 idx + 1,
@@ -820,10 +850,8 @@ mod tests {
     async fn json_import_preserves_large_unsigned_integers_and_skip_counts_actual_inserts() {
         use zql_core::{ConnectionRequest, DriverMode, Environment};
 
-        let dir = std::env::temp_dir().join(format!(
-            "zql-import-reg-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("zql-import-reg-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("import.db");
 

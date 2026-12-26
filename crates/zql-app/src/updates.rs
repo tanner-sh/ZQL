@@ -40,7 +40,8 @@ fn newer_for(response: &[u8], current: &str, locale: Locale) -> Result<Option<Re
     if release.draft || release.prerelease {
         return Ok(None);
     }
-    let latest = version(&release.tag_name).ok_or(AppMsg::UpdateInvalidReleaseVersion.get(locale))?;
+    let latest =
+        version(&release.tag_name).ok_or(AppMsg::UpdateInvalidReleaseVersion.get(locale))?;
     if latest <= version(current).ok_or(AppMsg::UpdateInvalidCurrentVersion.get(locale))? {
         return Ok(None);
     }
@@ -231,8 +232,12 @@ mod tests {
         // Verify trilingual error formatting & English zero-CJK invariant
         for &loc in Locale::ALL {
             let err_parse = newer_for(b"{}", "1.0.0", loc).unwrap_err();
-            let err_url = newer_for(&payload("v2.0.0", "http://example.org", false, false), "1.0.0", loc)
-                .unwrap_err();
+            let err_url = newer_for(
+                &payload("v2.0.0", "http://example.org", false, false),
+                "1.0.0",
+                loc,
+            )
+            .unwrap_err();
             assert!(!err_parse.is_empty());
             assert!(!err_url.is_empty());
             if loc == Locale::En {

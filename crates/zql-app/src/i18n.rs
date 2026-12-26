@@ -202,11 +202,7 @@ pub fn format_open_dir_failed(exit_code: Option<i32>, locale: Locale) -> String 
     }
 }
 
-pub fn format_open_dir_create_failed(
-    path: &str,
-    err: impl fmt::Display,
-    locale: Locale,
-) -> String {
+pub fn format_open_dir_create_failed(path: &str, err: impl fmt::Display, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("无法创建目录 {path}: {err}"),
         Locale::ZhTw => format!("無法建立目錄 {path}: {err}"),
@@ -240,15 +236,15 @@ pub fn format_cli_current_exe_failed(err: impl fmt::Display, locale: Locale) -> 
 
 pub fn format_cli_binary_not_found(dir: &str, cli_name: &str, locale: Locale) -> String {
     match locale {
-        Locale::ZhCn => format!(
-            "未在 {dir} 找到 {cli_name} 可执行文件，请先运行 `cargo build -p zql-cli`"
-        ),
-        Locale::ZhTw => format!(
-            "未在 {dir} 找到 {cli_name} 執行檔，請先執行 `cargo build -p zql-cli`"
-        ),
-        Locale::En => format!(
-            "Could not find {cli_name} in {dir}. Run `cargo build -p zql-cli` first."
-        ),
+        Locale::ZhCn => {
+            format!("未在 {dir} 找到 {cli_name} 可执行文件，请先运行 `cargo build -p zql-cli`")
+        }
+        Locale::ZhTw => {
+            format!("未在 {dir} 找到 {cli_name} 執行檔，請先執行 `cargo build -p zql-cli`")
+        }
+        Locale::En => {
+            format!("Could not find {cli_name} in {dir}. Run `cargo build -p zql-cli` first.")
+        }
     }
 }
 
@@ -368,12 +364,12 @@ pub fn format_update_new_version_title(tag: &str, locale: Locale) -> String {
 
 pub fn format_update_new_version_detail(current: &str, url: &str, locale: Locale) -> String {
     match locale {
-        Locale::ZhCn => format!(
-            "当前版本 {current}。将在浏览器中打开下载页，安装包需手动安装。\n{url}"
-        ),
-        Locale::ZhTw => format!(
-            "目前版本 {current}。將在瀏覽器中開啟下載頁面，安裝套件需手動安裝。\n{url}"
-        ),
+        Locale::ZhCn => {
+            format!("当前版本 {current}。将在浏览器中打开下载页，安装包需手动安装。\n{url}")
+        }
+        Locale::ZhTw => {
+            format!("目前版本 {current}。將在瀏覽器中開啟下載頁面，安裝套件需手動安裝。\n{url}")
+        }
         Locale::En => format!(
             "Current version: {current}. The download page will open in your browser; please install the package manually.\n{url}"
         ),
@@ -463,7 +459,9 @@ pub fn format_close_tabs_description(reasons: &[String], locale: Locale) -> Stri
     match locale {
         Locale::ZhCn => format!("• {bullets}\n\n若要先提交修改，请取消并返回标签页提交。"),
         Locale::ZhTw => format!("• {bullets}\n\n若要先提交修改，請取消並返回分頁提交。"),
-        Locale::En => format!("• {bullets}\n\nTo commit changes first, cancel and return to the tab."),
+        Locale::En => {
+            format!("• {bullets}\n\nTo commit changes first, cancel and return to the tab.")
+        }
     }
 }
 
@@ -609,8 +607,14 @@ mod tests {
         assert!(format_close_guard_dirty(2, Locale::En).contains("2 tabs have"));
         assert!(format_close_guard_running(1, Locale::En).contains("1 SQL query is"));
         assert!(format_close_guard_running(3, Locale::En).contains("3 SQL queries are"));
-        assert!(format_close_guard_transactions(1, Locale::En).contains("1 open manual SQL transaction;"));
-        assert!(format_close_guard_transactions(2, Locale::En).contains("2 open manual SQL transactions;"));
+        assert!(
+            format_close_guard_transactions(1, Locale::En)
+                .contains("1 open manual SQL transaction;")
+        );
+        assert!(
+            format_close_guard_transactions(2, Locale::En)
+                .contains("2 open manual SQL transactions;")
+        );
         assert!(format_close_guard_submitting(1, Locale::En).contains("1 tab is"));
         assert!(format_close_guard_submitting(2, Locale::En).contains("2 tabs are"));
         assert!(format_quit_guard_active_ops(1, Locale::En).contains("1 background task is"));

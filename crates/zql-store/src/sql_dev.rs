@@ -3,9 +3,9 @@ use crate::{
     i18n::StoreMsg,
 };
 use chrono::Utc;
-use zql_core::{ErrorCode, ZqlError, ZqlResult};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use zql_core::{ErrorCode, ZqlError, ZqlResult};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -327,7 +327,11 @@ impl Store {
         Ok(out)
     }
 
-    pub fn sql_history_stats(&self, connection_id: Option<i64>, top_n: usize) -> ZqlResult<SqlHistoryStats> {
+    pub fn sql_history_stats(
+        &self,
+        connection_id: Option<i64>,
+        top_n: usize,
+    ) -> ZqlResult<SqlHistoryStats> {
         let conn = self.lock_read_conn()?;
         let top_n = top_n.clamp(1, 50) as i64;
 
@@ -544,7 +548,8 @@ impl Store {
         if req.sql_text.trim().is_empty() {
             return Err(ZqlError::bad_request(StoreMsg::SnippetSqlEmpty.text()));
         }
-        let visibility = normalize_snippet_visibility(req.visibility.as_deref().unwrap_or("PRIVATE"))?;
+        let visibility =
+            normalize_snippet_visibility(req.visibility.as_deref().unwrap_or("PRIVATE"))?;
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let now = Utc::now().to_rfc3339();
 
@@ -605,7 +610,11 @@ impl Store {
         .ok_or_else(|| ZqlError::not_found(ErrorCode::NotFound, format!("Snippet {id} not found")))
     }
 
-    pub fn update_sql_snippet(&self, id: i64, req: &SqlSnippetRequest) -> ZqlResult<SqlSnippetRecord> {
+    pub fn update_sql_snippet(
+        &self,
+        id: i64,
+        req: &SqlSnippetRequest,
+    ) -> ZqlResult<SqlSnippetRecord> {
         let name = req.name.trim();
         if name.is_empty() {
             return Err(ZqlError::bad_request(StoreMsg::SnippetNameEmpty.text()));
@@ -627,9 +636,8 @@ impl Store {
             .ok_or_else(|| {
                 ZqlError::not_found(ErrorCode::NotFound, format!("Snippet {id} not found"))
             })?;
-        let visibility = normalize_snippet_visibility(
-            req.visibility.as_deref().unwrap_or(existing.0.as_str()),
-        )?;
+        let visibility =
+            normalize_snippet_visibility(req.visibility.as_deref().unwrap_or(existing.0.as_str()))?;
         let dup: i64 = tx
             .query_row(
                 "SELECT COUNT(1) FROM sql_snippet
@@ -785,15 +793,15 @@ impl Store {
     }
 
     /// 只有已完成分析且尚未开始的文件可以被领取，避免重复执行。
-    pub fn claim_sql_file_execution(&self, rec:&SqlFileExecutionRecord)->ZqlResult<()> {
-        let conn=self.lock_conn()?;
+    pub fn claim_sql_file_execution(&self, rec: &SqlFileExecutionRecord) -> ZqlResult<()> {
+        let conn = self.lock_conn()?;
         let changed=conn.execute(
             "UPDATE sql_file_execution SET status='RUNNING',phase='EXECUTING',started_at=?1,
                 transaction_mode=?2,end_of_file_action=?3,statement_total=?4
              WHERE id=?5 AND status='READY' AND connection_id=?6 AND checksum_sha256=?7 AND actor=?8",
             params![rec.started_at,rec.transaction_mode,rec.end_of_file_action,rec.statement_total,rec.id,rec.connection_id,rec.checksum_sha256,rec.actor]
         ).map_err(sqlite_err)?;
-        if changed!=1 {
+        if changed != 1 {
             return Err(ZqlError::conflict(
                 ErrorCode::SqlFileNotReady,
                 crate::i18n::StoreMsg::SqlFileCannotReexecute.text(),
@@ -802,8 +810,8 @@ impl Store {
         Ok(())
     }
 
-    pub fn request_sql_file_cancel(&self,id:i64)->ZqlResult<()> {
-        let conn=self.lock_conn()?;
+    pub fn request_sql_file_cancel(&self, id: i64) -> ZqlResult<()> {
+        let conn = self.lock_conn()?;
         conn.execute(
             "UPDATE sql_file_execution SET cancel_requested=1,
               phase=CASE
@@ -814,8 +822,9 @@ impl Store {
               finished_at=CASE WHEN status='READY' THEN ?2 ELSE finished_at END,
               status=CASE WHEN status='READY' THEN 'CANCELLED' ELSE status END
               WHERE id=?1 AND status IN ('RUNNING','READY')",
-            params![id,Utc::now().to_rfc3339()]
-        ).map_err(sqlite_err)?;
+            params![id, Utc::now().to_rfc3339()],
+        )
+        .map_err(sqlite_err)?;
         Ok(())
     }
 
@@ -847,14 +856,25 @@ impl Store {
         Ok(affected == 1)
     }
 
-    pub fn sql_command_job(&self, id:i64)->ZqlResult<Option<SqlCommandJobRecord>> {
-        let conn=self.lock_read_conn()?;
+    pub fn sql_command_job(&self, id: i64) -> ZqlResult<Option<SqlCommandJobRecord>> {
+        let conn = self.lock_read_conn()?;
         conn.query_row(
             "SELECT job_id,on_error,failed_count,first_failed_index,log_count,log_truncated
-             FROM sql_command_job WHERE job_id=?1",params![id],
-            |r|Ok(SqlCommandJobRecord{job_id:r.get(0)?,on_error:r.get(1)?,failed_count:r.get(2)?,
-                first_failed_index:r.get(3)?,log_count:r.get(4)?,log_truncated:r.get(5)?})
-        ).optional().map_err(sqlite_err)
+             FROM sql_command_job WHERE job_id=?1",
+            params![id],
+            |r| {
+                Ok(SqlCommandJobRecord {
+                    job_id: r.get(0)?,
+                    on_error: r.get(1)?,
+                    failed_count: r.get(2)?,
+                    first_failed_index: r.get(3)?,
+                    log_count: r.get(4)?,
+                    log_truncated: r.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(sqlite_err)
     }
 
     /// Update a running SQL file execution record; guarded by `AND status = 'RUNNING'` so
@@ -867,7 +887,10 @@ impl Store {
 
     /// Like [`Self::update_sql_file_execution`], returning `true` if the guarded `RUNNING` row
     /// was updated and `false` if the record was missing or already in a terminal state.
-    pub fn update_sql_file_execution_checked(&self, rec: &SqlFileExecutionRecord) -> ZqlResult<bool> {
+    pub fn update_sql_file_execution_checked(
+        &self,
+        rec: &SqlFileExecutionRecord,
+    ) -> ZqlResult<bool> {
         let conn = self.lock_conn()?;
         let affected = conn
             .execute(
@@ -961,7 +984,11 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
     }
 
-    pub fn create_sql_command_job(&self, job_id: i64, on_error: &str) -> ZqlResult<SqlCommandJobRecord> {
+    pub fn create_sql_command_job(
+        &self,
+        job_id: i64,
+        on_error: &str,
+    ) -> ZqlResult<SqlCommandJobRecord> {
         let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO sql_command_job (job_id, on_error, failed_count, first_failed_index, log_count, log_truncated)
@@ -1017,7 +1044,9 @@ impl Store {
         let tx = conn.transaction().map_err(sqlite_err)?;
         let mut next_seq: i64 = {
             let mut stmt = tx
-                .prepare_cached("SELECT COALESCE(MAX(seq), 0) + 1 FROM sql_command_log WHERE job_id = ?1")
+                .prepare_cached(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM sql_command_log WHERE job_id = ?1",
+                )
                 .map_err(sqlite_err)?;
             stmt.query_row(params![job_id], |r| r.get(0))
                 .map_err(sqlite_err)?
@@ -1117,18 +1146,19 @@ impl Store {
             .query_map(
                 params![job_id, after_seq, clamp_sqlite_limit(limit, 10_001)],
                 |r| {
-                Ok(SqlCommandLogRecord {
-                    job_id: r.get(0)?,
-                    seq: r.get(1)?,
-                    kind: r.get(2)?,
-                    statement_index: r.get(3)?,
-                    start_line: r.get(4)?,
-                    end_line: r.get(5)?,
-                    elapsed_ms: r.get(6)?,
-                    text: r.get(7)?,
-                    created_at: r.get(8)?,
-                })
-            })
+                    Ok(SqlCommandLogRecord {
+                        job_id: r.get(0)?,
+                        seq: r.get(1)?,
+                        kind: r.get(2)?,
+                        statement_index: r.get(3)?,
+                        start_line: r.get(4)?,
+                        end_line: r.get(5)?,
+                        elapsed_ms: r.get(6)?,
+                        text: r.get(7)?,
+                        created_at: r.get(8)?,
+                    })
+                },
+            )
             .map_err(sqlite_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
     }
@@ -1153,7 +1183,8 @@ impl Store {
                 "Table relation status must be CONFIRMED or REJECTED",
             ));
         }
-        let relation_key = canonical_relation_key(left_table, left_column, right_table, right_column);
+        let relation_key =
+            canonical_relation_key(left_table, left_column, right_table, right_column);
         let now = Utc::now().to_rfc3339();
         let conn = self.lock_conn()?;
         conn.execute(
@@ -1211,8 +1242,11 @@ impl Store {
 
     pub fn delete_table_relation(&self, connection_id: i64, id: i64) -> ZqlResult<()> {
         let conn = self.lock_conn()?;
-        conn.execute("DELETE FROM table_relation WHERE id = ?1 AND connection_id = ?2", params![id, connection_id])
-            .map_err(sqlite_err)?;
+        conn.execute(
+            "DELETE FROM table_relation WHERE id = ?1 AND connection_id = ?2",
+            params![id, connection_id],
+        )
+        .map_err(sqlite_err)?;
         Ok(())
     }
 }

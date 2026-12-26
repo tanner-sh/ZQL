@@ -1,6 +1,6 @@
 pub use crate::execution_policy::validate_managed_parsed;
 
-use crate::drivers::{uses_postgres_wire_protocol, DbSession};
+use crate::drivers::{DbSession, uses_postgres_wire_protocol};
 use crate::i18n::sql::{
     SqlMsg, format_explain_unsupported, format_manual_tx_statement_rejected,
     format_script_too_many_statements,
@@ -9,16 +9,6 @@ use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
 use crate::ssh::SshTunnelGuard;
 use chrono::{DateTime, Utc};
-use zql_core::codec::{RowLocatorCodec, RowLocatorPayload};
-use zql_core::{
-    CellValue, CompilationError, DbType, ErrorCode, ExecutionGuard, MultiSqlResult, ScriptEofAction,
-    ScriptTransactionMode, SqlResult, StatementKind, TableQuery, ZqlError, ZqlResult,
-};
-use zql_dialects::{
-    ClassifiedStatement, DetailedStatementKind, DialectRegistry, ParsedSqlBatch, SqlAstStatement,
-    SqlClassifier, SqlParameters, SqlResultPushdown, SqlSplitter, parse_dialect_ast,
-};
-use zql_store::{NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +17,17 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use zql_core::codec::{RowLocatorCodec, RowLocatorPayload};
+use zql_core::{
+    CellValue, CompilationError, DbType, ErrorCode, ExecutionGuard, MultiSqlResult,
+    ScriptEofAction, ScriptTransactionMode, SqlResult, StatementKind, TableQuery, ZqlError,
+    ZqlResult,
+};
+use zql_dialects::{
+    ClassifiedStatement, DetailedStatementKind, DialectRegistry, ParsedSqlBatch, SqlAstStatement,
+    SqlClassifier, SqlParameters, SqlResultPushdown, SqlSplitter, parse_dialect_ast,
+};
+use zql_store::{NewAuditEvent, Store};
 
 pub const DEFAULT_SQL_MAX_ROWS: usize = 500;
 pub const HARD_SQL_MAX_ROWS: usize = 10_000;
@@ -582,7 +583,11 @@ impl SqlService {
     }
 
     /// Execute a single statement (read or write), enforcing `ExecutionGuard`, logging history & audit.
-    pub async fn execute(&self, req: &SqlExecuteRequest, readonly_only: bool) -> ZqlResult<SqlResult> {
+    pub async fn execute(
+        &self,
+        req: &SqlExecuteRequest,
+        readonly_only: bool,
+    ) -> ZqlResult<SqlResult> {
         Ok(self.execute_multi(req, readonly_only).await?.primary)
     }
 
@@ -606,7 +611,8 @@ impl SqlService {
         req: &SqlExecuteRequest,
         readonly_only: bool,
     ) -> ZqlResult<MultiSqlResult> {
-        self.execute_multi_inner(req, readonly_only, false, None).await
+        self.execute_multi_inner(req, readonly_only, false, None)
+            .await
     }
 
     /// 桌面端单条执行入口：按需延后 `row_locators` 预编码，避免为未编辑的大结果集分配和签名数千个定位令牌。
@@ -615,7 +621,8 @@ impl SqlService {
         req: &SqlExecuteRequest,
         readonly_only: bool,
     ) -> ZqlResult<MultiSqlResult> {
-        self.execute_multi_inner(req, readonly_only, true, None).await
+        self.execute_multi_inner(req, readonly_only, true, None)
+            .await
     }
 
     async fn execute_multi_inner(
@@ -627,7 +634,9 @@ impl SqlService {
     ) -> ZqlResult<MultiSqlResult> {
         let conn_ver = self.store.connections_version();
         let profile = self.store.get_connection(req.connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let sql_trimmed = req.sql.trim().trim_end_matches(';');
         if sql_trimmed.is_empty() {
             return Err(ZqlError::bad_request(SqlMsg::SqlStatementEmpty.text()));
@@ -669,12 +678,8 @@ impl SqlService {
         // Bind `:param` if supplied
         let (exec_sql, bind_vals, bound_ast_owned) = if let Some(ref param_map) = req.params {
             let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
-            let bound = SqlParameters::bind_for_dialect(
-                sql_trimmed,
-                param_map,
-                numbered,
-                profile.db_type,
-            )?;
+            let bound =
+                SqlParameters::bind_for_dialect(sql_trimmed, param_map, numbered, profile.db_type)?;
             let bound_ast = if classified.detailed_kind == DetailedStatementKind::Query {
                 parse_dialect_ast(&bound.sql, profile.db_type)
                     .and_then(|mut v| (v.len() == 1).then(|| v.pop()).flatten())
@@ -776,7 +781,11 @@ impl SqlService {
 
         match res {
             Ok(mut raw) => {
-                let action = if readonly_only { "SQL_QUERY" } else { "SQL_EXECUTE" };
+                let action = if readonly_only {
+                    "SQL_QUERY"
+                } else {
+                    "SQL_EXECUTE"
+                };
                 let _ = self.store.record_sql_history_and_audit(
                     profile.id,
                     sql_trimmed,
@@ -801,16 +810,17 @@ impl SqlService {
 
                 let mut compilation_errors = Vec::new();
                 if let Some(header) = &classified.routine_header
-                    && let Some(err_sql) = dialect.compilation_errors_sql() {
-                        compilation_errors = fetch_compilation_errors(
-                            pooled.session(),
-                            err_sql,
-                            header.schema_name.as_deref().or(req.schema_name.as_deref()),
-                            &header.object_name,
-                            &header.object_type,
-                        )
-                        .await;
-                    }
+                    && let Some(err_sql) = dialect.compilation_errors_sql()
+                {
+                    compilation_errors = fetch_compilation_errors(
+                        pooled.session(),
+                        err_sql,
+                        header.schema_name.as_deref().or(req.schema_name.as_deref()),
+                        &header.object_name,
+                        &header.object_type,
+                    )
+                    .await;
+                }
 
                 drop(pooled);
                 // Attempt single-table editability resolution for SELECT queries
@@ -837,7 +847,9 @@ impl SqlService {
                         };
                         (false, None, None, empty_locs, Vec::new())
                     };
-                if classified.detailed_kind == DetailedStatementKind::Query && !raw.columns.is_empty() {
+                if classified.detailed_kind == DetailedStatementKind::Query
+                    && !raw.columns.is_empty()
+                {
                     self.enrich_result_columns_metadata(
                         &profile,
                         req.schema_name.as_deref(),
@@ -889,7 +901,10 @@ impl SqlService {
     }
 
     /// 桌面端脚本执行入口：按需延后每个子结果集的 `row_locators` 预编码。
-    pub async fn execute_script_lazy(&self, req: &SqlScriptRequest) -> ZqlResult<SqlScriptResponse> {
+    pub async fn execute_script_lazy(
+        &self,
+        req: &SqlScriptRequest,
+    ) -> ZqlResult<SqlScriptResponse> {
         self.execute_script_inner(req, true).await
     }
 
@@ -900,7 +915,9 @@ impl SqlService {
     ) -> ZqlResult<SqlScriptResponse> {
         let conn_ver = self.store.connections_version();
         let profile = self.store.get_connection(req.connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let spans = SqlSplitter::split(&req.script, profile.db_type, req.delimiter.as_deref());
         if spans.is_empty() {
             return Err(ZqlError::bad_request(
@@ -1156,7 +1173,11 @@ impl SqlService {
         });
 
         Ok(SqlScriptResponse {
-            status: if failed { "FAILED".into() } else { "SUCCESS".into() },
+            status: if failed {
+                "FAILED".into()
+            } else {
+                "SUCCESS".into()
+            },
             elapsed_ms,
             executed_count: results.len(),
             results,
@@ -1185,7 +1206,9 @@ impl SqlService {
         }
         let conn_ver = self.store.connections_version();
         let profile = self.store.get_connection(req.connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let base_sql = req.sql.trim().trim_end_matches(';');
         let page_batch = SqlClassifier::parse_batch(base_sql, profile.db_type, None);
         if page_batch.statement_count() != 1 || !page_batch.merged.readonly_safe {
@@ -1232,7 +1255,13 @@ impl SqlService {
         let orig_ns = pooled.select_namespace(req.schema_name.as_deref()).await?;
         let raw_res = pooled
             .session()
-            .execute_query(&paged_sql, &bind_vals, page_size + 1, DEFAULT_SQL_TIMEOUT_SECS, cancel)
+            .execute_query(
+                &paged_sql,
+                &bind_vals,
+                page_size + 1,
+                DEFAULT_SQL_TIMEOUT_SECS,
+                cancel,
+            )
             .await;
         let is_session_desynced = matches!(
             &raw_res,
@@ -1253,10 +1282,10 @@ impl SqlService {
                 .columns
                 .iter()
                 .position(|c| c.label.eq_ignore_ascii_case(helper))
-            {
-                raw.columns.remove(pos);
-                raw.rows.remove_column(pos);
-            }
+        {
+            raw.columns.remove(pos);
+            raw.rows.remove_column(pos);
+        }
 
         let has_more = raw.rows.len() > page_size;
         raw.rows.truncate(page_size);
@@ -1326,7 +1355,9 @@ impl SqlService {
     pub async fn explain(&self, req: &SqlExecuteRequest) -> ZqlResult<ExplainResponse> {
         let conn_ver = self.store.connections_version();
         let profile = self.store.get_connection(req.connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let sql_trimmed = req.sql.trim().trim_end_matches(';');
         let (classified, _, stmt_count) = classify_sql_batch(sql_trimmed, profile.db_type);
         if stmt_count != 1 || !classified.readonly_safe {
@@ -1343,12 +1374,8 @@ impl SqlService {
 
         let (bound_source_sql, bind_vals) = if let Some(ref param_map) = req.params {
             let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
-            let bound = SqlParameters::bind_for_dialect(
-                sql_trimmed,
-                param_map,
-                numbered,
-                profile.db_type,
-            )?;
+            let bound =
+                SqlParameters::bind_for_dialect(sql_trimmed, param_map, numbered, profile.db_type)?;
             (bound.sql, bound.values)
         } else {
             (sql_trimmed.to_string(), vec![])
@@ -1362,9 +1389,9 @@ impl SqlService {
         let exec_sql = if two_step_plan.is_some() || setup_sql.is_some() {
             bound_source_sql
         } else {
-            dialect.explain_sql(&bound_source_sql).ok_or_else(|| {
-                ZqlError::bad_request(format_explain_unsupported(profile.db_type))
-            })?
+            dialect
+                .explain_sql(&bound_source_sql)
+                .ok_or_else(|| ZqlError::bad_request(format_explain_unsupported(profile.db_type)))?
         };
 
         let exec_id = req
@@ -1386,19 +1413,18 @@ impl SqlService {
             // 3. Always clean up PLAN_TABLE rows for statement_id
             let prep_res = pooled
                 .session()
-                .execute_update(&prepare_sql, &bind_vals, DEFAULT_SQL_TIMEOUT_SECS, cancel.clone())
+                .execute_update(
+                    &prepare_sql,
+                    &bind_vals,
+                    DEFAULT_SQL_TIMEOUT_SECS,
+                    cancel.clone(),
+                )
                 .await;
             match prep_res {
                 Ok(_) => {
                     let fetch_res = pooled
                         .session()
-                        .execute_query(
-                            &fetch_sql,
-                            &[],
-                            500,
-                            DEFAULT_SQL_TIMEOUT_SECS,
-                            cancel,
-                        )
+                        .execute_query(&fetch_sql, &[], 500, DEFAULT_SQL_TIMEOUT_SECS, cancel)
                         .await;
                     let fetch_desynced = matches!(
                         &fetch_res,
@@ -1448,13 +1474,7 @@ impl SqlService {
             } else {
                 let query_res = pooled
                     .session()
-                    .execute_query(
-                        &exec_sql,
-                        &bind_vals,
-                        500,
-                        DEFAULT_SQL_TIMEOUT_SECS,
-                        cancel,
-                    )
+                    .execute_query(&exec_sql, &bind_vals, 500, DEFAULT_SQL_TIMEOUT_SECS, cancel)
                     .await;
                 let query_desynced = matches!(
                     &query_res,
@@ -1486,13 +1506,7 @@ impl SqlService {
         } else {
             let query_res = pooled
                 .session()
-                .execute_query(
-                    &exec_sql,
-                    &bind_vals,
-                    500,
-                    DEFAULT_SQL_TIMEOUT_SECS,
-                    cancel,
-                )
+                .execute_query(&exec_sql, &bind_vals, 500, DEFAULT_SQL_TIMEOUT_SECS, cancel)
                 .await;
             if matches!(
                 &query_res,
@@ -1675,7 +1689,10 @@ impl SqlService {
     /// Guard that rejects connection mutation/deletion/pool eviction while any manual transaction
     /// is open on `connection_id` (R-11).
     pub async fn ensure_no_active_transaction(&self, connection_id: i64) -> ZqlResult<()> {
-        if self.has_active_transaction_for_connection(connection_id).await {
+        if self
+            .has_active_transaction_for_connection(connection_id)
+            .await
+        {
             return Err(ZqlError::conflict(
                 ErrorCode::ConnectionTransactionOpen,
                 SqlMsg::ConnectionHasActiveManualTx.text(),
@@ -1854,7 +1871,13 @@ impl SqlService {
                 (bound.sql, bound.values, bound_ast)
             } else {
                 let single_ast = (parsed_batch.statements.len() == 1)
-                    .then(|| parsed_batch.statements.into_iter().next().and_then(|s| s.ast))
+                    .then(|| {
+                        parsed_batch
+                            .statements
+                            .into_iter()
+                            .next()
+                            .and_then(|s| s.ast)
+                    })
                     .flatten();
                 (span.sql.clone(), Vec::new(), single_ast)
             };
@@ -1869,7 +1892,9 @@ impl SqlService {
             .unwrap_or(DEFAULT_SQL_MAX_ROWS)
             .clamp(1, HARD_SQL_MAX_ROWS);
         let started = Instant::now();
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let mut results = Vec::new();
         let mut failed = false;
         for (span, exec_sql, bind_vals, detailed_kind, query_ast) in prepared_spans {
@@ -1895,7 +1920,12 @@ impl SqlService {
                     .await
             } else {
                 tx.session
-                    .execute_update(&exec_sql, &bind_vals, DEFAULT_SQL_TIMEOUT_SECS, cancel.clone())
+                    .execute_update(
+                        &exec_sql,
+                        &bind_vals,
+                        DEFAULT_SQL_TIMEOUT_SECS,
+                        cancel.clone(),
+                    )
                     .await
                     .map(|aff| crate::drivers::RawQueryResult {
                         columns: vec![],
@@ -1983,7 +2013,11 @@ impl SqlService {
 
         Ok(SqlTransactionScriptResponse {
             transaction: info,
-            status: if failed { "FAILED".into() } else { "SUCCESS".into() },
+            status: if failed {
+                "FAILED".into()
+            } else {
+                "SUCCESS".into()
+            },
             elapsed_ms: started.elapsed().as_millis() as u64,
             executed_count: results.len(),
             results,
@@ -2069,7 +2103,9 @@ impl SqlService {
         tx.check_configuration(&self.store)?;
 
         let profile = tx.profile.clone();
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let base_sql = req.sql.trim().trim_end_matches(';');
         let (classified, _, stmt_count) = classify_sql_batch(base_sql, profile.db_type);
         if stmt_count != 1 || !classified.readonly_safe {
@@ -2213,10 +2249,7 @@ impl SqlService {
                 )
             })?;
         let mut tx = tx_arc.try_lock().map_err(|_| {
-            ZqlError::conflict(
-                ErrorCode::TransactionBusy,
-                SqlMsg::ManualTxBusyRetry.text(),
-            )
+            ZqlError::conflict(ErrorCode::TransactionBusy, SqlMsg::ManualTxBusyRetry.text())
         })?;
         if tx.actor != actor {
             return Err(ZqlError::forbidden(
@@ -2295,7 +2328,12 @@ impl SqlService {
         }
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
-            action: if commit { "SQL_TRANSACTION_COMMIT" } else { "SQL_TRANSACTION_ROLLBACK" }.into(),
+            action: if commit {
+                "SQL_TRANSACTION_COMMIT"
+            } else {
+                "SQL_TRANSACTION_ROLLBACK"
+            }
+            .into(),
             connection_id: Some(connection_id),
             target: Some(format!("connection:{connection_id}")),
             detail: Some(format!("tx={tx_id}, statements={statement_count}")),
@@ -2333,7 +2371,9 @@ impl SqlService {
         for column in columns.iter_mut() {
             column.editable = false;
         }
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let Some(source) = (match ast {
             Some(stmt) => editable_projection_from_ast(stmt, dialect.as_ref()),
             None => editable_projection(sql, dialect.as_ref()),
@@ -2354,7 +2394,11 @@ impl SqlService {
         }
         let canonical_table = detail.name.clone();
         let projected = source.names.unwrap_or_else(|| {
-            detail.columns.iter().map(|c| Some(c.name.clone())).collect()
+            detail
+                .columns
+                .iter()
+                .map(|c| Some(c.name.clone()))
+                .collect()
         });
         if projected.len() != columns.len() {
             return disabled();
@@ -2371,12 +2415,12 @@ impl SqlService {
                 column.source_table = None;
                 continue;
             };
-            let Some(meta) = detail
-                .columns
-                .iter()
-                .find(|c| c.name == name)
-                .or_else(|| detail.columns.iter().find(|c| c.name.eq_ignore_ascii_case(&name)))
-            else {
+            let Some(meta) = detail.columns.iter().find(|c| c.name == name).or_else(|| {
+                detail
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(&name))
+            }) else {
                 return disabled();
             };
             if !column.label.eq_ignore_ascii_case(&meta.name)
@@ -2401,10 +2445,15 @@ impl SqlService {
             return disabled();
         }
         for column in columns.iter_mut() {
-            column.editable = column.source_column.as_ref()
+            column.editable = column
+                .source_column
+                .as_ref()
                 .and_then(|name| detail.columns.iter().find(|c| &c.name == name))
-                .is_some_and(|meta| !meta.primary_key && !meta.auto_increment
-                    && !crate::data_edit::is_non_editable_binary_type(&meta.type_name));
+                .is_some_and(|meta| {
+                    !meta.primary_key
+                        && !meta.auto_increment
+                        && !crate::data_edit::is_non_editable_binary_type(&meta.type_name)
+                });
         }
         if !columns.iter().any(|c| c.editable) {
             return disabled();
@@ -2463,7 +2512,9 @@ impl SqlService {
         if columns.is_empty() {
             return;
         }
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let parsed = match ast {
             Some(stmt) => parse_query_column_sources_from_ast(stmt, dialect.as_ref()),
             None => parse_query_column_sources(sql, dialect.as_ref()),
@@ -2536,7 +2587,12 @@ impl SqlService {
                 .columns
                 .iter()
                 .find(|c| c.name == col_name)
-                .or_else(|| detail.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col_name)))?;
+                .or_else(|| {
+                    detail
+                        .columns
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(col_name))
+                })?;
             Some((detail.as_ref(), col_meta))
         };
 
@@ -2544,11 +2600,17 @@ impl SqlService {
             |col_name: &str| -> Option<(&zql_core::ObjectDetail, &zql_core::ColumnInfo)> {
                 let mut matched = None;
                 for (_, detail) in &loaded_details {
-                    if let Some(c) = detail
-                        .columns
-                        .iter()
-                        .find(|c| c.name == col_name)
-                        .or_else(|| detail.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col_name)))
+                    if let Some(c) =
+                        detail
+                            .columns
+                            .iter()
+                            .find(|c| c.name == col_name)
+                            .or_else(|| {
+                                detail
+                                    .columns
+                                    .iter()
+                                    .find(|c| c.name.eq_ignore_ascii_case(col_name))
+                            })
                     {
                         if matched.is_some() {
                             return None; // 多表存在同名未限定字段，避免误贴备注
@@ -2612,10 +2674,8 @@ fn format_column_info_full_type(meta: &zql_core::ColumnInfo) -> String {
         return raw.to_string();
     }
     let up = raw.to_ascii_uppercase();
-    if matches!(
-        up.as_str(),
-        "DECIMAL" | "NUMERIC" | "DEC" | "NUMBER"
-    ) && let Some(prec) = meta.column_size.filter(|&n| n > 0 && n <= 128)
+    if matches!(up.as_str(), "DECIMAL" | "NUMERIC" | "DEC" | "NUMBER")
+        && let Some(prec) = meta.column_size.filter(|&n| n > 0 && n <= 128)
     {
         if let Some(scale) = meta.decimal_digits.filter(|&d| d > 0) {
             return format!("{raw}({prec},{scale})");
@@ -2660,9 +2720,7 @@ struct ParsedQuerySources {
 
 impl ParsedQuerySources {
     fn resolve_qualifier(&self, qualifier: &str) -> Option<(Option<&str>, &str)> {
-        let idx = *self
-            .alias_to_table
-            .get(&qualifier.to_ascii_lowercase())?;
+        let idx = *self.alias_to_table.get(&qualifier.to_ascii_lowercase())?;
         let (sc, tbl) = self.tables.get(idx)?;
         Some((sc.as_deref(), tbl.as_str()))
     }
@@ -2859,7 +2917,9 @@ fn apply_auto_row_limit_with_ast(
     let fetch = max_rows.saturating_add(1);
     if dialect.db_type() == DbType::SqlServer {
         if query.order_by.is_some() {
-            Some(format!("{trimmed}\nOFFSET 0 ROWS FETCH NEXT {fetch} ROWS ONLY"))
+            Some(format!(
+                "{trimmed}\nOFFSET 0 ROWS FETCH NEXT {fetch} ROWS ONLY"
+            ))
         } else {
             // P2-4: Align with Wave 1 `SqlServerDialect`: SQL Server rejects `ORDER BY (SELECT NULL)`
             // on `SELECT DISTINCT` (Error 145) and `UNION`/`INTERSECT`/`EXCEPT` (Error 104).
@@ -3120,15 +3180,29 @@ fn editable_projection_from_ast(
     let Statement::Query(query) = stmt else {
         return None;
     };
-    let SetExpr::Select(select) = query.body.as_ref() else { return None };
-    let [from] = select.from.as_slice() else { return None };
-    if !from.joins.is_empty() || query.with.is_some() || select.distinct.is_some()
-        || select.into.is_some() || select.having.is_some()
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    let [from] = select.from.as_slice() else {
+        return None;
+    };
+    if !from.joins.is_empty()
+        || query.with.is_some()
+        || select.distinct.is_some()
+        || select.into.is_some()
+        || select.having.is_some()
         || !matches!(&select.group_by, GroupByExpr::Expressions(exprs, mods) if exprs.is_empty() && mods.is_empty())
     {
         return None;
     }
-    let TableFactor::Table { name, alias, args: None, version: None, .. } = &from.relation else {
+    let TableFactor::Table {
+        name,
+        alias,
+        args: None,
+        version: None,
+        ..
+    } = &from.relation
+    else {
         return None;
     };
     if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
@@ -3143,7 +3217,10 @@ fn editable_projection_from_ast(
         [schema, table] => (Some(fold(schema.as_ident()?)), fold(table.as_ident()?)),
         _ => return None,
     };
-    let qualifier = alias.as_ref().map(|a| fold(&a.name)).unwrap_or_else(|| table.clone());
+    let qualifier = alias
+        .as_ref()
+        .map(|a| fold(&a.name))
+        .unwrap_or_else(|| table.clone());
     let names = match select.projection.as_slice() {
         [SelectItem::Wildcard(opts)] if opts.to_string().is_empty() => None,
         [SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(obj), opts)]
@@ -3177,10 +3254,14 @@ fn editable_projection_from_ast(
             for item in items {
                 names.push(match item {
                     SelectItem::UnnamedExpr(Expr::Identifier(id)) => Some(fold(id)),
-                    SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => match parts.as_slice() {
-                        [prefix, id] if fold(prefix).eq_ignore_ascii_case(&qualifier) => Some(fold(id)),
-                        _ => return None,
-                    },
+                    SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
+                        match parts.as_slice() {
+                            [prefix, id] if fold(prefix).eq_ignore_ascii_case(&qualifier) => {
+                                Some(fold(id))
+                            }
+                            _ => return None,
+                        }
+                    }
                     SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => return None,
                     _ => None,
                 });
@@ -3188,7 +3269,11 @@ fn editable_projection_from_ast(
             Some(names)
         }
     };
-    Some(EditableProjection { schema, table, names })
+    Some(EditableProjection {
+        schema,
+        table,
+        names,
+    })
 }
 
 async fn fetch_compilation_errors(
@@ -3223,7 +3308,11 @@ async fn fetch_compilation_errors(
                 _ => 0,
             };
             let text = r.get(2)?.as_display_string();
-            Some(CompilationError { line, position, text })
+            Some(CompilationError {
+                line,
+                position,
+                text,
+            })
         })
         .collect()
 }
@@ -3408,7 +3497,10 @@ mod tests {
                 );
                 assert_eq!(seek_insights.len(), 1);
                 assert_eq!(seek_insights[0].severity, "info");
-                assert_eq!(seek_insights[0].title, SqlMsg::ExplainGeneratedTitle.get(loc));
+                assert_eq!(
+                    seek_insights[0].title,
+                    SqlMsg::ExplainGeneratedTitle.get(loc)
+                );
                 if loc == Locale::En {
                     assert!(!contains_cjk(&seek_insights[0].title));
                     assert!(!contains_cjk(&seek_insights[0].detail));
@@ -3425,10 +3517,8 @@ mod tests {
             "Bitmap Index Scan on idx_orders_status  (cost=0.00..4.50 rows=20 width=0)",
             "Index Only Scan using orders_pkey on orders  (cost=0.15..4.17 rows=1 width=8)",
         ] {
-            let insights = analyze_explain_rows(
-                &[vec![CellValue::String(plan.into())]],
-                DbType::PostgreSql,
-            );
+            let insights =
+                analyze_explain_rows(&[vec![CellValue::String(plan.into())]], DbType::PostgreSql);
             assert_eq!(insights.len(), 1, "plan={plan}, insights={insights:?}");
             assert_eq!(insights[0].severity, "info", "plan={plan}");
         }
@@ -3471,19 +3561,46 @@ mod tests {
     fn classify_sql_batch_prevents_sqlserver_dml_from_masking_tx_control_routine_or_other() {
         // P1-1: None of these SQL Server `;` batches may ever downgrade to `Dml`
         for (batch, expected) in [
-            ("COMMIT; INSERT INTO t VALUES (1)", DetailedStatementKind::TransactionControl),
-            ("ROLLBACK; INSERT INTO t VALUES (1)", DetailedStatementKind::TransactionControl),
-            ("EXEC sp_evil; INSERT INTO t VALUES (1)", DetailedStatementKind::RoutineCall),
-            ("KILL 55; INSERT INTO t VALUES (1)", DetailedStatementKind::Other),
-            ("DBCC CHECKDB; INSERT INTO t VALUES (1)", DetailedStatementKind::Other),
-            ("DENY SELECT ON dbo.t TO u; INSERT INTO t VALUES (1)", DetailedStatementKind::Ddl),
-            ("SET NOCOUNT ON; INSERT INTO t VALUES (1)", DetailedStatementKind::Other),
-            ("PRINT 'hi'; INSERT INTO t VALUES (1)", DetailedStatementKind::Other),
+            (
+                "COMMIT; INSERT INTO t VALUES (1)",
+                DetailedStatementKind::TransactionControl,
+            ),
+            (
+                "ROLLBACK; INSERT INTO t VALUES (1)",
+                DetailedStatementKind::TransactionControl,
+            ),
+            (
+                "EXEC sp_evil; INSERT INTO t VALUES (1)",
+                DetailedStatementKind::RoutineCall,
+            ),
+            (
+                "KILL 55; INSERT INTO t VALUES (1)",
+                DetailedStatementKind::Other,
+            ),
+            (
+                "DBCC CHECKDB; INSERT INTO t VALUES (1)",
+                DetailedStatementKind::Other,
+            ),
+            (
+                "DENY SELECT ON dbo.t TO u; INSERT INTO t VALUES (1)",
+                DetailedStatementKind::Ddl,
+            ),
+            (
+                "SET NOCOUNT ON; INSERT INTO t VALUES (1)",
+                DetailedStatementKind::Other,
+            ),
+            (
+                "PRINT 'hi'; INSERT INTO t VALUES (1)",
+                DetailedStatementKind::Other,
+            ),
         ] {
             let (cls, _, _) = classify_sql_batch(batch, DbType::SqlServer);
             assert_eq!(cls.detailed_kind, expected, "batch={batch}");
             assert!(
-                !matches!(cls.detailed_kind, DetailedStatementKind::Query | DetailedStatementKind::Dml),
+                !matches!(
+                    cls.detailed_kind,
+                    DetailedStatementKind::Query | DetailedStatementKind::Dml
+                ),
                 "batch={batch} must never pass manual-tx Query|Dml gate"
             );
         }
@@ -3493,24 +3610,20 @@ mod tests {
     fn editable_projection_accepts_qualified_table_and_alias_wildcards() {
         let registry = DialectRegistry::new();
         let mysql = registry.dialect_for(DbType::MySql, "");
-        let aliased = editable_projection("SELECT t.* FROM orders t WHERE t.id > 0", mysql.as_ref())
-            .expect("alias wildcard should be editable");
+        let aliased =
+            editable_projection("SELECT t.* FROM orders t WHERE t.id > 0", mysql.as_ref())
+                .expect("alias wildcard should be editable");
         assert_eq!(aliased.table, "orders");
         assert!(aliased.names.is_none());
 
-        let schema_qual = editable_projection(
-            "SELECT app.orders.* FROM app.orders",
-            mysql.as_ref(),
-        )
-        .expect("schema.table wildcard should be editable");
+        let schema_qual =
+            editable_projection("SELECT app.orders.* FROM app.orders", mysql.as_ref())
+                .expect("schema.table wildcard should be editable");
         assert_eq!(schema_qual.schema.as_deref(), Some("app"));
         assert_eq!(schema_qual.table, "orders");
         assert!(schema_qual.names.is_none());
 
-        let foreign_prefix = editable_projection(
-            "SELECT other.* FROM orders t",
-            mysql.as_ref(),
-        );
+        let foreign_prefix = editable_projection("SELECT other.* FROM orders t", mysql.as_ref());
         assert!(foreign_prefix.is_none());
     }
 
@@ -3549,13 +3662,23 @@ mod tests {
         );
         // JOIN with duplicate column names works without derived-table wrapping
         assert_eq!(
-            apply_auto_row_limit("SELECT a.id, b.id FROM a JOIN b ON a.id = b.id", mysql.as_ref(), 500)
-                .as_deref(),
+            apply_auto_row_limit(
+                "SELECT a.id, b.id FROM a JOIN b ON a.id = b.id",
+                mysql.as_ref(),
+                500
+            )
+            .as_deref(),
             Some("SELECT a.id, b.id FROM a JOIN b ON a.id = b.id\nLIMIT 501")
         );
         // Existing LIMIT / FOR UPDATE / SHOW are left untouched
-        assert!(apply_auto_row_limit("SELECT * FROM bill_record LIMIT 10", mysql.as_ref(), 500).is_none());
-        assert!(apply_auto_row_limit("SELECT * FROM bill_record FOR UPDATE", mysql.as_ref(), 500).is_none());
+        assert!(
+            apply_auto_row_limit("SELECT * FROM bill_record LIMIT 10", mysql.as_ref(), 500)
+                .is_none()
+        );
+        assert!(
+            apply_auto_row_limit("SELECT * FROM bill_record FOR UPDATE", mysql.as_ref(), 500)
+                .is_none()
+        );
         assert!(apply_auto_row_limit("SHOW TABLES", mysql.as_ref(), 500).is_none());
         // SQL Server appends OFFSET/FETCH with or without ORDER BY
         assert_eq!(
@@ -3569,24 +3692,44 @@ mod tests {
         // Existing TOP in MSSQL is left untouched
         assert!(apply_auto_row_limit("SELECT TOP 20 * FROM t", mssql.as_ref(), 500).is_none());
         // P2-4: SQL Server DISTINCT and UNION/INTERSECT/EXCEPT without ORDER BY skip auto-rewrite
-        assert!(apply_auto_row_limit("SELECT DISTINCT status FROM t", mssql.as_ref(), 500).is_none());
         assert!(
-            apply_auto_row_limit("SELECT id FROM t1 UNION SELECT id FROM t2", mssql.as_ref(), 500)
-                .is_none()
+            apply_auto_row_limit("SELECT DISTINCT status FROM t", mssql.as_ref(), 500).is_none()
         );
         assert!(
-            apply_auto_row_limit("SELECT id FROM t1 INTERSECT SELECT id FROM t2", mssql.as_ref(), 500)
-                .is_none()
+            apply_auto_row_limit(
+                "SELECT id FROM t1 UNION SELECT id FROM t2",
+                mssql.as_ref(),
+                500
+            )
+            .is_none()
         );
         assert!(
-            apply_auto_row_limit("SELECT id FROM t1 EXCEPT SELECT id FROM t2", mssql.as_ref(), 500)
-                .is_none()
+            apply_auto_row_limit(
+                "SELECT id FROM t1 INTERSECT SELECT id FROM t2",
+                mssql.as_ref(),
+                500
+            )
+            .is_none()
+        );
+        assert!(
+            apply_auto_row_limit(
+                "SELECT id FROM t1 EXCEPT SELECT id FROM t2",
+                mssql.as_ref(),
+                500
+            )
+            .is_none()
         );
         // SQL Server DISTINCT / UNION WITH explicit ORDER BY still accepts OFFSET/FETCH
         assert_eq!(
-            apply_auto_row_limit("SELECT DISTINCT status FROM t ORDER BY status", mssql.as_ref(), 500)
-                .as_deref(),
-            Some("SELECT DISTINCT status FROM t ORDER BY status\nOFFSET 0 ROWS FETCH NEXT 501 ROWS ONLY")
+            apply_auto_row_limit(
+                "SELECT DISTINCT status FROM t ORDER BY status",
+                mssql.as_ref(),
+                500
+            )
+            .as_deref(),
+            Some(
+                "SELECT DISTINCT status FROM t ORDER BY status\nOFFSET 0 ROWS FETCH NEXT 501 ROWS ONLY"
+            )
         );
         // Oracle keeps helper-based pagination / driver maxRows without rewriting
         assert!(apply_auto_row_limit("SELECT * FROM t", oracle.as_ref(), 500).is_none());
@@ -3610,8 +3753,12 @@ mod tests {
         );
         assert_eq!(parsed.resolve_qualifier("o"), Some((None, "bill_record")));
         let hints = parsed.column_hints.as_ref().expect("explicit hints");
-        assert!(matches!(&hints[0], QueryColHint::Qualified(q, c) if q == "u" && c == "customer_name"));
-        assert!(matches!(&hints[1], QueryColHint::Qualified(q, c) if q == "o" && c == "pay_amount"));
+        assert!(
+            matches!(&hints[0], QueryColHint::Qualified(q, c) if q == "u" && c == "customer_name")
+        );
+        assert!(
+            matches!(&hints[1], QueryColHint::Qualified(q, c) if q == "o" && c == "pay_amount")
+        );
         assert!(matches!(&hints[2], QueryColHint::Computed));
 
         let dec_col = zql_core::ColumnInfo {
@@ -3631,11 +3778,11 @@ mod tests {
 
     #[tokio::test]
     async fn broken_tx_rollback_failure_still_unregisters_tx_and_reaper_avoids_toctou() {
+        use crate::drivers::{DatabaseServerInfo, RawObjectSummary, RawQueryResult};
         use async_trait::async_trait;
         use zql_core::{
             ColumnInfo, ConnectionRequest, DriverMode, Environment, ForeignKeyInfo, IndexInfo,
         };
-        use crate::drivers::{DatabaseServerInfo, RawObjectSummary, RawQueryResult};
 
         struct FailingRollbackSession {
             broken: AtomicBool,
@@ -3643,7 +3790,9 @@ mod tests {
 
         #[async_trait]
         impl DbSession for FailingRollbackSession {
-            async fn ping(&self) -> ZqlResult<()> { Ok(()) }
+            async fn ping(&self) -> ZqlResult<()> {
+                Ok(())
+            }
             async fn server_info(&self) -> ZqlResult<DatabaseServerInfo> {
                 Ok(DatabaseServerInfo {
                     db_type: DbType::Sqlite,
@@ -3673,8 +3822,12 @@ mod tests {
             ) -> ZqlResult<i64> {
                 Ok(0)
             }
-            async fn begin_transaction(&self) -> ZqlResult<()> { Ok(()) }
-            async fn commit_transaction(&self) -> ZqlResult<()> { Ok(()) }
+            async fn begin_transaction(&self) -> ZqlResult<()> {
+                Ok(())
+            }
+            async fn commit_transaction(&self) -> ZqlResult<()> {
+                Ok(())
+            }
             async fn rollback_transaction(&self) -> ZqlResult<()> {
                 Err(ZqlError::new(
                     502,
@@ -3682,14 +3835,42 @@ mod tests {
                     "simulated broken socket during rollback",
                 ))
             }
-            async fn current_namespace(&self) -> ZqlResult<Option<String>> { Ok(None) }
-            async fn activate_namespace(&self, _ns: &str) -> ZqlResult<()> { Ok(()) }
-            async fn list_namespaces(&self) -> ZqlResult<Vec<String>> { Ok(vec![]) }
-            async fn list_objects(&self, _ns: Option<&str>) -> ZqlResult<Vec<RawObjectSummary>> { Ok(vec![]) }
-            async fn inspect_columns(&self, _ns: Option<&str>, _t: &str) -> ZqlResult<Vec<ColumnInfo>> { Ok(vec![]) }
-            async fn inspect_indexes(&self, _ns: Option<&str>, _t: &str) -> ZqlResult<Vec<IndexInfo>> { Ok(vec![]) }
-            async fn inspect_foreign_keys(&self, _ns: Option<&str>, _t: &str) -> ZqlResult<Vec<ForeignKeyInfo>> { Ok(vec![]) }
-            async fn inspect_ddl(&self, _ns: Option<&str>, _o: &str) -> ZqlResult<Option<String>> { Ok(None) }
+            async fn current_namespace(&self) -> ZqlResult<Option<String>> {
+                Ok(None)
+            }
+            async fn activate_namespace(&self, _ns: &str) -> ZqlResult<()> {
+                Ok(())
+            }
+            async fn list_namespaces(&self) -> ZqlResult<Vec<String>> {
+                Ok(vec![])
+            }
+            async fn list_objects(&self, _ns: Option<&str>) -> ZqlResult<Vec<RawObjectSummary>> {
+                Ok(vec![])
+            }
+            async fn inspect_columns(
+                &self,
+                _ns: Option<&str>,
+                _t: &str,
+            ) -> ZqlResult<Vec<ColumnInfo>> {
+                Ok(vec![])
+            }
+            async fn inspect_indexes(
+                &self,
+                _ns: Option<&str>,
+                _t: &str,
+            ) -> ZqlResult<Vec<IndexInfo>> {
+                Ok(vec![])
+            }
+            async fn inspect_foreign_keys(
+                &self,
+                _ns: Option<&str>,
+                _t: &str,
+            ) -> ZqlResult<Vec<ForeignKeyInfo>> {
+                Ok(vec![])
+            }
+            async fn inspect_ddl(&self, _ns: Option<&str>, _o: &str) -> ZqlResult<Option<String>> {
+                Ok(None)
+            }
             fn is_broken(&self) -> bool {
                 self.broken.load(Ordering::Acquire)
             }
@@ -3756,7 +3937,12 @@ mod tests {
             .insert(("alice".into(), conn.id), TxOwnerEntry::Active(info));
 
         // Rollback returns the driver error, yet MUST unregister transactions & tx_owners immediately
-        assert!(sql_svc.finish_transaction(&broken_id, false, "alice").await.is_err());
+        assert!(
+            sql_svc
+                .finish_transaction(&broken_id, false, "alice")
+                .await
+                .is_err()
+        );
         assert!(sql_svc.active_transaction(conn.id, "alice").await.is_none());
         assert!(!sql_svc.has_active_transaction_for_connection(conn.id).await);
         // Opening a fresh transaction immediately succeeds (no 5-minute 409 lockout!)
@@ -3792,10 +3978,16 @@ mod tests {
         sql_svc.reap_idle_transactions().await;
         assert!(!sql_svc.transactions.read().await.contains_key(&stale_id));
         assert_eq!(
-            sql_svc.active_transaction(conn.id, "alice").await.map(|t| t.id),
+            sql_svc
+                .active_transaction(conn.id, "alice")
+                .await
+                .map(|t| t.id),
             Some(fresh.id.clone()),
             "reaper must not blindly delete tx_owners belonging to a newer tx_id"
         );
-        sql_svc.finish_transaction(&fresh.id, false, "alice").await.unwrap();
+        sql_svc
+            .finish_transaction(&fresh.id, false, "alice")
+            .await
+            .unwrap();
     }
 }

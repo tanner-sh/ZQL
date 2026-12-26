@@ -284,9 +284,11 @@ fn check_snippet(state: &ServerState, ctx: &AuthContext, id: i64, write: bool) -
     ctx.require_authenticated()?;
     let s = state.services.store.get_sql_snippet(id)?;
     if !editable(ctx, &s) && (write || s.visibility != "SHARED") {
-        return Err(
-            ZqlError::forbidden(ErrorCode::AccessDenied, ApiMsg::SnippetAccessDenied.text()).into(),
-        );
+        return Err(ZqlError::forbidden(
+            ErrorCode::AccessDenied,
+            ApiMsg::SnippetAccessDenied.text(),
+        )
+        .into());
     }
     Ok(())
 }

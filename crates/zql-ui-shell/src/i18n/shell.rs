@@ -227,9 +227,9 @@ pub fn format_fav_conns_tooltip(count: usize, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("收藏的连接（{count} 个）— 点击快速筛选切换或收藏当前连接"),
         Locale::ZhTw => format!("收藏的連線（{count} 個）— 點擊快速篩選切換或收藏目前連線"),
-        Locale::En => format!(
-            "Favorite connections ({count}) — click to switch or star current connection"
-        ),
+        Locale::En => {
+            format!("Favorite connections ({count}) — click to switch or star current connection")
+        }
     }
 }
 

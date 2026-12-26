@@ -776,9 +776,9 @@ pub(crate) fn format_nfs_rpc_comm_failed(op: StorageMsg) -> String {
     match locale {
         Locale::ZhCn => format!("NFS {op_text}通信失败，请检查 NFSv3 服务和网络。"),
         Locale::ZhTw => format!("NFS {op_text}通訊失敗，請檢查 NFSv3 服務與網路。"),
-        Locale::En => format!(
-            "NFS {op_text} communication failed; check the NFSv3 service and network."
-        ),
+        Locale::En => {
+            format!("NFS {op_text} communication failed; check the NFSv3 service and network.")
+        }
     }
 }
 

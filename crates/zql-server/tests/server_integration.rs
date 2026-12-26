@@ -1,7 +1,3 @@
-use zql_core::{ConnectionPermission, ConnectionRequest, DbType, Environment, McpAccessLevel};
-use zql_ops::{AppServices, OperationKind};
-use zql_server::{AuthMode, CliEndpointFile, ZqlServer, ZqlServerConfig, ServerMode};
-use zql_store::{AppHome, Store};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -9,6 +5,10 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
+use zql_core::{ConnectionPermission, ConnectionRequest, DbType, Environment, McpAccessLevel};
+use zql_ops::{AppServices, OperationKind};
+use zql_server::{AuthMode, CliEndpointFile, ServerMode, ZqlServer, ZqlServerConfig};
+use zql_store::{AppHome, Store};
 
 #[allow(deprecated)]
 fn init_tls() {
@@ -70,7 +70,12 @@ async fn mcp_initialize(client: &Client, url: &str, api_key: &str) -> String {
         .to_string()
 }
 
-async fn login_session(client: &Client, base: &str, username: &str, password: &str) -> (String, String) {
+async fn login_session(
+    client: &Client,
+    base: &str,
+    username: &str,
+    password: &str,
+) -> (String, String) {
     let resp = client
         .post(format!("{base}/api/auth/login"))
         .json(&json!({"username": username, "password": password}))
@@ -97,14 +102,18 @@ async fn login_session(client: &Client, base: &str, username: &str, password: &s
 async fn lifecycle_writes_and_removes_cli_endpoint_file() {
     init_tls();
     let (home, dir) = temp_home("lifecycle");
-    let store = Arc::new(Store::open_with_crypto(
-        home.clone(),
-        Arc::new(zql_store::CryptoService::new("test-master-key-lifecycle")),
-    )
-    .unwrap());
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home.clone(),
+            Arc::new(zql_store::CryptoService::new("test-master-key-lifecycle")),
+        )
+        .unwrap(),
+    );
     let services = AppServices::from_store(store);
 
-    let handle = ZqlServer::start(services, ephemeral_loopback()).await.unwrap();
+    let handle = ZqlServer::start(services, ephemeral_loopback())
+        .await
+        .unwrap();
     let ep_path = home.cli_endpoint_path();
     assert!(ep_path.exists(), "cli-endpoint.json must exist on startup");
 
@@ -129,7 +138,10 @@ async fn lifecycle_writes_and_removes_cli_endpoint_file() {
     assert_eq!(info["authMode"], "DISABLED");
 
     handle.shutdown().await;
-    assert!(!ep_path.exists(), "cli-endpoint.json must be removed on shutdown");
+    assert!(
+        !ep_path.exists(),
+        "cli-endpoint.json must be removed on shutdown"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -137,11 +149,13 @@ async fn lifecycle_writes_and_removes_cli_endpoint_file() {
 async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
     init_tls();
     let (home, dir) = temp_home("mcp");
-    let store = Arc::new(Store::open_with_crypto(
-        home,
-        Arc::new(zql_store::CryptoService::new("test-master-key-mcp")),
-    )
-    .unwrap());
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home,
+            Arc::new(zql_store::CryptoService::new("test-master-key-mcp")),
+        )
+        .unwrap(),
+    );
     let services = AppServices::from_store(store.clone());
 
     let dev_conn = services
@@ -225,7 +239,9 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
             &[(dev_conn.id, McpAccessLevel::Full)],
         )
         .unwrap();
-    store.add_mcp_allowed_origin("https://claude.local").unwrap();
+    store
+        .add_mcp_allowed_origin("https://claude.local")
+        .unwrap();
 
     let handle = ZqlServer::start(services.clone(), ephemeral_loopback())
         .await
@@ -303,10 +319,7 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
     .unwrap();
     let tools = list_body["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 20, "MCP server must expose exact 20 tools");
-    let names: HashSet<&str> = tools
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
+    let names: HashSet<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for expected in [
         "db_list_connections",
         "db_list_namespaces",
@@ -361,13 +374,21 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
     assert_eq!(structured["rowCount"], 2);
     assert_eq!(structured["rows"][0][2], Value::Null);
     assert!(
-        structured.as_object().unwrap().contains_key("truncationReason"),
+        structured
+            .as_object()
+            .unwrap()
+            .contains_key("truncationReason"),
         "Null field truncationReason must be preserved in MCP JSON"
     );
     assert_eq!(structured["truncationReason"], Value::Null);
     let text_json: Value =
         serde_json::from_str(q_body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert!(text_json.as_object().unwrap().contains_key("truncationReason"));
+    assert!(
+        text_json
+            .as_object()
+            .unwrap()
+            .contains_key("truncationReason")
+    );
     assert_eq!(text_json["rows"][0][2], Value::Null);
 
     // 6. ReadOnly agent blocked from db_execute (write) with [CONNECTION_ACCESS_DENIED]
@@ -395,8 +416,13 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
     .await
     .unwrap();
     assert_eq!(denied_write["result"]["isError"], true);
-    let err_txt = denied_write["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(err_txt.starts_with("[CONNECTION_ACCESS_DENIED]"), "got: {err_txt}");
+    let err_txt = denied_write["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        err_txt.starts_with("[CONNECTION_ACCESS_DENIED]"),
+        "got: {err_txt}"
+    );
 
     // 7. Agent without allow_production blocked on Prod connection with [PRODUCTION_ACCESS_DENIED]
     let denied_prod: Value = mcp_call(
@@ -516,7 +542,9 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
     .await
     .unwrap();
     assert_eq!(script_sub["result"]["isError"], false);
-    let task_id = script_sub["result"]["structuredContent"]["taskId"].as_i64().unwrap();
+    let task_id = script_sub["result"]["structuredContent"]["taskId"]
+        .as_i64()
+        .unwrap();
 
     let script_stat: Value = mcp_call(
         &client,
@@ -538,8 +566,14 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
     .json()
     .await
     .unwrap();
-    assert_eq!(script_stat["result"]["structuredContent"]["status"], "SUCCESS");
-    assert_eq!(script_stat["result"]["structuredContent"]["statementDone"], 2);
+    assert_eq!(
+        script_stat["result"]["structuredContent"]["status"],
+        "SUCCESS"
+    );
+    assert_eq!(
+        script_stat["result"]["structuredContent"]["statementDone"],
+        2
+    );
 
     // 9. Connection management tools: ro_agent denied; full_agent creates, tests, updates, deletes
     let mgmt_denied: Value = mcp_call(
@@ -599,7 +633,9 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
     .await
     .unwrap();
     assert_eq!(created_conn["result"]["isError"], false);
-    let new_cid = created_conn["result"]["structuredContent"]["connectionId"].as_i64().unwrap();
+    let new_cid = created_conn["result"]["structuredContent"]["connectionId"]
+        .as_i64()
+        .unwrap();
 
     let del_wrong: Value = mcp_call(
         &client,
@@ -671,7 +707,13 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
     .json()
     .await
     .unwrap();
-    assert_eq!(desc["result"]["structuredContent"]["columns"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        desc["result"]["structuredContent"]["columns"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
 
     let exp: Value = mcp_call(
         &client,
@@ -699,9 +741,18 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
     .unwrap();
     assert_eq!(exp["result"]["structuredContent"]["encoding"], "utf-8");
     assert_eq!(exp["result"]["structuredContent"]["truncated"], false);
-    assert!(exp["result"]["structuredContent"]["rowLimit"].as_u64().unwrap() > 1);
+    assert!(
+        exp["result"]["structuredContent"]["rowLimit"]
+            .as_u64()
+            .unwrap()
+            > 1
+    );
     let clipped: Value = mcp_call(
-        &client, &url, &ro_agent.api_key, Some(&sid), None,
+        &client,
+        &url,
+        &ro_agent.api_key,
+        Some(&sid),
+        None,
         json!({
             "jsonrpc":"2.0", "id":"limited-export", "method":"tools/call",
             "params":{"name":"db_export_query","arguments":{
@@ -709,7 +760,11 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
                 "format":"csv", "maxRows":1
             }}
         }),
-    ).await.json().await.unwrap();
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
     let data = &clipped["result"]["structuredContent"];
     assert_eq!(data["rowCount"], 1);
     assert_eq!(data["rowLimit"], 1);
@@ -750,11 +805,13 @@ async fn mcp_all_20_tools_auth_origin_access_levels_and_null_preservation() {
 async fn mcp_remaining_tools_disabled_gate_and_rest_cli_aux_endpoints() {
     init_tls();
     let (home, dir) = temp_home("aux");
-    let store = Arc::new(Store::open_with_crypto(
-        home,
-        Arc::new(zql_store::CryptoService::new("test-master-key-aux")),
-    )
-    .unwrap());
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home,
+            Arc::new(zql_store::CryptoService::new("test-master-key-aux")),
+        )
+        .unwrap(),
+    );
     let services = AppServices::from_store(store.clone());
 
     let conn = services
@@ -811,15 +868,47 @@ async fn mcp_remaining_tools_disabled_gate_and_rest_cli_aux_endpoints() {
     for (id, name, arguments) in [
         (1, "db_list_connections", json!({})),
         (2, "db_list_namespaces", json!({ "connectionId": conn.id })),
-        (3, "db_search_objects", json!({ "connectionId": conn.id, "keyword": "item" })),
-        (4, "db_get_object_ddl", json!({ "connectionId": conn.id, "objectName": "items" })),
-        (5, "db_browse_table", json!({ "connectionId": conn.id, "tableName": "items", "pageSize": 1 })),
-        (6, "db_explain", json!({ "connectionId": conn.id, "query": "SELECT * FROM items" })),
-        (7, "db_list_schema_objects", json!({ "connectionId": conn.id, "kind": "VIEW" })),
-        (8, "db_get_schema_object", json!({ "connectionId": conn.id, "objectKey": "VIEW:main:v_items" })),
-        (9, "db_list_script_tasks", json!({ "connectionId": conn.id })),
+        (
+            3,
+            "db_search_objects",
+            json!({ "connectionId": conn.id, "keyword": "item" }),
+        ),
+        (
+            4,
+            "db_get_object_ddl",
+            json!({ "connectionId": conn.id, "objectName": "items" }),
+        ),
+        (
+            5,
+            "db_browse_table",
+            json!({ "connectionId": conn.id, "tableName": "items", "pageSize": 1 }),
+        ),
+        (
+            6,
+            "db_explain",
+            json!({ "connectionId": conn.id, "query": "SELECT * FROM items" }),
+        ),
+        (
+            7,
+            "db_list_schema_objects",
+            json!({ "connectionId": conn.id, "kind": "VIEW" }),
+        ),
+        (
+            8,
+            "db_get_schema_object",
+            json!({ "connectionId": conn.id, "objectKey": "VIEW:main:v_items" }),
+        ),
+        (
+            9,
+            "db_list_script_tasks",
+            json!({ "connectionId": conn.id }),
+        ),
         (10, "db_test_connection", json!({ "connectionId": conn.id })),
-        (11, "db_update_connection", json!({ "connectionId": conn.id, "description": "updated via mcp" })),
+        (
+            11,
+            "db_update_connection",
+            json!({ "connectionId": conn.id, "description": "updated via mcp" }),
+        ),
     ] {
         let resp: Value = mcp_call(
             &client,
@@ -940,11 +1029,13 @@ async fn mcp_remaining_tools_disabled_gate_and_rest_cli_aux_endpoints() {
 async fn rest_api_endpoints_match_zql_cli_wire_contract_and_pat_scoping() {
     init_tls();
     let (home, dir) = temp_home("rest");
-    let store = Arc::new(Store::open_with_crypto(
-        home,
-        Arc::new(zql_store::CryptoService::new("test-master-key-rest")),
-    )
-    .unwrap());
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home,
+            Arc::new(zql_store::CryptoService::new("test-master-key-rest")),
+        )
+        .unwrap(),
+    );
     let services = AppServices::from_store(store.clone());
 
     let conn1 = services
@@ -1030,7 +1121,11 @@ async fn rest_api_endpoints_match_zql_cli_wire_contract_and_pat_scoping() {
     let client = Client::new();
 
     // Unauthenticated /api/connections -> 401
-    let r = client.get(format!("{base}/api/connections")).send().await.unwrap();
+    let r = client
+        .get(format!("{base}/api/connections"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 401);
 
     // Login via session cookie works
@@ -1160,10 +1255,19 @@ async fn rest_api_endpoints_match_zql_cli_wire_contract_and_pat_scoping() {
         .json()
         .await
         .unwrap();
-    assert!(meta["objects"].as_array().unwrap().iter().any(|o| o["name"] == "orders"));
+    assert!(
+        meta["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["name"] == "orders")
+    );
 
     let ddl: Value = client
-        .get(format!("{base}/api/metadata/{}/objects/ddl?objectName=orders", conn1.id))
+        .get(format!(
+            "{base}/api/metadata/{}/objects/ddl?objectName=orders",
+            conn1.id
+        ))
         .header("Authorization", &auth_hdr)
         .send()
         .await
@@ -1171,7 +1275,13 @@ async fn rest_api_endpoints_match_zql_cli_wire_contract_and_pat_scoping() {
         .json()
         .await
         .unwrap();
-    assert!(ddl["ddl"].as_str().unwrap().to_ascii_uppercase().contains("CREATE TABLE"));
+    assert!(
+        ddl["ddl"]
+            .as_str()
+            .unwrap()
+            .to_ascii_uppercase()
+            .contains("CREATE TABLE")
+    );
 
     // All 6 export formats return HTTP 200 with non-empty payloads
     for fmt in ["csv", "json", "sql", "xml", "markdown", "xlsx"] {
@@ -1199,11 +1309,13 @@ async fn rest_api_endpoints_match_zql_cli_wire_contract_and_pat_scoping() {
 async fn security_audit_regressions_all_8_fixes() {
     init_tls();
     let (home, dir) = temp_home("sec-reg");
-    let store = Arc::new(Store::open_with_crypto(
-        home,
-        Arc::new(zql_store::CryptoService::new("test-master-key-sec-reg")),
-    )
-    .unwrap());
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home,
+            Arc::new(zql_store::CryptoService::new("test-master-key-sec-reg")),
+        )
+        .unwrap(),
+    );
     let services = AppServices::from_store(store.clone());
 
     let conn1 = services
@@ -1282,7 +1394,12 @@ async fn security_audit_regressions_all_8_fixes() {
         .create_mcp_agent("agent-a", true, true, &[(conn1.id, McpAccessLevel::Full)])
         .unwrap();
     let agent_b = store
-        .create_mcp_agent("agent-b", false, false, &[(conn1.id, McpAccessLevel::DataWrite)])
+        .create_mcp_agent(
+            "agent-b",
+            false,
+            false,
+            &[(conn1.id, McpAccessLevel::DataWrite)],
+        )
         .unwrap();
 
     let handle = ZqlServer::start_with_config(
@@ -1393,7 +1510,11 @@ async fn security_audit_regressions_all_8_fixes() {
             req = req.json(&p);
         }
         let resp = req.send().await.unwrap();
-        assert_eq!(resp.status(), 403, "PAT should be blocked on conn2 tx/{suffix}");
+        assert_eq!(
+            resp.status(),
+            403,
+            "PAT should be blocked on conn2 tx/{suffix}"
+        );
     }
     // Rollback tx2 via operator session cleanly
     let _ = client
@@ -1426,7 +1547,13 @@ async fn security_audit_regressions_all_8_fixes() {
         .json()
         .await
         .unwrap();
-    assert_eq!(tx1_exec["results"][0]["result"]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        tx1_exec["results"][0]["result"]["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(tx1_exec["results"][0]["result"]["hasMore"], true);
     let _ = client
         .post(format!("{base}/api/sql/transactions/{tx1_id}/rollback"))
@@ -1561,7 +1688,9 @@ async fn security_audit_regressions_all_8_fixes() {
     .json()
     .await
     .unwrap();
-    let a_task_id = a_script["result"]["structuredContent"]["taskId"].as_i64().unwrap();
+    let a_task_id = a_script["result"]["structuredContent"]["taskId"]
+        .as_i64()
+        .unwrap();
 
     // Grant agent-b prod access? Even without prod or with prod, check owner_agent_id on conn2 (dev)!
     store
@@ -1607,7 +1736,9 @@ async fn security_audit_regressions_all_8_fixes() {
     .json()
     .await
     .unwrap();
-    let a_task2_id = a_script2["result"]["structuredContent"]["taskId"].as_i64().unwrap();
+    let a_task2_id = a_script2["result"]["structuredContent"]["taskId"]
+        .as_i64()
+        .unwrap();
     assert!(a_task_id > 0 && a_task2_id > 0);
 
     let b_cancel_a: Value = mcp_call(
@@ -1638,18 +1769,61 @@ async fn security_audit_regressions_all_8_fixes() {
             .starts_with("[ACCESS_DENIED]")
     );
 
-    for path in ["audit", "audit/export", "audit/chain", "audit/alerts/status", "mcp/config"] {
-        let response = client.get(format!("{base}/api/{path}"))
-            .header("Cookie", &op_cookie).send().await.unwrap();
+    for path in [
+        "audit",
+        "audit/export",
+        "audit/chain",
+        "audit/alerts/status",
+        "mcp/config",
+    ] {
+        let response = client
+            .get(format!("{base}/api/{path}"))
+            .header("Cookie", &op_cookie)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), 403, "{path}");
     }
-    store.set_connection_access_policy(conn1.id, "RESTRICTED", Some(admin.id)).unwrap();
+    store
+        .set_connection_access_policy(conn1.id, "RESTRICTED", Some(admin.id))
+        .unwrap();
     let path = format!("{base}/api/metadata/{}", conn1.id);
-    assert_eq!(client.get(&path).header("Cookie", &op_cookie).send().await.unwrap().status(), 403);
-    assert_eq!(client.get(&path).header("Authorization", &pat_hdr).send().await.unwrap().status(), 403);
-    let restricted = client.get(format!("{base}/api/connections")).header("Cookie", &op_cookie)
-        .send().await.unwrap().json::<Value>().await.unwrap();
-    assert!(!restricted.as_array().unwrap().iter().any(|c| c["id"] == conn1.id));
+    assert_eq!(
+        client
+            .get(&path)
+            .header("Cookie", &op_cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        client
+            .get(&path)
+            .header("Authorization", &pat_hdr)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let restricted = client
+        .get(format!("{base}/api/connections"))
+        .header("Cookie", &op_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(
+        !restricted
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == conn1.id)
+    );
     // Operator can revoke their own PAT (200)
     let revoke_own = client
         .delete(format!("{base}/api/tokens/{}", op_pat_conn1_only.token.id))
@@ -1696,11 +1870,13 @@ async fn metadata_overview_and_script_task_have_no_duplicate_aliased_json_fields
 
     init_tls();
     let (home, dir) = temp_home("no-dup-alias");
-    let store = Arc::new(Store::open_with_crypto(
-        home,
-        Arc::new(zql_store::CryptoService::new("test-master-key-no-dup")),
-    )
-    .unwrap());
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home,
+            Arc::new(zql_store::CryptoService::new("test-master-key-no-dup")),
+        )
+        .unwrap(),
+    );
     let services = AppServices::from_store(store);
 
     let conn = services
@@ -1737,7 +1913,9 @@ async fn metadata_overview_and_script_task_have_no_duplicate_aliased_json_fields
         .await
         .unwrap();
 
-    let handle = ZqlServer::start(services, ephemeral_loopback()).await.unwrap();
+    let handle = ZqlServer::start(services, ephemeral_loopback())
+        .await
+        .unwrap();
     let base = handle.base_url();
     let client = Client::new();
 
@@ -1761,43 +1939,89 @@ async fn metadata_overview_and_script_task_have_no_duplicate_aliased_json_fields
     );
     let parsed_meta: CliMetadataOverview = serde_json::from_str(&meta_raw).unwrap();
     assert!(!parsed_meta.namespaces.is_empty());
-    assert!(parsed_meta.objects.iter().any(|o| o.name == "widgets" && o.r#type == "TABLE"));
+    assert!(
+        parsed_meta
+            .objects
+            .iter()
+            .any(|o| o.name == "widgets" && o.r#type == "TABLE")
+    );
 
     let rejected = client
         .post(format!("{base}/api/sql-file-executions/scripts"))
         .json(&json!({
             "connectionId": conn.id, "transactionMode":"SCRIPT", "endOfFileAction":"ROLLBACK",
             "sql":"INSERT INTO widgets VALUES(1, 'unexpected'); COMMIT;"
-        })).send().await.unwrap();
+        }))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(rejected.status(), 400);
     let bad: Value = rejected.json().await.unwrap();
     assert_eq!(bad["code"], "TRANSACTION_STATEMENT_UNSUPPORTED");
 
     for (sql, status, outcome, count) in [
-        ("INSERT INTO widgets VALUES(1,'ok');", "SUCCESS", "ROLLED_BACK", 1),
-        ("INSERT INTO widgets VALUES(1,'ok'); INSERT OR ROLLBACK INTO widgets VALUES(1,'dup'); INSERT INTO widgets VALUES(2,'after');",
-         "FAILED", "ROLLBACK_FAILED", 0),
+        (
+            "INSERT INTO widgets VALUES(1,'ok');",
+            "SUCCESS",
+            "ROLLED_BACK",
+            1,
+        ),
+        (
+            "INSERT INTO widgets VALUES(1,'ok'); INSERT OR ROLLBACK INTO widgets VALUES(1,'dup'); INSERT INTO widgets VALUES(2,'after');",
+            "FAILED",
+            "ROLLBACK_FAILED",
+            0,
+        ),
     ] {
-        let task: Value = client.post(format!("{base}/api/sql-file-executions/scripts"))
+        let task: Value = client
+            .post(format!("{base}/api/sql-file-executions/scripts"))
             .json(&json!({
                 "connectionId": conn.id, "transactionMode":"SCRIPT", "endOfFileAction":"ROLLBACK",
                 "sql":sql, "onError":"CONTINUE"
-            })).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         let url = format!("{base}/api/sql-file-executions/{}", task["id"]);
         let done = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                let record: Value = client.get(&url).send().await.unwrap()
-                    .error_for_status().unwrap().json().await.unwrap();
-                if record["status"] != "RUNNING" { break record; }
+                let record: Value = client
+                    .get(&url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if record["status"] != "RUNNING" {
+                    break record;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(done["status"], status);
         assert_eq!(done["transaction"]["outcome"], outcome);
         assert_eq!(done["transaction"]["rollbackCount"], count);
-        let result: Value = client.post(format!("{base}/api/sql/query"))
+        let result: Value = client
+            .post(format!("{base}/api/sql/query"))
             .json(&json!({"connectionId": conn.id, "sql":"SELECT COUNT(*) FROM widgets"}))
-            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert_eq!(result["rows"][0][0], 0);
     }
 
@@ -1813,7 +2037,11 @@ async fn metadata_overview_and_script_task_have_no_duplicate_aliased_json_fields
         .unwrap();
     let task_json: Value = serde_json::from_str(&task_raw).unwrap();
     assert!(
-        task_json.as_object().unwrap().get("statementDone").is_none(),
+        task_json
+            .as_object()
+            .unwrap()
+            .get("statementDone")
+            .is_none(),
         "must not emit duplicate statementDone key alongside statementCurrent"
     );
     let parsed_task: CliSqlFileTask = serde_json::from_str(&task_raw).unwrap();
@@ -2535,7 +2763,7 @@ async fn backup_history_remote_materialization_and_restore() {
         .json()
         .await
         .unwrap();
-    let result=await_restore(&client,base,&result).await;
+    let result = await_restore(&client, base, &result).await;
     assert_eq!(result["status"], "SUCCESS", "{result}");
     let data: Value = post(
         "data/table/query",
@@ -2592,7 +2820,7 @@ async fn admin_policy_group_token_and_disabled_user() {
             password: None,
             environment: Environment::Dev,
             readonly: false,
-                driver_mode: zql_core::DriverMode::Auto,
+            driver_mode: zql_core::DriverMode::Auto,
             group_name: None,
             tags: None,
             default_schema: None,
@@ -3697,11 +3925,13 @@ async fn migration_plan_package_and_storage_round_trip() {
 async fn bug03_readonly_background_script_blocks_unknown_statements_over_http_and_mcp() {
     init_tls();
     let (home, dir) = temp_home("bug03-readonly-script");
-    let store = Arc::new(Store::open_with_crypto(
-        home,
-        Arc::new(zql_store::CryptoService::new("test-master-key-bug03")),
-    )
-    .unwrap());
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home,
+            Arc::new(zql_store::CryptoService::new("test-master-key-bug03")),
+        )
+        .unwrap(),
+    );
     let services = AppServices::from_store(store.clone());
 
     let sqlite_url = temp_sqlite_url(&dir, "ro_sqlite");
@@ -3799,7 +4029,9 @@ async fn bug03_readonly_background_script_blocks_unknown_statements_over_http_an
     // Defense-in-depth scenario: agent was granted Full before connections were toggled to readonly
     ro_sqlite_req.readonly = false;
     ro_pg_req.readonly = false;
-    store.update_connection(ro_sqlite.id, &ro_sqlite_req).unwrap();
+    store
+        .update_connection(ro_sqlite.id, &ro_sqlite_req)
+        .unwrap();
     store.update_connection(ro_pg.id, &ro_pg_req).unwrap();
 
     let full_agent = store
@@ -3816,19 +4048,31 @@ async fn bug03_readonly_background_script_blocks_unknown_statements_over_http_an
 
     ro_sqlite_req.readonly = true;
     ro_pg_req.readonly = true;
-    store.update_connection(ro_sqlite.id, &ro_sqlite_req).unwrap();
+    store
+        .update_connection(ro_sqlite.id, &ro_sqlite_req)
+        .unwrap();
     store.update_connection(ro_pg.id, &ro_pg_req).unwrap();
 
-    let handle = ZqlServer::start(services, ephemeral_loopback()).await.unwrap();
+    let handle = ZqlServer::start(services, ephemeral_loopback())
+        .await
+        .unwrap();
     let base = handle.base_url().to_string();
     let client = Client::new();
     let sid = mcp_initialize(&client, &base, &full_agent.api_key).await;
 
     // HTTP background scripts must reject Unknown statements on readonly connections
     for (conn_id, sql, label) in [
-        (ro_pg.id, "DO $$ BEGIN DELETE FROM items; END $$;", "PG DO block"),
+        (
+            ro_pg.id,
+            "DO $$ BEGIN DELETE FROM items; END $$;",
+            "PG DO block",
+        ),
         (ro_pg.id, "CALL cleanup_items();", "PG CALL"),
-        (ro_pg.id, "SELECT * FROM items FOR UPDATE;", "PG SELECT FOR UPDATE"),
+        (
+            ro_pg.id,
+            "SELECT * FROM items FOR UPDATE;",
+            "PG SELECT FOR UPDATE",
+        ),
         (ro_sqlite.id, "PRAGMA user_version = 42;", "SQLite PRAGMA"),
     ] {
         let http_resp = client
@@ -3905,11 +4149,13 @@ async fn bug03_readonly_background_script_blocks_unknown_statements_over_http_an
 async fn bug04_local_auth_enforces_rbac_viewer_and_restricted_connections() {
     init_tls();
     let (home, dir) = temp_home("bug04-rbac");
-    let store = Arc::new(Store::open_with_crypto(
-        home,
-        Arc::new(zql_store::CryptoService::new("test-master-key-bug04")),
-    )
-    .unwrap());
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home,
+            Arc::new(zql_store::CryptoService::new("test-master-key-bug04")),
+        )
+        .unwrap(),
+    );
     let services = AppServices::from_store(store.clone());
 
     let open_conn = services
@@ -4205,7 +4451,10 @@ async fn bug04_local_auth_enforces_rbac_viewer_and_restricted_connections() {
             format!("/api/metadata/{}", restricted_conn.id),
             format!("/api/metadata/{}/namespaces", restricted_conn.id),
             format!("/api/metadata/{}/objects", restricted_conn.id),
-            format!("/api/metadata/{}/objects/ddl?objectName=records", restricted_conn.id),
+            format!(
+                "/api/metadata/{}/objects/ddl?objectName=records",
+                restricted_conn.id
+            ),
             format!("/api/schema-snapshots?connectionId={}", restricted_conn.id),
         ] {
             let r = client
@@ -4228,7 +4477,10 @@ async fn bug04_local_auth_enforces_rbac_viewer_and_restricted_connections() {
             .unwrap();
         assert_eq!(r_query.status(), 403, "{who} query restricted must be 403");
         let r_test = client
-            .post(format!("{base}/api/connections/{}/test", restricted_conn.id))
+            .post(format!(
+                "{base}/api/connections/{}/test",
+                restricted_conn.id
+            ))
             .header("Cookie", cookie)
             .header("X-CSRF-Token", csrf)
             .send()
@@ -4321,11 +4573,13 @@ async fn bug04_local_auth_enforces_rbac_viewer_and_restricted_connections() {
 async fn bug21_mcp_requires_session_header_on_all_non_initialize_requests() {
     init_tls();
     let (home, dir) = temp_home("bug21-mcp-session");
-    let store = Arc::new(Store::open_with_crypto(
-        home,
-        Arc::new(zql_store::CryptoService::new("test-master-key-bug21")),
-    )
-    .unwrap());
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home,
+            Arc::new(zql_store::CryptoService::new("test-master-key-bug21")),
+        )
+        .unwrap(),
+    );
     let services = AppServices::from_store(store.clone());
 
     let conn = services
@@ -4352,10 +4606,17 @@ async fn bug21_mcp_requires_session_header_on_all_non_initialize_requests() {
         .unwrap();
 
     let agent = store
-        .create_mcp_agent("agent-sess", false, false, &[(conn.id, McpAccessLevel::ReadOnly)])
+        .create_mcp_agent(
+            "agent-sess",
+            false,
+            false,
+            &[(conn.id, McpAccessLevel::ReadOnly)],
+        )
         .unwrap();
 
-    let handle = ZqlServer::start(services, ephemeral_loopback()).await.unwrap();
+    let handle = ZqlServer::start(services, ephemeral_loopback())
+        .await
+        .unwrap();
     let base = handle.base_url().to_string();
     let client = Client::new();
 
@@ -4373,7 +4634,11 @@ async fn bug21_mcp_requires_session_header_on_all_non_initialize_requests() {
         json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99}}),
     ] {
         let resp = mcp_call(&client, &base, &agent.api_key, None, None, body.clone()).await;
-        assert_eq!(resp.status(), 404, "missing session must return 404 for {body}");
+        assert_eq!(
+            resp.status(),
+            404,
+            "missing session must return 404 for {body}"
+        );
         let err: Value = resp.json().await.unwrap();
         assert_eq!(err["code"], "SESSION_REQUIRED");
     }
@@ -4481,11 +4746,13 @@ async fn bug21_mcp_requires_session_header_on_all_non_initialize_requests() {
 async fn bug22_csrf_active_ops_filtering_and_scoped_sql_cancel() {
     init_tls();
     let (home, dir) = temp_home("bug22-sec");
-    let store = Arc::new(Store::open_with_crypto(
-        home,
-        Arc::new(zql_store::CryptoService::new("test-master-key-bug22")),
-    )
-    .unwrap());
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home,
+            Arc::new(zql_store::CryptoService::new("test-master-key-bug22")),
+        )
+        .unwrap(),
+    );
     let services = AppServices::from_store(store.clone());
 
     let conn1 = services
@@ -4613,13 +4880,25 @@ async fn bug22_csrf_active_ops_filtering_and_scoped_sql_cancel() {
     let op1 = services
         .ops
         .coordinator
-        .register_guarded("op-c1", OperationKind::Backup, Some(conn1.id), "c1 task", 10)
+        .register_guarded(
+            "op-c1",
+            OperationKind::Backup,
+            Some(conn1.id),
+            "c1 task",
+            10,
+        )
         .await
         .unwrap();
     let op2 = services
         .ops
         .coordinator
-        .register_guarded("op-c2", OperationKind::Backup, Some(conn2.id), "c2 task", 10)
+        .register_guarded(
+            "op-c2",
+            OperationKind::Backup,
+            Some(conn2.id),
+            "c2 task",
+            10,
+        )
         .await
         .unwrap();
 
@@ -4760,11 +5039,13 @@ async fn bug22_csrf_active_ops_filtering_and_scoped_sql_cancel() {
 async fn p3_export_sets_accurate_x_export_truncated_header() {
     init_tls();
     let (home, dir) = temp_home("p3-export-trunc");
-    let store = Arc::new(Store::open_with_crypto(
-        home,
-        Arc::new(zql_store::CryptoService::new("test-master-key-p3-exp")),
-    )
-    .unwrap());
+    let store = Arc::new(
+        Store::open_with_crypto(
+            home,
+            Arc::new(zql_store::CryptoService::new("test-master-key-p3-exp")),
+        )
+        .unwrap(),
+    );
     let services = AppServices::from_store(store);
 
     let conn = services
@@ -4803,7 +5084,9 @@ async fn p3_export_sets_accurate_x_export_truncated_header() {
         .await
         .unwrap();
 
-    let handle = ZqlServer::start(services, ephemeral_loopback()).await.unwrap();
+    let handle = ZqlServer::start(services, ephemeral_loopback())
+        .await
+        .unwrap();
     let base = handle.base_url().to_string();
     let client = Client::new();
 
@@ -4923,7 +5206,6 @@ async fn p3_export_sets_accurate_x_export_truncated_header() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 #[tokio::test]
 async fn system_drivers_overview_and_connection_driver_mode_roundtrip() {
     init_tls();
@@ -4937,7 +5219,9 @@ async fn system_drivers_overview_and_connection_driver_mode_roundtrip() {
     );
     let services = AppServices::from_store(store);
 
-    let handle = ZqlServer::start(services, ephemeral_loopback()).await.unwrap();
+    let handle = ZqlServer::start(services, ephemeral_loopback())
+        .await
+        .unwrap();
     let base = handle.base_url().to_string();
     let client = Client::new();
 
@@ -4993,9 +5277,21 @@ async fn system_drivers_overview_and_connection_driver_mode_roundtrip() {
 
     let entries = drivers["entries"].as_array().unwrap();
     assert_eq!(entries.len(), DbType::ALL.len());
-    assert!(entries.iter().any(|e| e["dbType"] == "postgresql" && e["tier"] == "native" && e["status"] == "ready"));
-    assert!(entries.iter().any(|e| e["dbType"] == "oracle" && e["tier"] == "sidecar-native"));
-    assert!(entries.iter().any(|e| e["dbType"] == "dm" && e["tier"] == "jdbc-agent"));
+    assert!(
+        entries.iter().any(|e| e["dbType"] == "postgresql"
+            && e["tier"] == "native"
+            && e["status"] == "ready")
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["dbType"] == "oracle" && e["tier"] == "sidecar-native")
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["dbType"] == "dm" && e["tier"] == "jdbc-agent")
+    );
 
     let created: Value = client
         .post(format!("{base}/api/connections"))

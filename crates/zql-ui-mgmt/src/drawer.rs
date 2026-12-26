@@ -296,91 +296,92 @@ impl Render for ManagementDrawerView {
                     .flex()
                     .flex_col()
                     .gap(px(SPACE_2XS))
-                    .children(SettingsSection::ALL.into_iter().enumerate().map(|(ix, sec)| {
-                        let is_active = sec == section;
-                        let mut row = div()
-                            .id(("settings-nav-item", ix))
-                            .relative()
-                            .w_full()
-                            .min_w_0()
-                            .h(px(CONTROL_MD))
-                            .px(px(SPACE_MD))
-                            .rounded(ThemeTokens::radius_md())
-                            .bg(if is_active {
-                                active_pill_bg
-                            } else {
-                                ThemeTokens::transparent()
-                            })
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_MD))
-                            .cursor_pointer()
-                            .hover(|s| {
-                                if is_active {
-                                    s
-                                } else {
-                                    s.bg(ThemeTokens::color(tokens.surface_hover))
-                                }
-                            })
-                            .active({
-                                let press_bg = ThemeTokens::color(tokens.surface_active);
-                                move |s| {
-                                    if is_active {
-                                        s
+                    .children(
+                        SettingsSection::ALL
+                            .into_iter()
+                            .enumerate()
+                            .map(|(ix, sec)| {
+                                let is_active = sec == section;
+                                let mut row = div()
+                                    .id(("settings-nav-item", ix))
+                                    .relative()
+                                    .w_full()
+                                    .min_w_0()
+                                    .h(px(CONTROL_MD))
+                                    .px(px(SPACE_MD))
+                                    .rounded(ThemeTokens::radius_md())
+                                    .bg(if is_active {
+                                        active_pill_bg
                                     } else {
-                                        s.bg(press_bg)
-                                    }
+                                        ThemeTokens::transparent()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_MD))
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        if is_active {
+                                            s
+                                        } else {
+                                            s.bg(ThemeTokens::color(tokens.surface_hover))
+                                        }
+                                    })
+                                    .active({
+                                        let press_bg = ThemeTokens::color(tokens.surface_active);
+                                        move |s| {
+                                            if is_active { s } else { s.bg(press_bg) }
+                                        }
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_settings_section(sec, cx);
+                                    }));
+                                if is_active {
+                                    row = row
+                                        .border_1()
+                                        .border_color(active_pill_border)
+                                        .shadow(tokens.thumb_shadow())
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left(px(1.5))
+                                                .top(px(6.0))
+                                                .bottom(px(6.0))
+                                                .w(px(3.0))
+                                                .rounded(px(2.0))
+                                                .bg(ThemeTokens::color(tokens.primary)),
+                                        );
                                 }
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_settings_section(sec, cx);
-                            }));
-                        if is_active {
-                            row = row
-                                .border_1()
-                                .border_color(active_pill_border)
-                                .shadow(tokens.thumb_shadow())
+                                row.child(
+                                    Icon::new(settings_section_icon(sec))
+                                        .size(px(ICON_SM))
+                                        .flex_shrink_0()
+                                        .text_color(ThemeTokens::color(if is_active {
+                                            tokens.primary
+                                        } else {
+                                            tokens.text_secondary
+                                        })),
+                                )
                                 .child(
                                     div()
-                                        .absolute()
-                                        .left(px(1.5))
-                                        .top(px(6.0))
-                                        .bottom(px(6.0))
-                                        .w(px(3.0))
-                                        .rounded(px(2.0))
-                                        .bg(ThemeTokens::color(tokens.primary)),
-                                );
-                        }
-                        row.child(
-                            Icon::new(settings_section_icon(sec))
-                                .size(px(ICON_SM))
-                                .flex_shrink_0()
-                                .text_color(ThemeTokens::color(if is_active {
-                                    tokens.primary
-                                } else {
-                                    tokens.text_secondary
-                                })),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .overflow_hidden()
-                                .truncate()
-                                .text_size(px(FONT_MD))
-                                .font_weight(if is_active {
-                                    gpui_kit::FontWeight::SEMIBOLD
-                                } else {
-                                    gpui_kit::FontWeight::NORMAL
-                                })
-                                .text_color(ThemeTokens::color(if is_active {
-                                    tokens.text
-                                } else {
-                                    tokens.text_secondary
-                                }))
-                                .child(sec.label_for(locale)),
-                        )
-                    })),
+                                        .min_w_0()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .truncate()
+                                        .text_size(px(FONT_MD))
+                                        .font_weight(if is_active {
+                                            gpui_kit::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui_kit::FontWeight::NORMAL
+                                        })
+                                        .text_color(ThemeTokens::color(if is_active {
+                                            tokens.text
+                                        } else {
+                                            tokens.text_secondary
+                                        }))
+                                        .child(sec.label_for(locale)),
+                                )
+                            }),
+                    ),
             );
 
         let left_rail = div()
@@ -682,21 +683,22 @@ impl Render for WorkspaceToolView {
         let tool_kind = self.tool_kind;
         let sub_tabs_bar = (sections.len() > 1).then(|| {
             let app_state_seg = self.app_state.clone();
-            let seg = SegmentedControl::new("tool-seg-ctrl").md().items(
-                sections.iter().enumerate().map(|(i, &sec)| {
-                    let is_active = sec == section;
-                    let disabled = section_requires_active_connection(sec) && !has_active_conn;
-                    let st = app_state_seg.clone();
-                    SegmentedOption::new(("tool-seg", i), section_label_for(sec, locale))
-                        .selected(is_active)
-                        .disabled(disabled)
-                        .on_select(move |_, cx| {
-                            st.update(cx, |s, cx| {
-                                s.set_tool_section(tool_kind, sec, cx);
-                            });
-                        })
-                }),
-            );
+            let seg =
+                SegmentedControl::new("tool-seg-ctrl")
+                    .md()
+                    .items(sections.iter().enumerate().map(|(i, &sec)| {
+                        let is_active = sec == section;
+                        let disabled = section_requires_active_connection(sec) && !has_active_conn;
+                        let st = app_state_seg.clone();
+                        SegmentedOption::new(("tool-seg", i), section_label_for(sec, locale))
+                            .selected(is_active)
+                            .disabled(disabled)
+                            .on_select(move |_, cx| {
+                                st.update(cx, |s, cx| {
+                                    s.set_tool_section(tool_kind, sec, cx);
+                                });
+                            })
+                    }));
             div()
                 .w_full()
                 .min_w_0()
@@ -814,11 +816,7 @@ impl Render for WorkspaceToolView {
                             .text_color(ThemeTokens::color(tokens.text))
                             .child(conn.name),
                     )
-                    .child(connection_env_badge(
-                        conn.environment,
-                        &conn.tags,
-                        &tokens,
-                    ));
+                    .child(connection_env_badge(conn.environment, &conn.tags, &tokens));
                 if conn.readonly {
                     pill = pill.child(readonly_badge_for(locale, &tokens));
                 }
@@ -833,11 +831,7 @@ impl Render for WorkspaceToolView {
         }
 
         let own_padding = section_manages_own_padding(section) && !needs_conn;
-        let mut body = div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden();
+        let mut body = div().flex_1().min_w_0().min_h_0().overflow_hidden();
         if !own_padding {
             body = body.px(px(SPACE_XL)).py(px(SPACE_LG));
         }
@@ -873,7 +867,10 @@ mod tests {
         for g in MANAGEMENT_NAV_GROUPS {
             for e in g.entries {
                 for &sec in e.sections {
-                    assert!(settings_secs.insert(sec), "duplicate settings section {sec:?}");
+                    assert!(
+                        settings_secs.insert(sec),
+                        "duplicate settings section {sec:?}"
+                    );
                     assert!(nav_entry_for_section(sec).is_some());
                     assert!(
                         WorkspaceToolKind::from_section(sec).is_none(),
@@ -913,13 +910,23 @@ mod tests {
 
     #[test]
     fn active_connection_gating_matches_spec() {
-        assert!(!section_requires_active_connection(ManagementSection::Connections));
+        assert!(!section_requires_active_connection(
+            ManagementSection::Connections
+        ));
         assert!(!section_requires_active_connection(ManagementSection::Pool));
         assert!(!section_requires_active_connection(ManagementSection::Mcp));
-        assert!(!section_requires_active_connection(ManagementSection::Audit));
-        assert!(!section_requires_active_connection(ManagementSection::DataSearch));
-        assert!(section_requires_active_connection(ManagementSection::Backups));
-        assert!(section_requires_active_connection(ManagementSection::Sessions));
+        assert!(!section_requires_active_connection(
+            ManagementSection::Audit
+        ));
+        assert!(!section_requires_active_connection(
+            ManagementSection::DataSearch
+        ));
+        assert!(section_requires_active_connection(
+            ManagementSection::Backups
+        ));
+        assert!(section_requires_active_connection(
+            ManagementSection::Sessions
+        ));
     }
 
     #[test]

@@ -22,6 +22,10 @@ use gpui_kit::{
     },
     div, px,
 };
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
 use zql_core::i18n::Locale;
 use zql_core::{
     CellValue, DbType, ErrorCode, ScriptEofAction, ScriptTransactionMode, StatusKind, TableQuery,
@@ -34,17 +38,13 @@ use zql_engine::{
 use zql_ui_shell::{
     ActiveTxStatus, AppState, CONTROL_SM, ConfirmationPrompt, DockBadgeTone, DocumentTab,
     DocumentTabId, FONT_MD, FONT_SM, FOOTER_BAR_HEIGHT, HeaderDockAction, HeaderDockState, ICON_SM,
-    PaneResizer,
-    SHELL_INSET, SHELL_VERTICAL_CHROME, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TAB_STRIP_HEIGHT,
-    TOOLBAR_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, hairline_v,
+    PaneResizer, SHELL_INSET, SHELL_VERTICAL_CHROME, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
+    TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
+    hairline_v,
     shortcuts::{ExecuteScript, ExecuteSql, FormatSql},
     status_beacon, status_dot, tinted_badge, workspace_footer_bar, workspace_toolbar,
     zql_icon_button, zql_tool_button,
 };
-use std::collections::HashMap;
-use std::rc::Rc;
-use std::sync::Arc;
-use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResultsPaneMode {
@@ -120,7 +120,11 @@ fn script_status(
         None => i18n_ws::format_script_incomplete(status, locale),
     };
     WorkspaceStatus {
-        kind: if ok { StatusKind::Success } else { StatusKind::Error },
+        kind: if ok {
+            StatusKind::Success
+        } else {
+            StatusKind::Error
+        },
         text: i18n_ws::format_script_status_text(&summary, successful, tx, elapsed_ms, locale),
         detail: failure.and_then(|stmt| stmt.error.clone()),
     }
@@ -237,7 +241,8 @@ impl SqlWorkspaceView {
             r.on_retry = Some(Arc::new(move |window, cx| {
                 let workspace = w1.clone();
                 window.defer(cx, move |window, cx| {
-                    let _ = workspace.update(cx, |this, cx| this.trigger_execute(false, window, cx));
+                    let _ =
+                        workspace.update(cx, |this, cx| this.trigger_execute(false, window, cx));
                 });
             }));
             let w_reload = this_weak.clone();
@@ -287,183 +292,187 @@ impl SqlWorkspaceView {
         });
 
         let tid_for_sub = tab_id.clone();
-        let app_sub = cx.subscribe_in(&app_state, window, move |this, _, ev: &WorkbenchEvent, window, cx| {
-            match ev {
-                WorkbenchEvent::SelectTabSchema { tab_id, schema } if tab_id == &tid_for_sub => {
-                    if this.active_tx.is_some() || this.running {
-                        // Lock execution schema while a manual transaction is open
-                        let locked = this.execution_schema.clone();
-                        let tid = this.tab_id.clone();
-                        this.app_state.update(cx, |s, cx| {
-                            let locale = s.locale();
-                            if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == tid) {
-                                tab.execution_schema = locked;
-                            }
-                            s.set_status(
-                                WorkspaceStatus {
-                                    kind: StatusKind::Error,
-                                    text: WorkspaceMsg::CannotSwitchSchemaBusy
-                                        .get(locale)
-                                        .to_string(),
-                                    detail: None,
-                                },
-                                cx,
-                            );
-                        });
-                    } else {
-                        this.execution_schema = schema.clone();
-                        let sc = schema.clone();
-                        this.editor
-                            .update(cx, |ed, cx| ed.set_execution_schema(sc, cx));
-                    }
-                    cx.notify();
-                }
-                WorkbenchEvent::SelectTabConnection {
-                    tab_id,
-                    connection_id,
-                    schema,
-                } if tab_id == &tid_for_sub => {
-                    if this.active_tx.is_some() || this.running {
-                        let locked_cid = this.connection_id;
-                        let locked_sc = this.execution_schema.clone();
-                        let tid = this.tab_id.clone();
-                        this.app_state.update(cx, |s, cx| {
-                            let locale = s.locale();
-                            if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == tid) {
-                                tab.connection_id = locked_cid;
-                                tab.execution_schema = locked_sc;
-                            }
-                            s.set_status(
-                                WorkspaceStatus {
-                                    kind: StatusKind::Error,
-                                    text: WorkspaceMsg::CannotSwitchConnBusy
-                                        .get(locale)
-                                        .to_string(),
-                                    detail: None,
-                                },
-                                cx,
-                            );
-                        });
-                    } else {
-                        let conn_changed = this.connection_id != *connection_id;
-                        this.connection_id = *connection_id;
-                        this.execution_schema = schema.clone();
-                        let cid = *connection_id;
-                        let sc = schema.clone();
-                        if conn_changed {
-                            this.last_executed_sql.clear();
-                            this.last_params.clear();
-                            this.result_connection_id = None;
-                            this.result_execution_schema = None;
-                            this.results.update(cx, |r, cx| r.clear_results(cx));
+        let app_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            move |this, _, ev: &WorkbenchEvent, window, cx| {
+                match ev {
+                    WorkbenchEvent::SelectTabSchema { tab_id, schema }
+                        if tab_id == &tid_for_sub =>
+                    {
+                        if this.active_tx.is_some() || this.running {
+                            // Lock execution schema while a manual transaction is open
+                            let locked = this.execution_schema.clone();
                             let tid = this.tab_id.clone();
-                            this.app_state
-                                .update(cx, |s, cx| s.clear_tab_status(&tid, cx));
+                            this.app_state.update(cx, |s, cx| {
+                                let locale = s.locale();
+                                if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == tid) {
+                                    tab.execution_schema = locked;
+                                }
+                                s.set_status(
+                                    WorkspaceStatus {
+                                        kind: StatusKind::Error,
+                                        text: WorkspaceMsg::CannotSwitchSchemaBusy
+                                            .get(locale)
+                                            .to_string(),
+                                        detail: None,
+                                    },
+                                    cx,
+                                );
+                            });
+                        } else {
+                            this.execution_schema = schema.clone();
+                            let sc = schema.clone();
+                            this.editor
+                                .update(cx, |ed, cx| ed.set_execution_schema(sc, cx));
                         }
-                        if let Some(ref drawer) = this.snippet_drawer {
-                            drawer.update(cx, |d, _| d.set_connection_id(Some(cid)));
+                        cx.notify();
+                    }
+                    WorkbenchEvent::SelectTabConnection {
+                        tab_id,
+                        connection_id,
+                        schema,
+                    } if tab_id == &tid_for_sub => {
+                        if this.active_tx.is_some() || this.running {
+                            let locked_cid = this.connection_id;
+                            let locked_sc = this.execution_schema.clone();
+                            let tid = this.tab_id.clone();
+                            this.app_state.update(cx, |s, cx| {
+                                let locale = s.locale();
+                                if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == tid) {
+                                    tab.connection_id = locked_cid;
+                                    tab.execution_schema = locked_sc;
+                                }
+                                s.set_status(
+                                    WorkspaceStatus {
+                                        kind: StatusKind::Error,
+                                        text: WorkspaceMsg::CannotSwitchConnBusy
+                                            .get(locale)
+                                            .to_string(),
+                                        detail: None,
+                                    },
+                                    cx,
+                                );
+                            });
+                        } else {
+                            let conn_changed = this.connection_id != *connection_id;
+                            this.connection_id = *connection_id;
+                            this.execution_schema = schema.clone();
+                            let cid = *connection_id;
+                            let sc = schema.clone();
+                            if conn_changed {
+                                this.last_executed_sql.clear();
+                                this.last_params.clear();
+                                this.result_connection_id = None;
+                                this.result_execution_schema = None;
+                                this.results.update(cx, |r, cx| r.clear_results(cx));
+                                let tid = this.tab_id.clone();
+                                this.app_state
+                                    .update(cx, |s, cx| s.clear_tab_status(&tid, cx));
+                            }
+                            if let Some(ref drawer) = this.snippet_drawer {
+                                drawer.update(cx, |d, _| d.set_connection_id(Some(cid)));
+                            }
+                            this.editor
+                                .update(cx, |ed, cx| ed.set_connection(cid, sc, cx));
+                            this.sync_header_dock(cx);
+                            this.sync_status_bar_tx(cx);
                         }
-                        this.editor
-                            .update(cx, |ed, cx| ed.set_connection(cid, sc, cx));
+                        cx.notify();
+                    }
+                    WorkbenchEvent::ActivateTab(id) if id == &tid_for_sub => {
                         this.sync_header_dock(cx);
                         this.sync_status_bar_tx(cx);
+                        this.editor.update(cx, |ed, cx| {
+                            ed.on_tab_activated(cx);
+                            ed.sync_cursor_to_status_bar(cx);
+                        });
+                        cx.notify();
                     }
-                    cx.notify();
-                }
-                WorkbenchEvent::ActivateTab(id) if id == &tid_for_sub => {
-                    this.sync_header_dock(cx);
-                    this.sync_status_bar_tx(cx);
-                    this.editor.update(cx, |ed, cx| {
-                        ed.on_tab_activated(cx);
-                        ed.sync_cursor_to_status_bar(cx);
-                    });
-                    cx.notify();
-                }
-                WorkbenchEvent::CloseTab(id) if id == &tid_for_sub => {
-                    this.close_all_local_overlays(cx);
-                    if this.running {
-                        this.cancel_execution(cx);
+                    WorkbenchEvent::CloseTab(id) if id == &tid_for_sub => {
+                        this.close_all_local_overlays(cx);
+                        if this.running {
+                            this.cancel_execution(cx);
+                        }
+                        if let Some(tx) = this.active_tx.take() {
+                            this.sync_status_bar_tx(cx);
+                            if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
+                                let eng = this.engine.clone();
+                                rt_handle.spawn(async move {
+                                    let _ =
+                                        eng.sql.finish_transaction(&tx.id, false, "desktop").await;
+                                });
+                            }
+                        }
+                        let tid = this.tab_id.clone();
+                        this.app_state.update(cx, |s, _| {
+                            s.clear_tab_running_guards(&tid);
+                        });
                     }
-                    if let Some(tx) = this.active_tx.take() {
-                        this.sync_status_bar_tx(cx);
-                        if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
-                            let eng = this.engine.clone();
-                            rt_handle.spawn(async move {
-                                let _ = eng
-                                    .sql
-                                    .finish_transaction(&tx.id, false, "desktop")
-                                    .await;
-                            });
+                    WorkbenchEvent::LanguageChanged(_) => {
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    }
+                    WorkbenchEvent::HeaderDockActionClicked(action_id)
+                        if this.app_state.read(cx).active_tab_id.as_ref() == Some(&this.tab_id) =>
+                    {
+                        match action_id.as_str() {
+                            "sql.run" => this.trigger_execute(false, window, cx),
+                            "sql.script" => this.trigger_execute(true, window, cx),
+                            "sql.explain" => this.trigger_explain(cx),
+                            "sql.format" => this.format_sql(window, cx),
+                            "sql.cancel" => this.cancel_execution(cx),
+                            "sql.history" => this.open_history(window, cx),
+                            "sql.snippets" => this.open_snippets(window, cx),
+                            "sql.files" => this.open_files(window, cx),
+                            "sql.cmd_window" => {
+                                let cid = this.connection_id;
+                                let sc = this.execution_schema.clone();
+                                let sql = this.editor.read(cx).selected_or_all_sql(cx);
+                                let locale = this.app_state.read(cx).locale();
+                                let tab = DocumentTab {
+                                    id: DocumentTabId::CommandWindow(format!(
+                                        "cmd-{}",
+                                        uuid::Uuid::new_v4().simple()
+                                    )),
+                                    title: ConsoleMsg::TabTitle.get(locale).to_string(),
+                                    connection_id: cid,
+                                    execution_schema: sc,
+                                    dirty: false,
+                                    initial_sql: (!sql.trim().is_empty()).then(|| Arc::from(sql)),
+                                };
+                                this.app_state
+                                    .update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
+                            }
+                            "sql.tx.begin" => this.begin_tx(cx),
+                            "sql.tx.commit" => this.finish_tx(true, cx),
+                            "sql.tx.rollback" => this.finish_tx(false, cx),
+                            "sql.delim.auto" => {
+                                this.editor.update(cx, |ed, cx| ed.set_delimiter(None, cx));
+                                this.sync_header_dock(cx);
+                            }
+                            "sql.delim.semicolon" => {
+                                this.editor
+                                    .update(cx, |ed, cx| ed.set_delimiter(Some(";".into()), cx));
+                                this.sync_header_dock(cx);
+                            }
+                            "sql.delim.go" => {
+                                this.editor
+                                    .update(cx, |ed, cx| ed.set_delimiter(Some("GO".into()), cx));
+                                this.sync_header_dock(cx);
+                            }
+                            "sql.delim.slash" => {
+                                this.editor
+                                    .update(cx, |ed, cx| ed.set_delimiter(Some("/".into()), cx));
+                                this.sync_header_dock(cx);
+                            }
+                            _ => {}
                         }
                     }
-                    let tid = this.tab_id.clone();
-                    this.app_state.update(cx, |s, _| {
-                        s.clear_tab_running_guards(&tid);
-                    });
+                    _ => {}
                 }
-                WorkbenchEvent::LanguageChanged(_) => {
-                    this.sync_header_dock(cx);
-                    cx.notify();
-                }
-                WorkbenchEvent::HeaderDockActionClicked(action_id)
-                    if this.app_state.read(cx).active_tab_id.as_ref() == Some(&this.tab_id) =>
-                {
-                    match action_id.as_str() {
-                        "sql.run" => this.trigger_execute(false, window, cx),
-                        "sql.script" => this.trigger_execute(true, window, cx),
-                        "sql.explain" => this.trigger_explain(cx),
-                        "sql.format" => this.format_sql(window, cx),
-                        "sql.cancel" => this.cancel_execution(cx),
-                        "sql.history" => this.open_history(window, cx),
-                        "sql.snippets" => this.open_snippets(window, cx),
-                        "sql.files" => this.open_files(window, cx),
-                        "sql.cmd_window" => {
-                            let cid = this.connection_id;
-                            let sc = this.execution_schema.clone();
-                            let sql = this.editor.read(cx).selected_or_all_sql(cx);
-                            let locale = this.app_state.read(cx).locale();
-                            let tab = DocumentTab {
-                                id: DocumentTabId::CommandWindow(format!(
-                                    "cmd-{}",
-                                    uuid::Uuid::new_v4().simple()
-                                )),
-                                title: ConsoleMsg::TabTitle.get(locale).to_string(),
-                                connection_id: cid,
-                                execution_schema: sc,
-                                dirty: false,
-                                initial_sql: (!sql.trim().is_empty()).then(|| Arc::from(sql)),
-                            };
-                            this.app_state
-                                .update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
-                        }
-                        "sql.tx.begin" => this.begin_tx(cx),
-                        "sql.tx.commit" => this.finish_tx(true, cx),
-                        "sql.tx.rollback" => this.finish_tx(false, cx),
-                        "sql.delim.auto" => {
-                            this.editor.update(cx, |ed, cx| ed.set_delimiter(None, cx));
-                            this.sync_header_dock(cx);
-                        }
-                        "sql.delim.semicolon" => {
-                            this.editor
-                                .update(cx, |ed, cx| ed.set_delimiter(Some(";".into()), cx));
-                            this.sync_header_dock(cx);
-                        }
-                        "sql.delim.go" => {
-                            this.editor
-                                .update(cx, |ed, cx| ed.set_delimiter(Some("GO".into()), cx));
-                            this.sync_header_dock(cx);
-                        }
-                        "sql.delim.slash" => {
-                            this.editor
-                                .update(cx, |ed, cx| ed.set_delimiter(Some("/".into()), cx));
-                            this.sync_header_dock(cx);
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-        });
+            },
+        );
 
         // 缓冲区立即同步，工作台合并短时间内的磁盘写入；非文本变更（悬停、计时、弹窗）不触发重提取。
         let editor_tab_id = tab_id.clone();
@@ -587,7 +596,12 @@ impl SqlWorkspaceView {
             .update(cx, |grid, cx| grid.evict_results_for_memory(cx))
     }
 
-    pub fn append_text_to_editor(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn append_text_to_editor(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.editor
             .update(cx, |ed, cx| ed.append_text_at_cursor(text, window, cx));
     }
@@ -621,11 +635,25 @@ impl SqlWorkspaceView {
     }
 
     pub fn has_local_overlay_open(&self, cx: &gpui_kit::App) -> bool {
-        self.param_modal.as_ref().is_some_and(|m| m.read(cx).is_open())
-            || self.export_modal.as_ref().is_some_and(|m| m.read(cx).is_open())
-            || self.history_drawer.as_ref().is_some_and(|d| d.read(cx).is_open())
-            || self.snippet_drawer.as_ref().is_some_and(|d| d.read(cx).is_open())
-            || self.file_drawer.as_ref().is_some_and(|d| d.read(cx).is_open())
+        self.param_modal
+            .as_ref()
+            .is_some_and(|m| m.read(cx).is_open())
+            || self
+                .export_modal
+                .as_ref()
+                .is_some_and(|m| m.read(cx).is_open())
+            || self
+                .history_drawer
+                .as_ref()
+                .is_some_and(|d| d.read(cx).is_open())
+            || self
+                .snippet_drawer
+                .as_ref()
+                .is_some_and(|d| d.read(cx).is_open())
+            || self
+                .file_drawer
+                .as_ref()
+                .is_some_and(|d| d.read(cx).is_open())
             || self.results.read(cx).has_open_modal()
     }
 
@@ -968,7 +996,12 @@ impl SqlWorkspaceView {
         self.finish_tx(commit, cx);
     }
 
-    pub fn trigger_execute(&mut self, as_script: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn trigger_execute(
+        &mut self,
+        as_script: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.running || self.is_blocked_by_overlay(cx) {
             return;
         }
@@ -1372,7 +1405,8 @@ impl SqlWorkspaceView {
                             this.active_tx = None;
                             this.sync_status_bar_tx(cx);
                         }
-                        this.results.update(cx, |r, cx| r.set_error(msg.clone(), cx));
+                        this.results
+                            .update(cx, |r, cx| r.set_error(msg.clone(), cx));
                         app_state.update(cx, |s, cx| {
                             s.push_error(
                                 WorkspaceMsg::ErrorSourceSqlWorkspace.get(locale),
@@ -1579,14 +1613,7 @@ impl SqlWorkspaceView {
             let (conn_id, schema) = self.locked_result_target(cx);
             let params = (!self.last_params.is_empty()).then(|| self.last_params.clone());
             self.execute_with_confirmations_on(
-                target_sql,
-                false,
-                params,
-                None,
-                false,
-                conn_id,
-                schema,
-                cx,
+                target_sql, false, params, None, false, conn_id, schema, cx,
             );
         }
     }
@@ -1882,9 +1909,12 @@ impl SqlWorkspaceView {
                 if engine.sql.cancel(&id).await {
                     break;
                 }
-                cx.background_executor().timer(std::time::Duration::from_millis(30)).await;
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(30))
+                    .await;
             }
-        }).detach();
+        })
+        .detach();
     }
 
     fn begin_tx(&mut self, cx: &mut Context<Self>) {
@@ -1941,7 +1971,9 @@ impl SqlWorkspaceView {
                     &tid,
                     WorkspaceStatus {
                         kind: StatusKind::Info,
-                        text: WorkspaceMsg::TooltipManualTxReadonly.get(locale).to_string(),
+                        text: WorkspaceMsg::TooltipManualTxReadonly
+                            .get(locale)
+                            .to_string(),
                         detail: None,
                     },
                     cx,
@@ -2059,7 +2091,12 @@ impl SqlWorkspaceView {
         let tx_conn_id = tx.connection_id;
         cx.spawn(async move |this, cx| {
             let outcome = tokio::runtime::Handle::current()
-                .spawn(async move { engine.sql.finish_transaction(&tx.id, commit, "desktop").await })
+                .spawn(async move {
+                    engine
+                        .sql
+                        .finish_transaction(&tx.id, commit, "desktop")
+                        .await
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.running = false;
@@ -2199,8 +2236,8 @@ impl Render for SqlWorkspaceView {
         let top_chrome_h = SHELL_INSET + TAB_STRIP_HEIGHT + inline_toolbar_h + tx_banner_h;
         let available_h =
             (viewport_h - (SHELL_VERTICAL_CHROME + inline_toolbar_h + tx_banner_h)).max(240.0);
-        let editor_px = (available_h * self.editor_split_ratio)
-            .clamp(120.0, (available_h - 120.0).max(120.0));
+        let editor_px =
+            (available_h * self.editor_split_ratio).clamp(120.0, (available_h - 120.0).max(120.0));
         let has_results_output = self.results.read(cx).has_output(cx);
         let cur_delim = self.editor.read(cx).delimiter.clone();
 
@@ -2513,9 +2550,7 @@ impl Render for SqlWorkspaceView {
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child(res_summary),
                             )
-                            .children(elapsed_badge.map(|(ms, acc)| {
-                                tinted_badge(ms, acc, &tokens)
-                            }))
+                            .children(elapsed_badge.map(|(ms, acc)| tinted_badge(ms, acc, &tokens)))
                             .into_any_element(),
                         div()
                             .flex()
@@ -2527,9 +2562,11 @@ impl Render for SqlWorkspaceView {
                                     IconName::ChevronUp,
                                     Some(WorkspaceMsg::ExpandResults.get(locale).into()),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_results_mode(ResultsPaneMode::Normal, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.set_results_mode(ResultsPaneMode::Normal, cx);
+                                    },
+                                )),
                             )
                             .child(
                                 zql_icon_button("sql-res-max-from-col", IconName::Maximize2)
@@ -2814,19 +2851,36 @@ mod tests {
         let cn = script_status("FAILED", &log, 1, Some("ROLLED_BACK"), Locale::ZhCn);
         assert_eq!(cn.kind, StatusKind::Error);
         for message in ["第 2 条失败", "第 2 行", "成功 1 条", "已回滚"] {
-            assert!(cn.text.contains(message), "missing {message:?} in {:?}", cn.text);
+            assert!(
+                cn.text.contains(message),
+                "missing {message:?} in {:?}",
+                cn.text
+            );
         }
 
         let tw = script_status("FAILED", &log, 1, Some("ROLLED_BACK"), Locale::ZhTw);
         assert_eq!(tw.kind, StatusKind::Error);
         for message in ["第 2 筆失敗", "第 2 行", "成功 1 筆", "已回滾"] {
-            assert!(tw.text.contains(message), "missing {message:?} in {:?}", tw.text);
+            assert!(
+                tw.text.contains(message),
+                "missing {message:?} in {:?}",
+                tw.text
+            );
         }
 
         let en = script_status("FAILED", &log, 1, Some("ROLLED_BACK"), Locale::En);
         assert_eq!(en.kind, StatusKind::Error);
-        for message in ["Statement #2 failed", "line 2", "1 succeeded", "Rolled back"] {
-            assert!(en.text.contains(message), "missing {message:?} in {:?}", en.text);
+        for message in [
+            "Statement #2 failed",
+            "line 2",
+            "1 succeeded",
+            "Rolled back",
+        ] {
+            assert!(
+                en.text.contains(message),
+                "missing {message:?} in {:?}",
+                en.text
+            );
         }
         assert!(!contains_cjk(&en.text));
 
@@ -2934,7 +2988,10 @@ mod tests {
             let st = script_status("CANCELLED", &log, 12, None, locale);
             assert_eq!(st.kind, StatusKind::Info);
             assert!(st.detail.is_none());
-            assert!(st.text.contains(WorkspaceMsg::SqlCancelledStatus.get(locale)));
+            assert!(
+                st.text
+                    .contains(WorkspaceMsg::SqlCancelledStatus.get(locale))
+            );
         }
     }
 
@@ -3063,7 +3120,10 @@ mod tests {
         });
 
         let mut ins_params = HashMap::new();
-        ins_params.insert("name".to_string(), CellValue::String("tx_uncommitted".into()));
+        ins_params.insert(
+            "name".to_string(),
+            CellValue::String("tx_uncommitted".into()),
+        );
         cx.update(|cx| {
             ws.update(cx, |w, cx| {
                 w.execute_with_confirmations(
@@ -3079,13 +3139,20 @@ mod tests {
         pump_until(cx, std::time::Duration::from_secs(3), |cx| {
             cx.update(|cx| {
                 !ws.read(cx).running
-                    && ws.read(cx).active_tx.as_ref().is_some_and(|tx| tx.statement_count >= 1)
+                    && ws
+                        .read(cx)
+                        .active_tx
+                        .as_ref()
+                        .is_some_and(|tx| tx.statement_count >= 1)
             })
         });
 
         // Query inside tx with `:target` param to verify execute_in_transaction_with_params works!
         let mut q_params = HashMap::new();
-        q_params.insert("target".to_string(), CellValue::String("tx_uncommitted".into()));
+        q_params.insert(
+            "target".to_string(),
+            CellValue::String("tx_uncommitted".into()),
+        );
         cx.update(|cx| {
             ws.update(cx, |w, cx| {
                 w.execute_with_confirmations(
@@ -3099,7 +3166,9 @@ mod tests {
             });
         });
         pump_until(cx, std::time::Duration::from_secs(3), |cx| {
-            cx.update(|cx| !ws.read(cx).running && ws.read(cx).results.read(cx).active_result().is_some())
+            cx.update(|cx| {
+                !ws.read(cx).running && ws.read(cx).results.read(cx).active_result().is_some()
+            })
         });
         cx.update(|cx| {
             let res = ws.read(cx).results.read(cx).active_result().unwrap();
@@ -3126,7 +3195,15 @@ mod tests {
             });
         });
         pump_until(cx, std::time::Duration::from_secs(3), |cx| {
-            cx.update(|cx| !ws.read(cx).running && ws.read(cx).results.read(cx).active_result().is_some_and(|r| r.rows.len() == 5))
+            cx.update(|cx| {
+                !ws.read(cx).running
+                    && ws
+                        .read(cx)
+                        .results
+                        .read(cx)
+                        .active_result()
+                        .is_some_and(|r| r.rows.len() == 5)
+            })
         });
 
         cx.update(|cx| {
@@ -3206,7 +3283,10 @@ mod tests {
                 .iter()
                 .find(|a| a.id == "sql.tx.begin")
                 .expect("sql.tx.begin dock action must exist");
-            assert!(begin_action.disabled, "UI-05: readonly connection must disable begin tx");
+            assert!(
+                begin_action.disabled,
+                "UI-05: readonly connection must disable begin tx"
+            );
         });
         // Calling trigger_begin_tx on readonly connection must be refused immediately
         cx.update(|cx| {
@@ -3342,9 +3422,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn p1_dialect_aware_param_modal_and_direct_close_tab_overlay_cleanup(
-        cx: &mut TestAppContext,
-    ) {
+    fn p1_dialect_aware_param_modal_and_direct_close_tab_overlay_cleanup(cx: &mut TestAppContext) {
         cx.background_executor.allow_parking();
         cx.update(gpui_kit::init);
         cx.update(zql_ui_shell::register_keybindings);

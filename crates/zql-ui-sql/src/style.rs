@@ -2,10 +2,7 @@
 
 use gpui_kit::{
     AnyElement, App, ClickEvent, Entity, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window,
-    assets::IconName,
-    component::Icon,
-    div, px,
+    Styled as _, Window, assets::IconName, component::Icon, div, px,
 };
 use zql_ui_shell::{
     AppState, CONTROL_SM, FONT_MD, FONT_SM, ICON_SM, SPACE_MD, SPACE_XS, ThemeTokens,
@@ -13,7 +10,11 @@ use zql_ui_shell::{
 };
 
 /// 按钮内的快捷键键帽（统一委托至 `zql_ui_shell::inline_kbd_chip`，保证修饰符符号与字母光学基线对齐）。
-pub fn keycap(label: impl Into<SharedString>, on_primary: bool, tokens: &ThemeTokens) -> AnyElement {
+pub fn keycap(
+    label: impl Into<SharedString>,
+    on_primary: bool,
+    tokens: &ThemeTokens,
+) -> AnyElement {
     let accent_fg = on_primary.then(|| tokens.primary_foreground());
     inline_kbd_chip(label, accent_fg, tokens).into_any_element()
 }

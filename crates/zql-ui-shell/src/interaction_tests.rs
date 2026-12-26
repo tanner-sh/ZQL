@@ -20,11 +20,7 @@ use gpui_kit::{
     ParentElement as _, Pixels, Point, Render, Styled as _, TestAppContext, Window, WindowHandle,
     assets::IconName,
     base::Root,
-    component::{
-        GlobalState, IndexPath,
-        searchable_list::SearchableListItem,
-        select::SelectState,
-    },
+    component::{GlobalState, IndexPath, searchable_list::SearchableListItem, select::SelectState},
     div, point, px, size,
     test::{TestEventExt as _, TestSupportExt as _, TestWindowExt as _},
 };
@@ -145,7 +141,10 @@ fn plain_and_tone_select_items_support_search_subtitle_disabled_and_display_titl
 #[test]
 fn merge_page_is_linear_deduplicates_case_insensitively_and_marks_objects_loaded() {
     let mut cat = SchemaCatalog::default();
-    assert!(!cat.objects_loaded, "default SchemaCatalog must start unloaded");
+    assert!(
+        !cat.objects_loaded,
+        "default SchemaCatalog must start unloaded"
+    );
     assert!(!cat.truncated);
 
     // 10,000 unique tables + 2,000 case-variant duplicates + 1,000 views = 13,000 inputs
@@ -385,7 +384,9 @@ fn all_six_window_overlay_backdrops_use_unified_dismiss_guard() {
         .next()
         .unwrap();
     assert_eq!(
-        overlays_prod.matches("let host = GuardedOverlayHost {").count(),
+        overlays_prod
+            .matches("let host = GuardedOverlayHost {")
+            .count(),
         2,
         "both ModalShell and DrawerShell must route through GuardedOverlayHost"
     );
@@ -457,7 +458,9 @@ impl Render for DropdownHarness {
 }
 
 #[gpui_kit::test]
-fn dropdown_select_full_width_stretches_and_handles_selection_and_disabled(cx: &mut TestAppContext) {
+fn dropdown_select_full_width_stretches_and_handles_selection_and_disabled(
+    cx: &mut TestAppContext,
+) {
     cx.update(gpui_kit::init);
     cx.update(register_keybindings);
 
@@ -578,11 +581,7 @@ impl Render for OverlayGuardHarness {
                     );
                 }
                 ModalTestKind::ModalSelect => {
-                    let danger = self
-                        .select_state
-                        .read(cx)
-                        .selected_value()
-                        .copied()
+                    let danger = self.select_state.read(cx).selected_value().copied()
                         == Some(Environment::Prod);
                     let body = div().p(px(20.0)).child(
                         styled_form_select(&self.select_state, &tokens, danger)
@@ -1106,7 +1105,8 @@ fn resource_explorer_renders_3000_tables_unthrottled_and_debounces_large_filter(
     });
 
     // Advance background timer past 80ms debounce window and verify filtered virtual tree
-    cx.background_executor.advance_clock(Duration::from_millis(100));
+    cx.background_executor
+        .advance_clock(Duration::from_millis(100));
     dispatch_and_render(window, cx, |_, _| {});
     cx.update(|cx| {
         let view = explorer.read(cx);
@@ -1199,8 +1199,16 @@ fn explorer_show_comments_defaults_false_and_apply_schema_object_remarks_marks_l
         },
     ]);
     state.apply_set_schema_catalog(1, Some("public".into()), Arc::new(cat));
-    let rev_initial = state.schema_catalog_ref(1, Some("public")).unwrap().revision;
-    assert!(!state.schema_catalog_ref(1, Some("public")).unwrap().remarks_loaded);
+    let rev_initial = state
+        .schema_catalog_ref(1, Some("public"))
+        .unwrap()
+        .revision;
+    assert!(
+        !state
+            .schema_catalog_ref(1, Some("public"))
+            .unwrap()
+            .remarks_loaded
+    );
 
     // Empty remarks map still sets `remarks_loaded = true` without bumping revision
     let empty_remarks = std::collections::HashMap::new();
@@ -1228,7 +1236,10 @@ fn explorer_show_comments_defaults_false_and_apply_schema_object_remarks_marks_l
     let rev_after_fill = after_fill.revision;
     assert!(!state.apply_schema_object_remarks(1, Some("public"), &remarks));
     assert_eq!(
-        state.schema_catalog_ref(1, Some("public")).unwrap().revision,
+        state
+            .schema_catalog_ref(1, Some("public"))
+            .unwrap()
+            .revision,
         rev_after_fill
     );
 }
@@ -1409,8 +1420,9 @@ fn tab_strip_watch_fingerprint_ignores_initial_sql_and_detects_meta_changes() {
 
     let fp1 = TabStripWatchFingerprint::from_state(&state);
     // 仅改变后台 SQL 内容（未改变 dirty/title）时标签栏指纹保持不变
-    state.tabs[0].initial_sql =
-        Some(std::sync::Arc::from("SELECT ".to_string() + &"1".repeat(8192)));
+    state.tabs[0].initial_sql = Some(std::sync::Arc::from(
+        "SELECT ".to_string() + &"1".repeat(8192),
+    ));
     let fp2 = TabStripWatchFingerprint::from_state(&state);
     assert_eq!(fp1, fp2);
 
@@ -1664,7 +1676,8 @@ fn command_palette_arrow_keys_follow_grouped_visual_order(cx: &mut TestAppContex
 
     let visual_ids = cx.update(|cx| palette.update(cx, |p, cx| p.visual_command_ids_for_test(cx)));
     assert!(visual_ids.len() >= 4);
-    let initial_sel = cx.update(|cx| palette.update(cx, |p, cx| p.selected_command_id_for_test(cx)));
+    let initial_sel =
+        cx.update(|cx| palette.update(cx, |p, cx| p.selected_command_id_for_test(cx)));
     assert_eq!(initial_sel.as_deref(), Some(visual_ids[0].as_str()));
 
     let q_input = cx.update(|cx| palette.read(cx).query_input_for_test());

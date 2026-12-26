@@ -13,9 +13,7 @@ use crate::{
         matched_text, object_type_badge, tinted_badge, window_overlay,
     },
     select::{DropdownOption, DropdownSelect, DropdownTone},
-    shortcuts::{
-        ALL_SHORTCUT_DESCRIPTORS, ExecuteSql, OpenCommandPalette, OpenObjectSearch,
-    },
+    shortcuts::{ALL_SHORTCUT_DESCRIPTORS, ExecuteSql, OpenCommandPalette, OpenObjectSearch},
     state::{
         AppState, CatalogObjectItem, DocumentTab, DocumentTabId, SchemaCatalog, WorkbenchEvent,
     },
@@ -29,14 +27,15 @@ use gpui_kit::{
     MouseButton, ParentElement as _, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
-    prelude::FluentBuilder as _,
     component::{
         Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
         scroll::ScrollableElement as _,
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 use std::rc::Rc;
 use zql_core::command_palette::{
@@ -141,39 +140,170 @@ const fn guide_entry(
 }
 
 const SHORTCUT_GUIDE_SPEC: &[(ShortcutCategory, ShortcutMsg, &str)] = &[
-    (ShortcutCategory::SqlEditor, ShortcutMsg::SqlExecute, "⌘↵ / Ctrl+↵"),
-    (ShortcutCategory::SqlEditor, ShortcutMsg::SqlExecuteScript, "⌘⇧↵ / Ctrl+Shift+↵"),
-    (ShortcutCategory::SqlEditor, ShortcutMsg::SqlFormat, "⌘⇧F / Ctrl+Shift+F"),
-    (ShortcutCategory::SqlEditor, ShortcutMsg::SqlCompletion, "Ctrl+Space"),
+    (
+        ShortcutCategory::SqlEditor,
+        ShortcutMsg::SqlExecute,
+        "⌘↵ / Ctrl+↵",
+    ),
+    (
+        ShortcutCategory::SqlEditor,
+        ShortcutMsg::SqlExecuteScript,
+        "⌘⇧↵ / Ctrl+Shift+↵",
+    ),
+    (
+        ShortcutCategory::SqlEditor,
+        ShortcutMsg::SqlFormat,
+        "⌘⇧F / Ctrl+Shift+F",
+    ),
+    (
+        ShortcutCategory::SqlEditor,
+        ShortcutMsg::SqlCompletion,
+        "Ctrl+Space",
+    ),
     (ShortcutCategory::SqlEditor, ShortcutMsg::SqlGotoDef, "F12"),
-    (ShortcutCategory::SqlEditor, ShortcutMsg::SqlSave, "⌘S / Ctrl+S"),
-    (ShortcutCategory::TableEditing, ShortcutMsg::TableUndo, "⌘Z / Ctrl+Z"),
-    (ShortcutCategory::TableEditing, ShortcutMsg::TableRedo, "⌘⇧Z / Ctrl+Shift+Z"),
-    (ShortcutCategory::WorkbenchNav, ShortcutMsg::ViewCommandPaletteGuide, "⌘K / Ctrl+K"),
-    (ShortcutCategory::WorkbenchNav, ShortcutMsg::ViewObjectSearch, "⌘P / Ctrl+P"),
-    (ShortcutCategory::WorkbenchNav, ShortcutMsg::ViewToggleExplorer, "⌘B / Ctrl+B"),
-    (ShortcutCategory::WorkbenchNav, ShortcutMsg::ViewNewSqlTab, "Alt+N"),
-    (ShortcutCategory::WorkbenchNav, ShortcutMsg::ViewTabRangeGuide, "Alt+1 ~ Alt+9"),
-    (ShortcutCategory::WorkbenchNav, ShortcutMsg::ViewCloseTab, "⌘W / Ctrl+W"),
-    (ShortcutCategory::WorkbenchNav, ShortcutMsg::ViewCloseModal, "Esc"),
+    (
+        ShortcutCategory::SqlEditor,
+        ShortcutMsg::SqlSave,
+        "⌘S / Ctrl+S",
+    ),
+    (
+        ShortcutCategory::TableEditing,
+        ShortcutMsg::TableUndo,
+        "⌘Z / Ctrl+Z",
+    ),
+    (
+        ShortcutCategory::TableEditing,
+        ShortcutMsg::TableRedo,
+        "⌘⇧Z / Ctrl+Shift+Z",
+    ),
+    (
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewCommandPaletteGuide,
+        "⌘K / Ctrl+K",
+    ),
+    (
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewObjectSearch,
+        "⌘P / Ctrl+P",
+    ),
+    (
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewToggleExplorer,
+        "⌘B / Ctrl+B",
+    ),
+    (
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewNewSqlTab,
+        "Alt+N",
+    ),
+    (
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewTabRangeGuide,
+        "Alt+1 ~ Alt+9",
+    ),
+    (
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewCloseTab,
+        "⌘W / Ctrl+W",
+    ),
+    (
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewCloseModal,
+        "Esc",
+    ),
 ];
 
 pub const SHORTCUT_GUIDE_ENTRIES: &[ShortcutGuideEntry] = &[
-    guide_entry(ShortcutCategory::SqlEditor, ShortcutMsg::SqlExecute, "⌘↵ / Ctrl+↵", Locale::ZhCn),
-    guide_entry(ShortcutCategory::SqlEditor, ShortcutMsg::SqlExecuteScript, "⌘⇧↵ / Ctrl+Shift+↵", Locale::ZhCn),
-    guide_entry(ShortcutCategory::SqlEditor, ShortcutMsg::SqlFormat, "⌘⇧F / Ctrl+Shift+F", Locale::ZhCn),
-    guide_entry(ShortcutCategory::SqlEditor, ShortcutMsg::SqlCompletion, "Ctrl+Space", Locale::ZhCn),
-    guide_entry(ShortcutCategory::SqlEditor, ShortcutMsg::SqlGotoDef, "F12", Locale::ZhCn),
-    guide_entry(ShortcutCategory::SqlEditor, ShortcutMsg::SqlSave, "⌘S / Ctrl+S", Locale::ZhCn),
-    guide_entry(ShortcutCategory::TableEditing, ShortcutMsg::TableUndo, "⌘Z / Ctrl+Z", Locale::ZhCn),
-    guide_entry(ShortcutCategory::TableEditing, ShortcutMsg::TableRedo, "⌘⇧Z / Ctrl+Shift+Z", Locale::ZhCn),
-    guide_entry(ShortcutCategory::WorkbenchNav, ShortcutMsg::ViewCommandPaletteGuide, "⌘K / Ctrl+K", Locale::ZhCn),
-    guide_entry(ShortcutCategory::WorkbenchNav, ShortcutMsg::ViewObjectSearch, "⌘P / Ctrl+P", Locale::ZhCn),
-    guide_entry(ShortcutCategory::WorkbenchNav, ShortcutMsg::ViewToggleExplorer, "⌘B / Ctrl+B", Locale::ZhCn),
-    guide_entry(ShortcutCategory::WorkbenchNav, ShortcutMsg::ViewNewSqlTab, "Alt+N", Locale::ZhCn),
-    guide_entry(ShortcutCategory::WorkbenchNav, ShortcutMsg::ViewTabRangeGuide, "Alt+1 ~ Alt+9", Locale::ZhCn),
-    guide_entry(ShortcutCategory::WorkbenchNav, ShortcutMsg::ViewCloseTab, "⌘W / Ctrl+W", Locale::ZhCn),
-    guide_entry(ShortcutCategory::WorkbenchNav, ShortcutMsg::ViewCloseModal, "Esc", Locale::ZhCn),
+    guide_entry(
+        ShortcutCategory::SqlEditor,
+        ShortcutMsg::SqlExecute,
+        "⌘↵ / Ctrl+↵",
+        Locale::ZhCn,
+    ),
+    guide_entry(
+        ShortcutCategory::SqlEditor,
+        ShortcutMsg::SqlExecuteScript,
+        "⌘⇧↵ / Ctrl+Shift+↵",
+        Locale::ZhCn,
+    ),
+    guide_entry(
+        ShortcutCategory::SqlEditor,
+        ShortcutMsg::SqlFormat,
+        "⌘⇧F / Ctrl+Shift+F",
+        Locale::ZhCn,
+    ),
+    guide_entry(
+        ShortcutCategory::SqlEditor,
+        ShortcutMsg::SqlCompletion,
+        "Ctrl+Space",
+        Locale::ZhCn,
+    ),
+    guide_entry(
+        ShortcutCategory::SqlEditor,
+        ShortcutMsg::SqlGotoDef,
+        "F12",
+        Locale::ZhCn,
+    ),
+    guide_entry(
+        ShortcutCategory::SqlEditor,
+        ShortcutMsg::SqlSave,
+        "⌘S / Ctrl+S",
+        Locale::ZhCn,
+    ),
+    guide_entry(
+        ShortcutCategory::TableEditing,
+        ShortcutMsg::TableUndo,
+        "⌘Z / Ctrl+Z",
+        Locale::ZhCn,
+    ),
+    guide_entry(
+        ShortcutCategory::TableEditing,
+        ShortcutMsg::TableRedo,
+        "⌘⇧Z / Ctrl+Shift+Z",
+        Locale::ZhCn,
+    ),
+    guide_entry(
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewCommandPaletteGuide,
+        "⌘K / Ctrl+K",
+        Locale::ZhCn,
+    ),
+    guide_entry(
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewObjectSearch,
+        "⌘P / Ctrl+P",
+        Locale::ZhCn,
+    ),
+    guide_entry(
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewToggleExplorer,
+        "⌘B / Ctrl+B",
+        Locale::ZhCn,
+    ),
+    guide_entry(
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewNewSqlTab,
+        "Alt+N",
+        Locale::ZhCn,
+    ),
+    guide_entry(
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewTabRangeGuide,
+        "Alt+1 ~ Alt+9",
+        Locale::ZhCn,
+    ),
+    guide_entry(
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewCloseTab,
+        "⌘W / Ctrl+W",
+        Locale::ZhCn,
+    ),
+    guide_entry(
+        ShortcutCategory::WorkbenchNav,
+        ShortcutMsg::ViewCloseModal,
+        "Esc",
+        Locale::ZhCn,
+    ),
 ];
 
 /// Return localized shortcut guide entries for `locale`.
@@ -204,47 +334,255 @@ pub fn default_workbench_commands_for(has_connection: bool, locale: Locale) -> V
         section: section.get(locale).into(),
         keywords: Some(palette_command_keywords(id).into()),
         hint: hint.map(str::to_string),
-        disabled_reason: if requires_conn { need_conn.clone() } else { None },
+        disabled_reason: if requires_conn {
+            need_conn.clone()
+        } else {
+            None
+        },
     };
     vec![
         // SQL Workspace
-        mk("sql.new_tab", PaletteMsg::CmdSqlNewTab, PaletteMsg::SecSqlWorkspace, Some("Alt+N"), true),
-        mk("sql.new_cmd_window", PaletteMsg::CmdSqlNewCmdWindow, PaletteMsg::SecSqlWorkspace, None, true),
-        mk("sql.execute", PaletteMsg::CmdSqlExecute, PaletteMsg::SecSqlWorkspace, Some("⌘↵"), true),
-        mk("sql.execute_script", PaletteMsg::CmdSqlExecuteScript, PaletteMsg::SecSqlWorkspace, Some("⌘⇧↵"), true),
-        mk("sql.format", PaletteMsg::CmdSqlFormat, PaletteMsg::SecSqlWorkspace, Some("⌘⇧F"), true),
-        mk("sql.explain", PaletteMsg::CmdSqlExplain, PaletteMsg::SecSqlWorkspace, None, true),
-        mk("sql.goto_def", PaletteMsg::CmdSqlGotoDef, PaletteMsg::SecSqlWorkspace, Some("F12"), true),
-        mk("sql.history", PaletteMsg::CmdSqlHistory, PaletteMsg::SecSqlWorkspace, None, true),
-        mk("sql.snippets", PaletteMsg::CmdSqlSnippets, PaletteMsg::SecSqlWorkspace, None, true),
-        mk("sql.files", PaletteMsg::CmdSqlFiles, PaletteMsg::SecSqlWorkspace, None, true),
+        mk(
+            "sql.new_tab",
+            PaletteMsg::CmdSqlNewTab,
+            PaletteMsg::SecSqlWorkspace,
+            Some("Alt+N"),
+            true,
+        ),
+        mk(
+            "sql.new_cmd_window",
+            PaletteMsg::CmdSqlNewCmdWindow,
+            PaletteMsg::SecSqlWorkspace,
+            None,
+            true,
+        ),
+        mk(
+            "sql.execute",
+            PaletteMsg::CmdSqlExecute,
+            PaletteMsg::SecSqlWorkspace,
+            Some("⌘↵"),
+            true,
+        ),
+        mk(
+            "sql.execute_script",
+            PaletteMsg::CmdSqlExecuteScript,
+            PaletteMsg::SecSqlWorkspace,
+            Some("⌘⇧↵"),
+            true,
+        ),
+        mk(
+            "sql.format",
+            PaletteMsg::CmdSqlFormat,
+            PaletteMsg::SecSqlWorkspace,
+            Some("⌘⇧F"),
+            true,
+        ),
+        mk(
+            "sql.explain",
+            PaletteMsg::CmdSqlExplain,
+            PaletteMsg::SecSqlWorkspace,
+            None,
+            true,
+        ),
+        mk(
+            "sql.goto_def",
+            PaletteMsg::CmdSqlGotoDef,
+            PaletteMsg::SecSqlWorkspace,
+            Some("F12"),
+            true,
+        ),
+        mk(
+            "sql.history",
+            PaletteMsg::CmdSqlHistory,
+            PaletteMsg::SecSqlWorkspace,
+            None,
+            true,
+        ),
+        mk(
+            "sql.snippets",
+            PaletteMsg::CmdSqlSnippets,
+            PaletteMsg::SecSqlWorkspace,
+            None,
+            true,
+        ),
+        mk(
+            "sql.files",
+            PaletteMsg::CmdSqlFiles,
+            PaletteMsg::SecSqlWorkspace,
+            None,
+            true,
+        ),
         // SQL Transaction
-        mk("sql.tx.begin", PaletteMsg::CmdSqlTxBegin, PaletteMsg::SecSqlTransaction, None, true),
-        mk("sql.tx.commit", PaletteMsg::CmdSqlTxCommit, PaletteMsg::SecSqlTransaction, None, true),
-        mk("sql.tx.rollback", PaletteMsg::CmdSqlTxRollback, PaletteMsg::SecSqlTransaction, None, true),
+        mk(
+            "sql.tx.begin",
+            PaletteMsg::CmdSqlTxBegin,
+            PaletteMsg::SecSqlTransaction,
+            None,
+            true,
+        ),
+        mk(
+            "sql.tx.commit",
+            PaletteMsg::CmdSqlTxCommit,
+            PaletteMsg::SecSqlTransaction,
+            None,
+            true,
+        ),
+        mk(
+            "sql.tx.rollback",
+            PaletteMsg::CmdSqlTxRollback,
+            PaletteMsg::SecSqlTransaction,
+            None,
+            true,
+        ),
         // Navigation & View
-        mk("view.object_search", PaletteMsg::CmdViewObjectSearch, PaletteMsg::SecNavigationView, Some("⌘P"), true),
-        mk("view.toggle_explorer", PaletteMsg::CmdViewToggleExplorer, PaletteMsg::SecNavigationView, Some("⌘B"), false),
-        mk("view.refresh_metadata", PaletteMsg::CmdViewRefreshMetadata, PaletteMsg::SecNavigationView, None, true),
-        mk("view.reopen_closed_tab", PaletteMsg::CmdViewReopenClosedTab, PaletteMsg::SecNavigationView, None, false),
-        mk("view.error_center", PaletteMsg::CmdViewErrorCenter, PaletteMsg::SecNavigationView, None, false),
-        mk("view.toggle_theme", PaletteMsg::CmdViewToggleTheme, PaletteMsg::SecNavigationView, None, false),
-        mk("view.shortcuts", PaletteMsg::CmdViewShortcuts, PaletteMsg::SecNavigationView, Some("?"), false),
+        mk(
+            "view.object_search",
+            PaletteMsg::CmdViewObjectSearch,
+            PaletteMsg::SecNavigationView,
+            Some("⌘P"),
+            true,
+        ),
+        mk(
+            "view.toggle_explorer",
+            PaletteMsg::CmdViewToggleExplorer,
+            PaletteMsg::SecNavigationView,
+            Some("⌘B"),
+            false,
+        ),
+        mk(
+            "view.refresh_metadata",
+            PaletteMsg::CmdViewRefreshMetadata,
+            PaletteMsg::SecNavigationView,
+            None,
+            true,
+        ),
+        mk(
+            "view.reopen_closed_tab",
+            PaletteMsg::CmdViewReopenClosedTab,
+            PaletteMsg::SecNavigationView,
+            None,
+            false,
+        ),
+        mk(
+            "view.error_center",
+            PaletteMsg::CmdViewErrorCenter,
+            PaletteMsg::SecNavigationView,
+            None,
+            false,
+        ),
+        mk(
+            "view.toggle_theme",
+            PaletteMsg::CmdViewToggleTheme,
+            PaletteMsg::SecNavigationView,
+            None,
+            false,
+        ),
+        mk(
+            "view.shortcuts",
+            PaletteMsg::CmdViewShortcuts,
+            PaletteMsg::SecNavigationView,
+            Some("?"),
+            false,
+        ),
         // Desktop Management Tools (all desktop sections, excluding Users / Access)
-        mk("mgmt.connections", PaletteMsg::CmdMgmtConnections, PaletteMsg::SecManagement, None, false),
-        mk("mgmt.backups", PaletteMsg::CmdMgmtBackups, PaletteMsg::SecManagement, None, true),
-        mk("mgmt.sessions", PaletteMsg::CmdMgmtSessions, PaletteMsg::SecManagement, None, true),
-        mk("mgmt.server_info", PaletteMsg::CmdMgmtServerInfo, PaletteMsg::SecManagement, None, true),
-        mk("mgmt.schema_diff", PaletteMsg::CmdMgmtSchemaDiff, PaletteMsg::SecManagement, None, false),
-        mk("mgmt.schema_snapshots", PaletteMsg::CmdMgmtSchemaSnapshots, PaletteMsg::SecManagement, None, true),
-        mk("mgmt.data_diff", PaletteMsg::CmdMgmtDataDiff, PaletteMsg::SecManagement, None, false),
-        mk("mgmt.schema_export", PaletteMsg::CmdMgmtSchemaExport, PaletteMsg::SecManagement, None, true),
-        mk("mgmt.scheduled_exports", PaletteMsg::CmdMgmtScheduledExports, PaletteMsg::SecManagement, None, true),
-        mk("mgmt.data_transfer", PaletteMsg::CmdMgmtDataTransfer, PaletteMsg::SecManagement, None, false),
-        mk("mgmt.migration", PaletteMsg::CmdMgmtMigration, PaletteMsg::SecManagement, None, false),
-        mk("mgmt.data_search", PaletteMsg::CmdMgmtDataSearch, PaletteMsg::SecManagement, None, false),
-        mk("mgmt.mcp", PaletteMsg::CmdMgmtMcp, PaletteMsg::SecManagement, None, false),
-        mk("mgmt.audit", PaletteMsg::CmdMgmtAudit, PaletteMsg::SecManagement, None, false),
+        mk(
+            "mgmt.connections",
+            PaletteMsg::CmdMgmtConnections,
+            PaletteMsg::SecManagement,
+            None,
+            false,
+        ),
+        mk(
+            "mgmt.backups",
+            PaletteMsg::CmdMgmtBackups,
+            PaletteMsg::SecManagement,
+            None,
+            true,
+        ),
+        mk(
+            "mgmt.sessions",
+            PaletteMsg::CmdMgmtSessions,
+            PaletteMsg::SecManagement,
+            None,
+            true,
+        ),
+        mk(
+            "mgmt.server_info",
+            PaletteMsg::CmdMgmtServerInfo,
+            PaletteMsg::SecManagement,
+            None,
+            true,
+        ),
+        mk(
+            "mgmt.schema_diff",
+            PaletteMsg::CmdMgmtSchemaDiff,
+            PaletteMsg::SecManagement,
+            None,
+            false,
+        ),
+        mk(
+            "mgmt.schema_snapshots",
+            PaletteMsg::CmdMgmtSchemaSnapshots,
+            PaletteMsg::SecManagement,
+            None,
+            true,
+        ),
+        mk(
+            "mgmt.data_diff",
+            PaletteMsg::CmdMgmtDataDiff,
+            PaletteMsg::SecManagement,
+            None,
+            false,
+        ),
+        mk(
+            "mgmt.schema_export",
+            PaletteMsg::CmdMgmtSchemaExport,
+            PaletteMsg::SecManagement,
+            None,
+            true,
+        ),
+        mk(
+            "mgmt.scheduled_exports",
+            PaletteMsg::CmdMgmtScheduledExports,
+            PaletteMsg::SecManagement,
+            None,
+            true,
+        ),
+        mk(
+            "mgmt.data_transfer",
+            PaletteMsg::CmdMgmtDataTransfer,
+            PaletteMsg::SecManagement,
+            None,
+            false,
+        ),
+        mk(
+            "mgmt.migration",
+            PaletteMsg::CmdMgmtMigration,
+            PaletteMsg::SecManagement,
+            None,
+            false,
+        ),
+        mk(
+            "mgmt.data_search",
+            PaletteMsg::CmdMgmtDataSearch,
+            PaletteMsg::SecManagement,
+            None,
+            false,
+        ),
+        mk(
+            "mgmt.mcp",
+            PaletteMsg::CmdMgmtMcp,
+            PaletteMsg::SecManagement,
+            None,
+            false,
+        ),
+        mk(
+            "mgmt.audit",
+            PaletteMsg::CmdMgmtAudit,
+            PaletteMsg::SecManagement,
+            None,
+            false,
+        ),
     ]
 }
 
@@ -310,18 +648,16 @@ pub struct CommandPaletteModal {
 }
 
 impl CommandPaletteModal {
-    pub fn new(
-        app_state: Entity<AppState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let initial_locale = app_state.read(cx).locale();
         let query_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(PaletteMsg::CommandPlaceholder.get(initial_locale))
         });
-        let input_sub = cx.subscribe_in(&query_input, window, |this, _, ev: &InputEvent, window, cx| {
-            match ev {
+        let input_sub = cx.subscribe_in(
+            &query_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
                     let (_, visual_flat) = this.filtered_grouped(cx);
                     this.selected_idx = move_command_selection(None, 1, &visual_flat);
@@ -332,8 +668,8 @@ impl CommandPaletteModal {
                     this.execute_selected(window, cx);
                 }
                 _ => {}
-            }
-        });
+            },
+        );
         let lang_sub = cx.subscribe_in(
             &app_state,
             window,
@@ -402,7 +738,11 @@ impl CommandPaletteModal {
         let (_, visual_flat) = self.filtered_grouped(cx);
         let idx = self
             .selected_idx
-            .filter(|&i| visual_flat.get(i).is_some_and(|s| s.command.disabled_reason.is_none()))
+            .filter(|&i| {
+                visual_flat
+                    .get(i)
+                    .is_some_and(|s| s.command.disabled_reason.is_none())
+            })
             .or_else(|| move_command_selection(None, 1, &visual_flat));
         if let Some(idx) = idx
             && let Some(sc) = visual_flat.get(idx)
@@ -816,34 +1156,36 @@ impl Render for CommandPaletteModal {
         });
         let view_weak_key = cx.entity().downgrade();
         let extra_key = Rc::new(
-            move |ev: &KeyDownEvent, _window: &mut Window, cx: &mut gpui_kit::App| {
-                match ev.keystroke.key.as_str() {
-                    "down" => {
-                        cx.stop_propagation();
-                        let _ = view_weak_key.update(cx, |this, cx| {
-                            if this.show_shortcuts_guide {
-                                return;
-                            }
-                            let (_, visual_flat) = this.filtered_grouped(cx);
-                            this.selected_idx =
-                                move_command_selection(this.selected_idx, 1, &visual_flat);
-                            cx.notify();
-                        });
-                    }
-                    "up" => {
-                        cx.stop_propagation();
-                        let _ = view_weak_key.update(cx, |this, cx| {
-                            if this.show_shortcuts_guide {
-                                return;
-                            }
-                            let (_, visual_flat) = this.filtered_grouped(cx);
-                            this.selected_idx =
-                                move_command_selection(this.selected_idx, -1, &visual_flat);
-                            cx.notify();
-                        });
-                    }
-                    _ => {}
+            move |ev: &KeyDownEvent, _window: &mut Window, cx: &mut gpui_kit::App| match ev
+                .keystroke
+                .key
+                .as_str()
+            {
+                "down" => {
+                    cx.stop_propagation();
+                    let _ = view_weak_key.update(cx, |this, cx| {
+                        if this.show_shortcuts_guide {
+                            return;
+                        }
+                        let (_, visual_flat) = this.filtered_grouped(cx);
+                        this.selected_idx =
+                            move_command_selection(this.selected_idx, 1, &visual_flat);
+                        cx.notify();
+                    });
                 }
+                "up" => {
+                    cx.stop_propagation();
+                    let _ = view_weak_key.update(cx, |this, cx| {
+                        if this.show_shortcuts_guide {
+                            return;
+                        }
+                        let (_, visual_flat) = this.filtered_grouped(cx);
+                        this.selected_idx =
+                            move_command_selection(this.selected_idx, -1, &visual_flat);
+                        cx.notify();
+                    });
+                }
+                _ => {}
             },
         );
 
@@ -851,7 +1193,11 @@ impl Render for CommandPaletteModal {
         let vp_w: f32 = vp.width.into();
         let vp_h: f32 = vp.height.into();
         let card_w = clamp_modal_width(PALETTE_WIDTH, vp_w);
-        let top_offset = if vp_h >= 400.0 { PALETTE_TOP_OFFSET } else { 16.0 };
+        let top_offset = if vp_h >= 400.0 {
+            PALETTE_TOP_OFFSET
+        } else {
+            16.0
+        };
         let card_h = clamp_modal_height(CMD_PALETTE_HEIGHT, (vp_h - top_offset).max(200.0));
 
         let backdrop = guard_overlay_backdrop(
@@ -1010,7 +1356,8 @@ pub(crate) fn resolve_object_search_catalog_ref(
 ) -> Option<(i64, Option<&str>, &SchemaCatalog)> {
     if let Some(tab) = state.active_tab()
         && matches!(tab.id, DocumentTabId::Sql(_))
-        && let Some(cat) = state.schema_catalog_ref(tab.connection_id, tab.execution_schema.as_deref())
+        && let Some(cat) =
+            state.schema_catalog_ref(tab.connection_id, tab.execution_schema.as_deref())
     {
         return Some((tab.connection_id, tab.execution_schema.as_deref(), cat));
     }
@@ -1090,7 +1437,10 @@ pub(crate) fn compute_top_object_matches(
         scored.truncate(OBJECT_SEARCH_TOP_LIMIT);
     }
     scored.sort_by(cmp);
-    scored.into_iter().map(|(_, _, item)| item.clone()).collect()
+    scored
+        .into_iter()
+        .map(|(_, _, item)| item.clone())
+        .collect()
 }
 
 /// Object Search Palette (`Ctrl/Cmd+P`) for instant cross-type DB object jumping (Data / Structure / Source).
@@ -1108,29 +1458,28 @@ pub struct ObjectSearchModal {
 }
 
 impl ObjectSearchModal {
-    pub fn new(
-        app_state: Entity<AppState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let initial_locale = app_state.read(cx).locale();
         let query_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(PaletteMsg::ObjectPlaceholder.get(initial_locale))
         });
-        let input_sub = cx.subscribe_in(&query_input, window, |this, _, ev: &InputEvent, _, cx| {
-            match ev {
-                InputEvent::Change => {
-                    this.selected_idx = 0;
-                    this.scroll_handle.scroll_to_item(0);
-                    cx.notify();
-                }
-                InputEvent::PressEnter { .. } => {
-                    this.open_selected(false, cx);
-                }
-                _ => {}
-            }
-        });
+        let input_sub =
+            cx.subscribe_in(
+                &query_input,
+                window,
+                |this, _, ev: &InputEvent, _, cx| match ev {
+                    InputEvent::Change => {
+                        this.selected_idx = 0;
+                        this.scroll_handle.scroll_to_item(0);
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.open_selected(false, cx);
+                    }
+                    _ => {}
+                },
+            );
         let lang_sub = cx.subscribe_in(
             &app_state,
             window,
@@ -1195,7 +1544,12 @@ impl ObjectSearchModal {
         &self.cached_matches
     }
 
-    fn open_item(&mut self, item: &CatalogObjectItem, structure_only: bool, cx: &mut Context<Self>) {
+    fn open_item(
+        &mut self,
+        item: &CatalogObjectItem,
+        structure_only: bool,
+        cx: &mut Context<Self>,
+    ) {
         let locale = self.app_state.read(cx).locale();
         let obj_ref = ObjectRef {
             connection_id: item.connection_id,
@@ -1545,7 +1899,11 @@ impl Render for ObjectSearchModal {
         let vp_w: f32 = vp.width.into();
         let vp_h: f32 = vp.height.into();
         let card_w = clamp_modal_width(PALETTE_WIDTH, vp_w);
-        let top_offset = if vp_h >= 400.0 { PALETTE_TOP_OFFSET } else { 16.0 };
+        let top_offset = if vp_h >= 400.0 {
+            PALETTE_TOP_OFFSET
+        } else {
+            16.0
+        };
         let card_h = clamp_modal_height(OBJ_SEARCH_HEIGHT, (vp_h - top_offset).max(200.0));
 
         let backdrop = guard_overlay_backdrop(
@@ -1580,7 +1938,8 @@ impl Render for ObjectSearchModal {
                             this.close(cx);
                         }))
                         .on_action(cx.listener(|this, _: &OpenCommandPalette, _, cx| {
-                            this.app_state.update(cx, |s, cx| s.open_command_palette(cx));
+                            this.app_state
+                                .update(cx, |s, cx| s.open_command_palette(cx));
                         }))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(|_, _, cx| cx.stop_propagation())

@@ -903,7 +903,9 @@ pub fn format_unsupported_export_format(other: &str) -> String {
             format!("不支援的匯出格式「{other}」（支援 csv/json/sql/xml/markdown/xlsx）。")
         }
         Locale::En => {
-            format!("Unsupported export format \"{other}\" (supported: csv/json/sql/xml/markdown/xlsx).")
+            format!(
+                "Unsupported export format \"{other}\" (supported: csv/json/sql/xml/markdown/xlsx)."
+            )
         }
     }
 }

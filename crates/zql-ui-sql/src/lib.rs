@@ -32,11 +32,6 @@ pub use export_modal::{
     SqlExportModal, SqlExportScope, cell_value_looks_truncated, result_has_truncated_cells,
 };
 pub use gpui_kit;
-pub use zql_core;
-pub use zql_dialects;
-pub use zql_engine;
-pub use zql_store;
-pub use zql_ui_shell;
 pub use params_modal::{ParamSubmitCallback, ParamValueType, SqlParameterModal};
 pub use result_grid::{
     EditCellCallback, ExportCallback, PageCallback, PaneModeCallback, PushdownChangeCallback,
@@ -44,21 +39,29 @@ pub use result_grid::{
     StageEditOutcome, ViewCellCallback, cell_matches_filter_rule, parse_edited_cell_value,
 };
 pub use workspace::{ResultsPaneMode, SqlWorkspaceView};
+pub use zql_core;
+pub use zql_dialects;
+pub use zql_engine;
+pub use zql_store;
+pub use zql_ui_shell;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zql_core::{
-        CellRows, CellValue, ResultColumn, SqlResult,
-        join_inference::JoinColumn,
-    };
+    use zql_core::{CellRows, CellValue, ResultColumn, SqlResult, join_inference::JoinColumn};
     use zql_ui_shell::{CatalogObjectItem, SchemaCatalog, ThemeTokens};
 
     #[test]
     fn param_value_type_parsing_and_null() {
         assert_eq!(ParamValueType::Int.parse("42", false), CellValue::Int(42));
-        assert_eq!(ParamValueType::Float.parse("3.5", false), CellValue::Float(3.5));
-        assert_eq!(ParamValueType::Bool.parse("true", false), CellValue::Bool(true));
+        assert_eq!(
+            ParamValueType::Float.parse("3.5", false),
+            CellValue::Float(3.5)
+        );
+        assert_eq!(
+            ParamValueType::Bool.parse("true", false),
+            CellValue::Bool(true)
+        );
         assert_eq!(ParamValueType::String.parse("abc", true), CellValue::Null);
     }
 
@@ -100,10 +103,16 @@ mod tests {
             ),
         ];
 
-        let join_items =
-            compute_sql_completions("SELECT * FROM users JOIN orders ON", Some(&catalog), &cols, "");
+        let join_items = compute_sql_completions(
+            "SELECT * FROM users JOIN orders ON",
+            Some(&catalog),
+            &cols,
+            "",
+        );
         assert!(
-            join_items.iter().any(|c| c.kind == "JOIN" && c.label.contains("user_id")),
+            join_items
+                .iter()
+                .any(|c| c.kind == "JOIN" && c.label.contains("user_id")),
             "expected smart JOIN suggestion, got {join_items:?}"
         );
 
@@ -183,12 +192,16 @@ mod tests {
         assert_eq!(next, "SELECT");
         assert_eq!(cur, 6);
 
-        let (mid, mid_cur) = apply_completion_to_text("SELECT us FROM users", 9, &CompletionItem {
-            label: "user_id".into(),
-            insert_text: "user_id".into(),
-            kind: "COL",
-            detail: None,
-        });
+        let (mid, mid_cur) = apply_completion_to_text(
+            "SELECT us FROM users",
+            9,
+            &CompletionItem {
+                label: "user_id".into(),
+                insert_text: "user_id".into(),
+                kind: "COL",
+                detail: None,
+            },
+        );
         assert_eq!(mid, "SELECT user_id FROM users");
         assert_eq!(mid_cur, 14);
 
@@ -198,12 +211,12 @@ mod tests {
             kind: "JOIN",
             detail: None,
         };
-        let (joined, _) = apply_completion_to_text(
-            "SELECT * FROM users JOIN orders ON",
-            34,
-            &join_item,
+        let (joined, _) =
+            apply_completion_to_text("SELECT * FROM users JOIN orders ON", 34, &join_item);
+        assert_eq!(
+            joined,
+            "SELECT * FROM users JOIN orders ON orders.user_id = users.id"
         );
-        assert_eq!(joined, "SELECT * FROM users JOIN orders ON orders.user_id = users.id");
 
         let tbls = extract_referenced_tables(
             "SELECT * FROM public.\"users\" u LEFT JOIN `orders` o ON o.user_id = u.id",
@@ -313,7 +326,10 @@ mod tests {
                 },
             ],
             rows: CellRows::from(vec![
-                vec![CellValue::Int(18), CellValue::String("a@example.com".into())],
+                vec![
+                    CellValue::Int(18),
+                    CellValue::String("a@example.com".into()),
+                ],
                 vec![CellValue::Int(30), CellValue::Null],
                 vec![CellValue::Int(45), CellValue::String("boss@corp.io".into())],
             ]),
@@ -375,7 +391,8 @@ mod tests {
     fn format_sql_for_selection_formats_only_selected_fragment_and_falls_back_to_whole() {
         let doc = "select 1;\n\nselect id, name from users where active = 1;";
         let second_start = doc.find("select id").unwrap();
-        let target = format_sql_for_selection(doc, second_start, doc.len(), zql_core::DbType::MySql);
+        let target =
+            format_sql_for_selection(doc, second_start, doc.len(), zql_core::DbType::MySql);
         match target {
             FormatSqlTarget::Selection {
                 start,
@@ -426,8 +443,16 @@ mod tests {
             comment: None,
         });
         let items = compute_sql_completions("SELECT ", Some(&catalog), &[], "");
-        assert!(items.iter().any(|i| i.label == "v_active_users" && i.kind == "VIEW"));
-        assert!(items.iter().any(|i| i.label == "seq_order_id" && i.kind == "SEQ"));
+        assert!(
+            items
+                .iter()
+                .any(|i| i.label == "v_active_users" && i.kind == "VIEW")
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| i.label == "seq_order_id" && i.kind == "SEQ")
+        );
     }
 
     /// 端到端无头渲染回归：验证收口至 `zql-ui-shell` 规范原语后的浮层壳（`ModalShell` / `DrawerShell` /
@@ -500,7 +525,13 @@ mod tests {
         let window = cx.open_window(size(px(1100.), px(720.)), |window, cx| {
             let state = cx.new(|_| AppState::new(None));
             let tab_id = state.update(cx, |s, cx| {
-                s.open_new_sql_tab(1, Some("main".into()), None, Some("SELECT * FROM users".into()), cx)
+                s.open_new_sql_tab(
+                    1,
+                    Some("main".into()),
+                    None,
+                    Some("SELECT * FROM users".into()),
+                    cx,
+                )
             });
             let ws = cx.new(|cx| {
                 SqlWorkspaceView::new(
@@ -565,13 +596,7 @@ mod tests {
             });
             let param_modal = cx.new(|cx| SqlParameterModal::new(state.clone(), cx));
             param_modal.update(cx, |m, cx| {
-                m.open_for_params(
-                    &["uid".into()],
-                    &HashMap::new(),
-                    |_, _, _| {},
-                    window,
-                    cx,
-                );
+                m.open_for_params(&["uid".into()], &HashMap::new(), |_, _, _| {}, window, cx);
             });
             ws.update(cx, |w, cx| {
                 w.param_modal = Some(param_modal);
@@ -582,9 +607,7 @@ mod tests {
             window.render_frame(cx);
 
             // Also verify SqlExportModal directly with selected rows + format/scope Selects + BOM Switch
-            let exp = cx.new(|cx| {
-                SqlExportModal::new(engine.clone(), state.clone(), window, cx)
-            });
+            let exp = cx.new(|cx| SqlExportModal::new(engine.clone(), state.clone(), window, cx));
             exp.update(cx, |m, cx| {
                 m.open_for(
                     SqlExportContext {
@@ -593,7 +616,10 @@ mod tests {
                         sql: "SELECT * FROM users".into(),
                         params: HashMap::new(),
                         result: Arc::new(sample_result.clone()),
-                        selected_rows: vec![vec![CellValue::Int(1), CellValue::String("Alice".into())]],
+                        selected_rows: vec![vec![
+                            CellValue::Int(1),
+                            CellValue::String("Alice".into()),
+                        ]],
                     },
                     window,
                     cx,

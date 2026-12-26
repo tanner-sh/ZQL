@@ -130,7 +130,9 @@ pub fn format_agent_conn_unauthorized(agent_id: &str, connection_id: i64) -> Str
         Locale::ZhCn => format!("MCP 代理「{agent_id}」未获授权访问连接 #{connection_id}。"),
         Locale::ZhTw => format!("MCP 代理程式「{agent_id}」未獲授權存取連線 #{connection_id}。"),
         Locale::En => {
-            format!("MCP agent \"{agent_id}\" is not authorized to access connection #{connection_id}.")
+            format!(
+                "MCP agent \"{agent_id}\" is not authorized to access connection #{connection_id}."
+            )
         }
     }
 }
@@ -156,8 +158,12 @@ pub fn format_agent_conn_level_insufficient(
 
 pub fn format_agent_prod_denied(agent_id: &str, connection_name: &str) -> String {
     match current_locale() {
-        Locale::ZhCn => format!("MCP 代理「{agent_id}」禁止访问生产环境连接「{connection_name}」。"),
-        Locale::ZhTw => format!("MCP 代理程式「{agent_id}」禁止存取正式環境連線「{connection_name}」。"),
+        Locale::ZhCn => {
+            format!("MCP 代理「{agent_id}」禁止访问生产环境连接「{connection_name}」。")
+        }
+        Locale::ZhTw => {
+            format!("MCP 代理程式「{agent_id}」禁止存取正式環境連線「{connection_name}」。")
+        }
         Locale::En => format!(
             "MCP agent \"{agent_id}\" is not allowed to access production connection \"{connection_name}\"."
         ),
@@ -169,7 +175,9 @@ pub fn format_agent_conn_mgmt_denied(agent_id: &str) -> String {
         Locale::ZhCn => format!("MCP 代理「{agent_id}」未开启连接管理权限。"),
         Locale::ZhTw => format!("MCP 代理程式「{agent_id}」未開啟連線管理權限。"),
         Locale::En => {
-            format!("MCP agent \"{agent_id}\" does not have connection management permission enabled.")
+            format!(
+                "MCP agent \"{agent_id}\" does not have connection management permission enabled."
+            )
         }
     }
 }
@@ -325,9 +333,15 @@ pub fn format_export_size_exceeded(bytes: usize, max_kb: i32) -> String {
 
 pub fn format_invalid_transaction_mode(other: &str) -> String {
     match current_locale() {
-        Locale::ZhCn => format!("无效的 transactionMode「{other}」（支持 AUTOCOMMIT | BATCH | SCRIPT）。"),
-        Locale::ZhTw => format!("無效的 transactionMode「{other}」（支援 AUTOCOMMIT | BATCH | SCRIPT）。"),
-        Locale::En => format!("Invalid transactionMode \"{other}\" (expected AUTOCOMMIT | BATCH | SCRIPT)."),
+        Locale::ZhCn => {
+            format!("无效的 transactionMode「{other}」（支持 AUTOCOMMIT | BATCH | SCRIPT）。")
+        }
+        Locale::ZhTw => {
+            format!("無效的 transactionMode「{other}」（支援 AUTOCOMMIT | BATCH | SCRIPT）。")
+        }
+        Locale::En => {
+            format!("Invalid transactionMode \"{other}\" (expected AUTOCOMMIT | BATCH | SCRIPT).")
+        }
     }
 }
 
@@ -341,8 +355,12 @@ pub fn format_invalid_eof_action(other: &str) -> String {
 
 pub fn format_agent_script_query_denied(agent_id: &str, task_id: i64) -> String {
     match current_locale() {
-        Locale::ZhCn => format!("MCP 代理「{agent_id}」无权查询非本代理提交的脚本任务 #{task_id}。"),
-        Locale::ZhTw => format!("MCP 代理程式「{agent_id}」無權查詢非本代理程式提交的指令碼任務 #{task_id}。"),
+        Locale::ZhCn => {
+            format!("MCP 代理「{agent_id}」无权查询非本代理提交的脚本任务 #{task_id}。")
+        }
+        Locale::ZhTw => {
+            format!("MCP 代理程式「{agent_id}」無權查詢非本代理程式提交的指令碼任務 #{task_id}。")
+        }
         Locale::En => format!(
             "MCP agent \"{agent_id}\" is not allowed to query script task #{task_id} submitted by another agent."
         ),
@@ -351,8 +369,12 @@ pub fn format_agent_script_query_denied(agent_id: &str, task_id: i64) -> String 
 
 pub fn format_agent_script_cancel_denied(agent_id: &str, task_id: i64) -> String {
     match current_locale() {
-        Locale::ZhCn => format!("MCP 代理「{agent_id}」无权取消非本代理提交的脚本任务 #{task_id}。"),
-        Locale::ZhTw => format!("MCP 代理程式「{agent_id}」無權取消非本代理程式提交的指令碼任務 #{task_id}。"),
+        Locale::ZhCn => {
+            format!("MCP 代理「{agent_id}」无权取消非本代理提交的脚本任务 #{task_id}。")
+        }
+        Locale::ZhTw => {
+            format!("MCP 代理程式「{agent_id}」無權取消非本代理程式提交的指令碼任務 #{task_id}。")
+        }
         Locale::En => format!(
             "MCP agent \"{agent_id}\" is not allowed to cancel script task #{task_id} submitted by another agent."
         ),
@@ -395,7 +417,9 @@ pub fn format_update_prod_confirm_required(name: &str) -> String {
             format!("修改或提升为生产连接「{name}」需要传入 productionConfirmation=\"{name}\"。")
         }
         Locale::ZhTw => {
-            format!("修改或提升為正式環境連線「{name}」需要傳入 productionConfirmation=\"{name}\"。")
+            format!(
+                "修改或提升為正式環境連線「{name}」需要傳入 productionConfirmation=\"{name}\"。"
+            )
         }
         Locale::En => format!(
             "Modifying or promoting production connection \"{name}\" requires productionConfirmation=\"{name}\"."

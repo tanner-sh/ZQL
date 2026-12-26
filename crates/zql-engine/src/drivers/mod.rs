@@ -14,17 +14,17 @@ pub(crate) mod summary;
 pub mod unsupported;
 
 use async_trait::async_trait;
-use zql_core::{
-    CellRows, CellValue, ColumnInfo, DbType, DriverComponentState, DriverMode, ExtraResultSet, ForeignKeyInfo, IndexInfo,
-    ResultColumn, RoutineParameterMeta, RoutineParameterMode, SchemaObjectKind, ZqlError,
-    ZqlResult,
-};
-use zql_dialects::SqlSplitter;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+use zql_core::{
+    CellRows, CellValue, ColumnInfo, DbType, DriverComponentState, DriverMode, ExtraResultSet,
+    ForeignKeyInfo, IndexInfo, ResultColumn, RoutineParameterMeta, RoutineParameterMode,
+    SchemaObjectKind, ZqlError, ZqlResult,
+};
+use zql_dialects::SqlSplitter;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -229,7 +229,10 @@ fn redact_tns_passwords(input: &str) -> String {
 /// Locate the `@` separating optional Oracle `user/pass` credentials from the host/TNS target,
 /// ignoring any `@` inside `?query` / `#fragment` and allowing `@` inside the password itself.
 fn find_oracle_target_at(after_driver: &str) -> Option<usize> {
-    let pre_query = after_driver.split(['?', '#']).next().unwrap_or(after_driver);
+    let pre_query = after_driver
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(after_driver);
     pre_query.rfind('@')
 }
 
@@ -275,11 +278,7 @@ fn redact_oracle_thin_credentials(input: &str) -> String {
     let Some((user, _pass)) = creds.split_once('/') else {
         return input.to_string();
     };
-    format!(
-        "{}{user}/***{}",
-        &input[..cred_start],
-        &rest[at_rel..]
-    )
+    format!("{}{user}/***{}", &input[..cred_start], &rest[at_rel..])
 }
 
 fn redact_authority_password(input: &str) -> String {
@@ -512,7 +511,9 @@ pub fn parse_endpoint(db_type: DbType, raw_url: &str) -> Option<ParsedEndpoint> 
                 }
             }
         }
-        let cleaned = target_no_query.strip_prefix("//").unwrap_or(target_no_query);
+        let cleaned = target_no_query
+            .strip_prefix("//")
+            .unwrap_or(target_no_query);
         if let Some((host_port, svc)) = cleaned.split_once('/') {
             let (host, port) = split_host_port(host_port, 1521);
             return Some(ParsedEndpoint {
@@ -575,9 +576,7 @@ pub fn parse_endpoint(db_type: DbType, raw_url: &str) -> Option<ParsedEndpoint> 
     // Strip optional `#fragment`
     let after_scheme = after_scheme.split('#').next().unwrap_or(after_scheme);
     // Isolate authority BEFORE searching for `@` so `@` in query params or paths is never misinterpreted (P1-13)
-    let auth_end = after_scheme
-        .find(['/', '?'])
-        .unwrap_or(after_scheme.len());
+    let auth_end = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
     let authority = &after_scheme[..auth_end];
     let tail = &after_scheme[auth_end..];
 
@@ -620,11 +619,12 @@ pub fn rewrite_url_for_tunnel(db_type: DbType, raw_url: &str, local_port: u16) -
         return raw_url.to_string();
     };
     let replacement = format!("127.0.0.1:{local_port}");
-    let (jdbc_prefix, stripped) = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("jdbc:") {
-        (&trimmed[..5], &trimmed[5..])
-    } else {
-        ("", trimmed)
-    };
+    let (jdbc_prefix, stripped) =
+        if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("jdbc:") {
+            (&trimmed[..5], &trimmed[5..])
+        } else {
+            ("", trimmed)
+        };
 
     // 1. SQL Server: `[jdbc:]sqlserver://[userinfo@]host[:port][;params...]`
     if stripped.len() >= 12 && stripped[..12].eq_ignore_ascii_case("sqlserver://") {
@@ -639,7 +639,9 @@ pub fn rewrite_url_for_tunnel(db_type: DbType, raw_url: &str, local_port: u16) -
             .map(|(u, _)| format!("{u}@"))
             .unwrap_or_default();
         return match semi_tail {
-            Some(tail) => format!("{jdbc_prefix}{scheme_part}{userinfo_prefix}{replacement};{tail}"),
+            Some(tail) => {
+                format!("{jdbc_prefix}{scheme_part}{userinfo_prefix}{replacement};{tail}")
+            }
             None => format!("{jdbc_prefix}{scheme_part}{userinfo_prefix}{replacement}"),
         };
     }
@@ -881,10 +883,7 @@ pub trait DbSession: Send + Sync {
     async fn activate_namespace(&self, namespace: &str) -> ZqlResult<()>;
 
     async fn list_namespaces(&self) -> ZqlResult<Vec<String>>;
-    async fn list_objects(
-        &self,
-        namespace: Option<&str>,
-    ) -> ZqlResult<Vec<RawObjectSummary>>;
+    async fn list_objects(&self, namespace: Option<&str>) -> ZqlResult<Vec<RawObjectSummary>>;
     /// Optional on-demand batch table/view remarks lookup keyed by object name.
     /// Keeps default `list_objects` fast on large schemas while allowing lazy comment hydration.
     async fn list_object_remarks(
@@ -1011,9 +1010,7 @@ async fn prepare_components_inner(
     progress: Option<&tokio::sync::watch::Sender<String>>,
     allow_companion_failure: bool,
 ) -> ZqlResult<Vec<DriverComponentState>> {
-    use crate::i18n::drivers::{
-        DriverMsg, format_create_download_client_failed,
-    };
+    use crate::i18n::drivers::{DriverMsg, format_create_download_client_failed};
     use zql_core::{DriverComponentKind, DriverComponentStatus, ErrorCode};
     static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = INSTALL.lock().await;
@@ -1194,8 +1191,14 @@ pub async fn open_session(params: &ConnectParams) -> ZqlResult<Arc<dyn DbSession
             jdbc_dir,
             extra_jars,
         } => Arc::new(
-            agent::AgentSession::connect_jdbc(&java_bin, &agent_jar, &jdbc_dir, &extra_jars, params)
-                .await?,
+            agent::AgentSession::connect_jdbc(
+                &java_bin,
+                &agent_jar,
+                &jdbc_dir,
+                &extra_jars,
+                params,
+            )
+            .await?,
         ),
     };
 
@@ -1206,11 +1209,21 @@ pub async fn open_session(params: &ConnectParams) -> ZqlResult<Arc<dyn DbSession
         verify_oceanbase_compatibility_mode(params.db_type, session.as_ref()).await?;
     }
 
-    if let Some(init_sql) = params.init_sql.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(init_sql) = params
+        .init_sql
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         for span in SqlSplitter::split_for_classification(init_sql, params.db_type) {
             let stmt = span.sql.as_str();
             session
-                .execute_update(stmt, &[], params.connect_timeout_secs, CancellationToken::new())
+                .execute_update(
+                    stmt,
+                    &[],
+                    params.connect_timeout_secs,
+                    CancellationToken::new(),
+                )
                 .await
                 .map_err(|e| {
                     ZqlError::new(
@@ -1222,7 +1235,12 @@ pub async fn open_session(params: &ConnectParams) -> ZqlResult<Arc<dyn DbSession
         }
     }
 
-    if let Some(ns) = params.default_schema.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ns) = params
+        .default_schema
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         session.activate_namespace(ns).await?;
     }
 
@@ -1257,7 +1275,11 @@ pub(crate) async fn verify_oceanbase_compatibility_mode(
     fn extract_mode_value(res: &RawQueryResult) -> Option<String> {
         let row = res.rows.first()?;
         // `SHOW VARIABLES LIKE ...` returns `(Variable_name, Value)`; single-col queries return `(Value,)`
-        let cell = if row.len() >= 2 { row.get(1) } else { row.first() }?;
+        let cell = if row.len() >= 2 {
+            row.get(1)
+        } else {
+            row.first()
+        }?;
         if cell.is_null() {
             return None;
         }
@@ -1317,7 +1339,13 @@ pub(crate) async fn verify_oceanbase_compatibility_mode(
                             ));
                         }
                         if session
-                            .execute_query("SELECT 1 FROM DUAL", &[], 1, 5, CancellationToken::new())
+                            .execute_query(
+                                "SELECT 1 FROM DUAL",
+                                &[],
+                                1,
+                                5,
+                                CancellationToken::new(),
+                            )
                             .await
                             .is_ok()
                         {
@@ -1407,7 +1435,12 @@ mod tests {
                 DriverMode::Auto,
                 !cfg!(feature = "driver-postgres"),
             ),
-            (DbType::SqlServer, "", DriverMode::Auto, !cfg!(feature = "driver-mssql")),
+            (
+                DbType::SqlServer,
+                "",
+                DriverMode::Auto,
+                !cfg!(feature = "driver-mssql"),
+            ),
             (DbType::SqlServer, "", DriverMode::JdbcAgent, true),
             (DbType::Oracle, "", DriverMode::ExternalAgent, false),
             (DbType::Dameng, "", DriverMode::Native, false),
@@ -1418,21 +1451,37 @@ mod tests {
 
     #[test]
     fn parses_and_rewrites_urls_for_ssh_tunnel() {
-        let ep = parse_endpoint(DbType::PostgreSql, "jdbc:postgresql://db.internal:5432/prod?sslmode=require").unwrap();
+        let ep = parse_endpoint(
+            DbType::PostgreSql,
+            "jdbc:postgresql://db.internal:5432/prod?sslmode=require",
+        )
+        .unwrap();
         assert_eq!(ep.host, "db.internal");
         assert_eq!(ep.port, 5432);
         assert_eq!(ep.database, "prod");
         assert_eq!(
-            rewrite_url_for_tunnel(DbType::PostgreSql, "jdbc:postgresql://db.internal:5432/prod", 40123),
+            rewrite_url_for_tunnel(
+                DbType::PostgreSql,
+                "jdbc:postgresql://db.internal:5432/prod",
+                40123
+            ),
             "jdbc:postgresql://127.0.0.1:40123/prod"
         );
 
-        let ms = parse_endpoint(DbType::SqlServer, "jdbc:sqlserver://mssql.local:1433;databaseName=erp").unwrap();
+        let ms = parse_endpoint(
+            DbType::SqlServer,
+            "jdbc:sqlserver://mssql.local:1433;databaseName=erp",
+        )
+        .unwrap();
         assert_eq!(ms.host, "mssql.local");
         assert_eq!(ms.port, 1433);
         assert_eq!(ms.database, "erp");
 
-        let ora = parse_endpoint(DbType::Oracle, "jdbc:oracle:thin:@//ora.local:1521/ORCLPDB1").unwrap();
+        let ora = parse_endpoint(
+            DbType::Oracle,
+            "jdbc:oracle:thin:@//ora.local:1521/ORCLPDB1",
+        )
+        .unwrap();
         assert_eq!(ora.host, "ora.local");
         assert_eq!(ora.port, 1521);
         assert_eq!(ora.database, "ORCLPDB1");
@@ -1556,7 +1605,11 @@ mod tests {
         assert_eq!(ipv6.host, "::1");
         assert_eq!(ipv6.port, 5432);
         assert_eq!(
-            rewrite_url_for_tunnel(DbType::PostgreSql, "jdbc:postgresql://[::1]:5432/prod", 40125),
+            rewrite_url_for_tunnel(
+                DbType::PostgreSql,
+                "jdbc:postgresql://[::1]:5432/prod",
+                40125
+            ),
             "jdbc:postgresql://127.0.0.1:40125/prod"
         );
         // `@` in query parameters must not split authority (P1-13)
@@ -1569,7 +1622,10 @@ mod tests {
         assert_eq!(with_query_at.port, 5432);
         assert_eq!(with_query_at.database, "prod");
         assert_eq!(
-            with_query_at.params.get("applicationName").map(String::as_str),
+            with_query_at
+                .params
+                .get("applicationName")
+                .map(String::as_str),
             Some("ops@corp")
         );
         assert_eq!(
@@ -1595,7 +1651,10 @@ mod tests {
             "jdbc:clickhouse://ch.internal:8443/analytics",
             40127,
         );
-        assert_eq!(ch_tunnel_8443, "jdbc:clickhouse:https://127.0.0.1:40127/analytics");
+        assert_eq!(
+            ch_tunnel_8443,
+            "jdbc:clickhouse:https://127.0.0.1:40127/analytics"
+        );
         let ch_tunnel_ep = parse_endpoint(DbType::ClickHouse, &ch_tunnel_8443).unwrap();
         assert!(clickhouse_endpoint_uses_tls(&ch_tunnel_ep));
     }
@@ -1656,7 +1715,9 @@ mod tests {
             "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(HOST=ora)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=orcl)(PASSWORD=***)))"
         );
         assert_eq!(
-            sanitize_jdbc_url_for_display("jdbc:mysql://host:3306/db?pwd=123&applicationName=ops@corp"),
+            sanitize_jdbc_url_for_display(
+                "jdbc:mysql://host:3306/db?pwd=123&applicationName=ops@corp"
+            ),
             "jdbc:mysql://host:3306/db?pwd=***&applicationName=ops@corp"
         );
         assert_eq!(
@@ -1673,7 +1734,9 @@ mod tests {
 
         #[async_trait]
         impl DbSession for MockObSession {
-            async fn ping(&self) -> ZqlResult<()> { Ok(()) }
+            async fn ping(&self) -> ZqlResult<()> {
+                Ok(())
+            }
             async fn server_info(&self) -> ZqlResult<DatabaseServerInfo> {
                 Ok(DatabaseServerInfo {
                     db_type: DbType::OceanBaseMySql,
@@ -1708,25 +1771,75 @@ mod tests {
                 }
                 Ok(RawQueryResult::default())
             }
-            async fn execute_update(&self, _sql: &str, _params: &[CellValue], _t: u64, _c: CancellationToken) -> ZqlResult<i64> { Ok(0) }
-            async fn begin_transaction(&self) -> ZqlResult<()> { Ok(()) }
-            async fn commit_transaction(&self) -> ZqlResult<()> { Ok(()) }
-            async fn rollback_transaction(&self) -> ZqlResult<()> { Ok(()) }
-            async fn current_namespace(&self) -> ZqlResult<Option<String>> { Ok(None) }
-            async fn activate_namespace(&self, _ns: &str) -> ZqlResult<()> { Ok(()) }
-            async fn list_namespaces(&self) -> ZqlResult<Vec<String>> { Ok(vec![]) }
-            async fn list_objects(&self, _ns: Option<&str>) -> ZqlResult<Vec<RawObjectSummary>> { Ok(vec![]) }
-            async fn inspect_columns(&self, _ns: Option<&str>, _t: &str) -> ZqlResult<Vec<ColumnInfo>> { Ok(vec![]) }
-            async fn inspect_indexes(&self, _ns: Option<&str>, _t: &str) -> ZqlResult<Vec<IndexInfo>> { Ok(vec![]) }
-            async fn inspect_foreign_keys(&self, _ns: Option<&str>, _t: &str) -> ZqlResult<Vec<ForeignKeyInfo>> { Ok(vec![]) }
-            async fn inspect_ddl(&self, _ns: Option<&str>, _o: &str) -> ZqlResult<Option<String>> { Ok(None) }
+            async fn execute_update(
+                &self,
+                _sql: &str,
+                _params: &[CellValue],
+                _t: u64,
+                _c: CancellationToken,
+            ) -> ZqlResult<i64> {
+                Ok(0)
+            }
+            async fn begin_transaction(&self) -> ZqlResult<()> {
+                Ok(())
+            }
+            async fn commit_transaction(&self) -> ZqlResult<()> {
+                Ok(())
+            }
+            async fn rollback_transaction(&self) -> ZqlResult<()> {
+                Ok(())
+            }
+            async fn current_namespace(&self) -> ZqlResult<Option<String>> {
+                Ok(None)
+            }
+            async fn activate_namespace(&self, _ns: &str) -> ZqlResult<()> {
+                Ok(())
+            }
+            async fn list_namespaces(&self) -> ZqlResult<Vec<String>> {
+                Ok(vec![])
+            }
+            async fn list_objects(&self, _ns: Option<&str>) -> ZqlResult<Vec<RawObjectSummary>> {
+                Ok(vec![])
+            }
+            async fn inspect_columns(
+                &self,
+                _ns: Option<&str>,
+                _t: &str,
+            ) -> ZqlResult<Vec<ColumnInfo>> {
+                Ok(vec![])
+            }
+            async fn inspect_indexes(
+                &self,
+                _ns: Option<&str>,
+                _t: &str,
+            ) -> ZqlResult<Vec<IndexInfo>> {
+                Ok(vec![])
+            }
+            async fn inspect_foreign_keys(
+                &self,
+                _ns: Option<&str>,
+                _t: &str,
+            ) -> ZqlResult<Vec<ForeignKeyInfo>> {
+                Ok(vec![])
+            }
+            async fn inspect_ddl(&self, _ns: Option<&str>, _o: &str) -> ZqlResult<Option<String>> {
+                Ok(None)
+            }
         }
 
         let oracle_tenant = MockObSession { ob_mode: "oracle" };
         let mysql_tenant = MockObSession { ob_mode: "mysql" };
 
-        assert!(verify_oceanbase_compatibility_mode(DbType::OceanBaseMySql, &mysql_tenant).await.is_ok());
-        assert!(verify_oceanbase_compatibility_mode(DbType::OceanBaseOracle, &oracle_tenant).await.is_ok());
+        assert!(
+            verify_oceanbase_compatibility_mode(DbType::OceanBaseMySql, &mysql_tenant)
+                .await
+                .is_ok()
+        );
+        assert!(
+            verify_oceanbase_compatibility_mode(DbType::OceanBaseOracle, &oracle_tenant)
+                .await
+                .is_ok()
+        );
 
         let err1 = verify_oceanbase_compatibility_mode(DbType::OceanBaseMySql, &oracle_tenant)
             .await
@@ -1772,7 +1885,11 @@ mod tests {
             .await
             .err()
             .unwrap();
-            assert!(!pg_err.message.contains(secret), "pg leaked: {}", pg_err.message);
+            assert!(
+                !pg_err.message.contains(secret),
+                "pg leaked: {}",
+                pg_err.message
+            );
         }
 
         #[cfg(feature = "driver-mysql")]
@@ -1784,7 +1901,11 @@ mod tests {
             .await
             .err()
             .unwrap();
-            assert!(!mysql_err.message.contains(secret), "mysql leaked: {}", mysql_err.message);
+            assert!(
+                !mysql_err.message.contains(secret),
+                "mysql leaked: {}",
+                mysql_err.message
+            );
         }
 
         #[cfg(feature = "driver-mssql")]
@@ -1796,7 +1917,11 @@ mod tests {
             .await
             .err()
             .unwrap();
-            assert!(!mssql_err.message.contains(secret), "mssql leaked: {}", mssql_err.message);
+            assert!(
+                !mssql_err.message.contains(secret),
+                "mssql leaked: {}",
+                mssql_err.message
+            );
         }
 
         #[cfg(feature = "driver-clickhouse")]
@@ -1808,7 +1933,11 @@ mod tests {
             .await
             .err()
             .unwrap();
-            assert!(!ch_err.message.contains(secret), "clickhouse leaked: {}", ch_err.message);
+            assert!(
+                !ch_err.message.contains(secret),
+                "clickhouse leaked: {}",
+                ch_err.message
+            );
         }
     }
 }

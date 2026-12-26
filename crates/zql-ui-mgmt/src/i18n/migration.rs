@@ -550,7 +550,10 @@ pub fn format_supported_dialects(count: usize, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("支持 {count} 种数据库方言"),
         Locale::ZhTw => format!("支援 {count} 種資料庫方言"),
-        Locale::En => format!("{count} Supported {}", en_plural(count, "Dialect", "Dialects")),
+        Locale::En => format!(
+            "{count} Supported {}",
+            en_plural(count, "Dialect", "Dialects")
+        ),
     }
 }
 
@@ -572,12 +575,7 @@ pub fn format_artifact_selected_label(
     }
 }
 
-pub fn format_artifact_menu_item(
-    id: i64,
-    name: &str,
-    table_count: i64,
-    locale: Locale,
-) -> String {
+pub fn format_artifact_menu_item(id: i64, name: &str, table_count: i64, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("#{id} {name} ({table_count} 表)"),
         Locale::ZhTw => format!("#{id} {name} ({table_count} 資料表)"),

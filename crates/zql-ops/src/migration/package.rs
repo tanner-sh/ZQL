@@ -31,7 +31,6 @@ use crate::i18n::migration as i18n;
 use crate::i18n::migration::MigrationMsg;
 use base64::Engine as _;
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
-use zql_core::{CellValue, ColumnInfo, DbType, ErrorCode, ZqlError, ZqlResult, ObjectDetail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -40,6 +39,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zql_core::{CellValue, ColumnInfo, DbType, ErrorCode, ObjectDetail, ZqlError, ZqlResult};
 
 const PACKAGE_IO_BUF_BYTES: usize = 256 * 1024;
 const PART_STREAM_BUF_BYTES: usize = 64 * 1024;
@@ -181,12 +181,14 @@ impl ZqlbCell {
             Self::StreamBlob(b) => {
                 let len = b.len() as u64;
                 let chunks = len.div_ceil(STREAM_CHUNK_SIZE as u64);
-                6u64.saturating_add(len).saturating_add(chunks.saturating_mul(4))
+                6u64.saturating_add(len)
+                    .saturating_add(chunks.saturating_mul(4))
             }
             Self::StreamClob(s) => {
                 let len = s.len() as u64;
                 let chunks = len.div_ceil(STREAM_CHUNK_SIZE as u64);
-                6u64.saturating_add(len).saturating_add(chunks.saturating_mul(4))
+                6u64.saturating_add(len)
+                    .saturating_add(chunks.saturating_mul(4))
             }
         }
     }
@@ -262,12 +264,10 @@ impl ZqlbCell {
             | Self::Json(s)
             | Self::StreamClob(s) => CellValue::from(s.as_str()),
             Self::Bool(b) => CellValue::Bool(*b),
-            Self::Bytes(b) | Self::StreamBlob(b) => {
-                CellValue::from(format!(
-                    "base64:{}",
-                    base64::engine::general_purpose::STANDARD.encode(b)
-                ))
-            }
+            Self::Bytes(b) | Self::StreamBlob(b) => CellValue::from(format!(
+                "base64:{}",
+                base64::engine::general_purpose::STANDARD.encode(b)
+            )),
         }
     }
 }
@@ -609,9 +609,7 @@ impl<R: Read> ZqlbPartReader<R> {
     }
 
     fn account_decompressed(&mut self, bytes: usize) -> ZqlResult<()> {
-        self.total_decompressed_bytes = self
-            .total_decompressed_bytes
-            .saturating_add(bytes as u64);
+        self.total_decompressed_bytes = self.total_decompressed_bytes.saturating_add(bytes as u64);
         if self.total_decompressed_bytes > MAX_ZQLB_TOTAL_DECOMPRESSED_BYTES {
             return Err(ZqlError::bad_request(
                 i18n::format_zqlb_total_decompressed_limit(MAX_ZQLB_TOTAL_DECOMPRESSED_BYTES),
@@ -638,9 +636,9 @@ impl<R: Read> ZqlbPartReader<R> {
                 }
                 Ok(Some(row))
             }
-            other => Err(ZqlError::bad_request(
-                i18n::format_zqlb_invalid_row_marker(other),
-            )),
+            other => Err(ZqlError::bad_request(i18n::format_zqlb_invalid_row_marker(
+                other,
+            ))),
         }
     }
 
@@ -778,9 +776,9 @@ impl<R: Read> ZqlbPartReader<R> {
                 let raw = self.read_chunked_stream()?;
                 Ok(ZqlbCell::StreamClob(utf8_from_bytes(raw)?))
             }
-            other => Err(ZqlError::bad_request(
-                i18n::format_zqlb_unknown_cell_tag(other),
-            )),
+            other => Err(ZqlError::bad_request(i18n::format_zqlb_unknown_cell_tag(
+                other,
+            ))),
         }
     }
 }
@@ -967,7 +965,11 @@ impl ZqlPackageWriter {
             files: self.checksums.clone(),
         };
         let cs_bytes = serde_json::to_vec_pretty(&checksums).map_err(json_err)?;
-        self.write_entry("verify/checksums.json", &cs_bytes, CompressionMethod::Deflated)?;
+        self.write_entry(
+            "verify/checksums.json",
+            &cs_bytes,
+            CompressionMethod::Deflated,
+        )?;
 
         let manifest = PackageManifest {
             format_version: i32::from(ZQLB_FORMAT_VERSION),
@@ -982,7 +984,11 @@ impl ZqlPackageWriter {
             parts: self.parts.clone(),
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(json_err)?;
-        self.write_entry("manifest.json", &manifest_bytes, CompressionMethod::Deflated)?;
+        self.write_entry(
+            "manifest.json",
+            &manifest_bytes,
+            CompressionMethod::Deflated,
+        )?;
         let mut inner = self.zip.finish().map_err(zip_err)?;
         inner.flush().map_err(io_err)?;
         Ok(manifest)
@@ -1024,8 +1030,7 @@ pub struct ZqlTableStream<'a> {
 impl<'a> ZqlTableStream<'a> {
     /// Override the per-part uncompressed/decoded rollover threshold (clamped to the 512 MiB reader cap).
     pub fn with_max_part_decompressed_bytes(mut self, max_bytes: u64) -> Self {
-        self.max_part_decompressed_bytes =
-            max_bytes.clamp(1, MAX_ZQLB_TOTAL_DECOMPRESSED_BYTES);
+        self.max_part_decompressed_bytes = max_bytes.clamp(1, MAX_ZQLB_TOTAL_DECOMPRESSED_BYTES);
         self
     }
 
@@ -1067,14 +1072,12 @@ impl<'a> ZqlTableStream<'a> {
             let raw_len = cell.raw_payload_len();
             if raw_len > MAX_ZQLB_CELL_BYTES {
                 let col_name = self.columns.get(idx).map(String::as_str).unwrap_or("?");
-                return Err(ZqlError::bad_request(
-                    i18n::format_zqlb_table_cell_limit(
-                        &self.table_name,
-                        col_name,
-                        raw_len,
-                        MAX_ZQLB_CELL_BYTES,
-                    ),
-                ));
+                return Err(ZqlError::bad_request(i18n::format_zqlb_table_cell_limit(
+                    &self.table_name,
+                    col_name,
+                    raw_len,
+                    MAX_ZQLB_CELL_BYTES,
+                )));
             }
             row_decompressed = row_decompressed.saturating_add(cell.reader_decompressed_bytes());
             row_decoded = row_decoded.saturating_add(cell.reader_decoded_bytes());
@@ -1101,11 +1104,7 @@ impl<'a> ZqlTableStream<'a> {
                 .decompressed_bytes()
                 .saturating_add(row_decompressed)
                 > decomp_cap
-                || self
-                    .part_writer
-                    .decoded_bytes()
-                    .saturating_add(row_decoded)
-                    > decomp_cap
+                || self.part_writer.decoded_bytes().saturating_add(row_decoded) > decomp_cap
                 || self
                     .part_writer
                     .bytes_written()
@@ -1255,8 +1254,8 @@ pub struct ZqlPackageReader {
 impl ZqlPackageReader {
     pub fn open(path: &Path) -> ZqlResult<Self> {
         let file = File::open(path).map_err(io_err)?;
-        let mut archive =
-            ZipArchive::new(BufReader::with_capacity(PACKAGE_IO_BUF_BYTES, file)).map_err(zip_err)?;
+        let mut archive = ZipArchive::new(BufReader::with_capacity(PACKAGE_IO_BUF_BYTES, file))
+            .map_err(zip_err)?;
         let manifest: PackageManifest =
             serde_json::from_slice(&read_zip_entry(&mut archive, "manifest.json")?)
                 .map_err(json_err)?;
@@ -1520,8 +1519,7 @@ fn read_zip_entry(archive: &mut ZipArchive<BufReader<File>>, name: &str) -> ZqlR
 }
 
 fn utf8_from_bytes(bytes: Vec<u8>) -> ZqlResult<String> {
-    String::from_utf8(bytes)
-        .map_err(|e| ZqlError::bad_request(i18n::format_zqlb_utf8_failed(e)))
+    String::from_utf8(bytes).map_err(|e| ZqlError::bad_request(i18n::format_zqlb_utf8_failed(e)))
 }
 
 fn io_err(err: std::io::Error) -> ZqlError {
@@ -1545,7 +1543,10 @@ fn json_err(err: serde_json::Error) -> ZqlError {
 fn is_decimal_or_money_type(type_lower: &str) -> bool {
     let mut inner = type_lower.trim();
     loop {
-        if let Some(rest) = inner.strip_prefix("nullable(").and_then(|s| s.strip_suffix(')')) {
+        if let Some(rest) = inner
+            .strip_prefix("nullable(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
             inner = rest.trim();
             continue;
         }

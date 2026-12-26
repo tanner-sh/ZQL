@@ -4,11 +4,11 @@ use crate::{
     i18n::StoreMsg,
 };
 use chrono::Utc;
-use zql_core::{ErrorCode, McpAccessLevel, ZqlError, ZqlResult};
 use rand::Rng;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use zql_core::{ErrorCode, McpAccessLevel, ZqlError, ZqlResult};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -180,7 +180,9 @@ impl Store {
     }
 
     pub fn save_mcp_configuration(
-        &self, settings: &McpSettings, origins: Option<&[String]>,
+        &self,
+        settings: &McpSettings,
+        origins: Option<&[String]>,
     ) -> ZqlResult<McpSettings> {
         validate_mcp_settings(settings)?;
         let now = Utc::now().to_rfc3339();
@@ -218,10 +220,14 @@ impl Store {
             )
             .map_err(sqlite_err)?;
             if let Some(origins) = origins {
-                conn.execute("DELETE FROM mcp_allowed_origin", []).map_err(sqlite_err)?;
+                conn.execute("DELETE FROM mcp_allowed_origin", [])
+                    .map_err(sqlite_err)?;
                 for origin in origins {
-                    conn.execute("INSERT OR IGNORE INTO mcp_allowed_origin(origin) VALUES (?1)", [origin])
-                        .map_err(sqlite_err)?;
+                    conn.execute(
+                        "INSERT OR IGNORE INTO mcp_allowed_origin(origin) VALUES (?1)",
+                        [origin],
+                    )
+                    .map_err(sqlite_err)?;
                 }
             }
             conn.commit().map_err(sqlite_err)?;
@@ -296,7 +302,10 @@ impl Store {
             .optional()
             .map_err(sqlite_err)?
             .ok_or_else(|| {
-                ZqlError::not_found(ErrorCode::NotFound, format!("MCP agent '{agent_id}' not found"))
+                ZqlError::not_found(
+                    ErrorCode::NotFound,
+                    format!("MCP agent '{agent_id}' not found"),
+                )
             })?
         };
         let connections = load_agent_connections(&conn, &base.1)?;
@@ -428,7 +437,10 @@ impl Store {
     }
 
     pub fn save_mcp_agent(
-        &self, agent_id: &str, grants: &[(i64, McpAccessLevel)], flags: Option<(bool, bool, bool)>,
+        &self,
+        agent_id: &str,
+        grants: &[(i64, McpAccessLevel)],
+        flags: Option<(bool, bool, bool)>,
     ) -> ZqlResult<McpAgentRecord> {
         let now = Utc::now().to_rfc3339();
         {
@@ -520,8 +532,11 @@ impl Store {
 
     pub fn delete_mcp_agent(&self, agent_id: &str) -> ZqlResult<()> {
         let conn = self.lock_conn()?;
-        conn.execute("DELETE FROM mcp_agent WHERE agent_id = ?1", params![agent_id])
-            .map_err(sqlite_err)?;
+        conn.execute(
+            "DELETE FROM mcp_agent WHERE agent_id = ?1",
+            params![agent_id],
+        )
+        .map_err(sqlite_err)?;
         Ok(())
     }
 

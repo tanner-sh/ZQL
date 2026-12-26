@@ -3,13 +3,6 @@ use crate::diff::is_binary_or_lob;
 use crate::i18n::diff_transfer as i18n;
 use crate::i18n::diff_transfer::DiffTransferMsg;
 use chrono::Utc;
-use zql_core::{
-    CellValue, ConnectionProfile, DbType, ErrorCode, ExecutionGuard, ImportConflictMode,
-    StatementKind, ZqlError, ZqlResult,
-};
-use zql_dialects::{DialectRegistry, SqlClassifier};
-use zql_engine::{EngineHub, QueryBatch};
-use zql_store::{NewAuditEvent, SqlFileExecutionRecord, Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -17,6 +10,13 @@ use std::io::{BufWriter, Write};
 use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
+use zql_core::{
+    CellValue, ConnectionProfile, DbType, ErrorCode, ExecutionGuard, ImportConflictMode,
+    StatementKind, ZqlError, ZqlResult,
+};
+use zql_dialects::{DialectRegistry, SqlClassifier};
+use zql_engine::{EngineHub, QueryBatch};
+use zql_store::{NewAuditEvent, SqlFileExecutionRecord, Store};
 
 pub const TRANSFER_STREAM_PAGE_SIZE: usize = 1_000;
 const ORACLE_TRANSFER_INSERT_ALL_MAX_ROWS: usize = 50;
@@ -108,9 +108,8 @@ impl TransferRowCounts {
         let is_mysql_on_duplicate_update = dst_db_type.is_mysql_compatible()
             && conflict_mode == ImportConflictMode::Upsert
             && !conflict.conflict_clause.is_empty();
-        let driver_exact = dst_db_type != DbType::ClickHouse
-            && !is_mysql_on_duplicate_update
-            && affected >= 0;
+        let driver_exact =
+            dst_db_type != DbType::ClickHouse && !is_mysql_on_duplicate_update && affected >= 0;
         if !self.initialized {
             self.count_exact = driver_exact;
             self.initialized = true;
@@ -173,7 +172,12 @@ impl DataTransferService {
         src_dialect: &dyn zql_dialects::DatabaseDialect,
         src_detail: Option<&zql_core::ObjectDetail>,
     ) -> ZqlResult<(String, bool)> {
-        if let Some(sql) = req.source_sql.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(sql) = req
+            .source_sql
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let trimmed = sql.trim_end_matches(';').trim();
             if !SqlClassifier::is_readonly_query(trimmed, src_db_type) {
                 return Err(ZqlError::forbidden(
@@ -182,7 +186,12 @@ impl DataTransferService {
                 ));
             }
             Ok((trimmed.to_string(), true))
-        } else if let Some(tbl) = req.source_table.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        } else if let Some(tbl) = req
+            .source_table
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let q = src_dialect.qualified_name(req.source_schema.as_deref(), tbl);
             let order_cols = build_transfer_order_by_cols(src_dialect, src_detail);
             let sql = if order_cols.is_empty() {
@@ -449,7 +458,10 @@ impl DataTransferService {
         let src_profile = self.store.get_connection(req.source_connection_id)?;
         let dst_profile = self.store.get_connection(req.target_connection_id)?;
 
-        ExecutionGuard::check_production(&src_profile, req.source_production_confirmation.as_deref())?;
+        ExecutionGuard::check_production(
+            &src_profile,
+            req.source_production_confirmation.as_deref(),
+        )?;
         ExecutionGuard::check_execution(
             &dst_profile,
             StatementKind::Mutation,
@@ -485,8 +497,16 @@ impl DataTransferService {
         let dst_dialect = self
             .dialects
             .dialect_for(dst_profile.db_type, &dst_profile.jdbc_url);
-        let src_detail = if req.source_sql.as_deref().map(str::trim).is_none_or(str::is_empty)
-            && let Some(tbl) = req.source_table.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        let src_detail = if req
+            .source_sql
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+            && let Some(tbl) = req
+                .source_table
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         {
             self.engine
                 .metadata
@@ -505,7 +525,11 @@ impl DataTransferService {
         let dst_detail = self
             .engine
             .metadata
-            .object_detail(dst_profile.id, req.target_schema.as_deref(), &req.target_table)
+            .object_detail(
+                dst_profile.id,
+                req.target_schema.as_deref(),
+                &req.target_table,
+            )
             .await?;
         self.ensure_profiles_current(&src_profile, &dst_profile)?;
 
@@ -560,7 +584,9 @@ impl DataTransferService {
                 let tx = tx.clone();
                 async move {
                     tx.send(text).await.map_err(|_| {
-                        ZqlError::internal(i18n::format_transfer_write_script_failed("writer closed"))
+                        ZqlError::internal(i18n::format_transfer_write_script_failed(
+                            "writer closed",
+                        ))
                     })
                 }
             };
@@ -701,8 +727,11 @@ impl DataTransferService {
                     let (rows_staged, stmt_count, mut col_match) = cons_res?;
                     let summary = prod_res?;
                     if col_match.is_none() && !summary.columns.is_empty() {
-                        let matched =
-                            Self::match_columns(&summary.columns, src_detail.as_ref(), &dst_detail)?;
+                        let matched = Self::match_columns(
+                            &summary.columns,
+                            src_detail.as_ref(),
+                            &dst_detail,
+                        )?;
                         let _ = dst_dialect
                             .import_conflict_style(
                                 req.conflict_mode,
@@ -740,11 +769,8 @@ impl DataTransferService {
                             ));
                         }
                         self.ensure_profiles_current(&src_profile, &dst_profile)?;
-                        let page_sql = src_dialect.page_query(
-                            &paged_base,
-                            TRANSFER_STREAM_PAGE_SIZE,
-                            offset,
-                        );
+                        let page_sql =
+                            src_dialect.page_query(&paged_base, TRANSFER_STREAM_PAGE_SIZE, offset);
                         let mut qr = src_pooled
                             .session()
                             .execute_query(
@@ -869,50 +895,52 @@ impl DataTransferService {
 
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let now = Utc::now().to_rfc3339();
-        let execution = self.store.create_sql_file_execution(&SqlFileExecutionRecord {
-            id: 0,
-            connection_id: dst_profile.id,
-            connection_name: dst_profile.name.clone(),
-            target_db_type: dst_profile.db_type.code().into(),
-            file_name,
-            file_path: final_path.display().to_string(),
-            file_size,
-            checksum_sha256: checksum,
-            detected_charset: "UTF-8".into(),
-            statement_delimiter: None,
-            transaction_mode: if dst_dialect.supports_transactions() {
-                "SCRIPT"
-            } else {
-                "AUTOCOMMIT"
-            }
-            .into(),
-            end_of_file_action: "COMMIT".into(),
-            transaction_control_count: 0,
-            opaque_count: 0,
-            commit_count: 0,
-            rollback_count: 0,
-            last_commit_index: None,
-            transaction_outcome: None,
-            status: "READY".into(),
-            phase: Some("READY".into()),
-            processed_bytes: 0,
-            statement_total: stmt_count,
-            statement_done: 0,
-            failed_start_line: None,
-            failed_end_line: None,
-            failed_sql: None,
-            compilation_errors: None,
-            message: Some(i18n::format_transfer_prepared_message(
-                rows_staged,
-                stmt_count,
-            )),
-            cancel_requested: false,
-            actor: actor.into(),
-            owner_agent_id: None,
-            started_at: None,
-            finished_at: None,
-            created_at: now,
-        })?;
+        let execution = self
+            .store
+            .create_sql_file_execution(&SqlFileExecutionRecord {
+                id: 0,
+                connection_id: dst_profile.id,
+                connection_name: dst_profile.name.clone(),
+                target_db_type: dst_profile.db_type.code().into(),
+                file_name,
+                file_path: final_path.display().to_string(),
+                file_size,
+                checksum_sha256: checksum,
+                detected_charset: "UTF-8".into(),
+                statement_delimiter: None,
+                transaction_mode: if dst_dialect.supports_transactions() {
+                    "SCRIPT"
+                } else {
+                    "AUTOCOMMIT"
+                }
+                .into(),
+                end_of_file_action: "COMMIT".into(),
+                transaction_control_count: 0,
+                opaque_count: 0,
+                commit_count: 0,
+                rollback_count: 0,
+                last_commit_index: None,
+                transaction_outcome: None,
+                status: "READY".into(),
+                phase: Some("READY".into()),
+                processed_bytes: 0,
+                statement_total: stmt_count,
+                statement_done: 0,
+                failed_start_line: None,
+                failed_end_line: None,
+                failed_sql: None,
+                compilation_errors: None,
+                message: Some(i18n::format_transfer_prepared_message(
+                    rows_staged,
+                    stmt_count,
+                )),
+                cancel_requested: false,
+                actor: actor.into(),
+                owner_agent_id: None,
+                started_at: None,
+                finished_at: None,
+                created_at: now,
+            })?;
         op_guard.finish();
 
         let _ = self.store.append_audit_log(&NewAuditEvent {
@@ -962,7 +990,10 @@ impl DataTransferService {
         let dst_profile = self.store.get_connection(req.target_connection_id)?;
 
         // Enforce safety gates on BOTH source (read/export) and target (write)
-        ExecutionGuard::check_production(&src_profile, req.source_production_confirmation.as_deref())?;
+        ExecutionGuard::check_production(
+            &src_profile,
+            req.source_production_confirmation.as_deref(),
+        )?;
         ExecutionGuard::check_execution(
             &dst_profile,
             StatementKind::Mutation,
@@ -998,8 +1029,16 @@ impl DataTransferService {
         let dst_dialect = self
             .dialects
             .dialect_for(dst_profile.db_type, &dst_profile.jdbc_url);
-        let src_detail = if req.source_sql.as_deref().map(str::trim).is_none_or(str::is_empty)
-            && let Some(tbl) = req.source_table.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        let src_detail = if req
+            .source_sql
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+            && let Some(tbl) = req
+                .source_table
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         {
             self.engine
                 .metadata
@@ -1019,7 +1058,11 @@ impl DataTransferService {
         let dst_detail = self
             .engine
             .metadata
-            .object_detail(dst_profile.id, req.target_schema.as_deref(), &req.target_table)
+            .object_detail(
+                dst_profile.id,
+                req.target_schema.as_deref(),
+                &req.target_table,
+            )
             .await?;
         self.ensure_profiles_current(&src_profile, &dst_profile)?;
 
@@ -1448,7 +1491,11 @@ mod tests {
         let pg = reg.dialect_for(DbType::PostgreSql, "");
 
         let with_pk = sample_detail(
-            vec![("id", "INTEGER", true), ("name", "TEXT", false), ("raw", "BLOB", false)],
+            vec![
+                ("id", "INTEGER", true),
+                ("name", "TEXT", false),
+                ("raw", "BLOB", false),
+            ],
             vec!["id"],
         );
         assert_eq!(
@@ -1457,7 +1504,11 @@ mod tests {
         );
 
         let no_pk = sample_detail(
-            vec![("code", "TEXT", false), ("payload", "BLOB", false), ("qty", "INT", false)],
+            vec![
+                ("code", "TEXT", false),
+                ("payload", "BLOB", false),
+                ("qty", "INT", false),
+            ],
             vec![],
         );
         assert_eq!(
@@ -1547,16 +1598,11 @@ mod tests {
             vec![("id", "INTEGER", true), ("ID", "INTEGER", false)],
             vec!["id"],
         );
-        let exact_both = DataTransferService::match_columns(
-            &[make_col("id"), make_col("ID")],
-            None,
-            &dst_mixed,
-        )
-        .unwrap();
+        let exact_both =
+            DataTransferService::match_columns(&[make_col("id"), make_col("ID")], None, &dst_mixed)
+                .unwrap();
         assert_eq!(exact_both.matched_columns, vec!["id", "ID"]);
-        assert!(
-            DataTransferService::match_columns(&[make_col("Id")], None, &dst_mixed).is_err()
-        );
+        assert!(DataTransferService::match_columns(&[make_col("Id")], None, &dst_mixed).is_err());
 
         // Case 4: Target generated columns are excluded from INSERT matching and marked skipped
         let mut dst_gen = sample_detail(
@@ -1616,7 +1662,13 @@ mod tests {
 
         // MySQL ON DUPLICATE KEY UPDATE: affected=4 for 2 updated rows must NOT inflate written count to 4
         let mut c_my = TransferRowCounts::default();
-        c_my.record_batch(DbType::MySql, ImportConflictMode::Upsert, &mysql_upsert, 2, 4);
+        c_my.record_batch(
+            DbType::MySql,
+            ImportConflictMode::Upsert,
+            &mysql_upsert,
+            2,
+            4,
+        );
         assert_eq!(c_my.rows_read, 2);
         assert_eq!(c_my.rows_written, 2);
         assert_eq!(c_my.rows_skipped, 0);

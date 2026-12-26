@@ -1,11 +1,11 @@
 use crate::i18n::diff_transfer as i18n;
-use zql_core::schema_export_order::{order_schema_export, ExportOrderEdge, ExportOrderNode};
-use zql_core::ZqlResult;
-use zql_engine::EngineHub;
-use zql_store::{NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use zql_core::ZqlResult;
+use zql_core::schema_export_order::{ExportOrderEdge, ExportOrderNode, order_schema_export};
+use zql_engine::EngineHub;
+use zql_store::{NewAuditEvent, Store};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -45,13 +45,15 @@ impl SchemaExportService {
         selected_names: Option<&[String]>,
         actor: &str,
     ) -> ZqlResult<SchemaExportResponse> {
-        let all = self.engine.metadata.list_all_objects(connection_id, schema).await?;
+        let all = self
+            .engine
+            .metadata
+            .list_all_objects(connection_id, schema)
+            .await?;
         let objects: Vec<_> = all
             .into_iter()
             .filter(|o| match selected_names {
-                Some(sel) if !sel.is_empty() => {
-                    sel.iter().any(|s| s.eq_ignore_ascii_case(&o.name))
-                }
+                Some(sel) if !sel.is_empty() => sel.iter().any(|s| s.eq_ignore_ascii_case(&o.name)),
                 _ => true,
             })
             .collect();
@@ -60,7 +62,11 @@ impl SchemaExportService {
         let mut name_to_key: HashMap<String, String> = HashMap::new();
         let mut key_to_schema: HashMap<String, Option<String>> = HashMap::new();
         for o in &objects {
-            let key = format!("{}:{}", o.object_type.to_ascii_uppercase(), o.name.to_lowercase());
+            let key = format!(
+                "{}:{}",
+                o.object_type.to_ascii_uppercase(),
+                o.name.to_lowercase()
+            );
             name_to_key.insert(o.name.to_lowercase(), key.clone());
             key_to_schema.insert(key.clone(), o.schema_name.clone());
             nodes.push(ExportOrderNode {
@@ -125,14 +131,18 @@ impl SchemaExportService {
             {
                 Ok(ddl) => {
                     let clean = ddl.trim().trim_end_matches(';');
-                    script_parts.push(format!("-- [{}] {} {}\n{};", idx + 1, node.kind, node.name, clean));
+                    script_parts.push(format!(
+                        "-- [{}] {} {}\n{};",
+                        idx + 1,
+                        node.kind,
+                        node.name,
+                        clean
+                    ));
                 }
                 Err(e) => {
                     failed += 1;
                     warnings.push(i18n::format_schema_export_ddl_failed(
-                        &node.kind,
-                        &node.name,
-                        &e.message,
+                        &node.kind, &node.name, &e.message,
                     ));
                 }
             }

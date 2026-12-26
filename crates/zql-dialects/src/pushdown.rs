@@ -1,10 +1,10 @@
 use crate::dialects::sqlserver_bare_order_by_offset;
 use crate::traits::DatabaseDialect;
-use zql_core::{
-    DbType, FilterLogic, FilterOperator, ZqlError, ZqlResult, ResultColumn, SortDirection,
-    TableQuery,
-};
 use std::collections::HashSet;
+use zql_core::{
+    DbType, FilterLogic, FilterOperator, ResultColumn, SortDirection, TableQuery, ZqlError,
+    ZqlResult,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushdownDecision {
@@ -36,7 +36,9 @@ impl SqlResultPushdown {
             return PushdownDecision {
                 can_pushdown: false,
                 fallback_reason: Some(
-                    crate::i18n::DialectMsg::PushdownNotPageableFallback.text().into(),
+                    crate::i18n::DialectMsg::PushdownNotPageableFallback
+                        .text()
+                        .into(),
                 ),
             };
         }
@@ -49,7 +51,9 @@ impl SqlResultPushdown {
             return PushdownDecision {
                 can_pushdown: false,
                 fallback_reason: Some(
-                    crate::i18n::DialectMsg::PushdownCteUnsupportedFallback.text().into(),
+                    crate::i18n::DialectMsg::PushdownCteUnsupportedFallback
+                        .text()
+                        .into(),
                 ),
             };
         }
@@ -188,22 +192,36 @@ impl SqlResultPushdown {
                         format!("({col_q} IS NULL OR {text_expr} <> {p})")
                     }
                     FilterOperator::Contains => {
-                        let pat = format!("%{}%", Self::escape_like_value_for(db_type, &val.to_lowercase()));
+                        let pat = format!(
+                            "%{}%",
+                            Self::escape_like_value_for(db_type, &val.to_lowercase())
+                        );
                         let p = next_placeholder(&mut bind_values, pat);
                         format!("{lower_expr} LIKE {p}{like_escape_clause}")
                     }
                     FilterOperator::NotContains => {
-                        let pat = format!("%{}%", Self::escape_like_value_for(db_type, &val.to_lowercase()));
+                        let pat = format!(
+                            "%{}%",
+                            Self::escape_like_value_for(db_type, &val.to_lowercase())
+                        );
                         let p = next_placeholder(&mut bind_values, pat);
-                        format!("({col_q} IS NULL OR {lower_expr} NOT LIKE {p}{like_escape_clause})")
+                        format!(
+                            "({col_q} IS NULL OR {lower_expr} NOT LIKE {p}{like_escape_clause})"
+                        )
                     }
                     FilterOperator::StartsWith => {
-                        let pat = format!("{}%", Self::escape_like_value_for(db_type, &val.to_lowercase()));
+                        let pat = format!(
+                            "{}%",
+                            Self::escape_like_value_for(db_type, &val.to_lowercase())
+                        );
                         let p = next_placeholder(&mut bind_values, pat);
                         format!("{lower_expr} LIKE {p}{like_escape_clause}")
                     }
                     FilterOperator::EndsWith => {
-                        let pat = format!("%{}", Self::escape_like_value_for(db_type, &val.to_lowercase()));
+                        let pat = format!(
+                            "%{}",
+                            Self::escape_like_value_for(db_type, &val.to_lowercase())
+                        );
                         let p = next_placeholder(&mut bind_values, pat);
                         format!("{lower_expr} LIKE {p}{like_escape_clause}")
                     }
@@ -343,7 +361,12 @@ mod tests {
         assert!(!dec2.can_pushdown);
 
         let mssql = crate::dialects::SqlServerDialect;
-        let dec3 = SqlResultPushdown::evaluate_pushdown(&mssql, "WITH c AS (SELECT 1 AS a) SELECT * FROM c", true, &[col("a")]);
+        let dec3 = SqlResultPushdown::evaluate_pushdown(
+            &mssql,
+            "WITH c AS (SELECT 1 AS a) SELECT * FROM c",
+            true,
+            &[col("a")],
+        );
         assert!(!dec3.can_pushdown);
     }
 
@@ -389,14 +412,34 @@ mod tests {
             }],
         };
 
-        let pushed = SqlResultPushdown::wrap(pg.as_ref(), "SELECT * FROM orders;", &query, true).unwrap();
-        assert!(pushed.sql.starts_with("SELECT * FROM (SELECT * FROM orders) zql_view WHERE "));
-        assert!(pushed.sql.contains("LOWER(CAST(\"note\" AS TEXT)) LIKE $1 ESCAPE '\\'"));
-        assert!(pushed.sql.contains("(\"remark\" IS NULL OR CAST(\"remark\" AS TEXT) = '')"));
+        let pushed =
+            SqlResultPushdown::wrap(pg.as_ref(), "SELECT * FROM orders;", &query, true).unwrap();
+        assert!(
+            pushed
+                .sql
+                .starts_with("SELECT * FROM (SELECT * FROM orders) zql_view WHERE ")
+        );
+        assert!(
+            pushed
+                .sql
+                .contains("LOWER(CAST(\"note\" AS TEXT)) LIKE $1 ESCAPE '\\'")
+        );
+        assert!(
+            pushed
+                .sql
+                .contains("(\"remark\" IS NULL OR CAST(\"remark\" AS TEXT) = '')")
+        );
         assert!(pushed.sql.contains("CAST(\"status\" AS TEXT) IN ($2, $3)"));
-        assert!(pushed.sql.contains("CAST(\"amount\" AS TEXT) BETWEEN $4 AND $5"));
+        assert!(
+            pushed
+                .sql
+                .contains("CAST(\"amount\" AS TEXT) BETWEEN $4 AND $5")
+        );
         assert!(pushed.sql.ends_with("ORDER BY \"id\" DESC"));
-        assert_eq!(pushed.bind_values, vec!["%100\\%\\_ok%", "OPEN", "PAID", "10", "50"]);
+        assert_eq!(
+            pushed.bind_values,
+            vec!["%100\\%\\_ok%", "OPEN", "PAID", "10", "50"]
+        );
     }
 
     #[test]
@@ -424,10 +467,23 @@ mod tests {
                 ],
                 sorts: vec![],
             };
-            let pushed = SqlResultPushdown::wrap(d.as_ref(), "SELECT * FROM users", &query, false).unwrap();
-            assert!(pushed.sql.contains("\"email\" IS NOT NULL"), "{db:?}: {}", pushed.sql);
-            assert!(!pushed.sql.contains("<> ''"), "{db:?} must not emit <> '': {}", pushed.sql);
-            assert!(pushed.sql.contains("\"remark\" IS NULL"), "{db:?}: {}", pushed.sql);
+            let pushed =
+                SqlResultPushdown::wrap(d.as_ref(), "SELECT * FROM users", &query, false).unwrap();
+            assert!(
+                pushed.sql.contains("\"email\" IS NOT NULL"),
+                "{db:?}: {}",
+                pushed.sql
+            );
+            assert!(
+                !pushed.sql.contains("<> ''"),
+                "{db:?} must not emit <> '': {}",
+                pushed.sql
+            );
+            assert!(
+                pushed.sql.contains("\"remark\" IS NULL"),
+                "{db:?}: {}",
+                pushed.sql
+            );
         }
 
         // PostgreSQL placeholder offset avoids colliding with base query $1..$2
@@ -461,7 +517,11 @@ mod tests {
         )
         .unwrap();
         assert!(pushed.sql.contains("= $3"), "got: {}", pushed.sql);
-        assert!(pushed.sql.contains("BETWEEN $4 AND $5"), "got: {}", pushed.sql);
+        assert!(
+            pushed.sql.contains("BETWEEN $4 AND $5"),
+            "got: {}",
+            pushed.sql
+        );
         assert_eq!(pushed.bind_values, vec!["PAID", "10", "90"]);
     }
 
@@ -506,10 +566,24 @@ mod tests {
         // MySQL & MariaDB: ESCAPE '!' so single backslash never eats closing quote
         for db in [DbType::MySql, DbType::MariaDb, DbType::OceanBaseMySql] {
             let d = reg.dialect_for(db, "");
-            let pushed = SqlResultPushdown::wrap(d.as_ref(), "SELECT * FROM items", &make_query(), false).unwrap();
-            assert!(!pushed.sql.contains("ESCAPE '\\'"), "{db:?} must not emit ESCAPE '\\': {}", pushed.sql);
-            assert!(pushed.sql.contains("LIKE ? ESCAPE '!'"), "{db:?}: {}", pushed.sql);
-            assert!(pushed.sql.contains("NOT LIKE ? ESCAPE '!'"), "{db:?}: {}", pushed.sql);
+            let pushed =
+                SqlResultPushdown::wrap(d.as_ref(), "SELECT * FROM items", &make_query(), false)
+                    .unwrap();
+            assert!(
+                !pushed.sql.contains("ESCAPE '\\'"),
+                "{db:?} must not emit ESCAPE '\\': {}",
+                pushed.sql
+            );
+            assert!(
+                pushed.sql.contains("LIKE ? ESCAPE '!'"),
+                "{db:?}: {}",
+                pushed.sql
+            );
+            assert!(
+                pushed.sql.contains("NOT LIKE ? ESCAPE '!'"),
+                "{db:?}: {}",
+                pushed.sql
+            );
             assert_eq!(pushed.bind_values[0], "%a!!b!%c!_d\\e%");
             assert_eq!(pushed.bind_values[1], "%100!%%");
             assert_eq!(pushed.bind_values[2], "pre!_%");
@@ -518,8 +592,14 @@ mod tests {
 
         // ClickHouse: no ESCAPE clause (ClickHouse LIKE rejects ESCAPE), native backslash escaping
         let ch = reg.dialect_for(DbType::ClickHouse, "");
-        let ch_pushed = SqlResultPushdown::wrap(ch.as_ref(), "SELECT * FROM items", &make_query(), false).unwrap();
-        assert!(!ch_pushed.sql.contains("ESCAPE"), "ClickHouse must omit ESCAPE: {}", ch_pushed.sql);
+        let ch_pushed =
+            SqlResultPushdown::wrap(ch.as_ref(), "SELECT * FROM items", &make_query(), false)
+                .unwrap();
+        assert!(
+            !ch_pushed.sql.contains("ESCAPE"),
+            "ClickHouse must omit ESCAPE: {}",
+            ch_pushed.sql
+        );
         assert!(ch_pushed.sql.contains("LIKE ?"), "{}", ch_pushed.sql);
         assert!(ch_pushed.sql.contains("NOT LIKE ?"), "{}", ch_pushed.sql);
         assert_eq!(ch_pushed.bind_values[0], "%a!b\\%c\\_d\\\\e%");
@@ -531,7 +611,9 @@ mod tests {
             (DbType::Sqlite, false),
         ] {
             let d = reg.dialect_for(db, "");
-            let pushed = SqlResultPushdown::wrap(d.as_ref(), "SELECT * FROM items", &make_query(), numbered).unwrap();
+            let pushed =
+                SqlResultPushdown::wrap(d.as_ref(), "SELECT * FROM items", &make_query(), numbered)
+                    .unwrap();
             assert!(pushed.sql.contains("ESCAPE '\\'"), "{db:?}: {}", pushed.sql);
             assert_eq!(pushed.bind_values[0], "%a!b\\%c\\_d\\\\e%");
         }
@@ -587,7 +669,8 @@ mod tests {
         )
         .unwrap();
         assert!(
-            p3.sql.contains("(SELECT TOP 10 id, name FROM dbo.orders ORDER BY id DESC) zql_view"),
+            p3.sql
+                .contains("(SELECT TOP 10 id, name FROM dbo.orders ORDER BY id DESC) zql_view"),
             "got: {}",
             p3.sql
         );

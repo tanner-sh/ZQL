@@ -251,8 +251,12 @@ pub fn format_validation_blocked_status(
     locale: Locale,
 ) -> String {
     match locale {
-        Locale::ZhCn => format!("提交已阻断：第 {row_1based} 行校验失败（{msg}），共 {total} 处错误"),
-        Locale::ZhTw => format!("提交已阻斷：第 {row_1based} 列驗證失敗（{msg}），共 {total} 處錯誤"),
+        Locale::ZhCn => {
+            format!("提交已阻断：第 {row_1based} 行校验失败（{msg}），共 {total} 处错误")
+        }
+        Locale::ZhTw => {
+            format!("提交已阻斷：第 {row_1based} 列驗證失敗（{msg}），共 {total} 處錯誤")
+        }
         Locale::En => format!(
             "Commit blocked: row {row_1based} validation failed ({msg}); {total} total {}",
             en_plural(total, "error", "errors")
@@ -414,12 +418,12 @@ pub fn format_import_stream_done_with_skipped(
         return format_import_stream_done(imported, stmts, locale);
     }
     match locale {
-        Locale::ZhCn => format!(
-            "流式导入完成：写入 {imported} 行，跳过 {skipped} 行（执行 {stmts} 条语句）"
-        ),
-        Locale::ZhTw => format!(
-            "串流匯入完成：寫入 {imported} 列，略過 {skipped} 列（執行 {stmts} 筆陳述式）"
-        ),
+        Locale::ZhCn => {
+            format!("流式导入完成：写入 {imported} 行，跳过 {skipped} 行（执行 {stmts} 条语句）")
+        }
+        Locale::ZhTw => {
+            format!("串流匯入完成：寫入 {imported} 列，略過 {skipped} 列（執行 {stmts} 筆陳述式）")
+        }
         Locale::En => format!(
             "Streaming import complete: {imported} {} imported, {skipped} skipped ({stmts} {})",
             en_plural(imported, "row", "rows"),
@@ -541,7 +545,12 @@ pub fn format_filtered_count_recalc_label(count: i64, locale: Locale) -> String 
     }
 }
 
-pub fn format_import_file_too_large(path: &str, size_mb: u64, limit_mb: u64, locale: Locale) -> String {
+pub fn format_import_file_too_large(
+    path: &str,
+    size_mb: u64,
+    limit_mb: u64,
+    locale: Locale,
+) -> String {
     match locale {
         Locale::ZhCn => format!(
             "导入文件过大（{path}：{size_mb} MB，上限 {limit_mb} MB），请拆分文件或使用大 SQL 文件后台执行。"
@@ -582,9 +591,11 @@ pub fn format_prod_count_action(table: &str, locale: Locale) -> String {
 pub fn format_prod_count_detail(table: &str, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("将在生产环境对表 {table} 执行按当前筛选条件的 COUNT(*) 查询。"),
-        Locale::ZhTw => format!("將在正式環境對資料表 {table} 執行依目前篩選條件的 COUNT(*) 查詢。"),
-        Locale::En => format!(
-            "Will execute a filtered COUNT(*) query on production table {table}."
-        ),
+        Locale::ZhTw => {
+            format!("將在正式環境對資料表 {table} 執行依目前篩選條件的 COUNT(*) 查詢。")
+        }
+        Locale::En => {
+            format!("Will execute a filtered COUNT(*) query on production table {table}.")
+        }
     }
 }

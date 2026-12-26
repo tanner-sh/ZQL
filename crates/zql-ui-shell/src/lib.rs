@@ -100,11 +100,11 @@ pub use state::{
     CellViewerRequest, ConfirmationPrompt, ConfirmationResult, DocumentTab, DocumentTabId,
     EditorCursorStatus, ErrorLogEntry, ExplorerColumnItem, HeaderDockAction, HeaderDockMenuItem,
     HeaderDockModel, HeaderDockState, NamespaceListState, NotificationEntry, NotificationKind,
-    NotificationTab,
-    PendingConfirmation, SchemaCatalog, SettingsSection, TableColumnCacheKey, TableColumnsEntry,
-    WorkbenchEvent, WorkspaceToolKind, default_sql_delimiter_label, is_settings_section,
-    is_system_schema, management_tab_title, management_tab_title_for, normalize_schema_key,
-    resolve_configured_default_schema, resolve_effective_default_schema, resolve_startup_locale,
+    NotificationTab, PendingConfirmation, SchemaCatalog, SettingsSection, TableColumnCacheKey,
+    TableColumnsEntry, WorkbenchEvent, WorkspaceToolKind, default_sql_delimiter_label,
+    is_settings_section, is_system_schema, management_tab_title, management_tab_title_for,
+    normalize_schema_key, resolve_configured_default_schema, resolve_effective_default_schema,
+    resolve_startup_locale,
 };
 pub use status_bar::{BackgroundTasksPopoverView, WorkspaceStatusBarView};
 pub use tab_strip::{DocumentTabStripView, can_close_tab};
@@ -163,17 +163,30 @@ mod tests {
         ];
         let id = DocumentTabId::Sql("a".into());
         state.tabs.push(DocumentTab {
-            id: id.clone(), title: "SQL".into(), connection_id: 10,
-            execution_schema: None, dirty: false, initial_sql: None,
+            id: id.clone(),
+            title: "SQL".into(),
+            connection_id: 10,
+            execution_schema: None,
+            dirty: false,
+            initial_sql: None,
         });
         state.active_tab_id = Some(id);
         state.active_connection_id = Some(20);
-        assert_eq!(state.execution_connection().unwrap().environment, Environment::Prod);
+        assert_eq!(
+            state.execution_connection().unwrap().environment,
+            Environment::Prod
+        );
         state.tabs[0].connection_id = 20;
         state.active_connection_id = Some(10);
-        assert_eq!(state.execution_connection().unwrap().environment, Environment::Test);
+        assert_eq!(
+            state.execution_connection().unwrap().environment,
+            Environment::Test
+        );
         state.active_tab_id = None;
-        assert_eq!(state.execution_connection().unwrap().environment, Environment::Prod);
+        assert_eq!(
+            state.execution_connection().unwrap().environment,
+            Environment::Prod
+        );
     }
 
     #[test]
@@ -209,7 +222,11 @@ mod tests {
         state.active_connection_id = Some(1);
         state.favorite_connection_ids.insert(3);
 
-        let ordered: Vec<i64> = state.sorted_connections().into_iter().map(|c| c.id).collect();
+        let ordered: Vec<i64> = state
+            .sorted_connections()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
         // Selected first (1), then favorite (3), then alphabetical (2)
         assert_eq!(ordered, vec![1, 3, 2]);
 
@@ -236,8 +253,16 @@ mod tests {
     #[test]
     fn default_commands_disable_connection_commands_when_none_active() {
         let cmds_no_conn = default_workbench_commands(false);
-        assert!(cmds_no_conn.iter().any(|c| c.id == "sql.execute" && c.disabled_reason.is_some()));
-        assert!(cmds_no_conn.iter().any(|c| c.id == "view.toggle_theme" && c.disabled_reason.is_none()));
+        assert!(
+            cmds_no_conn
+                .iter()
+                .any(|c| c.id == "sql.execute" && c.disabled_reason.is_some())
+        );
+        assert!(
+            cmds_no_conn
+                .iter()
+                .any(|c| c.id == "view.toggle_theme" && c.disabled_reason.is_none())
+        );
 
         let cmds_with_conn = default_workbench_commands(true);
         assert!(cmds_with_conn.iter().all(|c| c.disabled_reason.is_none()));
@@ -395,15 +420,8 @@ mod tests {
                 Some(ThemeTokens::color(tokens.primary))
             );
             for capture in [
-                "keyword",
-                "function",
-                "string",
-                "number",
-                "type",
-                "variable",
-                "operator",
-                "comment",
-                "boolean",
+                "keyword", "function", "string", "number", "type", "variable", "operator",
+                "comment", "boolean",
             ] {
                 assert!(
                     style.syntax.style(capture).is_some(),
@@ -452,14 +470,30 @@ mod tests {
         assert_eq!(state.active_tab_id.as_ref(), Some(&t2));
         // Closing/switching tabs keeps the sidebar connection independent (decoupled browsing context).
         assert_eq!(state.active_connection_id, Some(10));
-        assert!(events.iter().any(|e| matches!(e, WorkbenchEvent::CloseTab(id) if id == &t1)));
-        assert!(events.iter().any(|e| matches!(e, WorkbenchEvent::ActivateTab(id) if id == &t2)));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, WorkbenchEvent::CloseTab(id) if id == &t1))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, WorkbenchEvent::ActivateTab(id) if id == &t2))
+        );
 
         let events_last = state.apply_close_tab(&t2);
         assert!(state.active_tab_id.is_none());
         assert!(state.header_dock.actions.is_empty());
-        assert!(events_last.iter().any(|e| matches!(e, WorkbenchEvent::CloseTab(id) if id == &t2)));
-        assert!(!events_last.iter().any(|e| matches!(e, WorkbenchEvent::ActivateTab(_))));
+        assert!(
+            events_last
+                .iter()
+                .any(|e| matches!(e, WorkbenchEvent::CloseTab(id) if id == &t2))
+        );
+        assert!(
+            !events_last
+                .iter()
+                .any(|e| matches!(e, WorkbenchEvent::ActivateTab(_)))
+        );
     }
 
     #[test]
@@ -567,12 +601,17 @@ mod tests {
             disabled: false,
         });
 
-        let events = state.apply_set_connections(vec![sample_profile(1, "valid", Environment::Dev)]);
+        let events =
+            state.apply_set_connections(vec![sample_profile(1, "valid", Environment::Dev)]);
         assert!(state.tabs.is_empty());
         assert!(state.active_tab_id.is_none());
         assert!(state.header_dock.actions.is_empty());
         assert_eq!(state.active_connection_id, Some(1));
-        assert!(events.iter().any(|e| matches!(e, WorkbenchEvent::CloseTab(_))));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, WorkbenchEvent::CloseTab(_)))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -706,7 +745,11 @@ mod tests {
         state.explorer_collapsed = true;
         let events = state.apply_close_tab(&DocumentTabId::Management);
         assert!(!state.explorer_collapsed);
-        assert!(events.iter().any(|e| matches!(e, WorkbenchEvent::ToggleExplorer)));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, WorkbenchEvent::ToggleExplorer))
+        );
 
         // A user who already hid the sidebar keeps it hidden after leaving management.
         state.explorer_collapsed = true;
@@ -943,7 +986,13 @@ mod tests {
     fn ui_crates_do_not_use_retired_xsmall_control_size() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut offenders = Vec::new();
-        for krate in ["zql-ui-shell", "zql-ui-sql", "zql-ui-table", "zql-ui-mgmt", "zql-app"] {
+        for krate in [
+            "zql-ui-shell",
+            "zql-ui-sql",
+            "zql-ui-table",
+            "zql-ui-mgmt",
+            "zql-app",
+        ] {
             let mut stack = vec![root.join(krate).join("src")];
             while let Some(dir) = stack.pop() {
                 for entry in std::fs::read_dir(&dir).expect("read src dir").flatten() {
@@ -962,7 +1011,11 @@ mod tests {
                 }
             }
         }
-        assert!(offenders.is_empty(), "retired control size found:\n{}", offenders.join("\n"));
+        assert!(
+            offenders.is_empty(),
+            "retired control size found:\n{}",
+            offenders.join("\n")
+        );
     }
 
     /// 等宽字体统一守卫：禁止在 UI crate 中硬编码通用 `"monospace"` 回退族，必须统一读取主题等宽字体或 `active_mono_font()`。
@@ -971,7 +1024,13 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut offenders = Vec::new();
         let needle = ["font_family(\"", "monospace", "\")"].concat();
-        for krate in ["zql-ui-shell", "zql-ui-sql", "zql-ui-table", "zql-ui-mgmt", "zql-app"] {
+        for krate in [
+            "zql-ui-shell",
+            "zql-ui-sql",
+            "zql-ui-table",
+            "zql-ui-mgmt",
+            "zql-app",
+        ] {
             let mut stack = vec![root.join(krate).join("src")];
             while let Some(dir) = stack.pop() {
                 for entry in std::fs::read_dir(&dir).expect("read src dir").flatten() {
@@ -1003,7 +1062,10 @@ mod tests {
         pg.db_type = DbType::PostgreSql;
         pg.default_schema = Some("Analytics".into());
         assert_eq!(
-            resolve_effective_default_schema(&pg, &["pg_catalog".into(), "analytics".into(), "public".into()]),
+            resolve_effective_default_schema(
+                &pg,
+                &["pg_catalog".into(), "analytics".into(), "public".into()]
+            ),
             Some("analytics".into())
         );
 
@@ -1019,7 +1081,11 @@ mod tests {
         assert_eq!(
             resolve_effective_default_schema(
                 &mysql,
-                &["AAA".into(), "information_schema".into(), "i_fi_fi_qsjk_db".into()]
+                &[
+                    "AAA".into(),
+                    "information_schema".into(),
+                    "i_fi_fi_qsjk_db".into()
+                ]
             ),
             Some("i_fi_fi_qsjk_db".into())
         );
@@ -1037,7 +1103,10 @@ mod tests {
         // 4. PostgreSQL without default_schema defaults to `public` if present
         pg.default_schema = None;
         assert_eq!(
-            resolve_effective_default_schema(&pg, &["aaa".into(), "pg_catalog".into(), "public".into()]),
+            resolve_effective_default_schema(
+                &pg,
+                &["aaa".into(), "pg_catalog".into(), "public".into()]
+            ),
             Some("public".into())
         );
     }
@@ -1100,7 +1169,8 @@ mod tests {
     }
 
     #[test]
-    fn workspace_tool_and_settings_partition_keeps_connections_diagnostics_and_audit_out_of_settings() {
+    fn workspace_tool_and_settings_partition_keeps_connections_diagnostics_and_audit_out_of_settings()
+     {
         use zql_core::ManagementSection;
         assert_eq!(
             WorkspaceToolKind::from_section(ManagementSection::Connections),
@@ -1145,7 +1215,10 @@ mod tests {
         // TableUndo lives in `EditableTable` context, so it does not conflict with global context
         assert!(find_shortcut_conflict("table.undo", "cmd-enter", &overrides).is_none());
         overrides.insert("sql.format".into(), "cmd-alt-l".into());
-        assert_eq!(effective_shortcut_raw("sql.format", &overrides), "alt-cmd-l");
+        assert_eq!(
+            effective_shortcut_raw("sql.format", &overrides),
+            "alt-cmd-l"
+        );
         assert!(find_shortcut_conflict("sql.execute", "alt-cmd-l", &overrides).is_some());
     }
 
@@ -1513,8 +1586,8 @@ mod tests {
         assert_eq!(opts_en.locale, Locale::En);
         assert_eq!(opts_en.placeholder.as_ref(), "Select a database connection");
 
-        let opts_switched = ConnectionSelectOptions::new_for(None, &conns, Locale::ZhCn)
-            .locale(Locale::ZhTw);
+        let opts_switched =
+            ConnectionSelectOptions::new_for(None, &conns, Locale::ZhCn).locale(Locale::ZhTw);
         assert_eq!(opts_switched.locale, Locale::ZhTw);
         assert_eq!(opts_switched.placeholder.as_ref(), "請選擇資料庫連線");
 
@@ -1587,7 +1660,9 @@ mod tests {
         });
         state.tabs.push(DocumentTab {
             id: DocumentTabId::Tool(WorkspaceToolKind::Connections),
-            title: WorkspaceToolKind::Connections.label_for(Locale::ZhCn).into(),
+            title: WorkspaceToolKind::Connections
+                .label_for(Locale::ZhCn)
+                .into(),
             connection_id: 0,
             execution_schema: None,
             dirty: false,
@@ -1775,7 +1850,10 @@ mod tests {
 
         // Localized shortcut descriptors & guide entries work across all 3 locales
         for &loc in Locale::ALL {
-            assert_eq!(shortcut_guide_entries_for(loc).len(), SHORTCUT_GUIDE_ENTRIES.len());
+            assert_eq!(
+                shortcut_guide_entries_for(loc).len(),
+                SHORTCUT_GUIDE_ENTRIES.len()
+            );
             for desc in ALL_SHORTCUT_DESCRIPTORS {
                 assert!(!desc.category_for(loc).is_empty());
                 assert!(!desc.label_for(loc).is_empty());
@@ -1892,9 +1970,7 @@ mod tests {
     #[test]
     fn command_palette_grouped_display_order_aligns_keyboard_navigation() {
         use crate::palettes::grouped_display_commands;
-        use zql_core::command_palette::{
-            PaletteCommand, filter_commands, move_command_selection,
-        };
+        use zql_core::command_palette::{PaletteCommand, filter_commands, move_command_selection};
 
         let cmds = vec![
             PaletteCommand {
@@ -2000,7 +2076,12 @@ mod tests {
     #[test]
     fn explorer_preview_select_quotes_identifiers_and_adapts_limit_for_all_dialects() {
         assert_eq!(
-            build_explorer_preview_select(Some(DbType::PostgreSql), Some("my\"sc"), "order items", 100),
+            build_explorer_preview_select(
+                Some(DbType::PostgreSql),
+                Some("my\"sc"),
+                "order items",
+                100
+            ),
             "SELECT * FROM \"my\"\"sc\".\"order items\"\nLIMIT 100;\n"
         );
         assert_eq!(
@@ -2016,11 +2097,21 @@ mod tests {
             "SELECT * FROM `ob`.`t1`\nLIMIT 100;\n"
         );
         assert_eq!(
-            build_explorer_preview_select(Some(DbType::ClickHouse), Some("analytics"), "events", 100),
+            build_explorer_preview_select(
+                Some(DbType::ClickHouse),
+                Some("analytics"),
+                "events",
+                100
+            ),
             "SELECT * FROM `analytics`.`events`\nLIMIT 100;\n"
         );
         assert_eq!(
-            build_explorer_preview_select(Some(DbType::SqlServer), Some("dbo"), "Order]Details", 100),
+            build_explorer_preview_select(
+                Some(DbType::SqlServer),
+                Some("dbo"),
+                "Order]Details",
+                100
+            ),
             "SELECT TOP 100 * FROM [dbo].[Order]]Details];\n"
         );
         assert_eq!(
@@ -2048,10 +2139,22 @@ mod tests {
     #[test]
     fn overlay_dimensions_preserve_wide_targets_and_clamp_narrow_viewports() {
         // Wide screen preserves design-tier widths
-        assert_eq!(clamp_modal_width(MODAL_FORM_WIDTH, 1280.0), MODAL_FORM_WIDTH);
-        assert_eq!(clamp_modal_width(MODAL_WIDE_WIDTH, 1280.0), MODAL_WIDE_WIDTH);
-        assert_eq!(clamp_drawer_width(DRAWER_FORM_WIDTH, 1280.0), DRAWER_FORM_WIDTH);
-        assert_eq!(clamp_drawer_width(DRAWER_BROWSE_WIDTH, 1280.0), DRAWER_BROWSE_WIDTH);
+        assert_eq!(
+            clamp_modal_width(MODAL_FORM_WIDTH, 1280.0),
+            MODAL_FORM_WIDTH
+        );
+        assert_eq!(
+            clamp_modal_width(MODAL_WIDE_WIDTH, 1280.0),
+            MODAL_WIDE_WIDTH
+        );
+        assert_eq!(
+            clamp_drawer_width(DRAWER_FORM_WIDTH, 1280.0),
+            DRAWER_FORM_WIDTH
+        );
+        assert_eq!(
+            clamp_drawer_width(DRAWER_BROWSE_WIDTH, 1280.0),
+            DRAWER_BROWSE_WIDTH
+        );
         assert_eq!(
             clamp_drawer_width(DRAWER_WORKSPACE_WIDTH, 1280.0),
             DRAWER_WORKSPACE_WIDTH
@@ -2059,7 +2162,10 @@ mod tests {
 
         // Narrow viewports clamp cleanly within viewport bounds
         assert_eq!(clamp_modal_width(MODAL_WIDE_WIDTH, 720.0), 720.0 - 48.0);
-        assert_eq!(clamp_drawer_width(DRAWER_WORKSPACE_WIDTH, 720.0), 720.0 - 32.0);
+        assert_eq!(
+            clamp_drawer_width(DRAWER_WORKSPACE_WIDTH, 720.0),
+            720.0 - 32.0
+        );
         assert_eq!(clamp_modal_height(620.0, 500.0), 500.0 - 48.0);
 
         // Ultra-narrow viewport never overflows or produces negative sizes
@@ -2177,7 +2283,11 @@ mod tests {
         assert!(state.editor_cursor.is_none());
         assert!(state.active_tx_badge.is_none());
         assert_eq!(state.status.text, state.default_ready_status().text);
-        assert!(events.iter().any(|e| matches!(e, WorkbenchEvent::ActivateTab(id) if id == &c1_sql)));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, WorkbenchEvent::ActivateTab(id) if id == &c1_sql))
+        );
 
         // Save per-tab status on c1_sql while c1_sql is active, and on c2_sql while c2_sql is inactive
         assert!(state.apply_set_tab_status(
@@ -2530,8 +2640,16 @@ mod tests {
         assert_eq!(state.tabs.len(), 2); // orders_v2 + USERS (no duplicate!)
         assert_eq!(state.active_tab_id.as_ref(), Some(&upper_id));
         assert!(state.tabs.iter().find(|t| t.id == upper_id).unwrap().dirty);
-        assert!(rekey_events.iter().any(|e| matches!(e, WorkbenchEvent::CloseTab(id) if id == &lower_id)));
-        assert!(rekey_events.iter().any(|e| matches!(e, WorkbenchEvent::ActivateTab(id) if id == &upper_id)));
+        assert!(
+            rekey_events
+                .iter()
+                .any(|e| matches!(e, WorkbenchEvent::CloseTab(id) if id == &lower_id))
+        );
+        assert!(
+            rekey_events
+                .iter()
+                .any(|e| matches!(e, WorkbenchEvent::ActivateTab(id) if id == &upper_id))
+        );
     }
 
     #[test]
@@ -2563,7 +2681,10 @@ mod tests {
             dirty: false,
             initial_sql: None,
         });
-        assert!(state.apply_sql_tab_content(&cmd_id, "CREATE TABLE t(id INT);\nINSERT INTO t VALUES (1);".into()));
+        assert!(state.apply_sql_tab_content(
+            &cmd_id,
+            "CREATE TABLE t(id INT);\nINSERT INTO t VALUES (1);".into()
+        ));
         assert!(state.tabs[1].dirty);
         assert!(state.apply_mark_sql_tab_saved(&cmd_id));
         assert!(!state.tabs[1].dirty);
@@ -2575,7 +2696,10 @@ mod tests {
         // 3. Reloading restores BOTH Sql and CommandWindow tabs, active tab, pinned state, and script
         let mut reloaded = AppState::new(Some(store.clone()));
         assert_eq!(reloaded.tabs.len(), 2);
-        assert_eq!(reloaded.tabs[0].id, DocumentTabId::Sql("legacy-sql-1".into()));
+        assert_eq!(
+            reloaded.tabs[0].id,
+            DocumentTabId::Sql("legacy-sql-1".into())
+        );
         assert_eq!(reloaded.tabs[1].id, cmd_id);
         assert_eq!(reloaded.active_tab_id.as_ref(), Some(&cmd_id));
         assert!(reloaded.is_tab_pinned(&cmd_id));

@@ -39,9 +39,7 @@ use zql_core::{
     SchemaObjectOperation, StatusKind, WorkspaceStatus,
     i18n::{Locale, current_locale},
 };
-use zql_engine::{
-    CapabilityReport, EngineHub, SchemaObjectLifecycleRequest, SchemaObjectSummary,
-};
+use zql_engine::{CapabilityReport, EngineHub, SchemaObjectLifecycleRequest, SchemaObjectSummary};
 use zql_ui_shell::{
     AppState, CONTROL_SM, ConfirmationPrompt, DockBadgeTone, DocumentTabId, DropdownOption,
     DropdownSelect, DropdownTone, ErrorBanner, FONT_MD, FONT_SM, FONT_XS, HeaderDockAction,
@@ -267,26 +265,36 @@ impl SchemaObjectManagerView {
                 .default_value("")
         });
         let invoke_modal = cx.new(|cx| {
-            let mut modal = RoutineInvokeModal::new(engine.clone(), app_state.clone(), connection_id);
+            let mut modal =
+                RoutineInvokeModal::new(engine.clone(), app_state.clone(), connection_id);
             modal.ensure_app_state_observed(cx);
             modal
         });
 
-        let sub_kw = cx.subscribe_in(&keyword_input, window, |this, _, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.load_list(window, cx);
-            } else if matches!(ev, InputEvent::Change) {
-                cx.notify();
-            }
-        });
-        let sub_source = cx.subscribe_in(&source_editor, window, |this, _, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) && !this.suppress_dirty_events && !this.loading_detail
-            {
-                this.recompute_dirty(cx);
-            }
-        });
+        let sub_kw = cx.subscribe_in(
+            &keyword_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.load_list(window, cx);
+                } else if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let sub_source =
+            cx.subscribe_in(&source_editor, window, |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change)
+                    && !this.suppress_dirty_events
+                    && !this.loading_detail
+                {
+                    this.recompute_dirty(cx);
+                }
+            });
         let sub_name = cx.subscribe_in(&name_input, window, |this, _, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) && !this.suppress_dirty_events && !this.loading_detail
+            if matches!(ev, InputEvent::Change)
+                && !this.suppress_dirty_events
+                && !this.loading_detail
             {
                 this.recompute_dirty(cx);
             }
@@ -444,10 +452,11 @@ impl SchemaObjectManagerView {
         let can_toggle = active_kind == SchemaObjectKind::Trigger
             && (supports_schema_object_op(cap, active_kind, SchemaObjectOperation::Enable)
                 || supports_schema_object_op(cap, active_kind, SchemaObjectOperation::Disable));
-        let can_invoke = matches!(
-            active_kind,
-            SchemaObjectKind::Procedure | SchemaObjectKind::Function
-        ) && supports_schema_object_op(cap, active_kind, SchemaObjectOperation::Invoke);
+        let can_invoke =
+            matches!(
+                active_kind,
+                SchemaObjectKind::Procedure | SchemaObjectKind::Function
+            ) && supports_schema_object_op(cap, active_kind, SchemaObjectOperation::Invoke);
 
         let mut actions = Vec::new();
         if can_create {
@@ -542,7 +551,8 @@ impl SchemaObjectManagerView {
         if self.dirty != dirty {
             self.dirty = dirty;
             let id = self.tab_id.clone();
-            self.app_state.update(cx, |s, cx| s.set_tab_dirty(&id, dirty, cx));
+            self.app_state
+                .update(cx, |s, cx| s.set_tab_dirty(&id, dirty, cx));
             cx.notify();
         }
     }
@@ -1226,10 +1236,11 @@ impl Render for SchemaObjectManagerView {
         let can_toggle = active_kind == SchemaObjectKind::Trigger
             && (supports_schema_object_op(cap, active_kind, SchemaObjectOperation::Enable)
                 || supports_schema_object_op(cap, active_kind, SchemaObjectOperation::Disable));
-        let can_invoke = matches!(
-            active_kind,
-            SchemaObjectKind::Procedure | SchemaObjectKind::Function
-        ) && supports_schema_object_op(cap, active_kind, SchemaObjectOperation::Invoke);
+        let can_invoke =
+            matches!(
+                active_kind,
+                SchemaObjectKind::Procedure | SchemaObjectKind::Function
+            ) && supports_schema_object_op(cap, active_kind, SchemaObjectOperation::Invoke);
 
         let db_type = self
             .app_state
@@ -1328,31 +1339,35 @@ impl Render for SchemaObjectManagerView {
                                             ]
                                             .into_iter()
                                             .enumerate()
-                                            .map(|(i, sf)| {
-                                                let active = self.status_filter == sf;
-                                                let tone = match sf {
-                                                    ObjectStatusFilter::All => DropdownTone::Normal,
-                                                    ObjectStatusFilter::Valid => {
-                                                        DropdownTone::Tinted(tokens.success)
-                                                    }
-                                                    ObjectStatusFilter::Invalid => {
-                                                        DropdownTone::Tinted(tokens.danger)
-                                                    }
-                                                };
-                                                let weak = cx.weak_entity();
-                                                DropdownOption::new(
-                                                    format!("so-sf-{i}"),
-                                                    sf.short_label_for(locale),
-                                                )
-                                                .selected(active)
-                                                .tone(tone)
-                                                .on_select(move |window, cx| {
-                                                    let _ = weak.update(cx, |this, cx| {
-                                                        this.status_filter = sf;
-                                                        this.load_list(window, cx);
-                                                    });
-                                                })
-                                            }),
+                                            .map(
+                                                |(i, sf)| {
+                                                    let active = self.status_filter == sf;
+                                                    let tone = match sf {
+                                                        ObjectStatusFilter::All => {
+                                                            DropdownTone::Normal
+                                                        }
+                                                        ObjectStatusFilter::Valid => {
+                                                            DropdownTone::Tinted(tokens.success)
+                                                        }
+                                                        ObjectStatusFilter::Invalid => {
+                                                            DropdownTone::Tinted(tokens.danger)
+                                                        }
+                                                    };
+                                                    let weak = cx.weak_entity();
+                                                    DropdownOption::new(
+                                                        format!("so-sf-{i}"),
+                                                        sf.short_label_for(locale),
+                                                    )
+                                                    .selected(active)
+                                                    .tone(tone)
+                                                    .on_select(move |window, cx| {
+                                                        let _ = weak.update(cx, |this, cx| {
+                                                            this.status_filter = sf;
+                                                            this.load_list(window, cx);
+                                                        });
+                                                    })
+                                                },
+                                            ),
                                         ),
                                 ),
                             )
@@ -1767,30 +1782,28 @@ impl Render for SchemaObjectManagerView {
                             .overflow_y_scrollbar()
                             .px(px(SPACE_LG))
                             .py(px(SPACE_SM))
-                            .child(div().flex().flex_col().children(
-                                errs.into_iter().map(|e| {
-                                    div()
-                                        .py(px(SPACE_XS))
-                                        .border_b_1()
-                                        .border_color(ThemeTokens::color(tokens.border_subtle))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_MD))
-                                        .text_size(px(FONT_SM))
-                                        .child(tinted_badge(
-                                            format_diag_line_col(e.line, e.position, locale),
-                                            tokens.danger,
-                                            &tokens,
-                                        ))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_color(ThemeTokens::color(tokens.text))
-                                                .child(e.text),
-                                        )
-                                }),
-                            )),
+                            .child(div().flex().flex_col().children(errs.into_iter().map(|e| {
+                                div()
+                                    .py(px(SPACE_XS))
+                                    .border_b_1()
+                                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_MD))
+                                    .text_size(px(FONT_SM))
+                                    .child(tinted_badge(
+                                        format_diag_line_col(e.line, e.position, locale),
+                                        tokens.danger,
+                                        &tokens,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(e.text),
+                                    )
+                            }))),
                     ),
             )
         };
@@ -1843,9 +1856,7 @@ impl Render for SchemaObjectManagerView {
                                     .justify_center()
                                     .flex_shrink_0()
                                     .child(
-                                        Icon::new(item_icon)
-                                            .size(px(ICON_SM))
-                                            .text_color(hdr_fg),
+                                        Icon::new(item_icon).size(px(ICON_SM)).text_color(hdr_fg),
                                     ),
                             )
                             .child(object_type_badge(
@@ -1877,11 +1888,15 @@ impl Render for SchemaObjectManagerView {
                                     zql_tool_button(
                                         "so-load-template",
                                         IconName::FileCode,
-                                        Some(SchemaObjectMsg::ActionLoadTemplate.get(locale).into()),
+                                        Some(
+                                            SchemaObjectMsg::ActionLoadTemplate.get(locale).into(),
+                                        ),
                                     )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.request_load_starter_template(window, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.request_load_starter_template(window, cx);
+                                        },
+                                    )),
                                 )
                             }),
                     )
@@ -1909,17 +1924,21 @@ impl Render for SchemaObjectManagerView {
                                         zql_tool_button(
                                             "so-refresh-mv",
                                             IconName::RefreshCw,
-                                            Some(SchemaObjectMsg::ActionRefreshMv.get(locale).into()),
+                                            Some(
+                                                SchemaObjectMsg::ActionRefreshMv.get(locale).into(),
+                                            ),
                                         )
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            let loc = this.app_state.read(cx).locale();
-                                            this.open_lifecycle_preview(
-                                                SchemaObjectOperation::Refresh,
-                                                SchemaObjectMsg::ActionRefreshMv.get(loc),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                let loc = this.app_state.read(cx).locale();
+                                                this.open_lifecycle_preview(
+                                                    SchemaObjectOperation::Refresh,
+                                                    SchemaObjectMsg::ActionRefreshMv.get(loc),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
                                     )
                                 })
                                 .when(can_toggle, |d| {
@@ -2045,20 +2064,23 @@ impl Render for SchemaObjectManagerView {
             .child(sub_toolbar(&tokens).child(sub_tab_bar))
             .when_some(self.error.clone(), |d, err| {
                 d.child(
-                    div().flex_shrink_0().p(px(SPACE_MD)).child(ErrorBanner::render_for(
-                        "so-retry",
-                        err,
-                        Some(cx.listener(|this, _, window, cx| {
-                            if this.single_object_mode && !this.selected_name.is_empty() {
-                                let name = this.selected_name.clone();
-                                this.load_detail(name, window, cx);
-                            } else {
-                                this.load_list(window, cx);
-                            }
-                        })),
-                        locale,
-                        &tokens,
-                    )),
+                    div()
+                        .flex_shrink_0()
+                        .p(px(SPACE_MD))
+                        .child(ErrorBanner::render_for(
+                            "so-retry",
+                            err,
+                            Some(cx.listener(|this, _, window, cx| {
+                                if this.single_object_mode && !this.selected_name.is_empty() {
+                                    let name = this.selected_name.clone();
+                                    this.load_detail(name, window, cx);
+                                } else {
+                                    this.load_list(window, cx);
+                                }
+                            })),
+                            locale,
+                            &tokens,
+                        )),
                 )
             })
             .child(if self.loading_detail {
@@ -2082,24 +2104,22 @@ impl Render for SchemaObjectManagerView {
             .bg(ThemeTokens::color(tokens.surface))
             .when(!self.single_object_mode, |d| {
                 d.child(
-                    workspace_toolbar(&tokens)
-                        .child(kind_bar)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(SPACE_XS))
-                                .when_some(db_type, |d, dt| {
-                                    d.child(db_type_badge_for(dt, locale, &tokens))
-                                })
-                                .child(tinted_badge(
-                                    self.schema_name.clone().unwrap_or_else(|| {
-                                        CommonMsg::DefaultSchema.get(locale).into()
-                                    }),
-                                    tokens.text_secondary,
-                                    &tokens,
-                                )),
-                        ),
+                    workspace_toolbar(&tokens).child(kind_bar).child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_XS))
+                            .when_some(db_type, |d, dt| {
+                                d.child(db_type_badge_for(dt, locale, &tokens))
+                            })
+                            .child(tinted_badge(
+                                self.schema_name
+                                    .clone()
+                                    .unwrap_or_else(|| CommonMsg::DefaultSchema.get(locale).into()),
+                                tokens.text_secondary,
+                                &tokens,
+                            )),
+                    ),
                 )
             })
             .child(
@@ -2271,25 +2291,60 @@ mod tests {
         // Deferred `InputEvent::Change` flushing after `suppress_dirty_events` resets while
         // `loading_detail == true` must be ignored (never mark dirty on object switch).
         assert_eq!(
-            compute_editor_dirty(false, true, "proc_b", "proc_a", "CREATE PROC a", "CREATE PROC a"),
+            compute_editor_dirty(
+                false,
+                true,
+                "proc_b",
+                "proc_a",
+                "CREATE PROC a",
+                "CREATE PROC a"
+            ),
             None
         );
         assert_eq!(
-            compute_editor_dirty(true, false, "proc_b", "proc_a", "CREATE PROC a", "CREATE PROC a"),
+            compute_editor_dirty(
+                true,
+                false,
+                "proc_b",
+                "proc_a",
+                "CREATE PROC a",
+                "CREATE PROC a"
+            ),
             None
         );
         // Once detail finishes loading or fails cleanly, matching saved snapshot evaluates clean.
         assert_eq!(
-            compute_editor_dirty(false, false, "proc_b", "proc_b", "CREATE PROC b", "CREATE PROC b"),
+            compute_editor_dirty(
+                false,
+                false,
+                "proc_b",
+                "proc_b",
+                "CREATE PROC b",
+                "CREATE PROC b"
+            ),
             Some(false)
         );
         // Real user edits mark dirty; reverting clears dirty.
         assert_eq!(
-            compute_editor_dirty(false, false, "proc_b", "proc_b", "CREATE PROC b -- edited", "CREATE PROC b"),
+            compute_editor_dirty(
+                false,
+                false,
+                "proc_b",
+                "proc_b",
+                "CREATE PROC b -- edited",
+                "CREATE PROC b"
+            ),
             Some(true)
         );
         assert_eq!(
-            compute_editor_dirty(false, false, "proc_b_renamed", "proc_b", "CREATE PROC b", "CREATE PROC b"),
+            compute_editor_dirty(
+                false,
+                false,
+                "proc_b_renamed",
+                "proc_b",
+                "CREATE PROC b",
+                "CREATE PROC b"
+            ),
             Some(true)
         );
     }

@@ -70,12 +70,12 @@ pub fn format_confirm_prod_title(action_label: &str, locale: Locale) -> String {
 
 pub fn format_confirm_prod_description(connection_name: &str, locale: Locale) -> String {
     match locale {
-        Locale::ZhCn => format!(
-            "目标连接「{connection_name}」为生产环境，请输入完整连接名称以继续执行。"
-        ),
-        Locale::ZhTw => format!(
-            "目標連線「{connection_name}」為正式環境，請輸入完整連線名稱以繼續執行。"
-        ),
+        Locale::ZhCn => {
+            format!("目标连接「{connection_name}」为生产环境，请输入完整连接名称以继续执行。")
+        }
+        Locale::ZhTw => {
+            format!("目標連線「{connection_name}」為正式環境，請輸入完整連線名稱以繼續執行。")
+        }
         Locale::En => format!(
             "Target connection \"{connection_name}\" is a Production environment. Type the exact connection name to continue."
         ),
@@ -141,8 +141,8 @@ pub fn format_confirm_mismatch_feedback(expected: &str, locale: Locale) -> Strin
     match locale {
         Locale::ZhCn => format!("输入内容与「{expected}」不匹配，请核对大小写与拼写"),
         Locale::ZhTw => format!("輸入內容與「{expected}」不相符，請核對大小寫與拼寫"),
-        Locale::En => format!(
-            "Input does not match \"{expected}\". Check spelling and case, then try again."
-        ),
+        Locale::En => {
+            format!("Input does not match \"{expected}\". Check spelling and case, then try again.")
+        }
     }
 }

@@ -1,15 +1,15 @@
 use crate::i18n::backup_restore as i18n;
 use crate::i18n::backup_restore::BackupRestoreMsg;
 use chrono::Utc;
-use zql_core::{ConnectionProfile, SshTunnelConfig, ZqlError, ZqlResult};
-use zql_engine::{SshTunnelGuard, SshTunnelManager};
-use zql_store::ConnectionSecrets;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
+use zql_core::{ConnectionProfile, SshTunnelConfig, ZqlError, ZqlResult};
+use zql_engine::{SshTunnelGuard, SshTunnelManager};
+use zql_store::ConnectionSecrets;
 
 pub const NATIVE_PROBE_TIMEOUT_SECS: u64 = 3;
 /// Hard ceiling on retained stderr bytes per native tool invocation (full pipe is still drained to EOF).
@@ -142,10 +142,7 @@ impl NativeToolLocator {
         if let Some(ov) = trimmed_override {
             let path = PathBuf::from(ov);
             if !is_allowed_tool_basename(kind, &path) {
-                let actual_name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(ov);
+                let actual_name = path.file_name().and_then(|n| n.to_str()).unwrap_or(ov);
                 return NativeToolStatus {
                     tool: kind,
                     display_name: kind.display_name().into(),
@@ -199,12 +196,20 @@ impl NativeToolLocator {
             available: false,
             resolved_path: None,
             version: None,
-            source: if trimmed_override.is_some() { "override".into() } else { "PATH".into() },
+            source: if trimmed_override.is_some() {
+                "override".into()
+            } else {
+                "PATH".into()
+            },
             message: i18n::format_native_tool_not_found(&kind.file_names().join(" / ")),
         }
     }
 
-    fn collect_candidates(&self, kind: NativeToolKind, override_path: Option<&str>) -> Vec<(PathBuf, String)> {
+    fn collect_candidates(
+        &self,
+        kind: NativeToolKind,
+        override_path: Option<&str>,
+    ) -> Vec<(PathBuf, String)> {
         if let Some(ov) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
             return vec![(PathBuf::from(ov), "override".into())];
         }
@@ -339,9 +344,7 @@ pub(crate) fn validate_native_positional_arg(label: &str, value: &str) -> ZqlRes
 pub(crate) fn validate_oracle_parfile_token(label: &str, value: &str) -> ZqlResult<()> {
     if value.is_empty()
         || value.chars().any(|c| {
-            c.is_whitespace()
-                || c.is_control()
-                || matches!(c, '=' | '"' | '\'' | '(' | ')' | ';')
+            c.is_whitespace() || c.is_control() || matches!(c, '=' | '"' | '\'' | '(' | ')' | ';')
         })
     {
         return Err(ZqlError::bad_request(i18n::format_native_arg_invalid(
@@ -460,9 +463,9 @@ impl OracleParfile {
 
         if let Err(e) = writeln!(file, "userid={userid}").and_then(|_| file.flush()) {
             let _ = std::fs::remove_file(&path);
-            return Err(ZqlError::internal(i18n::format_oracle_parfile_write_failed(
-                e,
-            )));
+            return Err(ZqlError::internal(
+                i18n::format_oracle_parfile_write_failed(e),
+            ));
         }
 
         #[cfg(unix)]
@@ -489,11 +492,7 @@ impl Drop for OracleParfile {
     }
 }
 
-fn format_oracle_userid(
-    username: &str,
-    password: &str,
-    connect_target: &str,
-) -> ZqlResult<String> {
+fn format_oracle_userid(username: &str, password: &str, connect_target: &str) -> ZqlResult<String> {
     let invalid_username = |s: &str| {
         s.is_empty()
             || s.chars().any(|c| {
@@ -800,7 +799,14 @@ pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
             out = out.replace(secret, "***");
         }
     }
-    for prefix in ["userid=", "USERID=", "PGPASSWORD=", "MYSQL_PWD=", "--password=", "-p="] {
+    for prefix in [
+        "userid=",
+        "USERID=",
+        "PGPASSWORD=",
+        "MYSQL_PWD=",
+        "--password=",
+        "-p=",
+    ] {
         let mut rebuilt = String::with_capacity(out.len());
         let mut rest = out.as_str();
         while let Some(pos) = rest.find(prefix) {
@@ -827,8 +833,9 @@ mod tests {
     fn oracle_parfile_uses_0600_and_cleans_up_on_drop() {
         let dir = tempfile::tempdir().unwrap();
         let path = {
-            let par = OracleParfile::create(dir.path(), "scott", "t!ger@123", "//127.0.0.1:1521/ORCL")
-                .expect("create parfile");
+            let par =
+                OracleParfile::create(dir.path(), "scott", "t!ger@123", "//127.0.0.1:1521/ORCL")
+                    .expect("create parfile");
             let p = par.path().to_path_buf();
             assert!(p.is_file());
             let content = std::fs::read_to_string(&p).unwrap();
@@ -846,33 +853,51 @@ mod tests {
 
     #[test]
     fn extra_args_whitelist_blocks_dangerous_flags_and_shell_chars() {
-        assert!(parse_and_validate_extra_args(
-            NativeToolKind::PgDump,
-            Some("--format=custom --no-owner --jobs 2")
-        )
-        .is_ok());
-        assert!(parse_and_validate_extra_args(
-            NativeToolKind::Mysqldump,
-            Some("--hex-blob --set-gtid-purged=OFF")
-        )
-        .is_ok());
-        assert!(parse_and_validate_extra_args(
-            NativeToolKind::OracleExp,
-            Some("consistent=y direct=y")
-        )
-        .is_ok());
+        assert!(
+            parse_and_validate_extra_args(
+                NativeToolKind::PgDump,
+                Some("--format=custom --no-owner --jobs 2")
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_and_validate_extra_args(
+                NativeToolKind::Mysqldump,
+                Some("--hex-blob --set-gtid-purged=OFF")
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_and_validate_extra_args(NativeToolKind::OracleExp, Some("consistent=y direct=y"))
+                .is_ok()
+        );
 
         // Dangerous / disallowed
-        assert!(parse_and_validate_extra_args(NativeToolKind::PgDump, Some("-f /etc/passwd")).is_err());
-        assert!(parse_and_validate_extra_args(NativeToolKind::Mysql, Some("--init-command=DROP")).is_err());
-        assert!(parse_and_validate_extra_args(NativeToolKind::Mysqldump, Some("--hex-blob; rm -rf /")).is_err());
-        assert!(parse_and_validate_extra_args(NativeToolKind::OracleImp, Some("userid=sys/secret")).is_err());
-        assert!(parse_and_validate_extra_args(NativeToolKind::OracleImp, Some("parfile=/tmp/x")).is_err());
+        assert!(
+            parse_and_validate_extra_args(NativeToolKind::PgDump, Some("-f /etc/passwd")).is_err()
+        );
+        assert!(
+            parse_and_validate_extra_args(NativeToolKind::Mysql, Some("--init-command=DROP"))
+                .is_err()
+        );
+        assert!(
+            parse_and_validate_extra_args(NativeToolKind::Mysqldump, Some("--hex-blob; rm -rf /"))
+                .is_err()
+        );
+        assert!(
+            parse_and_validate_extra_args(NativeToolKind::OracleImp, Some("userid=sys/secret"))
+                .is_err()
+        );
+        assert!(
+            parse_and_validate_extra_args(NativeToolKind::OracleImp, Some("parfile=/tmp/x"))
+                .is_err()
+        );
     }
 
     #[test]
     fn redact_secrets_scrubs_passwords_and_kv_tokens() {
-        let raw = "EXP-00056: failed userid=admin/SuperSecret123@//host:1521/ORCL with SuperSecret123";
+        let raw =
+            "EXP-00056: failed userid=admin/SuperSecret123@//host:1521/ORCL with SuperSecret123";
         let cleaned = redact_secrets(raw, &["SuperSecret123"]);
         assert!(!cleaned.contains("SuperSecret123"));
         assert!(cleaned.contains("userid=***"));
@@ -888,16 +913,20 @@ mod tests {
         assert!(validate_native_positional_arg("tableName", "   ").is_err());
 
         // P1-2: Oracle userid / parfile tokens reject whitespace, =, quotes, separators, CR/LF, NUL
-        assert!(format_oracle_userid("scott", "p=ss!1", "//127.0.0.1:1521/ORCL")
-            .unwrap()
-            .contains("\"p=ss!1\""));
+        assert!(
+            format_oracle_userid("scott", "p=ss!1", "//127.0.0.1:1521/ORCL")
+                .unwrap()
+                .contains("\"p=ss!1\"")
+        );
         assert!(format_oracle_userid("scott full=y", "pw", "//127.0.0.1:1521/ORCL").is_err());
         assert!(format_oracle_userid("scott\tbar", "pw", "//127.0.0.1:1521/ORCL").is_err());
         assert!(format_oracle_userid("scott=1", "pw", "//127.0.0.1:1521/ORCL").is_err());
         assert!(format_oracle_userid("scott/tiger@evil", "pw", "//127.0.0.1:1521/ORCL").is_err());
         assert!(format_oracle_userid("scott(1)", "pw", "//127.0.0.1:1521/ORCL").is_err());
         assert!(format_oracle_userid("scott;drop", "pw", "//127.0.0.1:1521/ORCL").is_err());
-        assert!(format_oracle_userid("scott", "pw\nfile=/tmp/pwn", "//127.0.0.1:1521/ORCL").is_err());
+        assert!(
+            format_oracle_userid("scott", "pw\nfile=/tmp/pwn", "//127.0.0.1:1521/ORCL").is_err()
+        );
         assert!(format_oracle_userid("scott", "pw\0x", "//127.0.0.1:1521/ORCL").is_err());
         assert!(format_oracle_userid("scott", "x\" full=y", "//127.0.0.1:1521/ORCL").is_err());
         assert!(format_oracle_userid("scott", "abc\\", "//127.0.0.1:1521/ORCL").is_err());
@@ -911,17 +940,40 @@ mod tests {
     #[tokio::test]
     async fn native_tool_locator_enforces_basename_allowlist_and_strict_version_probe() {
         let locator = NativeToolLocator::new(vec![]);
-        assert!(is_allowed_tool_basename(NativeToolKind::PgRestore, Path::new("/usr/bin/pg_restore")));
-        assert!(is_allowed_tool_basename(NativeToolKind::PgRestore, Path::new("/usr/bin/pg_restore.EXE")));
-        assert!(is_allowed_tool_basename(NativeToolKind::Mysqldump, Path::new("/opt/bin/mariadb-dump")));
-        assert!(!is_allowed_tool_basename(NativeToolKind::PgRestore, Path::new("/bin/sh")));
-        assert!(!is_allowed_tool_basename(NativeToolKind::PgRestore, Path::new("/tmp/mock_pg_restore.sh")));
+        assert!(is_allowed_tool_basename(
+            NativeToolKind::PgRestore,
+            Path::new("/usr/bin/pg_restore")
+        ));
+        assert!(is_allowed_tool_basename(
+            NativeToolKind::PgRestore,
+            Path::new("/usr/bin/pg_restore.EXE")
+        ));
+        assert!(is_allowed_tool_basename(
+            NativeToolKind::Mysqldump,
+            Path::new("/opt/bin/mariadb-dump")
+        ));
+        assert!(!is_allowed_tool_basename(
+            NativeToolKind::PgRestore,
+            Path::new("/bin/sh")
+        ));
+        assert!(!is_allowed_tool_basename(
+            NativeToolKind::PgRestore,
+            Path::new("/tmp/mock_pg_restore.sh")
+        ));
         // Non-ASCII UTF-8 filename where `len - 4` falls mid-character must return false without panicking
-        assert!(!is_allowed_tool_basename(NativeToolKind::PgRestore, Path::new("/tmp/备份工具")));
-        assert!(!is_allowed_tool_basename(NativeToolKind::Mysqldump, Path::new("/tmp/工具.exe")));
+        assert!(!is_allowed_tool_basename(
+            NativeToolKind::PgRestore,
+            Path::new("/tmp/备份工具")
+        ));
+        assert!(!is_allowed_tool_basename(
+            NativeToolKind::Mysqldump,
+            Path::new("/tmp/工具.exe")
+        ));
 
         // P1-14: Arbitrary executable override is rejected before spawning
-        let res = locator.resolve_or_err(NativeToolKind::PgRestore, Some("/bin/sh")).await;
+        let res = locator
+            .resolve_or_err(NativeToolKind::PgRestore, Some("/bin/sh"))
+            .await;
         assert!(res.is_err());
 
         #[cfg(unix)]
@@ -931,15 +983,29 @@ mod tests {
 
             // Non-zero exit with arbitrary stderr must fail probe
             let bad_bin = dir.path().join("pg_restore");
-            std::fs::write(&bad_bin, "#!/bin/sh\necho 'usage: unrelated error' >&2\nexit 1\n").unwrap();
+            std::fs::write(
+                &bad_bin,
+                "#!/bin/sh\necho 'usage: unrelated error' >&2\nexit 1\n",
+            )
+            .unwrap();
             std::fs::set_permissions(&bad_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert!(run_version_probe(&bad_bin, NativeToolKind::PgRestore).await.is_err());
+            assert!(
+                run_version_probe(&bad_bin, NativeToolKind::PgRestore)
+                    .await
+                    .is_err()
+            );
 
             // Non-zero exit with controlled Oracle `Export: Release` banner succeeds
             let exp_bin = dir.path().join("exp");
-            std::fs::write(&exp_bin, "#!/bin/sh\necho 'Export: Release 19.0.0.0.0' >&2\nexit 1\n").unwrap();
+            std::fs::write(
+                &exp_bin,
+                "#!/bin/sh\necho 'Export: Release 19.0.0.0.0' >&2\nexit 1\n",
+            )
+            .unwrap();
             std::fs::set_permissions(&exp_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let ver = run_version_probe(&exp_bin, NativeToolKind::OracleExp).await.unwrap();
+            let ver = run_version_probe(&exp_bin, NativeToolKind::OracleExp)
+                .await
+                .unwrap();
             assert!(ver.contains("Export: Release 19"));
         }
     }

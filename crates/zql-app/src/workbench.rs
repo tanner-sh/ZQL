@@ -18,6 +18,10 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px,
 };
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::runtime::Runtime;
 use zql_core::i18n::{Locale, current_locale};
 use zql_core::{Environment, ManagementSection, SchemaObjectKind, StatusKind, WorkspaceStatus};
 use zql_engine::CompleteSchemaCatalog;
@@ -31,15 +35,18 @@ use zql_ui_shell::{
     ObjectSearchModal, ROW_LIST, ResourceExplorerView, SHELL_INSET, SPACE_2XL, SPACE_LG, SPACE_MD,
     SPACE_SM, SPACE_XS, SchemaCatalog, SettingsSection, TAB_STRIP_HEIGHT, ThemeTokens,
     TypedConfirmationModal, WorkbenchEvent, WorkspaceStatusBarView, background_task_target,
-    connection_avatar, connection_env_badge, i18n::explorer::format_table_structure_tab_title,
-    i18n::shell::format_sql_tab_title, is_staging_tags, is_system_schema, kbd_chip,
-    normalize_schema_key, readonly_badge_for, resolve_effective_default_schema, zql_brand_emblem,
+    connection_avatar, connection_env_badge,
+    i18n::explorer::format_table_structure_tab_title,
+    i18n::shell::format_sql_tab_title,
+    is_staging_tags, is_system_schema, kbd_chip, normalize_schema_key, readonly_badge_for,
+    resolve_effective_default_schema,
     shortcuts::{
         ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
         ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, ExecuteScript,
         ExecuteSql, FormatSql, NewSqlTab, OpenCommandPalette, OpenManagementCenter,
         OpenObjectSearch, RefreshExplorer, SaveActiveTab, ToggleExplorer, ToggleTheme,
     },
+    zql_brand_emblem,
 };
 use zql_ui_sql::{
     CommandConsoleView, SqlFileCancelHook, SqlFileCancelTarget, SqlFileSubmitRequest,
@@ -49,10 +56,6 @@ use zql_ui_table::{
     ObjectDetailWorkspaceView, SchemaObjectManagerView, TableLifecycleEvent, TableLifecycleMode,
     TableLifecyclePanel, TableWorkspaceView,
 };
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use tokio::runtime::Runtime;
 
 /// 将引擎层 `CompleteSchemaCatalog`（`objects` + 缓存的 `schema_objects`）聚合转换为无截断共享
 /// `SchemaCatalog`：零重复 `VIEW` 查库，O(N) `push_items_dedup` 去重，且始终置
@@ -76,12 +79,7 @@ pub(crate) fn build_schema_catalog_from_complete(
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
         })
-        .or_else(|| {
-            complete
-                .objects
-                .first()
-                .and_then(|o| o.schema_name.clone())
-        })
+        .or_else(|| complete.objects.first().and_then(|o| o.schema_name.clone()))
         .or_else(|| {
             complete
                 .schema_objects
@@ -805,7 +803,13 @@ pub(crate) fn resolve_focus_background_task_plan(
                 .iter()
                 .find(|t| t.task_id == task_id)
                 .and_then(|t| t.connection_name.as_deref())
-                .and_then(|name| state.connections.iter().find(|c| c.name == name).map(|c| c.id))
+                .and_then(|name| {
+                    state
+                        .connections
+                        .iter()
+                        .find(|c| c.name == name)
+                        .map(|c| c.id)
+                })
         })
         .or(state.active_connection_id);
 
@@ -827,7 +831,12 @@ pub(crate) fn resolve_focus_background_task_plan(
                         .iter()
                         .find(|t| matches!(t.id, DocumentTabId::Sql(_)) && t.connection_id == cid)
                 })
-                .or_else(|| state.tabs.iter().find(|t| matches!(t.id, DocumentTabId::Sql(_))))
+                .or_else(|| {
+                    state
+                        .tabs
+                        .iter()
+                        .find(|t| matches!(t.id, DocumentTabId::Sql(_)))
+                })
             {
                 return FocusBackgroundTaskPlan::ActivateSqlAndOpenFiles(tab.id.clone());
             }
@@ -842,9 +851,7 @@ pub(crate) fn resolve_focus_background_task_plan(
                 .or_else(|| task_id.strip_prefix("command_window:"))
                 .unwrap_or(task_id.as_str());
             if let Some(tab) = state.tabs.iter().find(|t| match &t.id {
-                DocumentTabId::CommandWindow(cid_str) => {
-                    cid_str == &task_id || cid_str == stripped
-                }
+                DocumentTabId::CommandWindow(cid_str) => cid_str == &task_id || cid_str == stripped,
                 _ => false,
             }) {
                 return FocusBackgroundTaskPlan::ActivateCommandWindow(tab.id.clone());
@@ -1082,9 +1089,7 @@ fn select_lru_eviction_targets(
     }
     let mut candidates: Vec<(&DocumentTabId, u64, usize)> = entries
         .iter()
-        .filter(|(tid, _, bytes, can_evict)| {
-            *can_evict && *bytes > 0 && active_tab != Some(tid)
-        })
+        .filter(|(tid, _, bytes, can_evict)| *can_evict && *bytes > 0 && active_tab != Some(tid))
         .map(|(tid, seq, bytes, _)| (tid, *seq, *bytes))
         .collect();
     candidates.sort_by_key(|(_, seq, _)| *seq);
@@ -1685,12 +1690,7 @@ impl WorkbenchRootView {
                                 .as_ref()
                                 .and_then(|c| resolve_effective_default_schema(c, &schemas))
                         })
-                        .or_else(|| {
-                            schemas
-                                .iter()
-                                .find(|s| !is_system_schema(s))
-                                .cloned()
-                        })
+                        .or_else(|| schemas.iter().find(|s| !is_system_schema(s)).cloned())
                         .or_else(|| schemas.first().cloned());
 
                     let complete = services
@@ -1847,10 +1847,11 @@ impl WorkbenchRootView {
         schema: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if !self
-            .metadata_tracker
-            .should_load_remarks(self.app_state.read(cx), connection_id, schema.as_deref())
-        {
+        if !self.metadata_tracker.should_load_remarks(
+            self.app_state.read(cx),
+            connection_id,
+            schema.as_deref(),
+        ) {
             return;
         }
         let token = self
@@ -1910,11 +1911,14 @@ impl WorkbenchRootView {
         let guard = self.close_guard(tabs, false, cx);
         if guard.submitting > 0 {
             self.app_state.update(cx, |s, cx| {
-                s.set_status(WorkspaceStatus {
-                    kind: StatusKind::Info,
-                    text: AppMsg::CloseTabsSubmittingBusy.get(locale).into(),
-                    detail: None,
-                }, cx);
+                s.set_status(
+                    WorkspaceStatus {
+                        kind: StatusKind::Info,
+                        text: AppMsg::CloseTabsSubmittingBusy.get(locale).into(),
+                        detail: None,
+                    },
+                    cx,
+                );
             });
             return;
         }
@@ -1931,12 +1935,14 @@ impl WorkbenchRootView {
             danger: false,
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
+        self.app_state
+            .update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
         cx.spawn(async move |this, cx| {
             if let Ok(Some(_)) = rx.await {
                 let _ = this.update(cx, |this, cx| this.close_confirmed_tabs(ids, cx));
             }
-        }).detach();
+        })
+        .detach();
     }
 
     fn close_confirmed_tabs(&self, ids: Vec<DocumentTabId>, cx: &mut Context<Self>) {
@@ -1962,12 +1968,7 @@ impl WorkbenchRootView {
         }
     }
 
-    fn ensure_tab_view(
-        &mut self,
-        tab: &DocumentTab,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn ensure_tab_view(&mut self, tab: &DocumentTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab_views.contains_key(&tab.id) {
             return;
         }
@@ -1984,17 +1985,8 @@ impl WorkbenchRootView {
                 let store_for_cancel = self.services.store.clone();
                 let cancel_hook = build_sql_file_cancel_hook(ops_for_cancel, store_for_cancel);
                 let view = cx.new(|cx| {
-                    SqlWorkspaceView::new(
-                        tid,
-                        cid,
-                        schema,
-                        init_sql,
-                        engine,
-                        app_state,
-                        window,
-                        cx,
-                    )
-                    .with_cancel_file(cancel_hook)
+                    SqlWorkspaceView::new(tid, cid, schema, init_sql, engine, app_state, window, cx)
+                        .with_cancel_file(cancel_hook)
                 });
                 // Wire Large SQL File drawer directly to streaming OpsHub::sql_file (no 500-stmt cap)
                 view.update(cx, |ws, cx| {
@@ -2040,7 +2032,9 @@ impl WorkbenchRootView {
                 let schema = tab.execution_schema.clone();
                 let init_sql = tab.initial_sql.as_deref().map(ToOwned::to_owned);
                 let view = cx.new(|cx| {
-                    CommandConsoleView::new(tid, cid, schema, init_sql, engine, app_state, window, cx)
+                    CommandConsoleView::new(
+                        tid, cid, schema, init_sql, engine, app_state, window, cx,
+                    )
                 });
                 TabView::CommandWindow(view)
             }
@@ -2052,9 +2046,8 @@ impl WorkbenchRootView {
                 let cid = *connection_id;
                 let sc = schema.clone();
                 let tbl = table.clone();
-                let view = cx.new(|cx| {
-                    TableWorkspaceView::new(engine, app_state, cid, sc, tbl, window, cx)
-                });
+                let view = cx
+                    .new(|cx| TableWorkspaceView::new(engine, app_state, cid, sc, tbl, window, cx));
                 TabView::TableData(view)
             }
             DocumentTabId::ObjectDetail {
@@ -2082,7 +2075,9 @@ impl WorkbenchRootView {
                 let k = *kind;
                 let obj_name = name.clone();
                 let view = cx.new(|cx| {
-                    SchemaObjectManagerView::new(engine, app_state, cid, sc, k, obj_name, window, cx)
+                    SchemaObjectManagerView::new(
+                        engine, app_state, cid, sc, k, obj_name, window, cx,
+                    )
                 });
                 TabView::SchemaObject(view)
             }
@@ -2579,8 +2574,9 @@ impl WorkbenchRootView {
                 s.open_new_sql_tab(cid, sc, None, None, cx);
             });
         } else {
-            self.app_state
-                .update(cx, |s, cx| s.open_management(ManagementSection::Connections, cx));
+            self.app_state.update(cx, |s, cx| {
+                s.open_management(ManagementSection::Connections, cx)
+            });
         }
     }
 
@@ -2691,12 +2687,18 @@ impl WorkbenchRootView {
         if let Some(cid) = cid {
             let _ = self.open_new_command_window_for(cid, cx);
         } else {
-            self.app_state
-                .update(cx, |s, cx| s.open_management(ManagementSection::Connections, cx));
+            self.app_state.update(cx, |s, cx| {
+                s.open_management(ManagementSection::Connections, cx)
+            });
         }
     }
 
-    fn trigger_active_sql_execute(&mut self, as_script: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn trigger_active_sql_execute(
+        &mut self,
+        as_script: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.has_blocking_overlay(cx) {
             return;
         }
@@ -2769,12 +2771,7 @@ impl WorkbenchRootView {
     }
 
     /// 异步在系统文件管理器中打开目录（迁出 GPUI 主线程，防止 Linux/Windows 同步阻塞 UI，P2-2）。
-    fn open_dir_in_os_async(
-        &self,
-        dir: PathBuf,
-        source_msg: AppMsg,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_dir_in_os_async(&self, dir: PathBuf, source_msg: AppMsg, cx: &mut Context<Self>) {
         let locale = self.app_state.read(cx).locale();
         let app_state = self.app_state.clone();
         let rt = self.tokio_rt.clone();
@@ -2799,8 +2796,7 @@ impl WorkbenchRootView {
     fn finish_explorer_resize(&mut self, cx: &mut Context<Self>) {
         if self.resizing_explorer {
             self.resizing_explorer = false;
-            self.app_state
-                .update(cx, |s, _| s.commit_explorer_width());
+            self.app_state.update(cx, |s, _| s.commit_explorer_width());
             cx.notify();
         }
     }
@@ -2927,13 +2923,7 @@ impl WorkbenchRootView {
                 if !has_tabs {
                     self.app_state.update(cx, |s, cx| {
                         let sc_for_tab = s.resolve_new_sql_tab_schema(*cid, None);
-                        s.open_new_sql_tab(
-                            *cid,
-                            sc_for_tab,
-                            Some("SQL 1".to_string()),
-                            None,
-                            cx,
-                        );
+                        s.open_new_sql_tab(*cid, sc_for_tab, Some("SQL 1".to_string()), None, cx);
                     });
                 }
                 self.refresh_catalog(*cid, sc, cx);
@@ -3128,10 +3118,7 @@ impl WorkbenchRootView {
             WorkbenchEvent::DuplicateSqlTab(src_id) => {
                 let (src, locale) = {
                     let s = self.app_state.read(cx);
-                    (
-                        s.tabs.iter().find(|t| &t.id == src_id).cloned(),
-                        s.locale(),
-                    )
+                    (s.tabs.iter().find(|t| &t.id == src_id).cloned(), s.locale())
                 };
                 if let Some(tab) = src {
                     let sql_text = match self.tab_views.get(src_id) {
@@ -3358,8 +3345,12 @@ impl WorkbenchRootView {
                         ws.goto_definition(cx);
                     });
                 }
-                "sql.history" => self.with_active_sql_view(cx, |ws, cx| ws.open_history(window, cx)),
-                "sql.snippets" => self.with_active_sql_view(cx, |ws, cx| ws.open_snippets(window, cx)),
+                "sql.history" => {
+                    self.with_active_sql_view(cx, |ws, cx| ws.open_history(window, cx))
+                }
+                "sql.snippets" => {
+                    self.with_active_sql_view(cx, |ws, cx| ws.open_snippets(window, cx))
+                }
                 "sql.files" => self.with_active_sql_view(cx, |ws, cx| ws.open_files(window, cx)),
                 "sql.tx.begin" => self.with_active_sql_view(cx, |ws, cx| ws.trigger_begin_tx(cx)),
                 "sql.tx.commit" => {
@@ -3382,42 +3373,42 @@ impl WorkbenchRootView {
                 "view.reopen_closed_tab" => self.app_state.update(cx, |s, cx| {
                     s.reopen_closed_tab(0, cx);
                 }),
-                "mgmt.connections" => self
-                    .app_state
-                    .update(cx, |s, cx| s.open_management(ManagementSection::Connections, cx)),
-                "mgmt.backups" => self
-                    .app_state
-                    .update(cx, |s, cx| s.open_management(ManagementSection::Backups, cx)),
-                "mgmt.sessions" => self
-                    .app_state
-                    .update(cx, |s, cx| s.open_management(ManagementSection::Sessions, cx)),
-                "mgmt.server_info" => self
-                    .app_state
-                    .update(cx, |s, cx| s.open_management(ManagementSection::ServerInfo, cx)),
-                "mgmt.schema_diff" => self
-                    .app_state
-                    .update(cx, |s, cx| s.open_management(ManagementSection::SchemaDiff, cx)),
+                "mgmt.connections" => self.app_state.update(cx, |s, cx| {
+                    s.open_management(ManagementSection::Connections, cx)
+                }),
+                "mgmt.backups" => self.app_state.update(cx, |s, cx| {
+                    s.open_management(ManagementSection::Backups, cx)
+                }),
+                "mgmt.sessions" => self.app_state.update(cx, |s, cx| {
+                    s.open_management(ManagementSection::Sessions, cx)
+                }),
+                "mgmt.server_info" => self.app_state.update(cx, |s, cx| {
+                    s.open_management(ManagementSection::ServerInfo, cx)
+                }),
+                "mgmt.schema_diff" => self.app_state.update(cx, |s, cx| {
+                    s.open_management(ManagementSection::SchemaDiff, cx)
+                }),
                 "mgmt.schema_snapshots" => self.app_state.update(cx, |s, cx| {
                     s.open_management(ManagementSection::SchemaSnapshots, cx)
                 }),
-                "mgmt.data_diff" => self
-                    .app_state
-                    .update(cx, |s, cx| s.open_management(ManagementSection::DataDiff, cx)),
-                "mgmt.schema_export" => self
-                    .app_state
-                    .update(cx, |s, cx| s.open_management(ManagementSection::SchemaExport, cx)),
+                "mgmt.data_diff" => self.app_state.update(cx, |s, cx| {
+                    s.open_management(ManagementSection::DataDiff, cx)
+                }),
+                "mgmt.schema_export" => self.app_state.update(cx, |s, cx| {
+                    s.open_management(ManagementSection::SchemaExport, cx)
+                }),
                 "mgmt.scheduled_exports" => self.app_state.update(cx, |s, cx| {
                     s.open_management(ManagementSection::ScheduledExports, cx)
                 }),
-                "mgmt.data_transfer" => self
-                    .app_state
-                    .update(cx, |s, cx| s.open_management(ManagementSection::DataTransfer, cx)),
+                "mgmt.data_transfer" => self.app_state.update(cx, |s, cx| {
+                    s.open_management(ManagementSection::DataTransfer, cx)
+                }),
                 "mgmt.migration" => self.app_state.update(cx, |s, cx| {
                     s.open_management(ManagementSection::DatabaseMigration, cx)
                 }),
-                "mgmt.data_search" => self
-                    .app_state
-                    .update(cx, |s, cx| s.open_management(ManagementSection::DataSearch, cx)),
+                "mgmt.data_search" => self.app_state.update(cx, |s, cx| {
+                    s.open_management(ManagementSection::DataSearch, cx)
+                }),
                 "mgmt.mcp" => self
                     .app_state
                     .update(cx, |s, cx| s.open_management(ManagementSection::Mcp, cx)),
@@ -3449,8 +3440,9 @@ impl WorkbenchRootView {
             )
         };
 
-        type WelcomeAction =
-            Box<dyn Fn(&mut WorkbenchRootView, &mut Window, &mut Context<WorkbenchRootView>) + 'static>;
+        type WelcomeAction = Box<
+            dyn Fn(&mut WorkbenchRootView, &mut Window, &mut Context<WorkbenchRootView>) + 'static,
+        >;
         let hover_bg = ThemeTokens::color(tokens.surface_hover);
         let emph_hover_bg = ThemeTokens::color_alpha(
             tokens.primary,
@@ -3663,11 +3655,8 @@ impl WorkbenchRootView {
                             .child(conn.db_type.label_for(locale)),
                     );
                 if conn.environment != Environment::Dev || is_staging_tags(&conn.tags) {
-                    badges = badges.child(connection_env_badge(
-                        conn.environment,
-                        &conn.tags,
-                        tokens,
-                    ));
+                    badges =
+                        badges.child(connection_env_badge(conn.environment, &conn.tags, tokens));
                 }
                 if conn.readonly {
                     badges = badges.child(readonly_badge_for(locale, tokens));
@@ -3877,7 +3866,8 @@ impl Render for WorkbenchRootView {
             let exec_conn = s.execution_connection();
             let prod = exec_conn.is_some_and(|c| c.environment == Environment::Prod);
             let staging = !prod && exec_conn.is_some_and(|c| is_staging_tags(&c.tags));
-            let test = !prod && !staging && exec_conn.is_some_and(|c| c.environment == Environment::Test);
+            let test =
+                !prod && !staging && exec_conn.is_some_and(|c| c.environment == Environment::Test);
             (
                 s.tokens(),
                 s.locale(),
@@ -3948,9 +3938,7 @@ impl Render for WorkbenchRootView {
             let st = self.app_state.clone();
             Some(
                 self.confirmation_modal
-                    .get_or_insert_with(|| {
-                        cx.new(|cx| TypedConfirmationModal::new(st, window, cx))
-                    })
+                    .get_or_insert_with(|| cx.new(|cx| TypedConfirmationModal::new(st, window, cx)))
                     .clone(),
             )
         } else {
@@ -3970,15 +3958,17 @@ impl Render for WorkbenchRootView {
 
         if explorer_collapsed && self.resizing_explorer {
             self.resizing_explorer = false;
-            self.app_state
-                .update(cx, |s, _| s.commit_explorer_width());
+            self.app_state.update(cx, |s, _| s.commit_explorer_width());
         }
         if explorer_just_collapsed || tab_changed {
             self.overlay_focus.invalidate_return_targets();
         }
 
         let current_focus = window.focused(cx);
-        let current_rendered = current_focus.as_ref().filter(|h| h.is_rendered(window)).cloned();
+        let current_rendered = current_focus
+            .as_ref()
+            .filter(|h| h.is_rendered(window))
+            .cloned();
         let fallback_focus = self.focus_handle.clone();
         if let Some(target) = self.overlay_focus.sync_frame(
             any_overlay_open,
@@ -4024,7 +4014,8 @@ impl Render for WorkbenchRootView {
         {
             view.render_any()
         } else {
-            self.render_welcome_empty(&tokens, locale, cx).into_any_element()
+            self.render_welcome_empty(&tokens, locale, cx)
+                .into_any_element()
         };
 
         let mut body_row = div()
@@ -4289,47 +4280,56 @@ impl Render for WorkbenchRootView {
             }))
             .on_action(cx.listener(|this, _: &ActivateTab1, _, cx| {
                 if !this.has_blocking_overlay(cx) {
-                    this.app_state.update(cx, |s, cx| s.activate_tab_index(0, cx));
+                    this.app_state
+                        .update(cx, |s, cx| s.activate_tab_index(0, cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &ActivateTab2, _, cx| {
                 if !this.has_blocking_overlay(cx) {
-                    this.app_state.update(cx, |s, cx| s.activate_tab_index(1, cx));
+                    this.app_state
+                        .update(cx, |s, cx| s.activate_tab_index(1, cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &ActivateTab3, _, cx| {
                 if !this.has_blocking_overlay(cx) {
-                    this.app_state.update(cx, |s, cx| s.activate_tab_index(2, cx));
+                    this.app_state
+                        .update(cx, |s, cx| s.activate_tab_index(2, cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &ActivateTab4, _, cx| {
                 if !this.has_blocking_overlay(cx) {
-                    this.app_state.update(cx, |s, cx| s.activate_tab_index(3, cx));
+                    this.app_state
+                        .update(cx, |s, cx| s.activate_tab_index(3, cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &ActivateTab5, _, cx| {
                 if !this.has_blocking_overlay(cx) {
-                    this.app_state.update(cx, |s, cx| s.activate_tab_index(4, cx));
+                    this.app_state
+                        .update(cx, |s, cx| s.activate_tab_index(4, cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &ActivateTab6, _, cx| {
                 if !this.has_blocking_overlay(cx) {
-                    this.app_state.update(cx, |s, cx| s.activate_tab_index(5, cx));
+                    this.app_state
+                        .update(cx, |s, cx| s.activate_tab_index(5, cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &ActivateTab7, _, cx| {
                 if !this.has_blocking_overlay(cx) {
-                    this.app_state.update(cx, |s, cx| s.activate_tab_index(6, cx));
+                    this.app_state
+                        .update(cx, |s, cx| s.activate_tab_index(6, cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &ActivateTab8, _, cx| {
                 if !this.has_blocking_overlay(cx) {
-                    this.app_state.update(cx, |s, cx| s.activate_tab_index(7, cx));
+                    this.app_state
+                        .update(cx, |s, cx| s.activate_tab_index(7, cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &ActivateTab9, _, cx| {
                 if !this.has_blocking_overlay(cx) {
-                    this.app_state.update(cx, |s, cx| s.activate_tab_index(8, cx));
+                    this.app_state
+                        .update(cx, |s, cx| s.activate_tab_index(8, cx));
                 }
             }))
             // Native OS Menu actions
@@ -4381,32 +4381,37 @@ impl Render for WorkbenchRootView {
             }))
             .on_action(cx.listener(|this, _: &OpenConnectionsMgmt, _, cx| {
                 if !this.has_blocking_overlay(cx) {
-                    this.app_state
-                        .update(cx, |s, cx| s.open_management(ManagementSection::Connections, cx));
+                    this.app_state.update(cx, |s, cx| {
+                        s.open_management(ManagementSection::Connections, cx)
+                    });
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenDataSearchMgmt, _, cx| {
                 if !this.has_blocking_overlay(cx) {
-                    this.app_state
-                        .update(cx, |s, cx| s.open_management(ManagementSection::DataSearch, cx));
+                    this.app_state.update(cx, |s, cx| {
+                        s.open_management(ManagementSection::DataSearch, cx)
+                    });
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenBackupsMgmt, _, cx| {
                 if !this.has_blocking_overlay(cx) {
-                    this.app_state
-                        .update(cx, |s, cx| s.open_management(ManagementSection::Backups, cx));
+                    this.app_state.update(cx, |s, cx| {
+                        s.open_management(ManagementSection::Backups, cx)
+                    });
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenDiagnosticsMgmt, _, cx| {
                 if !this.has_blocking_overlay(cx) {
-                    this.app_state
-                        .update(cx, |s, cx| s.open_management(ManagementSection::Sessions, cx));
+                    this.app_state.update(cx, |s, cx| {
+                        s.open_management(ManagementSection::Sessions, cx)
+                    });
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenSchemaDiffMgmt, _, cx| {
                 if !this.has_blocking_overlay(cx) {
-                    this.app_state
-                        .update(cx, |s, cx| s.open_management(ManagementSection::SchemaDiff, cx));
+                    this.app_state.update(cx, |s, cx| {
+                        s.open_management(ManagementSection::SchemaDiff, cx)
+                    });
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenMigrationMgmt, _, cx| {
@@ -4521,7 +4526,10 @@ mod close_guard_tests {
         assert!(en_plural_reasons[2].contains("2 open manual SQL transactions;"));
         assert!(en_plural_reasons[3].contains("4 tabs are"));
         for reason in &en_plural_reasons {
-            assert!(!contains_cjk(reason), "English reason contains CJK: {reason:?}");
+            assert!(
+                !contains_cjk(reason),
+                "English reason contains CJK: {reason:?}"
+            );
         }
 
         let en_singular_guard = CloseGuard {
@@ -4554,33 +4562,25 @@ mod close_guard_tests {
         #[cfg(target_os = "macos")]
         {
             assert_eq!(
-                locale_font_fallbacks(Locale::ZhTw)
-                    .unwrap()
-                    .fallback_list(),
+                locale_font_fallbacks(Locale::ZhTw).unwrap().fallback_list(),
                 &["PingFang TC".to_string(), "Hiragino Sans CNS".to_string()]
             );
             assert_eq!(
-                locale_font_fallbacks(Locale::ZhCn)
-                    .unwrap()
-                    .fallback_list(),
+                locale_font_fallbacks(Locale::ZhCn).unwrap().fallback_list(),
                 &["PingFang SC".to_string()]
             );
         }
         #[cfg(target_os = "windows")]
         {
             assert_eq!(
-                locale_font_fallbacks(Locale::ZhTw)
-                    .unwrap()
-                    .fallback_list(),
+                locale_font_fallbacks(Locale::ZhTw).unwrap().fallback_list(),
                 &[
                     "Microsoft JhengHei UI".to_string(),
                     "Microsoft JhengHei".to_string()
                 ]
             );
             assert_eq!(
-                locale_font_fallbacks(Locale::ZhCn)
-                    .unwrap()
-                    .fallback_list(),
+                locale_font_fallbacks(Locale::ZhCn).unwrap().fallback_list(),
                 &[
                     "Microsoft YaHei UI".to_string(),
                     "Microsoft YaHei".to_string()
@@ -4747,7 +4747,11 @@ mod close_guard_tests {
         assert_eq!(cat.tables.len(), 500, "超过 200 张表也不应截断");
         assert_eq!(cat.views.len(), 1, "VIEW 必须去重且保留原始 remarks");
         assert_eq!(cat.views[0].comment.as_deref(), Some("订单视图"));
-        assert_eq!(cat.materialized_views.len(), 1, "MATERIALIZED_VIEW 必须去重");
+        assert_eq!(
+            cat.materialized_views.len(),
+            1,
+            "MATERIALIZED_VIEW 必须去重"
+        );
         assert_eq!(cat.functions.len(), 1);
         assert_eq!(cat.functions[0].comment.as_deref(), Some("SCALAR"));
         assert_eq!(cat.procedures.len(), 1);
@@ -4789,7 +4793,8 @@ mod close_guard_tests {
         assert!(!state.catalogs.contains_key(&42));
 
         // 成功后写入 namespaces 且绝不在 catalogs / schema_catalogs 中制造空壳目录
-        let _ = state.apply_set_connection_namespaces(42, vec!["public".into(), "analytics".into()]);
+        let _ =
+            state.apply_set_connection_namespaces(42, vec!["public".into(), "analytics".into()]);
         assert!(!should_fetch_connection_namespaces(&state, 42));
         assert_eq!(state.connection_schema_names(42), &["public", "analytics"]);
         assert!(!state.catalogs.contains_key(&42));
@@ -4958,7 +4963,8 @@ mod close_guard_tests {
             "invalidate_and_refresh 必须先失效引擎元数据缓存再淘汰连接池"
         );
         assert!(
-            inv_fn_body.contains("refresh_catalog_with_options(connection_id, explorer_schema, true, cx)"),
+            inv_fn_body
+                .contains("refresh_catalog_with_options(connection_id, explorer_schema, true, cx)"),
             "invalidate_and_refresh 必须以 force_reload=true 重新拉取，避免被并发编辑器旧缓存短路"
         );
     }
@@ -5033,7 +5039,13 @@ mod close_guard_tests {
         let guard1 = services
             .ops
             .coordinator
-            .register_guarded("sqlfile:101", OperationKind::SqlFile, Some(7), "big.sql", 1024)
+            .register_guarded(
+                "sqlfile:101",
+                OperationKind::SqlFile,
+                Some(7),
+                "big.sql",
+                1024,
+            )
             .await
             .unwrap();
         let tok1 = guard1.cancel_token();
@@ -5049,7 +5061,10 @@ mod close_guard_tests {
             },
         )
         .await;
-        assert!(hit1, "P1-1: explicit sqlfile:<id> target must cancel active coordinator task");
+        assert!(
+            hit1,
+            "P1-1: explicit sqlfile:<id> target must cancel active coordinator task"
+        );
         assert!(tok1.is_cancelled());
         guard1.finish();
 
@@ -5078,7 +5093,10 @@ mod close_guard_tests {
             },
         )
         .await;
-        assert!(hit2, "P1-1: fallback match by file_name on connection must cancel active task");
+        assert!(
+            hit2,
+            "P1-1: fallback match by file_name on connection must cancel active task"
+        );
         assert!(tok2.is_cancelled());
         guard2.finish();
 
@@ -5101,7 +5119,8 @@ mod close_guard_tests {
     }
 
     #[test]
-    fn metadata_request_tracker_guards_catalog_namespaces_remarks_and_columns_against_stale_responses() {
+    fn metadata_request_tracker_guards_catalog_namespaces_remarks_and_columns_against_stale_responses()
+     {
         let mut tracker = MetadataRequestTracker::default();
 
         // 1. Invalidation synchronously increments catalog_seq even for non-sidebar schema (P1-2)
@@ -5328,14 +5347,24 @@ mod close_guard_tests {
         views.insert(old_id.clone(), "live-object-detail-entity");
         let mut prev_active = Some(old_id.clone());
 
-        assert!(rekey_tab_view_map(&mut views, &mut prev_active, &old_id, &new_id));
+        assert!(rekey_tab_view_map(
+            &mut views,
+            &mut prev_active,
+            &old_id,
+            &new_id
+        ));
         assert!(!views.contains_key(&old_id));
         assert_eq!(views.get(&new_id), Some(&"live-object-detail-entity"));
         assert_eq!(views.len(), 1);
         assert_eq!(prev_active.as_ref(), Some(&new_id));
 
         // Same-ID rekey is a no-op
-        assert!(!rekey_tab_view_map(&mut views, &mut prev_active, &new_id, &new_id));
+        assert!(!rekey_tab_view_map(
+            &mut views,
+            &mut prev_active,
+            &new_id,
+            &new_id
+        ));
     }
 
     #[test]
@@ -5384,7 +5413,13 @@ mod close_guard_tests {
 
         // 1. SQL_FILE with no open SQL tab -> creates a new SQL tab on the job's connection (2)
         assert_eq!(
-            resolve_focus_background_task_plan(&state, "sqlfile:42", "SQL_FILE", Some(2), &running_cmds),
+            resolve_focus_background_task_plan(
+                &state,
+                "sqlfile:42",
+                "SQL_FILE",
+                Some(2),
+                &running_cmds
+            ),
             FocusBackgroundTaskPlan::OpenNewSqlAndOpenFiles(2)
         );
 
@@ -5399,7 +5434,13 @@ mod close_guard_tests {
             initial_sql: None,
         });
         assert_eq!(
-            resolve_focus_background_task_plan(&state, "sqlfile:42", "SQL_FILE", Some(2), &running_cmds),
+            resolve_focus_background_task_plan(
+                &state,
+                "sqlfile:42",
+                "SQL_FILE",
+                Some(2),
+                &running_cmds
+            ),
             FocusBackgroundTaskPlan::ActivateSqlAndOpenFiles(sql_tab_2)
         );
 
@@ -5463,7 +5504,8 @@ mod close_guard_tests {
     }
 
     #[test]
-    fn connections_changed_refresh_decision_avoids_duplicates_and_recovers_missing_or_errored_catalogs() {
+    fn connections_changed_refresh_decision_avoids_duplicates_and_recovers_missing_or_errored_catalogs()
+     {
         let mut state = AppState::new(None);
         state.active_connection_id = Some(1);
         state.explorer_schema = Some("public".into());
@@ -5484,9 +5526,24 @@ mod close_guard_tests {
             }),
         );
         assert_eq!(should_refresh_catalog_on_connections_changed(&state), None);
-        assert!(is_same_catalog_load_in_flight(&state, 1, Some("PUBLIC"), false));
-        assert!(!is_same_catalog_load_in_flight(&state, 1, Some("sales"), false));
-        assert!(!is_same_catalog_load_in_flight(&state, 1, Some("public"), true));
+        assert!(is_same_catalog_load_in_flight(
+            &state,
+            1,
+            Some("PUBLIC"),
+            false
+        ));
+        assert!(!is_same_catalog_load_in_flight(
+            &state,
+            1,
+            Some("sales"),
+            false
+        ));
+        assert!(!is_same_catalog_load_in_flight(
+            &state,
+            1,
+            Some("public"),
+            true
+        ));
 
         // Errored catalog (e.g. user fixed credentials and saved) -> triggers forced reload
         state.catalogs.insert(

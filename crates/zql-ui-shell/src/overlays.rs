@@ -169,9 +169,7 @@ pub fn guard_overlay_backdrop(
         if GlobalState::is_in_deferred_context(cx) {
             return;
         }
-        if dismissible
-            && let Some(ref cb) = close_for_action
-        {
+        if dismissible && let Some(ref cb) = close_for_action {
             cb(window, cx);
         }
     });
@@ -184,9 +182,7 @@ pub fn guard_overlay_backdrop(
                     return;
                 }
                 cx.stop_propagation();
-                if dismissible
-                    && let Some(ref cb) = close_key
-                {
+                if dismissible && let Some(ref cb) = close_key {
                     cb(window, cx);
                 }
                 return;
@@ -368,11 +364,7 @@ impl ModalShell {
         self
     }
 
-    pub fn footer(
-        mut self,
-        left: Option<AnyElement>,
-        right: Option<AnyElement>,
-    ) -> Self {
+    pub fn footer(mut self, left: Option<AnyElement>, right: Option<AnyElement>) -> Self {
         self.footer_left = left;
         self.footer_right = right;
         self
@@ -477,7 +469,10 @@ impl ModalShell {
             action_bar(tokens)
                 .bg(ThemeTokens::color(tokens.surface_subtle))
                 .child(self.footer_left.unwrap_or_else(|| div().into_any_element()))
-                .child(self.footer_right.unwrap_or_else(|| div().into_any_element()))
+                .child(
+                    self.footer_right
+                        .unwrap_or_else(|| div().into_any_element()),
+                )
         });
 
         let vp = window.viewport_size();
@@ -613,11 +608,7 @@ impl DrawerShell {
         self
     }
 
-    pub fn footer(
-        mut self,
-        left: Option<AnyElement>,
-        right: Option<AnyElement>,
-    ) -> Self {
+    pub fn footer(mut self, left: Option<AnyElement>, right: Option<AnyElement>) -> Self {
         self.footer_left = left;
         self.footer_right = right;
         self
@@ -718,7 +709,10 @@ impl DrawerShell {
             action_bar(tokens)
                 .bg(ThemeTokens::color(tokens.surface_subtle))
                 .child(self.footer_left.unwrap_or_else(|| div().into_any_element()))
-                .child(self.footer_right.unwrap_or_else(|| div().into_any_element()))
+                .child(
+                    self.footer_right
+                        .unwrap_or_else(|| div().into_any_element()),
+                )
         });
 
         let vp_w: f32 = window.viewport_size().width.into();
@@ -810,7 +804,12 @@ pub fn render_export_modal_for(
 
     let top_row = match spec.secondary_field {
         Some((sec_label, sec_control, sec_hint)) => form_row()
-            .child(labeled_field(spec.format_label, spec.format_control, None, tokens))
+            .child(labeled_field(
+                spec.format_label,
+                spec.format_control,
+                None,
+                tokens,
+            ))
             .child(labeled_field(sec_label, sec_control, sec_hint, tokens)),
         None => form_row().child(labeled_field(
             spec.format_label,
@@ -1006,7 +1005,10 @@ impl ConflictCellDisplay {
         }
     }
 
-    pub fn from_cell_value(value: &CellValue, formatter: impl FnOnce(&CellValue) -> String) -> Self {
+    pub fn from_cell_value(
+        value: &CellValue,
+        formatter: impl FnOnce(&CellValue) -> String,
+    ) -> Self {
         if value.is_null() {
             Self::null()
         } else {
@@ -1038,7 +1040,11 @@ pub struct ConflictModalSpec {
     pub footer_actions: Vec<AnyElement>,
 }
 
-fn render_conflict_cell_val(val: &ConflictCellDisplay, fg: u32, tokens: &ThemeTokens) -> AnyElement {
+fn render_conflict_cell_val(
+    val: &ConflictCellDisplay,
+    fg: u32,
+    tokens: &ThemeTokens,
+) -> AnyElement {
     if val.is_null {
         null_pill(false, tokens).into_any_element()
     } else {
@@ -1087,12 +1093,16 @@ pub fn render_conflict_modal_for(
                         .bg(ThemeTokens::color(tokens.primary_soft))
                         .border_1()
                         .border_color(ThemeTokens::color_alpha(tokens.primary, 0.36))
-                        .child(render_conflict_cell_val(&entry.mine, tokens.primary, tokens));
+                        .child(render_conflict_cell_val(
+                            &entry.mine,
+                            tokens.primary,
+                            tokens,
+                        ));
                 }
                 ConflictColumnKind::MineOnly => {
-                    b = b
-                        .bg(ThemeTokens::color(tokens.diff_add_bg))
-                        .child(render_conflict_cell_val(&entry.mine, tokens.success, tokens));
+                    b = b.bg(ThemeTokens::color(tokens.diff_add_bg)).child(
+                        render_conflict_cell_val(&entry.mine, tokens.success, tokens),
+                    );
                 }
                 _ => {
                     b = b.child(render_conflict_cell_val(
@@ -1116,14 +1126,12 @@ pub fn render_conflict_modal_for(
                 .flex()
                 .items_center();
             if deleted_remotely {
-                b = b
-                    .bg(ThemeTokens::color(tokens.diff_del_bg))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_color(ThemeTokens::color(tokens.danger))
-                            .child(ModalMsg::ConflictDeletedRemotely.get(locale)),
-                    );
+                b = b.bg(ThemeTokens::color(tokens.diff_del_bg)).child(
+                    div()
+                        .truncate()
+                        .text_color(ThemeTokens::color(tokens.danger))
+                        .child(ModalMsg::ConflictDeletedRemotely.get(locale)),
+                );
             } else {
                 let latest_val = entry.latest.unwrap_or_else(ConflictCellDisplay::null);
                 match entry.kind {
@@ -1135,9 +1143,9 @@ pub fn render_conflict_modal_for(
                             .child(render_conflict_cell_val(&latest_val, tokens.danger, tokens));
                     }
                     ConflictColumnKind::RemoteOnly => {
-                        b = b
-                            .bg(ThemeTokens::color_alpha(tokens.warning, 0.14))
-                            .child(render_conflict_cell_val(&latest_val, tokens.warning, tokens));
+                        b = b.bg(ThemeTokens::color_alpha(tokens.warning, 0.14)).child(
+                            render_conflict_cell_val(&latest_val, tokens.warning, tokens),
+                        );
                     }
                     _ => {
                         b = b.child(render_conflict_cell_val(
@@ -1291,7 +1299,11 @@ pub fn render_conflict_modal_for(
                         .gap(px(SPACE_XS))
                         .overflow_hidden()
                         .child(tinted_badge(
-                            if deleted_remotely { "DELETED" } else { "LATEST" },
+                            if deleted_remotely {
+                                "DELETED"
+                            } else {
+                                "LATEST"
+                            },
                             accent,
                             tokens,
                         ))

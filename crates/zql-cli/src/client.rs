@@ -137,16 +137,15 @@ impl ApiClient {
             if attempt.previous().len() >= 3 {
                 return attempt.error(CliMsg::RedirectTooMany.get(locale));
             }
-            if attempt.url().origin() != expected_origin || attempt.url().scheme() != expected_scheme
+            if attempt.url().origin() != expected_origin
+                || attempt.url().scheme() != expected_scheme
             {
                 return attempt.error(CliMsg::RedirectCrossOriginRejected.get(locale));
             }
             attempt.follow()
         });
 
-        let mut builder = Client::builder()
-            .timeout(timeout)
-            .redirect(redirect_policy);
+        let mut builder = Client::builder().timeout(timeout).redirect(redirect_policy);
 
         if skip_tls_setup {
             // Plain loopback HTTP (with same-origin/same-scheme redirect policy) skips OS proxy
@@ -265,17 +264,12 @@ impl ApiClient {
     }
 
     fn has_probed_system_info(&self) -> bool {
-        self.system_info
-            .read()
-            .ok()
-            .is_some_and(|g| g.is_some())
+        self.system_info.read().ok().is_some_and(|g| g.is_some())
     }
 
     /// Probe `GET /api/system/info` without sending PAT to verify target identity and API version.
     pub async fn probe_system_info(&self, force: bool) -> CliResult<SystemInfoDto> {
-        if !force
-            && let Some(cached) = self.system_info.read().ok().and_then(|g| g.clone())
-        {
+        if !force && let Some(cached) = self.system_info.read().ok().and_then(|g| g.clone()) {
             return Ok(cached);
         }
 
@@ -519,7 +513,9 @@ impl ApiClient {
             .read()
             .ok()
             .and_then(|g| g.as_ref().map(|i| i.auth_mode == "DISABLED"))
-            .unwrap_or(self.instance.source == InstanceSource::Desktop && self.instance.token.is_none());
+            .unwrap_or(
+                self.instance.source == InstanceSource::Desktop && self.instance.token.is_none(),
+            );
 
         let will_send_pat = !auth_disabled && options.include_auth && self.instance.token.is_some();
         if self.instance.basic_auth.is_some() && will_send_pat {
@@ -562,9 +558,7 @@ impl ApiClient {
                 HeaderName::from_static("x-user"),
                 HeaderValue::from_static("admin"),
             );
-        } else if will_send_pat
-            && let Some(token) = &self.instance.token
-        {
+        } else if will_send_pat && let Some(token) = &self.instance.token {
             let val = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
                 CliError::usage(
                     "INVALID_TOKEN_FORMAT",
@@ -613,7 +607,11 @@ impl ApiClient {
         Ok(map)
     }
 
-    async fn send_raw(&self, api_path: &str, options: &RequestOptions) -> CliResult<RawHttpResponse> {
+    async fn send_raw(
+        &self,
+        api_path: &str,
+        options: &RequestOptions,
+    ) -> CliResult<RawHttpResponse> {
         let max_attempts = if options.method == Method::GET { 2 } else { 1 };
         let mut last_err: Option<CliError> = None;
 
@@ -622,7 +620,10 @@ impl ApiClient {
                 Ok(resp) => {
                     let status = resp.status();
                     let headers = resp.headers().clone();
-                    let body = resp.bytes().await.map_err(|err| self.map_network_error(err))?;
+                    let body = resp
+                        .bytes()
+                        .await
+                        .map_err(|err| self.map_network_error(err))?;
                     return Ok(RawHttpResponse {
                         status,
                         headers,

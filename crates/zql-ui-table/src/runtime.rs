@@ -1,9 +1,9 @@
 use gpui_kit::{AsyncWindowContext, Entity, WeakEntity, Window};
-use zql_core::{ConnectionProfile, Environment, ZqlError, ZqlResult};
-use zql_ui_shell::{AppState, ConfirmationPrompt, ConfirmationResult};
 use std::future::Future;
 use std::sync::OnceLock;
 use tokio::runtime::{Handle, Runtime};
+use zql_core::{ConnectionProfile, Environment, ZqlError, ZqlResult};
+use zql_ui_shell::{AppState, ConfirmationPrompt, ConfirmationResult};
 
 static FALLBACK_RT: OnceLock<Runtime> = OnceLock::new();
 
@@ -120,9 +120,8 @@ mod tests {
         });
         assert!(res.is_err());
 
-        let ok_res = rt.block_on(async {
-            run_on_tokio_result(async { Ok::<_, ZqlError>(42) }).await
-        });
+        let ok_res =
+            rt.block_on(async { run_on_tokio_result(async { Ok::<_, ZqlError>(42) }).await });
         assert_eq!(ok_res.ok(), Some(42));
     }
 }

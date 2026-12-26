@@ -203,9 +203,9 @@ pub fn parse_repl_command(raw_line: &str) -> CliResult<ReplCommand> {
         }
 
         "\\search" => {
-            let kw = tokens
-                .get(1)
-                .ok_or_else(|| CliError::usage("MISSING_KEYWORD", CliMsg::ReplUsageSearch.text()))?;
+            let kw = tokens.get(1).ok_or_else(|| {
+                CliError::usage("MISSING_KEYWORD", CliMsg::ReplUsageSearch.text())
+            })?;
             Ok(ReplCommand::Search(kw.clone()))
         }
 
@@ -551,7 +551,9 @@ pub fn is_readonly_sql_statement_for_db(sql: &str, db_type: Option<&str>) -> boo
     if statements.is_empty() {
         return false;
     }
-    statements.iter().all(|stmt| is_single_statement_readonly(stmt))
+    statements
+        .iter()
+        .all(|stmt| is_single_statement_readonly(stmt))
 }
 
 fn is_single_statement_readonly(tokens: &[ReplLexTok]) -> bool {
@@ -580,7 +582,9 @@ fn is_single_statement_readonly(tokens: &[ReplLexTok]) -> bool {
                 return false;
             }
             if matches!(first, "SELECT" | "WITH")
-                && tokens.iter().any(|t| t.word == "INTO" && !t.preceded_by_dot)
+                && tokens
+                    .iter()
+                    .any(|t| t.word == "INTO" && !t.preceded_by_dot)
             {
                 return false;
             }
@@ -604,9 +608,9 @@ fn explain_analyze_inner_index(tokens: &[ReplLexTok]) -> Option<usize> {
     for (idx, tok) in tokens.iter().enumerate().skip(1) {
         if tok.depth == 1 {
             if matches!(tok.word.as_str(), "ANALYZE" | "ANALYSE") {
-                let next_false = tokens
-                    .get(idx + 1)
-                    .is_some_and(|n| n.depth == 1 && matches!(n.word.as_str(), "FALSE" | "OFF" | "0"));
+                let next_false = tokens.get(idx + 1).is_some_and(|n| {
+                    n.depth == 1 && matches!(n.word.as_str(), "FALSE" | "OFF" | "0")
+                });
                 if !next_false {
                     has_analyze = true;
                 }
@@ -615,9 +619,9 @@ fn explain_analyze_inner_index(tokens: &[ReplLexTok]) -> Option<usize> {
         }
         if tok.depth == 0 {
             if matches!(tok.word.as_str(), "ANALYZE" | "ANALYSE") {
-                let next_false = tokens
-                    .get(idx + 1)
-                    .is_some_and(|n| n.depth == 0 && matches!(n.word.as_str(), "FALSE" | "OFF" | "0"));
+                let next_false = tokens.get(idx + 1).is_some_and(|n| {
+                    n.depth == 0 && matches!(n.word.as_str(), "FALSE" | "OFF" | "0")
+                });
                 if !next_false {
                     has_analyze = true;
                 }
@@ -667,8 +671,8 @@ fn has_write_keyword(tokens: &[ReplLexTok]) -> bool {
             // Only scalar string functions `REPLACE(...)` and MySQL `INSERT(...)` get paren exemption.
             // Never exempt `EXEC`/`EXECUTE`/`CALL` (e.g. T-SQL `EXEC('...')`) or DML/DDL verbs.
             "INSERT" | "REPLACE" if !tok.followed_by_lparen => return true,
-            "DELETE" | "MERGE" | "BULK" | "UPSERT" | "DROP" | "ALTER" | "TRUNCATE"
-            | "CREATE" | "GRANT" | "REVOKE" | "DENY" | "CALL" | "EXEC" | "EXECUTE" => {
+            "DELETE" | "MERGE" | "BULK" | "UPSERT" | "DROP" | "ALTER" | "TRUNCATE" | "CREATE"
+            | "GRANT" | "REVOKE" | "DENY" | "CALL" | "EXEC" | "EXECUTE" => {
                 return true;
             }
             "UPDATE" if !matches!(prev, Some("FOR" | "KEY")) => return true,
@@ -1005,7 +1009,10 @@ pub async fn run_repl(base_ctx: &CommandContext, args: &ReplArgs) -> CliResult<(
                 ctx.client.instance.url
             )
         } else {
-            format!("{} ({})", ctx.client.instance.label, ctx.client.instance.url)
+            format!(
+                "{} ({})",
+                ctx.client.instance.label, ctx.client.instance.url
+            )
         };
         println!("ZQL {} · {target}", info.version);
         println!("{}", CliMsg::ReplBannerHint.get(locale));
@@ -1013,7 +1020,10 @@ pub async fn run_repl(base_ctx: &CommandContext, args: &ReplArgs) -> CliResult<(
 
     let history_path = resolve_history_path_with(&ctx.env, None);
     let mut editor = DefaultEditor::new().map_err(|err| {
-        CliError::execution("REPL_INIT_FAILED", i18n::format_repl_init_failed(err, locale))
+        CliError::execution(
+            "REPL_INIT_FAILED",
+            i18n::format_repl_init_failed(err, locale),
+        )
     })?;
     let _ = editor.load_history(&history_path);
     let is_interactive = std::io::stdin().is_terminal();
@@ -1254,8 +1264,16 @@ pub async fn dispatch_repl_command_with_prompter(
         ReplCommand::Tables { schema, keyword } => {
             let conn_ref = require_conn(state, locale)?;
             let eff_schema = schema.as_deref().or(state.schema.as_deref());
-            handle_meta_objects(ctx, &conn_ref, eff_schema, None, keyword.as_deref(), None, None)
-                .await?;
+            handle_meta_objects(
+                ctx,
+                &conn_ref,
+                eff_schema,
+                None,
+                keyword.as_deref(),
+                None,
+                None,
+            )
+            .await?;
             Ok(true)
         }
         ReplCommand::Describe(obj) => {
@@ -1297,8 +1315,13 @@ pub async fn dispatch_repl_command_with_prompter(
                     let conn_ref = conn_ref.clone();
                     let schema = schema.clone();
                     async move {
-                        tx_begin(ctx_ref, &conn_ref, schema.as_deref(), confirm_prod.as_deref())
-                            .await
+                        tx_begin(
+                            ctx_ref,
+                            &conn_ref,
+                            schema.as_deref(),
+                            confirm_prod.as_deref(),
+                        )
+                        .await
                     }
                 },
             )
@@ -1587,7 +1610,9 @@ where
     loop {
         match run(confirm_prod.clone(), confirm_unscoped).await {
             Ok(val) => return Ok(val),
-            Err(err) if err.code == "PRODUCTION_CONFIRMATION_REQUIRED" && confirm_prod.is_none() => {
+            Err(err)
+                if err.code == "PRODUCTION_CONFIRMATION_REQUIRED" && confirm_prod.is_none() =>
+            {
                 let expected = err
                     .details
                     .as_ref()
@@ -1609,7 +1634,10 @@ where
                     return Err(out);
                 }
 
-                eprintln!("{}", i18n::format_repl_confirm_prod_notice(&expected, locale));
+                eprintln!(
+                    "{}",
+                    i18n::format_repl_confirm_prod_notice(&expected, locale)
+                );
                 let prompt = i18n::format_repl_confirm_prod_prompt(&expected, locale);
                 let Some(typed) = prompter.prompt_line(&prompt)? else {
                     return Err(CliError::usage(
@@ -1695,18 +1723,11 @@ fn require_conn(state: &ReplState, locale: Locale) -> CliResult<String> {
         .as_ref()
         .map(|c| c.id.to_string())
         .ok_or_else(|| {
-            CliError::usage(
-                "MISSING_CONNECTION",
-                CliMsg::ReplNoConnSelected.get(locale),
-            )
+            CliError::usage("MISSING_CONNECTION", CliMsg::ReplNoConnSelected.get(locale))
         })
 }
 
-fn require_conn_or(
-    state: &ReplState,
-    explicit: Option<&str>,
-    locale: Locale,
-) -> CliResult<String> {
+fn require_conn_or(state: &ReplState, explicit: Option<&str>, locale: Locale) -> CliResult<String> {
     if let Some(target) = explicit {
         return Ok(target.to_string());
     }

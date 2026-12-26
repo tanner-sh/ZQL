@@ -1,8 +1,8 @@
 use crate::home::AppHome;
-use zql_core::{ErrorCode, ZqlError, ZqlResult};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use zql_core::{ErrorCode, ZqlError, ZqlResult};
 
 pub const MAX_RECENT_OBJECTS: usize = 16;
 pub const MAX_RECENT_COMMANDS: usize = 5;
@@ -182,7 +182,8 @@ impl UserPreferences {
         } else {
             self.sql_page_size.clamp(1, 10_000)
         };
-        self.result_copy_format = normalize_result_copy_format(&self.result_copy_format).to_string();
+        self.result_copy_format =
+            normalize_result_copy_format(&self.result_copy_format).to_string();
         if let Some(ref f) = self.editor_font_family
             && f.trim().is_empty()
         {
@@ -288,7 +289,9 @@ impl PreferencesStore {
                 format!("Failed to serialize preferences: {e}"),
             )
         })?;
-        let tmp = self.path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4()));
+        let tmp = self
+            .path
+            .with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4()));
         let write_result = (|| -> std::io::Result<()> {
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create_new(true);
@@ -313,7 +316,10 @@ impl PreferencesStore {
             return Err(ZqlError::new(
                 500,
                 ErrorCode::InternalError,
-                format!("Failed to atomically save preferences {}: {e}", self.path.display()),
+                format!(
+                    "Failed to atomically save preferences {}: {e}",
+                    self.path.display()
+                ),
             ));
         }
         Ok(())

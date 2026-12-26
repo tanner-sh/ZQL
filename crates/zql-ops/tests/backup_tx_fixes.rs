@@ -277,7 +277,11 @@ async fn fix_03_per_task_retention_days_overrides_global_env_in_both_directions(
         .home()
         .data_dir()
         .join("backup-retention-days.json");
-    std::fs::write(&legacy_path, serde_json::to_vec_pretty(&legacy_map).unwrap()).unwrap();
+    std::fs::write(
+        &legacy_path,
+        serde_json::to_vec_pretty(&legacy_map).unwrap(),
+    )
+    .unwrap();
 
     let mut base_hist = env
         .services
@@ -297,7 +301,11 @@ async fn fix_03_per_task_retention_days_overrides_global_env_in_both_directions(
     base_hist.file_path = Some(old_14d_path.display().to_string());
     base_hist.started_at = (chrono::Utc::now() - chrono::Duration::days(14)).to_rfc3339();
     base_hist.finished_at = Some(base_hist.started_at.clone());
-    let old_14d = env.services.store.insert_backup_history(&base_hist).unwrap();
+    let old_14d = env
+        .services
+        .store
+        .insert_backup_history(&base_hist)
+        .unwrap();
 
     let fresh = env
         .services
@@ -373,7 +381,12 @@ async fn fix_26_retention_cursor_scans_past_first_thousand_and_preserves_counts(
         .unwrap();
 
     // Insert 1 expired SUCCESS backup with a real file behind 1,005 FAILED records.
-    let expired_path = env.services.store.home().backups_dir().join("old-past-1000.sql");
+    let expired_path = env
+        .services
+        .store
+        .home()
+        .backups_dir()
+        .join("old-past-1000.sql");
     std::fs::write(&expired_path, b"-- expired").unwrap();
     let mut expired = seed.clone();
     expired.id = 0;
@@ -566,7 +579,12 @@ async fn fix_27_retention_retains_history_on_retryable_delete_failure_and_prunes
         0,
         "offline mount directory (501) must NOT be treated as NotFound"
     );
-    assert!(env.services.store.get_backup_history(mounted_row.id).is_ok());
+    assert!(
+        env.services
+            .store
+            .get_backup_history(mounted_row.id)
+            .is_ok()
+    );
 
     // Bring mount online with the remote file present -> retry deletes both file and history.
     std::fs::create_dir_all(&mount_path).unwrap();
@@ -581,7 +599,12 @@ async fn fix_27_retention_retains_history_on_retryable_delete_failure_and_prunes
         1
     );
     assert!(!remote_file.exists());
-    assert!(env.services.store.get_backup_history(mounted_row.id).is_err());
+    assert!(
+        env.services
+            .store
+            .get_backup_history(mounted_row.id)
+            .is_err()
+    );
 
     // 3. When mount is online and remote file was already removed externally (404 NotFound) ->
     // retention cleanly prunes history idempotently.
@@ -887,7 +910,10 @@ async fn fix_28_audit_details_are_locale_neutral_across_all_locales() {
     let d0 = sched_events[0].detail.as_deref().unwrap();
     assert_eq!(sched_events[1].detail.as_deref(), Some(d0));
     assert_eq!(sched_events[2].detail.as_deref(), Some(d0));
-    assert!(!contains_cjk(d0), "audit detail must be locale-neutral ASCII: {d0}");
+    assert!(
+        !contains_cjk(d0),
+        "audit detail must be locale-neutral ASCII: {d0}"
+    );
 
     // 2. SQL file executions across ZhCn / ZhTw / En must also produce identical ASCII audit detail.
     let sql_path = env.root.join("noop.sql");
@@ -895,18 +921,21 @@ async fn fix_28_audit_details_are_locale_neutral_across_all_locales() {
     for &locale in Locale::ALL {
         let rec = zql_ops::i18n::with_locale_async(
             locale,
-            env.services.ops.sql_file.execute_file(&SqlFileSubmitRequest {
-                connection_id: conn_id,
-                schema_name: None,
-                file_name: "noop.sql".into(),
-                file_path: sql_path.display().to_string(),
-                delimiter: None,
-                transaction_mode: ScriptTransactionMode::Script,
-                end_of_file_action: ScriptEofAction::Commit,
-                production_confirmation: None,
-                unscoped_mutation_confirmed: false,
-                actor: Some("tester".into()),
-            }),
+            env.services
+                .ops
+                .sql_file
+                .execute_file(&SqlFileSubmitRequest {
+                    connection_id: conn_id,
+                    schema_name: None,
+                    file_name: "noop.sql".into(),
+                    file_path: sql_path.display().to_string(),
+                    delimiter: None,
+                    transaction_mode: ScriptTransactionMode::Script,
+                    end_of_file_action: ScriptEofAction::Commit,
+                    production_confirmation: None,
+                    unscoped_mutation_confirmed: false,
+                    actor: Some("tester".into()),
+                }),
         )
         .await
         .unwrap();
@@ -924,7 +953,10 @@ async fn fix_28_audit_details_are_locale_neutral_across_all_locales() {
     let fd0 = file_events[0].detail.as_deref().unwrap();
     assert_eq!(file_events[1].detail.as_deref(), Some(fd0));
     assert_eq!(file_events[2].detail.as_deref(), Some(fd0));
-    assert!(!contains_cjk(fd0), "SQL file audit detail must be ASCII: {fd0}");
+    assert!(
+        !contains_cjk(fd0),
+        "SQL file audit detail must be ASCII: {fd0}"
+    );
 
     // 3. Audit SHA-256 hash chain must remain completely valid.
     let verify = env.services.store.verify_audit_chain().unwrap();

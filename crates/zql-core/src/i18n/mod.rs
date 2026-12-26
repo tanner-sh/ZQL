@@ -93,11 +93,7 @@ impl Locale {
             return None;
         }
         // Strip POSIX encoding (`.UTF-8`) and modifier (`@euro` / `@variant`).
-        let base = trimmed
-            .split(['.', '@'])
-            .next()
-            .unwrap_or("")
-            .trim();
+        let base = trimmed.split(['.', '@']).next().unwrap_or("").trim();
         if base.is_empty() {
             return None;
         }
@@ -216,9 +212,8 @@ impl FromStr for Locale {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::from_bcp47_tag(s).ok_or_else(|| {
-            messages::format_unsupported_locale(s, current_locale())
-        })
+        Self::from_bcp47_tag(s)
+            .ok_or_else(|| messages::format_unsupported_locale(s, current_locale()))
     }
 }
 
@@ -504,7 +499,9 @@ pub fn validate_trilingual_entry(
         return Err(format!("{key}: en translation is empty"));
     }
     if contains_cjk(en) {
-        return Err(format!("{key}: en translation contains CJK characters: {en:?}"));
+        return Err(format!(
+            "{key}: en translation contains CJK characters: {en:?}"
+        ));
     }
     Ok(())
 }
@@ -584,25 +581,64 @@ mod tests {
 
     #[test]
     fn bcp47_tag_parsing_and_system_fallback() {
-        for tag in ["zh", "ZH", "zh-CN", "zh_cn", "zh-cn.UTF-8", "zh_CN.UTF-8@variant", "zh-SG", "zh-Hans", "zh-Hans-HK"] {
+        for tag in [
+            "zh",
+            "ZH",
+            "zh-CN",
+            "zh_cn",
+            "zh-cn.UTF-8",
+            "zh_CN.UTF-8@variant",
+            "zh-SG",
+            "zh-Hans",
+            "zh-Hans-HK",
+        ] {
             assert_eq!(Locale::from_bcp47_tag(tag), Some(Locale::ZhCn), "{tag}");
         }
-        for tag in ["zh-TW", "zh_tw", "zh-tw.UTF-8", "zh-HK", "zh_HK@euro", "zh-MO", "zh-Hant", "zh-Hant-CN", "zh-Hant-TW"] {
+        for tag in [
+            "zh-TW",
+            "zh_tw",
+            "zh-tw.UTF-8",
+            "zh-HK",
+            "zh_HK@euro",
+            "zh-MO",
+            "zh-Hant",
+            "zh-Hant-CN",
+            "zh-Hant-TW",
+        ] {
             assert_eq!(Locale::from_bcp47_tag(tag), Some(Locale::ZhTw), "{tag}");
         }
         for tag in ["en", "EN", "en-US", "en_GB.UTF-8", "en-AU@posix"] {
             assert_eq!(Locale::from_bcp47_tag(tag), Some(Locale::En), "{tag}");
         }
-        for tag in ["", "   ", "ja-JP", "fr-FR", "de_DE.UTF-8", "C", "POSIX", "*", "zh--CN"] {
+        for tag in [
+            "",
+            "   ",
+            "ja-JP",
+            "fr-FR",
+            "de_DE.UTF-8",
+            "C",
+            "POSIX",
+            "*",
+            "zh--CN",
+        ] {
             assert_eq!(Locale::from_bcp47_tag(tag), None, "{tag}");
         }
 
         // Priority scan and fallback to English on unsupported OS locales
-        assert_eq!(Locale::from_bcp47_tags(["ja-JP", "zh-Hant-TW", "en-US"]), Some(Locale::ZhTw));
+        assert_eq!(
+            Locale::from_bcp47_tags(["ja-JP", "zh-Hant-TW", "en-US"]),
+            Some(Locale::ZhTw)
+        );
         assert_eq!(Locale::from_bcp47_tags(["ja-JP", "ko-KR"]), None);
         assert_eq!(Locale::resolve_system_tags(["ja-JP", "de-DE"]), Locale::En);
-        assert_eq!(Locale::resolve_system_tags(std::iter::empty::<&str>()), Locale::En);
-        assert_eq!(Locale::resolve_system_tags(["C", "zh_CN.UTF-8"]), Locale::ZhCn);
+        assert_eq!(
+            Locale::resolve_system_tags(std::iter::empty::<&str>()),
+            Locale::En
+        );
+        assert_eq!(
+            Locale::resolve_system_tags(["C", "zh_CN.UTF-8"]),
+            Locale::ZhCn
+        );
     }
 
     #[test]
@@ -641,15 +677,30 @@ mod tests {
     fn language_preference_parsing_serde_and_resolution() {
         assert_eq!(LanguagePreference::default(), LanguagePreference::System);
         assert_eq!(LanguagePreference::ALL.len(), 4);
-        assert_eq!(LanguagePreference::parse("system"), LanguagePreference::System);
-        assert_eq!(LanguagePreference::parse("AUTO"), LanguagePreference::System);
+        assert_eq!(
+            LanguagePreference::parse("system"),
+            LanguagePreference::System
+        );
+        assert_eq!(
+            LanguagePreference::parse("AUTO"),
+            LanguagePreference::System
+        );
         assert_eq!(LanguagePreference::parse("zh-CN"), LanguagePreference::ZhCn);
-        assert_eq!(LanguagePreference::parse("zh-Hans"), LanguagePreference::ZhCn);
+        assert_eq!(
+            LanguagePreference::parse("zh-Hans"),
+            LanguagePreference::ZhCn
+        );
         assert_eq!(LanguagePreference::parse("zh-TW"), LanguagePreference::ZhTw);
-        assert_eq!(LanguagePreference::parse("zh-Hant"), LanguagePreference::ZhTw);
+        assert_eq!(
+            LanguagePreference::parse("zh-Hant"),
+            LanguagePreference::ZhTw
+        );
         assert_eq!(LanguagePreference::parse("zh-HK"), LanguagePreference::ZhTw);
         assert_eq!(LanguagePreference::parse("en-US"), LanguagePreference::En);
-        assert_eq!(LanguagePreference::parse("ja-JP"), LanguagePreference::System);
+        assert_eq!(
+            LanguagePreference::parse("ja-JP"),
+            LanguagePreference::System
+        );
         assert_eq!(LanguagePreference::parse(""), LanguagePreference::System);
 
         // Explicit preferences ignore system tags; System resolves via tags with English fallback

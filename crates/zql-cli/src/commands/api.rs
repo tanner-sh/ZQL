@@ -117,7 +117,10 @@ pub fn parse_allowed_method(raw: &str) -> CliResult<Method> {
 /// Validate that `zql api` only targets `/api/*` relative paths (never full URLs,
 /// protocol-relative paths, or `..` path traversal segments).
 pub fn validate_relative_api_path(api_path: &str) -> CliResult<()> {
-    if api_path.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if api_path
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
         return Err(CliError::usage(
             "INVALID_API_PATH",
             i18n::format_api_path_control_chars(api_path),

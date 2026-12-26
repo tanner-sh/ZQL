@@ -1,19 +1,19 @@
 use crate::i18n::diff_transfer as i18n;
 use crate::i18n::diff_transfer::{DiffSide, DiffTransferMsg};
+use futures::stream::{self, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use zql_core::{
-    CellValue, ColumnDesign, ErrorCode, IndexDesign, ZqlError, ZqlResult, ObjectDetail,
-    TableDesignRequest,
+    CellValue, ColumnDesign, ErrorCode, IndexDesign, ObjectDetail, TableDesignRequest, ZqlError,
+    ZqlResult,
 };
 use zql_dialects::DialectRegistry;
 use zql_engine::EngineHub;
 use zql_store::{NewAuditEvent, Store};
-use futures::stream::{self, StreamExt};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use tokio::sync::Semaphore;
-use tokio_util::sync::CancellationToken;
 
 pub const DATA_DIFF_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 pub const DATA_DIFF_MAX_CELL_CHARS: usize = 262_144;
@@ -85,11 +85,7 @@ pub struct SchemaDiffService {
 }
 
 impl SchemaDiffService {
-    pub fn new(
-        store: Arc<Store>,
-        engine: Arc<EngineHub>,
-        dialects: Arc<DialectRegistry>,
-    ) -> Self {
+    pub fn new(store: Arc<Store>, engine: Arc<EngineHub>, dialects: Arc<DialectRegistry>) -> Self {
         Self {
             store,
             engine,
@@ -187,14 +183,14 @@ impl SchemaDiffService {
         let base: Vec<_> = objs
             .into_iter()
             .filter(|o| o.object_type.eq_ignore_ascii_case("TABLE"))
-            .filter(|o| {
-                table_filter.is_none_or(|filter| filter.contains(&o.name.to_lowercase()))
-            })
+            .filter(|o| table_filter.is_none_or(|filter| filter.contains(&o.name.to_lowercase())))
             .collect();
         if base.len() > 500 {
             return Err(
                 ZqlError::bad_request(DiffTransferMsg::SchemaDiffTooManyTables.text())
-                    .with_details(serde_json::json!({ "code": ErrorCode::SchemaDiffTooManyTables })),
+                    .with_details(
+                        serde_json::json!({ "code": ErrorCode::SchemaDiffTooManyTables }),
+                    ),
             );
         }
         let concurrency = self.engine.pools.max_pool_size().clamp(1, 4);
@@ -249,14 +245,10 @@ pub fn compare_object_details_with_options(
     target_dialect: Option<&dyn zql_dialects::DatabaseDialect>,
     include_drops: bool,
 ) -> ZqlResult<SchemaDiffResponse> {
-    let src_map: BTreeMap<String, &ObjectDetail> = source
-        .iter()
-        .map(|t| (t.name.to_lowercase(), t))
-        .collect();
-    let dst_map: BTreeMap<String, &ObjectDetail> = target
-        .iter()
-        .map(|t| (t.name.to_lowercase(), t))
-        .collect();
+    let src_map: BTreeMap<String, &ObjectDetail> =
+        source.iter().map(|t| (t.name.to_lowercase(), t)).collect();
+    let dst_map: BTreeMap<String, &ObjectDetail> =
+        target.iter().map(|t| (t.name.to_lowercase(), t)).collect();
 
     let mut all_keys: Vec<String> = src_map.keys().chain(dst_map.keys()).cloned().collect();
     all_keys.sort();
@@ -297,9 +289,7 @@ pub fn compare_object_details_with_options(
             }
             (None, Some(t)) => {
                 removed += 1;
-                let ddl = if include_drops
-                    && let Some(d) = target_dialect
-                {
+                let ddl = if include_drops && let Some(d) = target_dialect {
                     vec![d.drop_table_sql(target_schema, &t.name)]
                 } else {
                     vec![]
@@ -377,10 +367,8 @@ pub fn compare_snapshot_drift(
         .iter()
         .map(|t| (t.name.to_lowercase(), t))
         .collect();
-    let cur_map: BTreeMap<String, &ObjectDetail> = current
-        .iter()
-        .map(|t| (t.name.to_lowercase(), t))
-        .collect();
+    let cur_map: BTreeMap<String, &ObjectDetail> =
+        current.iter().map(|t| (t.name.to_lowercase(), t)).collect();
 
     let mut all_keys: Vec<String> = base_map.keys().chain(cur_map.keys()).cloned().collect();
     all_keys.sort();
@@ -585,7 +573,11 @@ fn detail_to_design(
                 default_value: c.default_value.clone(),
                 primary_key: c.primary_key,
                 auto_increment: c.auto_increment,
-                remarks: if include_comments { c.remarks.clone() } else { None },
+                remarks: if include_comments {
+                    c.remarks.clone()
+                } else {
+                    None
+                },
             })
             .collect(),
         indexes: src
@@ -657,11 +649,7 @@ pub struct DataDiffService {
 }
 
 impl DataDiffService {
-    pub fn new(
-        store: Arc<Store>,
-        engine: Arc<EngineHub>,
-        dialects: Arc<DialectRegistry>,
-    ) -> Self {
+    pub fn new(store: Arc<Store>, engine: Arc<EngineHub>, dialects: Arc<DialectRegistry>) -> Self {
         Self {
             store,
             engine,
@@ -677,7 +665,11 @@ impl DataDiffService {
         self.compare_by_keys(req, &[]).await
     }
 
-    pub async fn compare_by_keys(&self, req: &DataDiffRequest, keys: &[String]) -> ZqlResult<DataDiffResponse> {
+    pub async fn compare_by_keys(
+        &self,
+        req: &DataDiffRequest,
+        keys: &[String],
+    ) -> ZqlResult<DataDiffResponse> {
         let _permit = self.concurrency.clone().try_acquire_owned().map_err(|_| {
             ZqlError::new(
                 429,
@@ -688,25 +680,37 @@ impl DataDiffService {
 
         let src_profile = self.store.get_connection(req.source_connection_id)?;
         let dst_profile = self.store.get_connection(req.target_connection_id)?;
-        let src_dialect = self.dialects.dialect_for(src_profile.db_type, &src_profile.jdbc_url);
-        let dst_dialect = self.dialects.dialect_for(dst_profile.db_type, &dst_profile.jdbc_url);
+        let src_dialect = self
+            .dialects
+            .dialect_for(src_profile.db_type, &src_profile.jdbc_url);
+        let dst_dialect = self
+            .dialects
+            .dialect_for(dst_profile.db_type, &dst_profile.jdbc_url);
 
         let src_detail = self
             .engine
             .metadata
-            .object_detail(src_profile.id, req.source_schema.as_deref(), &req.source_table)
+            .object_detail(
+                src_profile.id,
+                req.source_schema.as_deref(),
+                &req.source_table,
+            )
             .await?;
         let dst_detail = self
             .engine
             .metadata
-            .object_detail(dst_profile.id, req.target_schema.as_deref(), &req.target_table)
+            .object_detail(
+                dst_profile.id,
+                req.target_schema.as_deref(),
+                &req.target_table,
+            )
             .await?;
 
-        if keys.is_empty() && (src_detail.primary_keys.is_empty() || dst_detail.primary_keys.is_empty()) {
-            return Err(
-                ZqlError::bad_request(DiffTransferMsg::DataDiffNoKey.text())
-                    .with_details(serde_json::json!({ "code": ErrorCode::DataDiffNoKey })),
-            );
+        if keys.is_empty()
+            && (src_detail.primary_keys.is_empty() || dst_detail.primary_keys.is_empty())
+        {
+            return Err(ZqlError::bad_request(DiffTransferMsg::DataDiffNoKey.text())
+                .with_details(serde_json::json!({ "code": ErrorCode::DataDiffNoKey })));
         }
 
         let src_col_map: HashMap<String, &zql_core::ColumnInfo> = src_detail
@@ -743,7 +747,11 @@ impl DataDiffService {
             }
         }
 
-        let requested = if keys.is_empty() { &src_detail.primary_keys } else { keys };
+        let requested = if keys.is_empty() {
+            &src_detail.primary_keys
+        } else {
+            keys
+        };
         let mut key_columns = Vec::new();
         let mut key_indices = Vec::new();
         for name in requested {
@@ -843,16 +851,23 @@ impl DataDiffService {
 
         // Guard against target-coerced key collisions between unmatched source & target keys
         // (e.g. Int(1) vs String("1")) while preserving meaningful leading zeros like "001" vs "1".
-        if !suppress_sync_script && has_unmatched_display_key_collision(&src_rows, &dst_rows, &key_indices) {
+        if !suppress_sync_script
+            && has_unmatched_display_key_collision(&src_rows, &dst_rows, &key_indices)
+        {
             suppress_sync_script = true;
-            warnings.push(DiffTransferMsg::DataDiffKeyCollisionSuppressed.text().to_string());
+            warnings.push(
+                DiffTransferMsg::DataDiffKeyCollisionSuppressed
+                    .text()
+                    .to_string(),
+            );
         }
 
         let mut changes = Vec::new();
         let mut sync_stmts = Vec::new();
         let mut truncated = false;
         let (mut src_only, mut dst_only, mut modified, mut identical) = (0, 0, 0, 0);
-        let dst_qualified = dst_dialect.qualified_name(req.target_schema.as_deref(), &dst_detail.name);
+        let dst_qualified =
+            dst_dialect.qualified_name(req.target_schema.as_deref(), &dst_detail.name);
         let col_list_sql = compared_columns
             .iter()
             .map(|c| dst_dialect.quote_identifier(c))
@@ -885,13 +900,14 @@ impl DataDiffService {
                     if !suppress_sync_script {
                         let vals = (0..compared_columns.len())
                             .map(|i| {
-                                dst_dialect
-                                    .script_literal(s_row.get(i).unwrap_or(&CellValue::Null))
+                                dst_dialect.script_literal(s_row.get(i).unwrap_or(&CellValue::Null))
                             })
                             .collect::<Vec<_>>()
                             .join(", ");
                         push_sync_stmt(
-                            format!("INSERT INTO {dst_qualified} ({col_list_sql}) VALUES ({vals});"),
+                            format!(
+                                "INSERT INTO {dst_qualified} ({col_list_sql}) VALUES ({vals});"
+                            ),
                             &mut estimated_bytes,
                         )?;
                     }
@@ -925,8 +941,9 @@ impl DataDiffService {
                                     format!(
                                         "{} = {}",
                                         dst_dialect.quote_identifier(&compared_columns[i]),
-                                        dst_dialect
-                                            .script_literal(s_row.get(i).unwrap_or(&CellValue::Null))
+                                        dst_dialect.script_literal(
+                                            s_row.get(i).unwrap_or(&CellValue::Null)
+                                        )
                                     )
                                 })
                                 .collect::<Vec<_>>()
@@ -944,7 +961,9 @@ impl DataDiffService {
                                 .join(" AND ");
                             if !set_sql.is_empty() {
                                 push_sync_stmt(
-                                    format!("UPDATE {dst_qualified} SET {set_sql} WHERE {where_sql};"),
+                                    format!(
+                                        "UPDATE {dst_qualified} SET {set_sql} WHERE {where_sql};"
+                                    ),
                                     &mut estimated_bytes,
                                 )?;
                             }
@@ -976,7 +995,11 @@ impl DataDiffService {
                     let where_sql = pk_vals
                         .iter()
                         .map(|(k, v)| {
-                            format!("{} = {}", dst_dialect.quote_identifier(k), dst_dialect.script_literal(v))
+                            format!(
+                                "{} = {}",
+                                dst_dialect.quote_identifier(k),
+                                dst_dialect.script_literal(v)
+                            )
                         })
                         .collect::<Vec<_>>()
                         .join(" AND ");
@@ -1116,7 +1139,13 @@ impl DataDiffService {
 fn cell_display_len(cell: &CellValue) -> usize {
     match cell {
         CellValue::Null => 0,
-        CellValue::Bool(b) => if *b { 4 } else { 5 },
+        CellValue::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
         CellValue::Int(_) => 20,
         CellValue::Float(_) => 24,
         CellValue::String(s) => s.len(),
@@ -1224,7 +1253,11 @@ fn has_unmatched_display_key_collision(
         if !src_rows.contains_key(pk_hash) {
             let tuple: Vec<String> = key_indices
                 .iter()
-                .map(|&i| t_row.get(i).map_or_else(String::new, CellValue::as_display_string))
+                .map(|&i| {
+                    t_row
+                        .get(i)
+                        .map_or_else(String::new, CellValue::as_display_string)
+                })
                 .collect();
             dst_only_displays.insert(tuple);
         }
@@ -1236,7 +1269,11 @@ fn has_unmatched_display_key_collision(
         if !dst_rows.contains_key(pk_hash) {
             let tuple: Vec<String> = key_indices
                 .iter()
-                .map(|&i| s_row.get(i).map_or_else(String::new, CellValue::as_display_string))
+                .map(|&i| {
+                    s_row
+                        .get(i)
+                        .map_or_else(String::new, CellValue::as_display_string)
+                })
                 .collect();
             if dst_only_displays.contains(&tuple) {
                 return true;
@@ -1248,9 +1285,18 @@ fn has_unmatched_display_key_collision(
 
 pub fn is_binary_or_lob(type_name: &str) -> bool {
     let lower = type_name.to_ascii_lowercase();
-    ["blob", "bytea", "binary", "varbinary", "raw", "image", "clob", "nclob"]
-        .iter()
-        .any(|k| lower.contains(k))
+    [
+        "blob",
+        "bytea",
+        "binary",
+        "varbinary",
+        "raw",
+        "image",
+        "clob",
+        "nclob",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
 }
 
 #[cfg(test)]
@@ -1262,7 +1308,11 @@ mod tests {
         let cols = vec!["id".to_string(), "name".to_string(), "flag".to_string()];
         let keys = vec!["id".to_string()];
         let key_indices = vec![0usize];
-        let row_int = vec![CellValue::Int(1), CellValue::String("a".into()), CellValue::Bool(true)];
+        let row_int = vec![
+            CellValue::Int(1),
+            CellValue::String("a".into()),
+            CellValue::Bool(true),
+        ];
         let row_str = vec![
             CellValue::String("1".into()),
             CellValue::String("a".into()),

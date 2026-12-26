@@ -486,11 +486,7 @@ pub fn metadata_row(tokens: &ThemeTokens) -> Div {
 }
 
 /// Interactive hairline-separated list row container (`min_h = ROW_LIST`, 6px rounded).
-pub fn list_row(
-    id: impl Into<ElementId>,
-    selected: bool,
-    tokens: &ThemeTokens,
-) -> Stateful<Div> {
+pub fn list_row(id: impl Into<ElementId>, selected: bool, tokens: &ThemeTokens) -> Stateful<Div> {
     let hover_bg = if selected {
         ThemeTokens::color(tokens.surface_active)
     } else if tokens.mode.is_dark() {
@@ -622,13 +618,7 @@ pub fn diff_line_row(
             .text_color(prefix_color)
             .child(prefix),
     )
-    .child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .text_color(fg)
-            .child(text.into()),
-    )
+    .child(div().flex_1().min_w_0().text_color(fg).child(text.into()))
 }
 
 /// Linear progress bar backed by `gpui-kit` [`Progress`] (`pct` in `0.0..=100.0`, or `None` for
@@ -648,11 +638,7 @@ pub fn progress_bar(
 }
 
 /// Multi-segment capacity / completion meter (each tuple is `(fraction_0_to_1, color_hex)`).
-pub fn segmented_meter(
-    segments: &[(f32, u32)],
-    height_px: f32,
-    tokens: &ThemeTokens,
-) -> Div {
+pub fn segmented_meter(segments: &[(f32, u32)], height_px: f32, tokens: &ThemeTokens) -> Div {
     let mut used = 0.0_f32;
     let mut bar = div()
         .w_full()

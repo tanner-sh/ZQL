@@ -419,8 +419,9 @@ mod tests {
         assert_eq!(legacy.data_edit_conflict_detail(), None);
 
         // 兼容仅写入 details JSON 的场景
-        let detail_only = ZqlError::conflict(ErrorCode::DataEditConflict, "冲突")
-            .with_details(serde_json::json!({ "changeIndex": 4, "keyToken": "k4", "operation": "DELETE" }));
+        let detail_only = ZqlError::conflict(ErrorCode::DataEditConflict, "冲突").with_details(
+            serde_json::json!({ "changeIndex": 4, "keyToken": "k4", "operation": "DELETE" }),
+        );
         let extracted = detail_only.data_edit_conflict_detail().unwrap();
         assert_eq!(extracted.change_index, Some(4));
         assert_eq!(extracted.key_token.as_deref(), Some("k4"));

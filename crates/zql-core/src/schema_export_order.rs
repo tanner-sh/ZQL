@@ -311,8 +311,14 @@ mod tests {
             node("seq_id", "SEQUENCE", "seq_orders"),
         ];
         let edges = vec![
-            ExportOrderEdge { dependent: "t_orders".into(), dependency: "t_users".into() },
-            ExportOrderEdge { dependent: "v1".into(), dependency: "t_orders".into() },
+            ExportOrderEdge {
+                dependent: "t_orders".into(),
+                dependency: "t_users".into(),
+            },
+            ExportOrderEdge {
+                dependent: "v1".into(),
+                dependency: "t_orders".into(),
+            },
         ];
         let res = order_schema_export(&nodes, &edges);
         let names: Vec<&str> = res.ordered.iter().map(|n| n.name.as_str()).collect();
@@ -328,12 +334,24 @@ mod tests {
             node("c", "TABLE", "tree_node"),
         ];
         let edges = vec![
-            ExportOrderEdge { dependent: "a".into(), dependency: "b".into() },
-            ExportOrderEdge { dependent: "b".into(), dependency: "a".into() },
-            ExportOrderEdge { dependent: "c".into(), dependency: "c".into() },
+            ExportOrderEdge {
+                dependent: "a".into(),
+                dependency: "b".into(),
+            },
+            ExportOrderEdge {
+                dependent: "b".into(),
+                dependency: "a".into(),
+            },
+            ExportOrderEdge {
+                dependent: "c".into(),
+                dependency: "c".into(),
+            },
         ];
         let res = order_schema_export(&nodes, &edges);
         assert_eq!(res.ordered.len(), 3);
-        assert_eq!(res.cycles, vec![vec!["alpha".to_string(), "beta".to_string()]]);
+        assert_eq!(
+            res.cycles,
+            vec![vec!["alpha".to_string(), "beta".to_string()]]
+        );
     }
 }

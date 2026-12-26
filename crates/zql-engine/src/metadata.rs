@@ -2,12 +2,6 @@ use crate::drivers::{RawObjectSummary, uses_postgres_wire_protocol};
 use crate::i18n::ops::{OpsMsg, format_oracle_table_storage_not_found};
 use crate::pool::PoolRegistry;
 use crate::schema_objects::SchemaObjectSummary;
-use zql_core::{
-    CellValue, DbType, DiagramKeyColumn, DiagramRelation, DiagramTable, ErrorCode, ForeignKeyInfo,
-    ObjectDetail, OracleTableStorageInfo, SchemaDiagram, SchemaObjectKind, ZqlError, ZqlResult,
-};
-use zql_dialects::DialectRegistry;
-use zql_store::Store;
 use futures::stream::{self, StreamExt};
 use moka::future::Cache;
 use serde::{Deserialize, Serialize};
@@ -18,6 +12,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+use zql_core::{
+    CellValue, DbType, DiagramKeyColumn, DiagramRelation, DiagramTable, ErrorCode, ForeignKeyInfo,
+    ObjectDetail, OracleTableStorageInfo, SchemaDiagram, SchemaObjectKind, ZqlError, ZqlResult,
+};
+use zql_dialects::DialectRegistry;
+use zql_store::Store;
 
 /// Normalize an optional schema / namespace name into a canonical lowercase cache key.
 pub fn normalize_schema_key(schema: Option<&str>) -> String {
@@ -180,9 +180,10 @@ pub(crate) const SCHEMA_OBJECTS_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const DETAIL_CACHE_MAX_BYTES: u64 = 24 * 1024 * 1024;
 
 fn weigh_object_summaries((_, sc): &(i64, String), objs: &Arc<Vec<RawObjectSummary>>) -> u32 {
-    let mut bytes = 64usize
-        .saturating_add(sc.capacity())
-        .saturating_add(objs.capacity().saturating_mul(std::mem::size_of::<RawObjectSummary>()));
+    let mut bytes = 64usize.saturating_add(sc.capacity()).saturating_add(
+        objs.capacity()
+            .saturating_mul(std::mem::size_of::<RawObjectSummary>()),
+    );
     for o in objs.iter() {
         bytes = bytes
             .saturating_add(o.name.capacity())
@@ -197,12 +198,10 @@ fn weigh_schema_object_summaries(
     (_, sc): &(i64, String),
     objs: &Arc<Vec<SchemaObjectSummary>>,
 ) -> u32 {
-    let mut bytes = 64usize
-        .saturating_add(sc.capacity())
-        .saturating_add(
-            objs.capacity()
-                .saturating_mul(std::mem::size_of::<SchemaObjectSummary>()),
-        );
+    let mut bytes = 64usize.saturating_add(sc.capacity()).saturating_add(
+        objs.capacity()
+            .saturating_mul(std::mem::size_of::<SchemaObjectSummary>()),
+    );
     for o in objs.iter() {
         bytes = bytes
             .saturating_add(o.name.capacity())
@@ -223,9 +222,21 @@ fn weigh_object_detail((_, sc, tbl): &(i64, String, String), d: &Arc<ObjectDetai
         .saturating_add(d.structure_version.capacity())
         .saturating_add(d.schema_name.as_ref().map_or(0, String::capacity))
         .saturating_add(d.remarks.as_ref().map_or(0, String::capacity))
-        .saturating_add(d.columns.capacity().saturating_mul(std::mem::size_of::<zql_core::ColumnInfo>()))
-        .saturating_add(d.indexes.capacity().saturating_mul(std::mem::size_of::<zql_core::IndexInfo>()))
-        .saturating_add(d.foreign_keys.capacity().saturating_mul(std::mem::size_of::<ForeignKeyInfo>()));
+        .saturating_add(
+            d.columns
+                .capacity()
+                .saturating_mul(std::mem::size_of::<zql_core::ColumnInfo>()),
+        )
+        .saturating_add(
+            d.indexes
+                .capacity()
+                .saturating_mul(std::mem::size_of::<zql_core::IndexInfo>()),
+        )
+        .saturating_add(
+            d.foreign_keys
+                .capacity()
+                .saturating_mul(std::mem::size_of::<ForeignKeyInfo>()),
+        );
     for c in &d.columns {
         bytes = bytes
             .saturating_add(c.name.capacity())
@@ -407,9 +418,11 @@ impl MetadataCacheService {
                 .invalidate(&(connection_id, String::new()))
                 .await;
             let norm_for_detail = norm;
-            let _ = self.detail_cache.invalidate_entries_if(move |(cid, sc, _), _| {
-                *cid == connection_id && (sc == &norm_for_detail || sc.is_empty())
-            });
+            let _ = self
+                .detail_cache
+                .invalidate_entries_if(move |(cid, sc, _), _| {
+                    *cid == connection_id && (sc == &norm_for_detail || sc.is_empty())
+                });
         }
         self.objects_cache.run_pending_tasks().await;
         self.schema_objects_cache.run_pending_tasks().await;
@@ -536,14 +549,17 @@ impl MetadataCacheService {
                 Box::pin(async {
                     #[cfg(test)]
                     {
-                        self.schema_objects_fetch_count.fetch_add(1, Ordering::SeqCst);
+                        self.schema_objects_fetch_count
+                            .fetch_add(1, Ordering::SeqCst);
                         let delay = *self.test_fetch_delay.lock().unwrap();
                         if let Some(d) = delay {
                             tokio::time::sleep(d).await;
                         }
                     }
                     let profile = self.store.get_connection(connection_id)?;
-                    let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+                    let dialect = self
+                        .dialects
+                        .dialect_for(profile.db_type, &profile.jdbc_url);
                     let kinds = [
                         SchemaObjectKind::View,
                         SchemaObjectKind::MaterializedView,
@@ -564,7 +580,10 @@ impl MetadataCacheService {
                     // `MATERIALIZED_VIEW` (PG / ClickHouse / H2-PG / JDBC) are never queried twice.
                     let objects_opt = match prefetched_objects {
                         Some(objs) => Some(objs),
-                        None => self.list_all_objects_shared(connection_id, req_schema).await.ok(),
+                        None => self
+                            .list_all_objects_shared(connection_id, req_schema)
+                            .await
+                            .ok(),
                     };
 
                     let mut all = Vec::new();
@@ -595,17 +614,14 @@ impl MetadataCacheService {
                         self.pools.ensure_current(&profile)?;
                         for (kind, list_sql) in remaining {
                             #[cfg(test)]
-                            self.schema_object_sql_queries.fetch_add(1, Ordering::SeqCst);
+                            self.schema_object_sql_queries
+                                .fetch_add(1, Ordering::SeqCst);
 
                             let params = if list_sql.contains('?')
                                 || list_sql.contains("$1")
                                 || list_sql.contains("@P1")
                             {
-                                vec![
-                                    req_schema
-                                        .map(CellValue::from)
-                                        .unwrap_or(CellValue::Null),
-                                ]
+                                vec![req_schema.map(CellValue::from).unwrap_or(CellValue::Null)]
                             } else {
                                 vec![]
                             };
@@ -679,7 +695,9 @@ impl MetadataCacheService {
         schema: Option<&str>,
     ) -> ZqlResult<CompleteSchemaCatalog> {
         let req_schema = clean_schema_param(schema);
-        let objects = self.list_all_objects_shared(connection_id, req_schema).await?;
+        let objects = self
+            .list_all_objects_shared(connection_id, req_schema)
+            .await?;
         let schema_objects = self
             .list_schema_objects_shared_with_objects(
                 connection_id,
@@ -913,13 +931,16 @@ impl MetadataCacheService {
     ) -> ZqlResult<String> {
         let pooled = self.pools.borrow(connection_id).await?;
         if let Some(native) = pooled.session().inspect_ddl(schema, object_name).await?
-            && !native.trim().is_empty() {
-                return Ok(native);
-            }
+            && !native.trim().is_empty()
+        {
+            return Ok(native);
+        }
         drop(pooled);
         // Synthesize DDL from ObjectDetail using the connection's dialect
         let profile = self.store.get_connection(connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let detail = self
             .object_detail_shared(connection_id, schema, object_name)
             .await?;
@@ -1013,10 +1034,8 @@ impl MetadataCacheService {
                 .iter()
                 .map(|(k, v)| (k.to_lowercase(), v))
                 .collect();
-            let fks_ci: HashMap<String, &Vec<ForeignKeyInfo>> = fks_map
-                .iter()
-                .map(|(k, v)| (k.to_lowercase(), v))
-                .collect();
+            let fks_ci: HashMap<String, &Vec<ForeignKeyInfo>> =
+                fks_map.iter().map(|(k, v)| (k.to_lowercase(), v)).collect();
 
             for obj in base_tables {
                 let cols = cols_map
@@ -1147,7 +1166,9 @@ impl MetadataCacheService {
         timeout_secs: u64,
     ) -> ZqlResult<i64> {
         let profile = self.store.get_connection(connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let qualified = dialect.qualified_name(schema, table);
         let sql = format!("SELECT COUNT(*) FROM {qualified}");
         let pooled = self.pools.borrow(connection_id).await?;
@@ -1192,7 +1213,9 @@ impl MetadataCacheService {
             ));
         }
         let pooled = self.pools.borrow(connection_id).await?;
-        let ns_param = schema.map(zql_core::CellValue::from).unwrap_or(zql_core::CellValue::Null);
+        let ns_param = schema
+            .map(zql_core::CellValue::from)
+            .unwrap_or(zql_core::CellValue::Null);
         let res = pooled
             .session()
             .execute_query(
@@ -1205,17 +1228,29 @@ impl MetadataCacheService {
             )
             .await?;
         let row = res.rows.first();
-        let collation = row.and_then(|r| r.get(1)).filter(|v| !v.is_null()).map(|v| v.as_display_string());
-        let charset = collation.as_deref().and_then(|c| c.split('_').next()).map(Into::into);
+        let collation = row
+            .and_then(|r| r.get(1))
+            .filter(|v| !v.is_null())
+            .map(|v| v.as_display_string());
+        let charset = collation
+            .as_deref()
+            .and_then(|c| c.split('_').next())
+            .map(Into::into);
         Ok(MySqlTableProperties {
-            engine: row.and_then(|r| r.first()).filter(|v| !v.is_null()).map(|v| v.as_display_string()),
+            engine: row
+                .and_then(|r| r.first())
+                .filter(|v| !v.is_null())
+                .map(|v| v.as_display_string()),
             charset,
             collation,
             auto_increment: row.and_then(|r| r.get(2)).and_then(|v| match v {
                 zql_core::CellValue::Int(n) => Some(*n),
                 _ => None,
             }),
-            table_comment: row.and_then(|r| r.get(3)).filter(|v| !v.is_null()).map(|v| v.as_display_string()),
+            table_comment: row
+                .and_then(|r| r.get(3))
+                .filter(|v| !v.is_null())
+                .map(|v| v.as_display_string()),
         })
     }
 
@@ -1229,7 +1264,9 @@ impl MetadataCacheService {
         if !profile.db_type.is_oracle_family() {
             return Err(ZqlError::bad_request(OpsMsg::OracleStoragePanelOnly.text()));
         }
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let storage_sql = dialect.oracle_table_storage_sql().ok_or_else(|| {
             ZqlError::new(
                 501,
@@ -1324,7 +1361,10 @@ fn cell_yes_bool(cell: Option<&CellValue>) -> bool {
     }
 }
 
-pub(crate) fn parse_oracle_storage_row(row: &[CellValue], fallback_table: &str) -> OracleTableStorage {
+pub(crate) fn parse_oracle_storage_row(
+    row: &[CellValue],
+    fallback_table: &str,
+) -> OracleTableStorage {
     OracleTableStorage {
         owner: cell_str_opt(row.first()),
         table_name: cell_str_opt(row.get(1)).unwrap_or_else(|| fallback_table.to_string()),
@@ -1356,7 +1396,10 @@ pub(crate) fn parse_oracle_partition_row(row: &[CellValue]) -> Option<OracleTabl
     })
 }
 
-pub fn collect_incoming_fks(table: &str, all_fks: &[(String, ForeignKeyInfo)]) -> Vec<ForeignKeyInfo> {
+pub fn collect_incoming_fks(
+    table: &str,
+    all_fks: &[(String, ForeignKeyInfo)],
+) -> Vec<ForeignKeyInfo> {
     all_fks
         .iter()
         .filter(|(_, fk)| fk.referenced_table.eq_ignore_ascii_case(table))
@@ -1455,10 +1498,7 @@ mod tests {
         i64,
         std::path::PathBuf,
     ) {
-        let path = std::env::temp_dir().join(format!(
-            "zql-meta-{tag}-{}.db",
-            uuid::Uuid::new_v4()
-        ));
+        let path = std::env::temp_dir().join(format!("zql-meta-{tag}-{}.db", uuid::Uuid::new_v4()));
         if !setup_sql.trim().is_empty() {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch(setup_sql).unwrap();
@@ -1529,14 +1569,28 @@ mod tests {
             "concurrent normalized-key requests must coalesce into a single DB fetch"
         );
         let first = &results[0];
-        assert!(first.iter().any(|o| o.name == "users" && o.object_type == "TABLE"));
-        assert!(first.iter().any(|o| o.name == "v_users" && o.object_type == "VIEW"));
+        assert!(
+            first
+                .iter()
+                .any(|o| o.name == "users" && o.object_type == "TABLE")
+        );
+        assert!(
+            first
+                .iter()
+                .any(|o| o.name == "v_users" && o.object_type == "VIEW")
+        );
         for res in &results[1..] {
-            assert!(Arc::ptr_eq(first, res), "all callers must share the exact same Arc");
+            assert!(
+                Arc::ptr_eq(first, res),
+                "all callers must share the exact same Arc"
+            );
         }
 
         // Subsequent hit with another casing also stays cached
-        let again = metadata.list_all_objects_shared(cid, Some("  mAiN")).await.unwrap();
+        let again = metadata
+            .list_all_objects_shared(cid, Some("  mAiN"))
+            .await
+            .unwrap();
         assert!(Arc::ptr_eq(first, &again));
         assert_eq!(metadata.objects_fetch_count.load(Ordering::SeqCst), 1);
 
@@ -1544,11 +1598,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn complete_catalog_caches_schema_objects_without_duplicate_view_query_and_invalidates_per_schema() {
-        let aux_path = std::env::temp_dir().join(format!(
-            "zql-meta-aux-{}.db",
-            uuid::Uuid::new_v4()
-        ));
+    async fn complete_catalog_caches_schema_objects_without_duplicate_view_query_and_invalidates_per_schema()
+     {
+        let aux_path =
+            std::env::temp_dir().join(format!("zql-meta-aux-{}.db", uuid::Uuid::new_v4()));
         {
             let aux_conn = rusqlite::Connection::open(&aux_path).unwrap();
             aux_conn
@@ -1586,8 +1639,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cat_main.tables().count(), 1);
-        assert!(cat_main.objects.iter().any(|o| o.name == "orders" && o.object_type == "TABLE"));
-        assert!(cat_main.objects.iter().any(|o| o.name == "v_orders" && o.object_type == "VIEW"));
+        assert!(
+            cat_main
+                .objects
+                .iter()
+                .any(|o| o.name == "orders" && o.object_type == "TABLE")
+        );
+        assert!(
+            cat_main
+                .objects
+                .iter()
+                .any(|o| o.name == "v_orders" && o.object_type == "VIEW")
+        );
         assert!(
             cat_main
                 .schema_objects
@@ -1614,7 +1677,10 @@ mod tests {
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&cat_main.schema_objects, &so_shared));
-        assert_eq!(metadata.schema_objects_fetch_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            metadata.schema_objects_fetch_count.load(Ordering::SeqCst),
+            1
+        );
 
         let filtered = schema_objects
             .list_all_supported(cid, Some("main"), Some("trg"))
@@ -1622,7 +1688,10 @@ mod tests {
             .unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].name, "trg_orders");
-        assert_eq!(metadata.schema_objects_fetch_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            metadata.schema_objects_fetch_count.load(Ordering::SeqCst),
+            1
+        );
 
         // 3. Load `aux` attached schema & inspect its columns via `object_detail_shared`
         let cat_aux = metadata
@@ -1698,7 +1767,8 @@ mod tests {
 
     #[tokio::test]
     async fn schema_diagram_batch_fast_path_extracts_tables_pks_and_fks() {
-        let db_path = std::env::temp_dir().join(format!("zql-er-batch-{}.db", uuid::Uuid::new_v4()));
+        let db_path =
+            std::env::temp_dir().join(format!("zql-er-batch-{}.db", uuid::Uuid::new_v4()));
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch(
@@ -1745,8 +1815,18 @@ mod tests {
         let orders = diagram.tables.iter().find(|t| t.name == "orders").unwrap();
         assert_eq!(orders.column_count, 3);
         assert_eq!(orders.key_columns.len(), 2);
-        assert!(orders.key_columns.iter().any(|c| c.name == "id" && c.primary_key));
-        assert!(orders.key_columns.iter().any(|c| c.name == "user_id" && c.foreign_key));
+        assert!(
+            orders
+                .key_columns
+                .iter()
+                .any(|c| c.name == "id" && c.primary_key)
+        );
+        assert!(
+            orders
+                .key_columns
+                .iter()
+                .any(|c| c.name == "user_id" && c.foreign_key)
+        );
         assert_eq!(diagram.relations.len(), 1);
         assert_eq!(diagram.relations[0].from_table, "orders");
         assert_eq!(diagram.relations[0].from_column, "user_id");

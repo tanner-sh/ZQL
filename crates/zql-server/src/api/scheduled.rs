@@ -68,11 +68,7 @@ pub(super) async fn delete_scheduled_query(
         record.connection_id,
         &[Perm::Query, Perm::Export],
     )?;
-    state
-        .services
-        .ops
-        .scheduled_query
-        .delete(id, &ctx.actor)?;
+    state.services.ops.scheduled_query.delete(id, &ctx.actor)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

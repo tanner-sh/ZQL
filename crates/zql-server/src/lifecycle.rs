@@ -1,9 +1,9 @@
 use chrono::Utc;
-use zql_core::{ErrorCode, ZqlError, ZqlResult};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+use zql_core::{ErrorCode, ZqlError, ZqlResult};
 
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -53,7 +53,10 @@ impl CliEndpointFile {
             ZqlError::new(
                 500,
                 ErrorCode::InternalError,
-                format!("Failed to create runtime directory {}: {e}", parent.display()),
+                format!(
+                    "Failed to create runtime directory {}: {e}",
+                    parent.display()
+                ),
             )
         })?;
 

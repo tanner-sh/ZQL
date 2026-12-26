@@ -197,9 +197,10 @@ pub fn resolve_dsh_patch_path(home: &Path) -> PathBuf {
 pub fn default_config_path_for_client(kind: McpClientGuideKind, home: &Path) -> PathBuf {
     match kind {
         McpClientGuideKind::CodexCli => home.join(".codex").join("config.toml"),
-        McpClientGuideKind::AntigravityDesktop => {
-            home.join(".gemini").join("antigravity").join("mcp_config.json")
-        }
+        McpClientGuideKind::AntigravityDesktop => home
+            .join(".gemini")
+            .join("antigravity")
+            .join("mcp_config.json"),
         McpClientGuideKind::AntigravityCli => {
             home.join(".gemini").join("config").join("mcp_config.json")
         }
@@ -229,9 +230,10 @@ pub fn default_config_path_for_client(kind: McpClientGuideKind, home: &Path) -> 
             }
         }
         McpClientGuideKind::Cursor => home.join(".cursor").join("mcp.json"),
-        McpClientGuideKind::Windsurf => {
-            home.join(".codeium").join("windsurf").join("mcp_config.json")
-        }
+        McpClientGuideKind::Windsurf => home
+            .join(".codeium")
+            .join("windsurf")
+            .join("mcp_config.json"),
         McpClientGuideKind::VsCode => {
             #[cfg(target_os = "macos")]
             {
@@ -252,7 +254,10 @@ pub fn default_config_path_for_client(kind: McpClientGuideKind, home: &Path) -> 
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
-                home.join(".config").join("Code").join("User").join("mcp.json")
+                home.join(".config")
+                    .join("Code")
+                    .join("User")
+                    .join("mcp.json")
             }
         }
         McpClientGuideKind::GeminiCli => home.join(".gemini").join("settings.json"),
@@ -313,15 +318,13 @@ fn detect_installation(
                 dir.is_dir()
                     .then(|| format_detected_dir(&dir.display().to_string(), locale))
             }),
-        McpClientGuideKind::AntigravityDesktop => {
-            find_macos_app(&["Antigravity.app"], home)
-                .map(|p| format_detected_app(&p.display().to_string(), locale))
-                .or_else(|| {
-                    let dir = home.join(".gemini").join("antigravity");
-                    dir.is_dir()
-                        .then(|| format_detected_dir(&dir.display().to_string(), locale))
-                })
-        }
+        McpClientGuideKind::AntigravityDesktop => find_macos_app(&["Antigravity.app"], home)
+            .map(|p| format_detected_app(&p.display().to_string(), locale))
+            .or_else(|| {
+                let dir = home.join(".gemini").join("antigravity");
+                dir.is_dir()
+                    .then(|| format_detected_dir(&dir.display().to_string(), locale))
+            }),
         McpClientGuideKind::AntigravityCli => find_executable_in_path("agy", home)
             .map(|p| format!("CLI: {}", p.display()))
             .or_else(|| {
@@ -465,7 +468,8 @@ pub fn build_mcp_env_var_recommendation(kind: McpClientGuideKind, endpoint_url: 
             servers.insert("zql".to_string(), entry);
             let mut root = Map::new();
             root.insert(root_key.to_string(), Value::Object(servers));
-            let json_snippet = serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_default();
+            let json_snippet =
+                serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_default();
             format!("{shell_export}\n\n{json_snippet}")
         }
     }
@@ -682,8 +686,8 @@ pub fn detect_installed_clients_in_home_for(
             let config_path = default_config_path_for_client(kind, home);
             let detected_via = detect_installation(kind, home, &config_path, locale);
             let status = inspect_client_config_status_for(kind, &config_path, endpoint_url, locale);
-            let installed = detected_via.is_some()
-                || !matches!(status, McpClientConfigStatus::NotConfigured);
+            let installed =
+                detected_via.is_some() || !matches!(status, McpClientConfigStatus::NotConfigured);
             DetectedMcpClient {
                 kind,
                 installed,
@@ -1008,11 +1012,7 @@ pub fn uninstall_mcp_client_config_for(
         return Ok(None);
     }
     let existing = std::fs::read_to_string(config_path).map_err(|e| {
-        format_err_read_existing_config(
-            &config_path.display().to_string(),
-            &e.to_string(),
-            locale,
-        )
+        format_err_read_existing_config(&config_path.display().to_string(), &e.to_string(), locale)
     })?;
     let updated = match kind {
         McpClientGuideKind::CodexCli => remove_codex_toml_mcp_config(&existing),
@@ -1109,11 +1109,8 @@ http_headers = { Authorization = "Bearer old" }
 [profiles.fast]
 model = "o4-mini"
 "#;
-        let updated = merge_codex_toml_mcp_config(
-            existing,
-            "http://127.0.0.1:15173/mcp",
-            "zql_mcp_new",
-        );
+        let updated =
+            merge_codex_toml_mcp_config(existing, "http://127.0.0.1:15173/mcp", "zql_mcp_new");
         assert!(updated.contains("# User Codex config"));
         assert!(updated.contains("[mcp_servers.other]"));
         assert!(updated.contains("[profiles.fast]"));
@@ -1166,10 +1163,8 @@ model = "o4-mini"
 
     #[test]
     fn atomic_install_and_uninstall_create_backup_in_isolated_temp_dir() {
-        let dir = std::env::temp_dir().join(format!(
-            "zql-mcp-clients-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("zql-mcp-clients-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create tempdir");
         let cfg = dir.join("mcp_config.json");
         std::fs::write(&cfg, r#"{"mcpServers":{"keep":{"url":"https://a.test"}}}"#).unwrap();
@@ -1255,8 +1250,8 @@ model = "o4-mini"
                 loc,
             )
             .unwrap_err();
-            let err_json = merge_json_mcp_config_for("{bad", "mcpServers", json!({}), loc)
-                .unwrap_err();
+            let err_json =
+                merge_json_mcp_config_for("{bad", "mcpServers", json!({}), loc).unwrap_err();
             if loc == Locale::En {
                 assert!(!contains_cjk(lbl));
                 assert!(!contains_cjk(&err_generic));

@@ -179,7 +179,13 @@ impl CryptoService {
         let ciphertext = self
             .cipher
             .encrypt(&nonce, plaintext.as_bytes())
-            .map_err(|e| ZqlError::new(500, ErrorCode::InternalError, format!("Encrypt failed: {e}")))?;
+            .map_err(|e| {
+                ZqlError::new(
+                    500,
+                    ErrorCode::InternalError,
+                    format!("Encrypt failed: {e}"),
+                )
+            })?;
 
         let mut combined = Vec::with_capacity(GCM_NONCE_LEN + ciphertext.len());
         combined.extend_from_slice(&nonce_bytes);
@@ -205,19 +211,20 @@ impl CryptoService {
         }
         let (nonce_bytes, ct) = combined.split_at(GCM_NONCE_LEN);
         let nonce_arr: [u8; GCM_NONCE_LEN] = nonce_bytes.try_into().map_err(|_| {
-            ZqlError::new(500, ErrorCode::InternalError, "Ciphertext nonce length mismatch")
+            ZqlError::new(
+                500,
+                ErrorCode::InternalError,
+                "Ciphertext nonce length mismatch",
+            )
         })?;
         let nonce = Nonce::from(nonce_arr);
-        let plaintext = self
-            .cipher
-            .decrypt(&nonce, ct)
-            .map_err(|_| {
-                ZqlError::new(
-                    500,
-                    ErrorCode::InternalError,
-                    "Failed to decrypt secret: master key mismatch or corrupted ciphertext",
-                )
-            })?;
+        let plaintext = self.cipher.decrypt(&nonce, ct).map_err(|_| {
+            ZqlError::new(
+                500,
+                ErrorCode::InternalError,
+                "Failed to decrypt secret: master key mismatch or corrupted ciphertext",
+            )
+        })?;
         String::from_utf8(plaintext).map_err(|e| {
             ZqlError::new(
                 500,
@@ -246,8 +253,8 @@ impl CryptoService {
     /// Compute domain-separated `HMAC-SHA256(derive_subkey(domain), value)` (32 bytes).
     pub fn sign_for_domain(&self, domain: &str, value: &str) -> [u8; 32] {
         let subkey = self.derive_subkey(domain);
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(&subkey)
-            .expect("HMAC-SHA256 accepts 32-byte key");
+        let mut mac =
+            <HmacSha256 as Mac>::new_from_slice(&subkey).expect("HMAC-SHA256 accepts 32-byte key");
         mac.update(value.as_bytes());
         let bytes = mac.finalize().into_bytes();
         let mut out = [0u8; 32];
@@ -327,7 +334,9 @@ pub fn adopt_master_key_with_options(
 ) -> ZqlResult<MasterKeyAdoptReport> {
     let trimmed = key_material.trim();
     if trimmed.is_empty() {
-        return Err(ZqlError::bad_request(crate::i18n::StoreMsg::MasterKeyEmpty.text()));
+        return Err(ZqlError::bad_request(
+            crate::i18n::StoreMsg::MasterKeyEmpty.text(),
+        ));
     }
     if trimmed.contains(['\0', '\r', '\n']) {
         return Err(ZqlError::bad_request(
@@ -355,9 +364,10 @@ pub fn adopt_master_key_with_options(
                 crate::i18n::format_master_key_db_open_failed(db_path.display(), e),
             )
         })?;
-        verified_secrets_count = crate::db::verify_stored_secrets_count(&conn, &crypto).map_err(|e| {
-            ZqlError::bad_request(crate::i18n::format_master_key_decrypt_failed(e.message))
-        })?;
+        verified_secrets_count =
+            crate::db::verify_stored_secrets_count(&conn, &crypto).map_err(|e| {
+                ZqlError::bad_request(crate::i18n::format_master_key_decrypt_failed(e.message))
+            })?;
         db_verified = true;
     }
 
@@ -377,15 +387,9 @@ pub fn adopt_master_key_with_options(
         match keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
             Ok(entry) => match entry.set_password(trimmed) {
                 Ok(()) => (true, None),
-                Err(e) => (
-                    false,
-                    Some(crate::i18n::format_keychain_sync_failed(e)),
-                ),
+                Err(e) => (false, Some(crate::i18n::format_keychain_sync_failed(e))),
             },
-            Err(e) => (
-                false,
-                Some(crate::i18n::format_keychain_unavailable(e)),
-            ),
+            Err(e) => (false, Some(crate::i18n::format_keychain_unavailable(e))),
         }
     } else {
         (false, None)
@@ -452,8 +456,9 @@ impl ConfigArchiveCrypto {
     }
 
     fn archive_aad(header: &ConfigArchiveHeader) -> ZqlResult<Vec<u8>> {
-        serde_json::to_vec(header)
-            .map_err(|_| ZqlError::internal(crate::i18n::StoreMsg::ArchiveHeaderEncodeFailed.text()))
+        serde_json::to_vec(header).map_err(|_| {
+            ZqlError::internal(crate::i18n::StoreMsg::ArchiveHeaderEncodeFailed.text())
+        })
     }
 
     fn encrypt_format(
@@ -493,8 +498,9 @@ impl ConfigArchiveCrypto {
         let mut derived = [0u8; 32];
         pbkdf2_hmac::<Sha256>(passphrase.as_bytes(), &salt, iters, &mut derived);
 
-        let cipher = Aes256Gcm::new_from_slice(&derived)
-            .map_err(|e| ZqlError::new(500, ErrorCode::InternalError, format!("Cipher init: {e}")))?;
+        let cipher = Aes256Gcm::new_from_slice(&derived).map_err(|e| {
+            ZqlError::new(500, ErrorCode::InternalError, format!("Cipher init: {e}"))
+        })?;
         let nonce = Nonce::from(iv);
         let ct = cipher
             .encrypt(
@@ -505,7 +511,11 @@ impl ConfigArchiveCrypto {
                 },
             )
             .map_err(|e| {
-                ZqlError::new(500, ErrorCode::InternalError, format!("Archive encrypt: {e}"))
+                ZqlError::new(
+                    500,
+                    ErrorCode::InternalError,
+                    format!("Archive encrypt: {e}"),
+                )
             })?;
 
         Ok(EncryptedConfigArchive {
@@ -538,7 +548,9 @@ impl ConfigArchiveCrypto {
             )));
         }
         if !(Self::MIN_ITERATIONS..=Self::MAX_ITERATIONS).contains(&archive.header.iterations) {
-            return Err(ZqlError::bad_request("Archive PBKDF2 iterations out of allowed range"));
+            return Err(ZqlError::bad_request(
+                "Archive PBKDF2 iterations out of allowed range",
+            ));
         }
         if passphrase.is_empty() {
             return Err(ZqlError::bad_request("Archive passphrase is required"));
@@ -562,18 +574,27 @@ impl ConfigArchiveCrypto {
 
         let aad = Self::archive_aad(&archive.header)?;
         let mut derived = [0u8; 32];
-        pbkdf2_hmac::<Sha256>(passphrase.as_bytes(), &salt, archive.header.iterations, &mut derived);
+        pbkdf2_hmac::<Sha256>(
+            passphrase.as_bytes(),
+            &salt,
+            archive.header.iterations,
+            &mut derived,
+        );
 
         let iv_arr: [u8; GCM_NONCE_LEN] = iv
             .try_into()
             .map_err(|_| ZqlError::bad_request("Invalid archive IV length"))?;
         let nonce = Nonce::from(iv_arr);
-        let cipher = Aes256Gcm::new_from_slice(&derived)
-            .map_err(|e| ZqlError::new(500, ErrorCode::InternalError, format!("Cipher init: {e}")))?;
+        let cipher = Aes256Gcm::new_from_slice(&derived).map_err(|e| {
+            ZqlError::new(500, ErrorCode::InternalError, format!("Cipher init: {e}"))
+        })?;
         let plaintext = cipher
             .decrypt(
                 &nonce,
-                Payload { msg: &ct, aad: &aad },
+                Payload {
+                    msg: &ct,
+                    aad: &aad,
+                },
             )
             .map_err(|_| {
                 ZqlError::bad_request(
@@ -581,9 +602,8 @@ impl ConfigArchiveCrypto {
                 )
             })?;
 
-        String::from_utf8(plaintext).map_err(|e| {
-            ZqlError::bad_request(format!("Archive payload is not valid UTF-8: {e}"))
-        })
+        String::from_utf8(plaintext)
+            .map_err(|e| ZqlError::bad_request(format!("Archive payload is not valid UTF-8: {e}")))
     }
 }
 

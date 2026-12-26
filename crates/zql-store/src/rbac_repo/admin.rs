@@ -73,7 +73,11 @@ fn check_grantee(tx: &rusqlite::Transaction<'_>, kind: &str, id: i64) -> ZqlResu
     let sql = match kind {
         "USER" => "SELECT EXISTS(SELECT 1 FROM app_user WHERE id=?1)",
         "GROUP" => "SELECT EXISTS(SELECT 1 FROM app_user_group WHERE id=?1)",
-        _ => return Err(ZqlError::bad_request(StoreMsg::RbacGranteeMustBeUserOrGroup.text())),
+        _ => {
+            return Err(ZqlError::bad_request(
+                StoreMsg::RbacGranteeMustBeUserOrGroup.text(),
+            ));
+        }
     };
     if !tx
         .query_row(sql, [id], |r| r.get::<_, bool>(0))
@@ -110,7 +114,9 @@ impl Store {
             || password
                 .is_some_and(|p| p.trim().is_empty() || !(12..=1000).contains(&p.chars().count()))
         {
-            return Err(ZqlError::bad_request(StoreMsg::RbacInvalidPasswordLength.text()));
+            return Err(ZqlError::bad_request(
+                StoreMsg::RbacInvalidPasswordLength.text(),
+            ));
         }
         let hash = password.map(hash_password_argon2).transpose()?;
         let now = Utc::now().to_rfc3339();
@@ -209,7 +215,9 @@ impl Store {
     ) -> ZqlResult<AppUserGroupRecord> {
         let name = req.name.trim();
         if name.is_empty() || name.chars().count() > 120 {
-            return Err(ZqlError::bad_request(StoreMsg::RbacInvalidUserGroupName.text()));
+            return Err(ZqlError::bad_request(
+                StoreMsg::RbacInvalidUserGroupName.text(),
+            ));
         }
         let now = Utc::now().to_rfc3339();
         let group_id = {
@@ -274,10 +282,7 @@ impl Store {
                 .optional()
                 .map_err(sqlite_err)?
                 .ok_or_else(|| {
-                    ZqlError::not_found(
-                        ErrorCode::NotFound,
-                        StoreMsg::RbacUserGroupNotFound.text(),
-                    )
+                    ZqlError::not_found(ErrorCode::NotFound, StoreMsg::RbacUserGroupNotFound.text())
                 })?;
             tx.execute(
                 "DELETE FROM connection_access_grant WHERE grantee_type = 'GROUP' AND grantee_id = ?1",
@@ -337,7 +342,10 @@ impl Store {
                 .optional()
                 .map_err(sqlite_err)?
                 .ok_or_else(|| {
-                    ZqlError::not_found(ErrorCode::NotFound, i18n::format_rbac_user_not_found(user_id))
+                    ZqlError::not_found(
+                        ErrorCode::NotFound,
+                        i18n::format_rbac_user_not_found(user_id),
+                    )
                 })?;
             if !enabled || role_up != "ADMIN" {
                 keep_admin(&tx, user_id, actor_user_id)?;
@@ -374,7 +382,12 @@ impl Store {
                     &tx,
                     &NewAuditEvent {
                         actor: actor.to_string(),
-                        action: if enabled { "USER_ENABLE" } else { "USER_DISABLE" }.into(),
+                        action: if enabled {
+                            "USER_ENABLE"
+                        } else {
+                            "USER_DISABLE"
+                        }
+                        .into(),
                         target: Some(target),
                         detail: Some(format!("enabled={enabled}")),
                         ..Default::default()
@@ -410,9 +423,7 @@ impl Store {
         new_password: &str,
         actor_name: Option<&str>,
     ) -> ZqlResult<AppUserRecord> {
-        if new_password.trim().is_empty()
-            || !(12..=1000).contains(&new_password.chars().count())
-        {
+        if new_password.trim().is_empty() || !(12..=1000).contains(&new_password.chars().count()) {
             return Err(ZqlError::bad_request(
                 StoreMsg::RbacInvalidPasswordLength.text(),
             ));
@@ -432,7 +443,10 @@ impl Store {
                 .optional()
                 .map_err(sqlite_err)?
                 .ok_or_else(|| {
-                    ZqlError::not_found(ErrorCode::NotFound, i18n::format_rbac_user_not_found(user_id))
+                    ZqlError::not_found(
+                        ErrorCode::NotFound,
+                        i18n::format_rbac_user_not_found(user_id),
+                    )
                 })?;
             if existing.1 != "LOCAL" {
                 return Err(ZqlError::bad_request(
@@ -605,7 +619,11 @@ impl Store {
         let mode = match req.access_mode.to_ascii_uppercase().as_str() {
             "SHARED" | "OPEN" => "OPEN",
             "RESTRICTED" => "RESTRICTED",
-            _ => return Err(ZqlError::bad_request(StoreMsg::RbacInvalidAccessMode.text())),
+            _ => {
+                return Err(ZqlError::bad_request(
+                    StoreMsg::RbacInvalidAccessMode.text(),
+                ));
+            }
         };
         let now = Utc::now().to_rfc3339();
         self.get_connection(id)?;
@@ -647,7 +665,9 @@ impl Store {
             || (scope == "SELECTED" && ids.is_empty())
             || (scope == "ALL" && !ids.is_empty())
         {
-            return Err(ZqlError::bad_request(StoreMsg::RbacTokenScopeMismatch.text()));
+            return Err(ZqlError::bad_request(
+                StoreMsg::RbacTokenScopeMismatch.text(),
+            ));
         }
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(sqlite_err)?;

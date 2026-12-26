@@ -190,9 +190,9 @@ zql_core::define_messages! {
 
 pub(crate) fn format_update_conflict(affected: i64) -> String {
     match current_locale() {
-        Locale::ZhCn => format!(
-            "更新冲突：目标行已被其他会话修改或删除（影响行数 {affected}），请刷新后重试。"
-        ),
+        Locale::ZhCn => {
+            format!("更新冲突：目标行已被其他会话修改或删除（影响行数 {affected}），请刷新后重试。")
+        }
         Locale::ZhTw => format!(
             "更新衝突：目標資料列已被其他工作階段修改或刪除（影響列數 {affected}），請重新整理後重試。"
         ),
@@ -205,12 +205,12 @@ pub(crate) fn format_update_conflict(affected: i64) -> String {
 
 pub(crate) fn format_commit_changes_exceeded(total_changes: usize, max_changes: usize) -> String {
     match current_locale() {
-        Locale::ZhCn => format!(
-            "单次提交变更总数（{total_changes}）超过上限 {max_changes} 条，请分批提交。"
-        ),
-        Locale::ZhTw => format!(
-            "單次提交變更總數（{total_changes}）超過上限 {max_changes} 筆，請分批提交。"
-        ),
+        Locale::ZhCn => {
+            format!("单次提交变更总数（{total_changes}）超过上限 {max_changes} 条，请分批提交。")
+        }
+        Locale::ZhTw => {
+            format!("單次提交變更總數（{total_changes}）超過上限 {max_changes} 筆，請分批提交。")
+        }
         Locale::En => format!(
             "Total staged changes ({total_changes}) exceed the single-commit limit of {max_changes}; please commit in smaller batches."
         ),
@@ -223,15 +223,17 @@ pub(crate) fn format_unknown_column_in_change(op: OpsMsg, col_name: &str) -> Str
     match loc {
         Locale::ZhCn => format!("{op_label}包含目标表不存在的列名「{col_name}」。"),
         Locale::ZhTw => format!("{op_label}包含目標資料表不存在的欄位名稱「{col_name}」。"),
-        Locale::En => format!("{op_label} contains column \"{col_name}\" which does not exist in the target table."),
+        Locale::En => format!(
+            "{op_label} contains column \"{col_name}\" which does not exist in the target table."
+        ),
     }
 }
 
 pub(crate) fn format_binary_column_not_editable(col_name: &str, type_name: &str) -> String {
     match current_locale() {
-        Locale::ZhCn => format!(
-            "列「{col_name}」类型为 {type_name}（二进制/BLOB 列），不支持行内直接编辑。"
-        ),
+        Locale::ZhCn => {
+            format!("列「{col_name}」类型为 {type_name}（二进制/BLOB 列），不支持行内直接编辑。")
+        }
         Locale::ZhTw => format!(
             "欄位「{col_name}」類型為 {type_name}（二進位/BLOB 欄位），不支援行內直接編輯。"
         ),
@@ -254,7 +256,9 @@ pub(crate) fn format_filter_parse_integer(col_name: &str, raw: &str) -> String {
 pub(crate) fn format_filter_parse_float(col_name: &str, raw: &str) -> String {
     match current_locale() {
         Locale::ZhCn => format!("列「{col_name}」为浮点类型，无法将筛选值「{raw}」解析为数值。"),
-        Locale::ZhTw => format!("欄位「{col_name}」為浮點數類型，無法將篩選值「{raw}」解析為數值。"),
+        Locale::ZhTw => {
+            format!("欄位「{col_name}」為浮點數類型，無法將篩選值「{raw}」解析為數值。")
+        }
         Locale::En => format!(
             "Column \"{col_name}\" is a floating-point type; cannot parse filter value \"{raw}\" as a number."
         ),
@@ -263,12 +267,12 @@ pub(crate) fn format_filter_parse_float(col_name: &str, raw: &str) -> String {
 
 pub(crate) fn format_filter_parse_decimal(col_name: &str, raw: &str) -> String {
     match current_locale() {
-        Locale::ZhCn => format!(
-            "列「{col_name}」为精确数值类型，无法将筛选值「{raw}」解析为有效数值。"
-        ),
-        Locale::ZhTw => format!(
-            "欄位「{col_name}」為精確數值類型，無法將篩選值「{raw}」解析為有效數值。"
-        ),
+        Locale::ZhCn => {
+            format!("列「{col_name}」为精确数值类型，无法将筛选值「{raw}」解析为有效数值。")
+        }
+        Locale::ZhTw => {
+            format!("欄位「{col_name}」為精確數值類型，無法將篩選值「{raw}」解析為有效數值。")
+        }
         Locale::En => format!(
             "Column \"{col_name}\" is a decimal type; cannot parse filter value \"{raw}\" as a valid number."
         ),
@@ -293,7 +297,9 @@ pub(crate) fn format_filter_between_bounds(col_name: &str) -> String {
     match current_locale() {
         Locale::ZhCn => format!("列「{col_name}」的 BETWEEN 筛选需要两个边界值。"),
         Locale::ZhTw => format!("欄位「{col_name}」的 BETWEEN 篩選需要兩個邊界值。"),
-        Locale::En => format!("BETWEEN filter on column \"{col_name}\" requires two boundary values."),
+        Locale::En => {
+            format!("BETWEEN filter on column \"{col_name}\" requires two boundary values.")
+        }
     }
 }
 
@@ -327,9 +333,9 @@ pub(crate) fn format_xlsx_row_column_mismatch(
     expected: usize,
 ) -> String {
     match current_locale() {
-        Locale::ZhCn => format!(
-            "XLSX 第 {row_1based} 数据行列数（{actual}）与表头列数（{expected}）不一致。"
-        ),
+        Locale::ZhCn => {
+            format!("XLSX 第 {row_1based} 数据行列数（{actual}）与表头列数（{expected}）不一致。")
+        }
         Locale::ZhTw => format!(
             "XLSX 第 {row_1based} 筆資料列欄位數（{actual}）與表頭欄位數（{expected}）不符。"
         ),
@@ -376,7 +382,10 @@ pub(crate) fn format_import_duplicate_header(name: &str) -> String {
 pub(crate) fn format_import_unknown_columns(unknown: &[&str]) -> String {
     match current_locale() {
         Locale::ZhCn => format!("导入文件包含目标表不存在的列：{}。", unknown.join("、")),
-        Locale::ZhTw => format!("匯入檔案包含目標資料表不存在的欄位：{}。", unknown.join("、")),
+        Locale::ZhTw => format!(
+            "匯入檔案包含目標資料表不存在的欄位：{}。",
+            unknown.join("、")
+        ),
         Locale::En => format!(
             "Import file contains {} not found in the target table: {}.",
             en_plural(unknown.len(), "a column", "columns"),
@@ -426,9 +435,9 @@ pub(crate) fn format_csv_row_column_mismatch(
     expected: usize,
 ) -> String {
     match current_locale() {
-        Locale::ZhCn => format!(
-            "CSV 第 {row_1based} 数据行列数（{actual}）与表头列数（{expected}）不一致。"
-        ),
+        Locale::ZhCn => {
+            format!("CSV 第 {row_1based} 数据行列数（{actual}）与表头列数（{expected}）不一致。")
+        }
         Locale::ZhTw => format!(
             "CSV 第 {row_1based} 筆資料列欄位數（{actual}）與表頭欄位數（{expected}）不符。"
         ),
@@ -478,9 +487,9 @@ pub(crate) fn format_json_record_field_mismatch(
 
 pub(crate) fn format_oracle_table_storage_not_found(table: &str) -> String {
     match current_locale() {
-        Locale::ZhCn => format!(
-            "未找到表「{table}」的存储元数据，请确认表名与当前账号的 ALL_TABLES 权限。"
-        ),
+        Locale::ZhCn => {
+            format!("未找到表「{table}」的存储元数据，请确认表名与当前账号的 ALL_TABLES 权限。")
+        }
         Locale::ZhTw => format!(
             "找不到資料表「{table}」的儲存中繼資料，請確認資料表名稱與目前帳號的 ALL_TABLES 權限。"
         ),
@@ -490,10 +499,7 @@ pub(crate) fn format_oracle_table_storage_not_found(table: &str) -> String {
     }
 }
 
-pub(crate) fn format_db_unsupported_object_kind(
-    db_type: DbType,
-    kind: SchemaObjectKind,
-) -> String {
+pub(crate) fn format_db_unsupported_object_kind(db_type: DbType, kind: SchemaObjectKind) -> String {
     let loc = current_locale();
     let db = db_type.label_for(loc);
     let obj = kind.label_for(loc);

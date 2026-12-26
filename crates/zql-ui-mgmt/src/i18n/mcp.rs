@@ -382,7 +382,9 @@ pub fn format_err_json_key_not_object(root_key: &str, locale: Locale) -> String 
     match locale {
         Locale::ZhCn => format!("现有配置中的 `{root_key}` 不是 JSON 对象，已取消写入"),
         Locale::ZhTw => format!("現有設定中的 `{root_key}` 不是 JSON 物件，已取消寫入"),
-        Locale::En => format!("`{root_key}` in existing config is not a JSON object; write aborted"),
+        Locale::En => {
+            format!("`{root_key}` in existing config is not a JSON object; write aborted")
+        }
     }
 }
 
@@ -446,7 +448,9 @@ pub fn format_agent_created(agent_id: &str, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("已创建 MCP Agent「{agent_id}」，请立即复制保存一次性密钥"),
         Locale::ZhTw => format!("已建立 MCP Agent「{agent_id}」，請立即複製並保存一次性金鑰"),
-        Locale::En => format!("Created MCP Agent \"{agent_id}\". Copy and save this one-time key now."),
+        Locale::En => {
+            format!("Created MCP Agent \"{agent_id}\". Copy and save this one-time key now.")
+        }
     }
 }
 
@@ -614,11 +618,7 @@ pub fn format_auto_config_hint(revealed_agent_id: Option<&str>, locale: Locale) 
     }
 }
 
-pub fn format_client_stale_subtitle(
-    path_display: &str,
-    old_url: &str,
-    locale: Locale,
-) -> String {
+pub fn format_client_stale_subtitle(path_display: &str, old_url: &str, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("{path_display}（当前指向 {old_url}）"),
         Locale::ZhTw => format!("{path_display}（目前指向 {old_url}）"),
@@ -682,33 +682,57 @@ pub fn format_err_limit_bounds_conflict(lower: &str, upper: &str, locale: Locale
 
 pub fn format_confirm_rotate_key_desc(agent_id: &str, locale: Locale) -> String {
     match locale {
-        Locale::ZhCn => format!("轮换「{agent_id}」密钥后，旧密钥立即失效，正在使用该密钥的 IDE/CLI 客户端将断开连接。确认继续？"),
-        Locale::ZhTw => format!("輪替「{agent_id}」金鑰後，舊金鑰立即失效，正在使用該金鑰的 IDE/CLI 用戶端將中斷連線。確認繼續？"),
-        Locale::En => format!("Rotating the key for \"{agent_id}\" immediately invalidates the old key and disconnects active IDE/CLI clients. Continue?"),
+        Locale::ZhCn => format!(
+            "轮换「{agent_id}」密钥后，旧密钥立即失效，正在使用该密钥的 IDE/CLI 客户端将断开连接。确认继续？"
+        ),
+        Locale::ZhTw => format!(
+            "輪替「{agent_id}」金鑰後，舊金鑰立即失效，正在使用該金鑰的 IDE/CLI 用戶端將中斷連線。確認繼續？"
+        ),
+        Locale::En => format!(
+            "Rotating the key for \"{agent_id}\" immediately invalidates the old key and disconnects active IDE/CLI clients. Continue?"
+        ),
     }
 }
 
 pub fn format_confirm_delete_agent_desc(agent_id: &str, locale: Locale) -> String {
     match locale {
-        Locale::ZhCn => format!("确定要永久删除 MCP Agent「{agent_id}」及其全部连接授权吗？请输入 Agent 标识确认。"),
-        Locale::ZhTw => format!("確定要永久刪除 MCP Agent「{agent_id}」及其全部連線授權嗎？請輸入 Agent 識別碼確認。"),
-        Locale::En => format!("Permanently delete MCP Agent \"{agent_id}\" and all its connection grants? Type the Agent ID to confirm."),
+        Locale::ZhCn => format!(
+            "确定要永久删除 MCP Agent「{agent_id}」及其全部连接授权吗？请输入 Agent 标识确认。"
+        ),
+        Locale::ZhTw => format!(
+            "確定要永久刪除 MCP Agent「{agent_id}」及其全部連線授權嗎？請輸入 Agent 識別碼確認。"
+        ),
+        Locale::En => format!(
+            "Permanently delete MCP Agent \"{agent_id}\" and all its connection grants? Type the Agent ID to confirm."
+        ),
     }
 }
 
 pub fn format_confirm_enable_prod_desc(agent_id: &str, locale: Locale) -> String {
     match locale {
-        Locale::ZhCn => format!("高危操作：开启后，Agent「{agent_id}」将具备申请访问生产环境 (PROD) 连接的能力。确认开启？"),
-        Locale::ZhTw => format!("高風險操作：開啟後，Agent「{agent_id}」將具備申請存取正式環境 (PROD) 連線的能力。確認開啟？"),
-        Locale::En => format!("High-risk action: enabling this allows Agent \"{agent_id}\" to access Production (PROD) connections. Continue?"),
+        Locale::ZhCn => format!(
+            "高危操作：开启后，Agent「{agent_id}」将具备申请访问生产环境 (PROD) 连接的能力。确认开启？"
+        ),
+        Locale::ZhTw => format!(
+            "高風險操作：開啟後，Agent「{agent_id}」將具備申請存取正式環境 (PROD) 連線的能力。確認開啟？"
+        ),
+        Locale::En => format!(
+            "High-risk action: enabling this allows Agent \"{agent_id}\" to access Production (PROD) connections. Continue?"
+        ),
     }
 }
 
 pub fn format_confirm_enable_conn_mgmt_desc(agent_id: &str, locale: Locale) -> String {
     match locale {
-        Locale::ZhCn => format!("高危操作：开启后，Agent「{agent_id}」可通过 MCP 创建、修改或删除数据库连接配置。确认开启？"),
-        Locale::ZhTw => format!("高風險操作：開啟後，Agent「{agent_id}」可透過 MCP 建立、修改或刪除資料庫連線設定。確認開啟？"),
-        Locale::En => format!("High-risk action: enabling this allows Agent \"{agent_id}\" to create, modify, or delete database connections via MCP. Continue?"),
+        Locale::ZhCn => format!(
+            "高危操作：开启后，Agent「{agent_id}」可通过 MCP 创建、修改或删除数据库连接配置。确认开启？"
+        ),
+        Locale::ZhTw => format!(
+            "高風險操作：開啟後，Agent「{agent_id}」可透過 MCP 建立、修改或刪除資料庫連線設定。確認開啟？"
+        ),
+        Locale::En => format!(
+            "High-risk action: enabling this allows Agent \"{agent_id}\" to create, modify, or delete database connections via MCP. Continue?"
+        ),
     }
 }
 
@@ -720,19 +744,35 @@ pub fn format_confirm_remove_origin_desc(origin: &str, locale: Locale) -> String
     }
 }
 
-pub fn format_confirm_uninstall_client_desc(client_label: &str, path: &str, locale: Locale) -> String {
+pub fn format_confirm_uninstall_client_desc(
+    client_label: &str,
+    path: &str,
+    locale: Locale,
+) -> String {
     match locale {
-        Locale::ZhCn => format!("确定要从 {client_label} 配置文件（{path}）中移除 ZQL MCP 节点吗？原文件会备份为 .zql.bak。"),
-        Locale::ZhTw => format!("確定要從 {client_label} 設定檔（{path}）中移除 ZQL MCP 節點嗎？原檔案會備份為 .zql.bak。"),
-        Locale::En => format!("Remove the ZQL MCP entry from {client_label} config ({path})? The existing file will be backed up to .zql.bak."),
+        Locale::ZhCn => format!(
+            "确定要从 {client_label} 配置文件（{path}）中移除 ZQL MCP 节点吗？原文件会备份为 .zql.bak。"
+        ),
+        Locale::ZhTw => format!(
+            "確定要從 {client_label} 設定檔（{path}）中移除 ZQL MCP 節點嗎？原檔案會備份為 .zql.bak。"
+        ),
+        Locale::En => format!(
+            "Remove the ZQL MCP entry from {client_label} config ({path})? The existing file will be backed up to .zql.bak."
+        ),
     }
 }
 
-pub fn format_prod_grant_confirm_action(agent_id: &str, level_label: &str, locale: Locale) -> String {
+pub fn format_prod_grant_confirm_action(
+    agent_id: &str,
+    level_label: &str,
+    locale: Locale,
+) -> String {
     match locale {
         Locale::ZhCn => format!("授予 MCP Agent「{agent_id}」生产连接「{level_label}」权限"),
         Locale::ZhTw => format!("授予 MCP Agent「{agent_id}」正式環境連線「{level_label}」權限"),
-        Locale::En => format!("Grant MCP Agent \"{agent_id}\" {level_label} access on Production connection"),
+        Locale::En => {
+            format!("Grant MCP Agent \"{agent_id}\" {level_label} access on Production connection")
+        }
     }
 }
 
@@ -782,21 +822,10 @@ pub fn assert_all_valid() {
                 Some("config.toml.zql.bak"),
                 loc,
             ),
-            format_client_config_installed(
-                "Cursor",
-                "mcp.json",
-                "cursor",
-                false,
-                None,
-                loc,
-            ),
+            format_client_config_installed("Cursor", "mcp.json", "cursor", false, None, loc),
             format_rotate_and_install_title("codex", "Codex CLI", loc),
             format_rotate_and_install_desc("codex", loc),
-            format_client_config_uninstalled(
-                "mcp.json",
-                Some("mcp.json.zql.bak"),
-                loc,
-            ),
+            format_client_config_uninstalled("mcp.json", Some("mcp.json.zql.bak"), loc),
             format_client_config_uninstalled("mcp.json", None, loc),
             format_origins_title(0, loc),
             format_origins_title(3, loc),

@@ -33,7 +33,8 @@ struct TestEnv {
 
 impl TestEnv {
     fn new(prefix: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("zql-srv-fix-{prefix}-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("zql-srv-fix-{prefix}-{}", uuid::Uuid::new_v4()));
         let home = AppHome::new(&root);
         let crypto = Arc::new(CryptoService::new("server-infra-fix-test-master-key"));
         let store = Arc::new(Store::open_with_crypto(home, crypto).expect("open test store"));
@@ -432,8 +433,11 @@ async fn browse_all_forward(
 async fn fix_14_mcp_browse_forward_backward_last_page_and_impossible_budget() {
     let env = TestEnv::new("fix14-mcp");
     let (conn_id, _) = env.create_sqlite_conn("src");
-    env.exec(conn_id, "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)")
-        .await;
+    env.exec(
+        conn_id,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)",
+    )
+    .await;
     env.exec(
         conn_id,
         "INSERT INTO items VALUES (1,'abc'), (2,'def'), (3,'ghi'), (4,'jkl'), (5,'mno'), (6,'pqr')",
@@ -442,7 +446,12 @@ async fn fix_14_mcp_browse_forward_backward_last_page_and_impossible_budget() {
 
     let store = &env.services.store;
     let agent = store
-        .create_mcp_agent("mcp-p14", false, false, &[(conn_id, McpAccessLevel::ReadOnly)])
+        .create_mcp_agent(
+            "mcp-p14",
+            false,
+            false,
+            &[(conn_id, McpAccessLevel::ReadOnly)],
+        )
         .unwrap();
     let handle = ZqlServer::start(env.services.clone(), ephemeral_loopback())
         .await
@@ -624,28 +633,42 @@ async fn fix_14_mcp_browse_forward_backward_last_page_and_impossible_budget() {
 async fn fix_15_mcp_first_row_text_limit_and_unicode_char_accounting() {
     let env = TestEnv::new("fix15-mcp");
     let (conn_id, _) = env.create_sqlite_conn("src");
-    env.exec(conn_id, "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)")
-        .await;
+    env.exec(
+        conn_id,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)",
+    )
+    .await;
     env.exec(
         conn_id,
         "INSERT INTO items VALUES (1,'abc'), (2,'def'), (3,'ghi'), (4,'jkl')",
     )
     .await;
-    env.exec(conn_id, "CREATE TABLE cjk_items (id INTEGER PRIMARY KEY, val TEXT)")
-        .await;
+    env.exec(
+        conn_id,
+        "CREATE TABLE cjk_items (id INTEGER PRIMARY KEY, val TEXT)",
+    )
+    .await;
     env.exec(
         conn_id,
         "INSERT INTO cjk_items VALUES (1,'你好世界'), (2,'测试文本😀')",
     )
     .await;
-    env.exec(conn_id, "CREATE TABLE nums (a INTEGER PRIMARY KEY, b INTEGER)")
-        .await;
+    env.exec(
+        conn_id,
+        "CREATE TABLE nums (a INTEGER PRIMARY KEY, b INTEGER)",
+    )
+    .await;
     env.exec(conn_id, "INSERT INTO nums VALUES (12345, 67890)")
         .await;
 
     let store = &env.services.store;
     let agent = store
-        .create_mcp_agent("mcp-p15", false, false, &[(conn_id, McpAccessLevel::ReadOnly)])
+        .create_mcp_agent(
+            "mcp-p15",
+            false,
+            false,
+            &[(conn_id, McpAccessLevel::ReadOnly)],
+        )
         .unwrap();
     let handle = ZqlServer::start(env.services.clone(), ephemeral_loopback())
         .await
@@ -718,7 +741,11 @@ async fn fix_15_mcp_first_row_text_limit_and_unicode_char_accounting() {
     .await
     .unwrap();
     let cjk_sc = &cjk_resp["result"]["structuredContent"];
-    assert_eq!(cjk_sc["rows"].as_array().unwrap().len(), 2, "cjk_sc={cjk_sc}");
+    assert_eq!(
+        cjk_sc["rows"].as_array().unwrap().len(),
+        2,
+        "cjk_sc={cjk_sc}"
+    );
     assert_eq!(cjk_sc["truncated"], false);
     assert!(cjk_sc.as_object().unwrap().contains_key("truncationReason"));
     assert_eq!(cjk_sc["truncationReason"], Value::Null);
@@ -971,7 +998,8 @@ async fn fix_24_script_counts_distinguish_failed_and_unexecuted_across_modes() {
     assert_eq!(tx_final["failedCount"], 1);
     assert_eq!(tx_final["unexecutedCount"], 2);
     assert_eq!(
-        env.query(conn_id, "SELECT COUNT(*) FROM items WHERE id >= 30").await[0][0],
+        env.query(conn_id, "SELECT COUNT(*) FROM items WHERE id >= 30")
+            .await[0][0],
         CellValue::Int(0),
         "rolled back rows must not persist"
     );
@@ -991,19 +1019,46 @@ async fn fix_31_web_ui_guards_stale_sql_responses_and_surfaces_truncation() {
     .expect("read web_ui/index.html");
 
     // Verify stale-response protection (monotonic seq + AbortController + connection check + error clear)
-    assert!(html.contains("sqlRequestSeq"), "missing monotonic request sequence");
-    assert!(html.contains("AbortController"), "missing AbortController for stale SQL cancellation");
-    assert!(html.contains("seq !== sqlRequestSeq"), "missing stale response sequence guard");
-    assert!(html.contains("Number(connSelect.value) !== connId"), "missing active connection guard");
-    assert!(html.contains("document.getElementById('sqlConn').onchange"), "missing connection switch reset");
-    assert!(html.contains("res.truncated || res.hasMore"), "missing truncation check in renderSqlTable");
-    assert!(html.contains("msgSqlTruncatedHint"), "missing trilingual truncation hint key");
+    assert!(
+        html.contains("sqlRequestSeq"),
+        "missing monotonic request sequence"
+    );
+    assert!(
+        html.contains("AbortController"),
+        "missing AbortController for stale SQL cancellation"
+    );
+    assert!(
+        html.contains("seq !== sqlRequestSeq"),
+        "missing stale response sequence guard"
+    );
+    assert!(
+        html.contains("Number(connSelect.value) !== connId"),
+        "missing active connection guard"
+    );
+    assert!(
+        html.contains("document.getElementById('sqlConn').onchange"),
+        "missing connection switch reset"
+    );
+    assert!(
+        html.contains("res.truncated || res.hasMore"),
+        "missing truncation check in renderSqlTable"
+    );
+    assert!(
+        html.contains("msgSqlTruncatedHint"),
+        "missing trilingual truncation hint key"
+    );
 
     // Verify English truncation hint contains zero CJK
     let en_start = html.find("'en': {").expect("en i18n block");
-    let en_hint_pos = html[en_start..].find("msgSqlTruncatedHint:").expect("en msgSqlTruncatedHint") + en_start;
+    let en_hint_pos = html[en_start..]
+        .find("msgSqlTruncatedHint:")
+        .expect("en msgSqlTruncatedHint")
+        + en_start;
     let en_line = html[en_hint_pos..].lines().next().unwrap();
-    assert!(!contains_cjk(en_line), "English Web UI hint leaked CJK: {en_line}");
+    assert!(
+        !contains_cjk(en_line),
+        "English Web UI hint leaked CJK: {en_line}"
+    );
 
     // Verify server default query limit sets `truncated: true` and `hasMore: true` for >500 rows.
     let env = TestEnv::new("fix31-trunc");

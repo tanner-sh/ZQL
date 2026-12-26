@@ -209,10 +209,7 @@ pub fn format_uq_count(count: usize, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("唯一索引 {count} 项"),
         Locale::ZhTw => format!("唯一索引 {count} 項"),
-        Locale::En => format!(
-            "Unique {}: {count}",
-            en_plural(count, "index", "indexes")
-        ),
+        Locale::En => format!("Unique {}: {count}", en_plural(count, "index", "indexes")),
     }
 }
 

@@ -191,10 +191,7 @@ pub fn read_sql_input(
     if allow_stdin && !std::io::stdin().is_terminal() {
         let mut buf = String::new();
         std::io::stdin().read_to_string(&mut buf).map_err(|err| {
-            CliError::usage(
-                "STDIN_READ_FAILED",
-                i18n::format_stdin_sql_read_failed(err),
-            )
+            CliError::usage("STDIN_READ_FAILED", i18n::format_stdin_sql_read_failed(err))
         })?;
         let trimmed = buf.trim();
         if !trimmed.is_empty() {
@@ -219,11 +216,7 @@ pub fn parse_sql_params(raw_params: &[String]) -> CliResult<BTreeMap<String, Str
         };
         let key = pair[..eq].trim();
         let val = &pair[eq + 1..];
-        if key.is_empty()
-            || !key
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Err(CliError::usage(
                 "INVALID_PARAM",
                 i18n::format_invalid_param_name(key),
@@ -675,10 +668,7 @@ fn format_sql_param_literal(raw: &str, escape_backslash: bool) -> String {
     }
     let sanitized = raw.replace('\0', "");
     if escape_backslash {
-        format!(
-            "'{}'",
-            sanitized.replace('\\', "\\\\").replace('\'', "''")
-        )
+        format!("'{}'", sanitized.replace('\\', "\\\\").replace('\'', "''"))
     } else {
         format!("'{}'", sanitized.replace('\'', "''"))
     }

@@ -380,10 +380,7 @@ pub fn format_user_total_count(count: usize, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("共 {count} 位本地或 SSO 用户"),
         Locale::ZhTw => format!("共 {count} 位本機或 SSO 使用者"),
-        Locale::En => format!(
-            "{count} local or SSO {}",
-            en_plural(count, "user", "users")
-        ),
+        Locale::En => format!("{count} local or SSO {}", en_plural(count, "user", "users")),
     }
 }
 
@@ -423,10 +420,7 @@ pub fn format_pat_scope_selected_count(count: usize, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("指定 {count} 连接"),
         Locale::ZhTw => format!("指定 {count} 個連線"),
-        Locale::En => format!(
-            "{count} {}",
-            en_plural(count, "connection", "connections")
-        ),
+        Locale::En => format!("{count} {}", en_plural(count, "connection", "connections")),
     }
 }
 
@@ -461,10 +455,7 @@ pub fn format_group_member_header(name: &str, count: usize, locale: Locale) -> S
     match locale {
         Locale::ZhCn => format!("{name} ({count} 成员)"),
         Locale::ZhTw => format!("{name} ({count} 位成員)"),
-        Locale::En => format!(
-            "{name} ({count} {})",
-            en_plural(count, "member", "members")
-        ),
+        Locale::En => format!("{name} ({count} {})", en_plural(count, "member", "members")),
     }
 }
 
@@ -526,9 +517,15 @@ pub fn format_audit_invalid_entry_missing(id: i64, locale: Locale) -> String {
 
 pub fn format_confirm_delete_group_desc(name: &str, locale: Locale) -> String {
     match locale {
-        Locale::ZhCn => format!("确定要删除用户组「{name}」吗？该组关联的连接授权将一并清理并记录审计日志。"),
-        Locale::ZhTw => format!("確定要刪除使用者群組「{name}」嗎？該群組關聯的連線授權將一併清理並記錄稽核日誌。"),
-        Locale::En => format!("Delete user group \"{name}\"? Associated connection grants will be cascaded and audited."),
+        Locale::ZhCn => {
+            format!("确定要删除用户组「{name}」吗？该组关联的连接授权将一并清理并记录审计日志。")
+        }
+        Locale::ZhTw => format!(
+            "確定要刪除使用者群組「{name}」嗎？該群組關聯的連線授權將一併清理並記錄稽核日誌。"
+        ),
+        Locale::En => format!(
+            "Delete user group \"{name}\"? Associated connection grants will be cascaded and audited."
+        ),
     }
 }
 
@@ -543,8 +540,12 @@ pub fn format_group_deleted(name: &str, locale: Locale) -> String {
 pub fn format_user_role_updated(username: &str, role: &str, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("已将用户 {username} 的角色更新为 {role}（旧会话与 PAT 已失效）"),
-        Locale::ZhTw => format!("已將使用者 {username} 的角色更新為 {role}（舊工作階段與 PAT 已失效）"),
-        Locale::En => format!("Updated {username} role to {role} (existing sessions and PATs invalidated)"),
+        Locale::ZhTw => {
+            format!("已將使用者 {username} 的角色更新為 {role}（舊工作階段與 PAT 已失效）")
+        }
+        Locale::En => {
+            format!("Updated {username} role to {role} (existing sessions and PATs invalidated)")
+        }
     }
 }
 
@@ -555,7 +556,9 @@ pub fn format_user_enabled_updated(username: &str, enabled: bool, locale: Locale
         (true, Locale::En) => format!("Enabled user {username}"),
         (false, Locale::ZhCn) => format!("已禁用用户 {username}（旧会话与 PAT 已失效）"),
         (false, Locale::ZhTw) => format!("已停用使用者 {username}（舊工作階段與 PAT 已失效）"),
-        (false, Locale::En) => format!("Disabled user {username} (existing sessions and PATs invalidated)"),
+        (false, Locale::En) => {
+            format!("Disabled user {username} (existing sessions and PATs invalidated)")
+        }
     }
 }
 

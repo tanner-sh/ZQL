@@ -12,6 +12,13 @@ use gpui_kit::{
     },
     div, px,
 };
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use zql_core::i18n::Locale;
 use zql_core::{
     CellValue, ErrorCode, ExportFormat, SqlResult, StatusKind, WorkspaceStatus,
@@ -22,13 +29,6 @@ use zql_ui_shell::{
     AppState, ConfirmationPrompt, ExportBoolToggleCallback, ExportConfirmCallback, ExportModalSpec,
     FONT_MD, FONT_SM, NotificationKind, OverlayCloseCallback, SPACE_LG, SPACE_SM, ThemeTokens,
     WorkbenchEvent, labeled_field, render_export_modal_for, status_beacon,
-};
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::rc::Rc;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
 };
 
 const FULL_EXPORT_LIMIT: usize = 100_000;
@@ -169,7 +169,10 @@ pub fn cell_value_looks_truncated(val: &CellValue) -> bool {
         return false;
     }
     let lower = s.to_ascii_lowercase();
-    if lower.ends_with("[truncated]") || lower.ends_with("...(truncated)") || lower.ends_with("... (truncated)") {
+    if lower.ends_with("[truncated]")
+        || lower.ends_with("...(truncated)")
+        || lower.ends_with("... (truncated)")
+    {
         return true;
     }
     if let Some(pos) = lower.rfind("... (")
@@ -286,7 +289,9 @@ impl SqlExportModal {
         let format_select = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(FormatSelectItem::all()),
-                Some(IndexPath::new(FormatSelectItem::index_of(ExportFormat::Csv))),
+                Some(IndexPath::new(FormatSelectItem::index_of(
+                    ExportFormat::Csv,
+                ))),
                 window,
                 cx,
             )
@@ -514,9 +519,8 @@ impl SqlExportModal {
                 return;
             }
             if self.current_target_rows_truncated() {
-                self.phase = ExportPhase::Error(
-                    ExportMsg::SqlTruncatedCellsBlocked.get(locale).to_string(),
-                );
+                self.phase =
+                    ExportPhase::Error(ExportMsg::SqlTruncatedCellsBlocked.get(locale).to_string());
                 cx.notify();
                 return;
             }
@@ -678,10 +682,7 @@ impl SqlExportModal {
                             Ok(Ok(Some(byte_len))) => {
                                 let path_str = file_path.display().to_string();
                                 let msg = i18n_export::format_exported_rows(
-                                    row_count,
-                                    byte_len,
-                                    &path_str,
-                                    cur_locale,
+                                    row_count, byte_len, &path_str, cur_locale,
                                 );
                                 this.phase = ExportPhase::Success(msg.clone());
                                 app_state.update(cx, |s, cx| {
@@ -709,9 +710,9 @@ impl SqlExportModal {
                                 });
                             }
                             Ok(Err(e)) => {
-                                this.phase = ExportPhase::Error(
-                                    i18n_export::format_export_failed(&e.message, cur_locale),
-                                );
+                                this.phase = ExportPhase::Error(i18n_export::format_export_failed(
+                                    &e.message, cur_locale,
+                                ));
                             }
                             Err(e) => {
                                 this.phase = ExportPhase::Error(
@@ -934,13 +935,12 @@ impl SqlExportModal {
                         this.active_cancel_id = None;
                         this.cancelling = false;
                         let cur_locale = app_state.read(cx).locale();
-                        this.phase = ExportPhase::Error(
-                            i18n_export::format_export_failed_with_code(
+                        this.phase =
+                            ExportPhase::Error(i18n_export::format_export_failed_with_code(
                                 &e.code.to_string(),
                                 &e.message,
                                 cur_locale,
-                            ),
-                        );
+                            ));
                         cx.notify();
                     });
                 }
@@ -992,7 +992,9 @@ impl Render for SqlExportModal {
             extra_fields.push(
                 labeled_field(
                     ExportMsg::LabelTargetTable.get(locale),
-                    Input::new(&self.table_input).disabled(exporting).into_any_element(),
+                    Input::new(&self.table_input)
+                        .disabled(exporting)
+                        .into_any_element(),
                     None,
                     &tokens,
                 )
@@ -1093,7 +1095,12 @@ impl Render for SqlExportModal {
                             .items_center()
                             .gap(px(SPACE_SM))
                             .child(status_beacon(tokens.primary, 12.0, &tokens))
-                            .child(div().text_size(px(FONT_SM)).text_color(fg).child(msg.clone()))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(fg)
+                                    .child(msg.clone()),
+                            )
                             .into_any_element(),
                     );
                 }
@@ -1110,16 +1117,14 @@ impl Render for SqlExportModal {
         }
 
         let footer_hint: Option<SharedString> = match self.scope {
-            SqlExportScope::SelectedRows => {
-                Some(i18n_export::format_footer_selected_rows(self.selected_rows.len(), locale).into())
-            }
+            SqlExportScope::SelectedRows => Some(
+                i18n_export::format_footer_selected_rows(self.selected_rows.len(), locale).into(),
+            ),
             SqlExportScope::LoadedBatch => self
                 .loaded_result
                 .as_ref()
                 .map(|r| i18n_export::format_footer_loaded_batch(r.rows.len(), locale).into()),
-            SqlExportScope::FullQuery => {
-                Some(ExportMsg::FooterFullQueryLimit.get(locale).into())
-            }
+            SqlExportScope::FullQuery => Some(ExportMsg::FooterFullQueryLimit.get(locale).into()),
         };
 
         let weak_bom = cx.weak_entity();
@@ -1192,7 +1197,10 @@ mod tests {
     #[test]
     fn exact_limit_is_complete_but_overflow_blocks_writing() {
         for &locale in Locale::ALL {
-            assert_eq!(validate_complete_export_for(false, Some(100_000), locale), Ok(()));
+            assert_eq!(
+                validate_complete_export_for(false, Some(100_000), locale),
+                Ok(())
+            );
             let error = validate_complete_export_for(true, Some(100_000), locale).unwrap_err();
             assert!(error.contains("100000"));
             match locale {
@@ -1218,7 +1226,9 @@ mod tests {
 
     #[test]
     fn ui11_truncation_detector_catches_markers_and_warnings() {
-        assert!(!cell_value_looks_truncated(&CellValue::String("normal text".into())));
+        assert!(!cell_value_looks_truncated(&CellValue::String(
+            "normal text".into()
+        )));
         assert!(cell_value_looks_truncated(&CellValue::String(
             "payload ... (1048576 bytes)".into()
         )));
@@ -1356,27 +1366,26 @@ mod tests {
             remarks: None,
         };
 
-        let make_res = |columns: Vec<ResultColumn>,
-                        rows: Vec<Vec<CellValue>>,
-                        edit_table: Option<String>| {
-            Arc::new(SqlResult {
-                columns,
-                rows: rows.into(),
-                row_locators: Vec::new(),
-                edit_pk_columns: Vec::new(),
-                affected_rows: 0,
-                elapsed_ms: 1,
-                has_more: false,
-                offset: 0,
-                page_size: 100,
-                pageable: false,
-                editable: false,
-                edit_schema: None,
-                edit_table,
-                warnings: Vec::new(),
-                compilation_errors: Vec::new(),
-            })
-        };
+        let make_res =
+            |columns: Vec<ResultColumn>, rows: Vec<Vec<CellValue>>, edit_table: Option<String>| {
+                Arc::new(SqlResult {
+                    columns,
+                    rows: rows.into(),
+                    row_locators: Vec::new(),
+                    edit_pk_columns: Vec::new(),
+                    affected_rows: 0,
+                    elapsed_ms: 1,
+                    has_more: false,
+                    offset: 0,
+                    page_size: 100,
+                    pageable: false,
+                    editable: false,
+                    edit_schema: None,
+                    edit_table,
+                    warnings: Vec::new(),
+                    compilation_errors: Vec::new(),
+                })
+            };
 
         // 1. P2-15: open_for with edit_table == Some sets table_input; next open_for with edit_table == None clears it!
         let res_with_table = make_res(
@@ -1467,7 +1476,10 @@ mod tests {
             });
         })
         .unwrap();
-        assert!(!blocked_sql_path.exists(), "truncated SQL INSERT must not write a file");
+        assert!(
+            !blocked_sql_path.exists(),
+            "truncated SQL INSERT must not write a file"
+        );
 
         // 3. P1-8 + UI-11: LoadedBatch writes dialect-quoted PostgreSQL INSERT off the UI thread
         let pg_sql_path = dir.join("pg_batch.sql");
@@ -1508,7 +1520,9 @@ mod tests {
         }
         let written_sql = std::fs::read_to_string(&pg_sql_path).unwrap();
         assert!(
-            written_sql.contains("INSERT INTO \"public\".\"orders\" (\"id\", \"label\") VALUES (1, 'alpha');"),
+            written_sql.contains(
+                "INSERT INTO \"public\".\"orders\" (\"id\", \"label\") VALUES (1, 'alpha');"
+            ),
             "batch export must quote identifiers using target db dialect, got: {written_sql}"
         );
 
@@ -1552,8 +1566,14 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let csv_out = std::fs::read_to_string(&param_csv_path).unwrap();
-        assert!(!csv_out.contains("alpha"), "id=1 must be filtered out by :min_id=2");
-        assert!(csv_out.contains("beta") && csv_out.contains("gamma"), "expected rows >=2, got: {csv_out}");
+        assert!(
+            !csv_out.contains("alpha"),
+            "id=1 must be filtered out by :min_id=2"
+        );
+        assert!(
+            csv_out.contains("beta") && csv_out.contains("gamma"),
+            "expected rows >=2, got: {csv_out}"
+        );
 
         // 5. Closing clears blocking overlay
         cx.update_window(window.into(), |_, window, cx| {

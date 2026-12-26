@@ -306,8 +306,12 @@ pub(crate) fn format_backup_native_exit_failed(
         detail
     };
     match locale {
-        Locale::ZhCn => format!("原生备份工具 {display_name} 退出失败（exit={code:?}）：{effective}"),
-        Locale::ZhTw => format!("原生備份工具 {display_name} 結束失敗（exit={code:?}）：{effective}"),
+        Locale::ZhCn => {
+            format!("原生备份工具 {display_name} 退出失败（exit={code:?}）：{effective}")
+        }
+        Locale::ZhTw => {
+            format!("原生備份工具 {display_name} 結束失敗（exit={code:?}）：{effective}")
+        }
         Locale::En => format!(
             "Native backup tool {display_name} exited with error (exit={code:?}): {effective}"
         ),
@@ -366,8 +370,12 @@ pub(crate) fn format_native_tool_name_not_allowed(
 
 pub(crate) fn format_native_arg_invalid(label: &str, value: &str) -> String {
     match current_locale() {
-        Locale::ZhCn => format!("原生工具参数 {label} 包含非法字符或选项前缀（{value}），已拒绝执行。"),
-        Locale::ZhTw => format!("原生工具參數 {label} 包含非法字元或選項前綴（{value}），已拒絕執行。"),
+        Locale::ZhCn => {
+            format!("原生工具参数 {label} 包含非法字符或选项前缀（{value}），已拒绝执行。")
+        }
+        Locale::ZhTw => {
+            format!("原生工具參數 {label} 包含非法字元或選項前綴（{value}），已拒絕執行。")
+        }
         Locale::En => format!(
             "Native tool parameter {label} contains illegal characters or an option prefix ({value}) and was rejected."
         ),
@@ -506,7 +514,12 @@ fn join_table_sample(tables: &[String], locale: Locale) -> String {
         Locale::ZhCn | Locale::ZhTw => "、",
         Locale::En => ", ",
     };
-    tables.iter().take(10).cloned().collect::<Vec<_>>().join(sep)
+    tables
+        .iter()
+        .take(10)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(sep)
 }
 
 pub(crate) fn format_restore_conflict_safe(count: usize, tables: &[String]) -> String {
@@ -589,10 +602,14 @@ pub(crate) fn format_restore_native_tool_mismatch(
 ) -> String {
     match current_locale() {
         Locale::ZhCn => {
-            format!("备份格式 {format} 需要原生工具 {tool}，与目标连接类型（{target_label}）不匹配。")
+            format!(
+                "备份格式 {format} 需要原生工具 {tool}，与目标连接类型（{target_label}）不匹配。"
+            )
         }
         Locale::ZhTw => {
-            format!("備份格式 {format} 需要原生工具 {tool}，與目標連線類型（{target_label}）不相符。")
+            format!(
+                "備份格式 {format} 需要原生工具 {tool}，與目標連線類型（{target_label}）不相符。"
+            )
         }
         Locale::En => format!(
             "Backup format {format} requires native tool {tool}, which does not match target connection type ({target_label})."
@@ -688,11 +705,15 @@ pub(crate) fn format_restore_native_exit_failed(
         detail
     };
     match locale {
-        Locale::ZhCn => format!("原生恢复工具 {display_name} 执行失败（exit={code:?}）：{effective}"),
-        Locale::ZhTw => format!("原生還原工具 {display_name} 執行失敗（exit={code:?}）：{effective}"),
-        Locale::En => format!(
-            "Native restore tool {display_name} failed (exit={code:?}): {effective}"
-        ),
+        Locale::ZhCn => {
+            format!("原生恢复工具 {display_name} 执行失败（exit={code:?}）：{effective}")
+        }
+        Locale::ZhTw => {
+            format!("原生還原工具 {display_name} 執行失敗（exit={code:?}）：{effective}")
+        }
+        Locale::En => {
+            format!("Native restore tool {display_name} failed (exit={code:?}): {effective}")
+        }
     }
 }
 

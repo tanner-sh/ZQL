@@ -35,11 +35,7 @@ pub const OVERLAY_ROOT_PRIORITY: usize = 6;
 pub const OVERLAY_CONFIRM_PRIORITY: usize = 9;
 
 /// 将遮罩弹层或抽屉提升至整个窗口视口顶层渲染，避免被分栏容器、标签栏或局部 `overflow_hidden` 裁切。
-pub fn window_overlay(
-    window: &Window,
-    priority: usize,
-    content: impl IntoElement,
-) -> Deferred {
+pub fn window_overlay(window: &Window, priority: usize, content: impl IntoElement) -> Deferred {
     let vp = window.viewport_size();
     deferred(
         anchored().position(point(px(0.0), px(0.0))).child(
@@ -62,10 +58,7 @@ pub fn animate_modal_card<E: Styled + IntoElement + 'static>(
     card.with_animation(
         id,
         Animation::new(Duration::from_millis(125)).with_easing(ease_out_quint()),
-        |el, delta| {
-            el.opacity(0.25 + 0.75 * delta)
-                .mt(px((1.0 - delta) * -8.0))
-        },
+        |el, delta| el.opacity(0.25 + 0.75 * delta).mt(px((1.0 - delta) * -8.0)),
     )
 }
 
@@ -92,10 +85,7 @@ pub fn animate_popover_card<E: Styled + IntoElement + 'static>(
     card.with_animation(
         id,
         Animation::new(Duration::from_millis(125)).with_easing(ease_out_quint()),
-        |el, delta| {
-            el.opacity(0.25 + 0.75 * delta)
-                .mb(px((1.0 - delta) * -6.0))
-        },
+        |el, delta| el.opacity(0.25 + 0.75 * delta).mb(px((1.0 - delta) * -6.0)),
     )
 }
 
@@ -139,11 +129,7 @@ pub fn pill_badge(label: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
 
 /// Semantic precision badge using `ThemeTokens::badge_tint` (high-contrast accent text +
 /// calibrated translucent fill + 1px subtle border). Strictly `BADGE_HEIGHT` (18px).
-pub fn tinted_badge(
-    label: impl Into<SharedString>,
-    accent_hex: u32,
-    tokens: &ThemeTokens,
-) -> Div {
+pub fn tinted_badge(label: impl Into<SharedString>, accent_hex: u32, tokens: &ThemeTokens) -> Div {
     let (fg, bg, border) = tokens.badge_tint(accent_hex);
     badge_frame()
         .bg(bg)
@@ -249,13 +235,7 @@ pub fn env_badge(env: Environment, tokens: &ThemeTokens) -> Div {
                 .border_color(border)
                 .text_color(fg)
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .child(
-                    div()
-                        .size(px(5.0))
-                        .rounded(px(99.0))
-                        .bg(fg)
-                        .flex_shrink_0(),
-                )
+                .child(div().size(px(5.0)).rounded(px(99.0)).bg(fg).flex_shrink_0())
                 .child("PROD")
         }
         Environment::Test => {
@@ -417,7 +397,10 @@ pub fn inline_kbd_chip(
 pub fn null_pill(edited: bool, tokens: &ThemeTokens) -> Div {
     let (bg, fg) = if edited {
         (
-            ThemeTokens::color_alpha(tokens.warning, if tokens.mode.is_dark() { 0.22 } else { 0.16 }),
+            ThemeTokens::color_alpha(
+                tokens.warning,
+                if tokens.mode.is_dark() { 0.22 } else { 0.16 },
+            ),
             ThemeTokens::color(tokens.warning),
         )
     } else {
@@ -505,16 +488,30 @@ pub fn matched_text(
 
     let q = query.trim();
     if q.is_empty() {
-        return row.child(div().min_w_0().max_w_full().truncate().child(text.to_string()));
+        return row.child(
+            div()
+                .min_w_0()
+                .max_w_full()
+                .truncate()
+                .child(text.to_string()),
+        );
     }
 
     let text_chars: Vec<(usize, char)> = text.char_indices().collect();
     let lower_text: Vec<char> = text.chars().flat_map(|c| c.to_lowercase()).collect();
     let lower_q: Vec<char> = q.chars().flat_map(|c| c.to_lowercase()).collect();
 
-    if lower_q.is_empty() || lower_q.len() > lower_text.len() || lower_text.len() != text_chars.len()
+    if lower_q.is_empty()
+        || lower_q.len() > lower_text.len()
+        || lower_text.len() != text_chars.len()
     {
-        return row.child(div().min_w_0().max_w_full().truncate().child(text.to_string()));
+        return row.child(
+            div()
+                .min_w_0()
+                .max_w_full()
+                .truncate()
+                .child(text.to_string()),
+        );
     }
 
     let mut match_pos: Option<usize> = None;
@@ -526,7 +523,13 @@ pub fn matched_text(
     }
 
     let Some(start_ci) = match_pos else {
-        return row.child(div().min_w_0().max_w_full().truncate().child(text.to_string()));
+        return row.child(
+            div()
+                .min_w_0()
+                .max_w_full()
+                .truncate()
+                .child(text.to_string()),
+        );
     };
     let end_ci = start_ci + lower_q.len();
     let byte_start = text_chars[start_ci].0;
@@ -607,11 +610,7 @@ pub fn inline_feedback_banner(
 }
 
 /// Unified `FOOTER_BAR_HEIGHT` (32px) data workspace footer bar shared by SQL Result Grid and Table Workspace.
-pub fn workspace_footer_bar(
-    left: AnyElement,
-    right: AnyElement,
-    tokens: &ThemeTokens,
-) -> Div {
+pub fn workspace_footer_bar(left: AnyElement, right: AnyElement, tokens: &ThemeTokens) -> Div {
     div()
         .w_full()
         .min_w_0()
@@ -1167,10 +1166,7 @@ impl SegmentedOption {
         self
     }
 
-    pub fn on_select(
-        mut self,
-        handler: impl Fn(&mut Window, &mut App) + 'static,
-    ) -> Self {
+    pub fn on_select(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_select = Some(Rc::new(handler));
         self
     }
@@ -1336,13 +1332,7 @@ impl RenderOnce for SegmentedControl {
                             .border_color(border)
                             .text_color(fg)
                             .shadow(tokens.thumb_shadow())
-                            .child(
-                                div()
-                                    .size(px(5.5))
-                                    .rounded(px(99.0))
-                                    .bg(fg)
-                                    .flex_shrink_0(),
-                            );
+                            .child(div().size(px(5.5)).rounded(px(99.0)).bg(fg).flex_shrink_0());
                     }
                     SegmentedTone::Tinted(hex) => {
                         let (fg, bg, border) = tokens.badge_tint(hex);
@@ -1406,10 +1396,7 @@ impl RenderOnce for SegmentedControl {
 /// Resting foreground uses `theme.colors.secondary_foreground` (`tokens.text_secondary`), hovering
 /// transitions to `theme.colors.accent_foreground` (`tokens.text`), and keyboard focus/disabled/
 /// Tooltip/dropdown states are handled uniformly by `gpui-kit`.
-pub fn zql_icon_button(
-    id: impl Into<ElementId>,
-    icon: impl Into<Icon>,
-) -> Button {
+pub fn zql_icon_button(id: impl Into<ElementId>, icon: impl Into<Icon>) -> Button {
     Button::new(id)
         .ghost()
         .small()

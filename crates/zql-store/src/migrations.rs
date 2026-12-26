@@ -1,6 +1,6 @@
 use chrono::Utc;
-use zql_core::{ErrorCode, ZqlError, ZqlResult};
 use rusqlite::{Connection, params};
+use zql_core::{ErrorCode, ZqlError, ZqlResult};
 
 struct Migration {
     version: i64,
@@ -111,7 +111,11 @@ pub fn run_migrations(conn: &mut Connection) -> ZqlResult<()> {
 }
 
 fn sql_err(err: rusqlite::Error) -> ZqlError {
-    ZqlError::new(500, ErrorCode::InternalError, format!("SQLite migration error: {err}"))
+    ZqlError::new(
+        500,
+        ErrorCode::InternalError,
+        format!("SQLite migration error: {err}"),
+    )
 }
 
 const INITIAL_SCHEMA_SQL: &str = r#"

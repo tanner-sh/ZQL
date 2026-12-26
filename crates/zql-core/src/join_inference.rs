@@ -65,7 +65,11 @@ pub fn canonical_relation_key(
     right_col: &str,
 ) -> String {
     let a = format!("{}.{}", left_table.to_lowercase(), left_col.to_lowercase());
-    let b = format!("{}.{}", right_table.to_lowercase(), right_col.to_lowercase());
+    let b = format!(
+        "{}.{}",
+        right_table.to_lowercase(),
+        right_col.to_lowercase()
+    );
     if a <= b {
         format!("{a}={b}")
     } else {
@@ -125,10 +129,7 @@ pub fn infer_join_conditions(
         .collect()
 }
 
-pub fn join_condition_text(
-    suggestion: &JoinSuggestion,
-    quote: impl Fn(&str) -> String,
-) -> String {
+pub fn join_condition_text(suggestion: &JoinSuggestion, quote: impl Fn(&str) -> String) -> String {
     format!(
         "{}.{} = {}.{}",
         suggestion.existing.qualifier,
@@ -144,15 +145,25 @@ fn from_knowledge(
     knowledge: &RelationKnowledge,
 ) -> Vec<JoinSuggestion> {
     let mut results = Vec::new();
-    let mut apply = |lt: &str, lc: &str, rt: &str, rc: &str, reason: JoinReason, score: f64, explanation: String| {
+    let mut apply = |lt: &str,
+                     lc: &str,
+                     rt: &str,
+                     rc: &str,
+                     reason: JoinReason,
+                     score: f64,
+                     explanation: String| {
         for (et, ec, jt, jc) in [(lt, lc, rt, rc), (rt, rc, lt, lc)] {
             if et.to_lowercase() != other.name.to_lowercase()
                 || jt.to_lowercase() != joined.name.to_lowercase()
             {
                 continue;
             }
-            let Some(em) = find_col(other, ec) else { continue };
-            let Some(jm) = find_col(joined, jc) else { continue };
+            let Some(em) = find_col(other, ec) else {
+                continue;
+            };
+            let Some(jm) = find_col(joined, jc) else {
+                continue;
+            };
             results.push(JoinSuggestion {
                 existing: JoinSide {
                     qualifier: other.qualifier.clone(),
@@ -196,60 +207,70 @@ fn from_knowledge(
     results
 }
 
-fn infer_between(owner: &JoinTable, referrer: &JoinTable, existing_owns: bool) -> Vec<JoinSuggestion> {
+fn infer_between(
+    owner: &JoinTable,
+    referrer: &JoinTable,
+    existing_owns: bool,
+) -> Vec<JoinSuggestion> {
     let mut results = Vec::new();
-    let mut place = |owner_col: &str, ref_col: &str, reason: JoinReason, score: f64, explanation: String| {
-        let owner_side = JoinSide {
-            qualifier: owner.qualifier.clone(),
-            column: owner_col.to_string(),
-            table: owner.name.clone(),
+    let mut place =
+        |owner_col: &str, ref_col: &str, reason: JoinReason, score: f64, explanation: String| {
+            let owner_side = JoinSide {
+                qualifier: owner.qualifier.clone(),
+                column: owner_col.to_string(),
+                table: owner.name.clone(),
+            };
+            let ref_side = JoinSide {
+                qualifier: referrer.qualifier.clone(),
+                column: ref_col.to_string(),
+                table: referrer.name.clone(),
+            };
+            let (existing, joined) = if existing_owns {
+                (owner_side, ref_side)
+            } else {
+                (ref_side, owner_side)
+            };
+            results.push(JoinSuggestion {
+                existing,
+                joined,
+                reason,
+                score,
+                explanation,
+            });
         };
-        let ref_side = JoinSide {
-            qualifier: referrer.qualifier.clone(),
-            column: ref_col.to_string(),
-            table: referrer.name.clone(),
-        };
-        let (existing, joined) = if existing_owns {
-            (owner_side, ref_side)
-        } else {
-            (ref_side, owner_side)
-        };
-        results.push(JoinSuggestion {
-            existing,
-            joined,
-            reason,
-            score,
-            explanation,
-        });
-    };
 
     let owner_key = if owner.primary_keys.len() == 1 {
         Some(owner.primary_keys[0].as_str())
     } else {
         None
     };
-    let ref_keys: HashSet<String> = referrer.primary_keys.iter().map(|k| k.to_lowercase()).collect();
+    let ref_keys: HashSet<String> = referrer
+        .primary_keys
+        .iter()
+        .map(|k| k.to_lowercase())
+        .collect();
 
     // Rule 1: Same-name non-generic single-column PK
     if let Some(ok) = owner_key {
         let ok_lower = ok.to_lowercase();
         if !GENERIC_KEYS.contains(&ok_lower.as_str())
-            && let Some(ref_col) = find_col(referrer, ok) {
-                let owner_col = find_col(owner, ok);
-                let both_keys = ref_keys.len() == 1 && ref_keys.contains(&ok_lower);
-                if compatible_types(
-                    owner_col.and_then(|c| c.col_type.as_deref()),
-                    ref_col.col_type.as_deref(),
-                ) {
-                    place(
-                        owner_col.map(|c| c.name.as_str()).unwrap_or(ok),
-                        &ref_col.name,
-                        JoinReason::SameNameKey,
-                        if both_keys { 70.0 } else { 90.0 },
-                        messages::format_join_same_name_pk(&referrer.name, &ref_col.name, &owner.name),
-                    );
-                }
+            && let Some(ref_col) = find_col(referrer, ok)
+        {
+            let owner_col = find_col(owner, ok);
+            let both_keys = ref_keys.len() == 1 && ref_keys.contains(&ok_lower);
+            if compatible_types(
+                owner_col.and_then(|c| c.col_type.as_deref()),
+                ref_col.col_type.as_deref(),
+            ) {
+                place(
+                    owner_col.map(|c| c.name.as_str()).unwrap_or(ok),
+                    &ref_col.name,
+                    JoinReason::SameNameKey,
+                    if both_keys { 70.0 } else { 90.0 },
+                    messages::format_join_same_name_pk(&referrer.name, &ref_col.name, &owner.name),
+                );
             }
+        }
     }
 
     // Rule 2: `xxx_id` / `xxxId` -> `xxx` table PK
@@ -298,9 +319,10 @@ fn infer_between(owner: &JoinTable, referrer: &JoinTable, existing_owns: bool) -
 pub fn id_suffix_stem(column_name: &str) -> Option<String> {
     let lower = column_name.to_ascii_lowercase();
     if let Some(prefix) = lower.strip_suffix("_id")
-        && !prefix.is_empty() {
-            return Some(prefix.to_string());
-        }
+        && !prefix.is_empty()
+    {
+        return Some(prefix.to_string());
+    }
     if column_name.ends_with("Id") && column_name.len() > 2 {
         let prefix = &column_name[..column_name.len() - 2];
         let mut chars = prefix.chars();
@@ -324,11 +346,7 @@ pub fn id_suffix_stem(column_name: &str) -> Option<String> {
 
 pub fn table_name_matches_stem(table_name: &str, stem: &str) -> bool {
     let name = table_name.to_lowercase();
-    let mut forms = vec![
-        stem.to_string(),
-        format!("{stem}s"),
-        format!("{stem}es"),
-    ];
+    let mut forms = vec![stem.to_string(), format!("{stem}s"), format!("{stem}es")];
     if let Some(base) = stem.strip_suffix('y') {
         forms.push(format!("{base}ies"));
     }
@@ -349,9 +367,11 @@ fn type_family(ty: Option<&str>) -> TypeFamily {
         return TypeFamily::Unknown;
     };
     let lower = v.to_ascii_lowercase();
-    if ["int", "number", "numeric", "decimal", "serial", "float", "double", "real", "money"]
-        .iter()
-        .any(|k| lower.contains(k))
+    if [
+        "int", "number", "numeric", "decimal", "serial", "float", "double", "real", "money",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
     {
         TypeFamily::Number
     } else if ["char", "text", "string", "clob", "uuid", "guid"]
@@ -372,7 +392,10 @@ fn compatible_types(left: Option<&str>, right: Option<&str>) -> bool {
 
 fn find_col<'a>(table: &'a JoinTable, name: &str) -> Option<&'a JoinColumn> {
     let target = name.to_lowercase();
-    table.columns.iter().find(|c| c.name.to_lowercase() == target)
+    table
+        .columns
+        .iter()
+        .find(|c| c.name.to_lowercase() == target)
 }
 
 #[cfg(test)]
@@ -380,7 +403,10 @@ mod tests {
     use super::*;
 
     fn jcol(name: &str, ty: &str) -> JoinColumn {
-        JoinColumn { name: name.into(), col_type: Some(ty.into()) }
+        JoinColumn {
+            name: name.into(),
+            col_type: Some(ty.into()),
+        }
     }
 
     #[test]
@@ -394,7 +420,11 @@ mod tests {
         let orders = JoinTable {
             qualifier: "o".into(),
             name: "orders".into(),
-            columns: vec![jcol("id", "BIGINT"), jcol("user_id", "BIGINT"), jcol("pk_org", "VARCHAR(20)")],
+            columns: vec![
+                jcol("id", "BIGINT"),
+                jcol("user_id", "BIGINT"),
+                jcol("pk_org", "VARCHAR(20)"),
+            ],
             primary_keys: vec!["id".into()],
         };
 
@@ -402,7 +432,10 @@ mod tests {
         let inferred = infer_join_conditions(&orders, std::slice::from_ref(&users), None);
         assert_eq!(inferred.len(), 1);
         assert_eq!(inferred[0].reason, JoinReason::IdSuffix);
-        assert_eq!(join_condition_text(&inferred[0], |s| s.to_string()), "u.id = o.user_id");
+        assert_eq!(
+            join_condition_text(&inferred[0], |s| s.to_string()),
+            "u.id = o.user_id"
+        );
 
         // Confirmed beats mined beats naming; rejected suppresses completely
         let mut knowledge = RelationKnowledge {
@@ -413,7 +446,9 @@ mod tests {
                 right_column: "pk_org".into(),
             }],
             mined: vec![],
-            rejected_keys: HashSet::from([canonical_relation_key("t_users", "id", "orders", "user_id")]),
+            rejected_keys: HashSet::from([canonical_relation_key(
+                "t_users", "id", "orders", "user_id",
+            )]),
         };
         let ranked = infer_join_conditions(&orders, std::slice::from_ref(&users), Some(&knowledge));
         assert_eq!(ranked.len(), 1);
@@ -431,7 +466,10 @@ mod tests {
 
     #[test]
     fn same_name_pk_and_camelcase_stem() {
-        assert_eq!(id_suffix_stem("customerOrderId").as_deref(), Some("customer_order"));
+        assert_eq!(
+            id_suffix_stem("customerOrderId").as_deref(),
+            Some("customer_order")
+        );
         assert_eq!(id_suffix_stem("USERID"), None);
         assert!(table_name_matches_stem("sys_categories", "category"));
 

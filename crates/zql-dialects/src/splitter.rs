@@ -1,7 +1,7 @@
 use crate::lex;
+use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use zql_core::DbType;
-use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -27,7 +27,11 @@ pub struct SqlStatementSpan {
 pub struct SqlSplitter;
 
 impl SqlSplitter {
-    pub fn split(sql: &str, db_type: DbType, custom_delimiter: Option<&str>) -> Vec<SqlStatementSpan> {
+    pub fn split(
+        sql: &str,
+        db_type: DbType,
+        custom_delimiter: Option<&str>,
+    ) -> Vec<SqlStatementSpan> {
         Self::split_inner(sql, db_type, custom_delimiter, false)
     }
 
@@ -96,7 +100,9 @@ impl SqlSplitter {
                 return;
             }
             // Compute exact trimmed byte bounds
-            let lead = sql[start..end].find(|c: char| !c.is_whitespace()).unwrap_or(0);
+            let lead = sql[start..end]
+                .find(|c: char| !c.is_whitespace())
+                .unwrap_or(0);
             let s_off = start + lead;
             let e_off = s_off + trimmed.len();
             let (sl, sc) = offset_to_line_col(&line_starts, s_off);
@@ -185,7 +191,12 @@ impl SqlSplitter {
                 // MySQL `DELIMITER <tok>`
                 if is_mysql_family && starts_with_ignore_ascii_case(line_trimmed, "DELIMITER") {
                     let rest = line_trimmed["DELIMITER".len()..].trim();
-                    if !rest.is_empty() && line_trimmed.as_bytes().get(9).is_some_and(|b| b.is_ascii_whitespace()) {
+                    if !rest.is_empty()
+                        && line_trimmed
+                            .as_bytes()
+                            .get(9)
+                            .is_some_and(|b| b.is_ascii_whitespace())
+                    {
                         if let Some(st) = stmt_start.take() {
                             push_stmt(st, last_non_ws_end, i);
                         }
@@ -325,9 +336,7 @@ impl SqlSplitter {
             }
 
             // PostgreSQL C-style escape string `E'...'` / `e'...'`
-            if is_pg
-                && let Some((end, closed)) = lex::scan_pg_escape_string(sql, i)
-            {
+            if is_pg && let Some((end, closed)) = lex::scan_pg_escape_string(sql, i) {
                 hidden(i..end, closed);
                 i = end;
                 last_non_ws_end = i;
@@ -474,9 +483,10 @@ impl SqlSplitter {
                 }
                 let word = &sql[word_start..i];
                 if word.eq_ignore_ascii_case("BEGIN") {
-                    let is_tx_start = peek_next_ascii_word(sql, i, db_type)
-                        .is_some_and(|(nw, _)| {
-                            nw.eq_ignore_ascii_case("WORK") || nw.eq_ignore_ascii_case("TRANSACTION")
+                    let is_tx_start =
+                        peek_next_ascii_word(sql, i, db_type).is_some_and(|(nw, _)| {
+                            nw.eq_ignore_ascii_case("WORK")
+                                || nw.eq_ignore_ascii_case("TRANSACTION")
                         });
                     if !is_tx_start {
                         mysql_block_depth += 1;
@@ -507,7 +517,11 @@ impl SqlSplitter {
             }
 
             // Track BEGIN / CASE ... END nesting inside SQLite CREATE TRIGGER statements
-            if is_sqlite && is_sqlite_trigger && delimiter == ";" && (b.is_ascii_alphabetic() || b == b'_') {
+            if is_sqlite
+                && is_sqlite_trigger
+                && delimiter == ";"
+                && (b.is_ascii_alphabetic() || b == b'_')
+            {
                 let word_start = i;
                 let preceded_by_dot = word_start > 0 && bytes[word_start - 1] == b'.';
                 while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -534,7 +548,10 @@ impl SqlSplitter {
             let split_on_delim = cond_comment_depth == 0
                 && (!is_sqlserver || split_sqlserver_semicolons)
                 && !(is_oracle_family && in_plsql_block && delimiter == ";")
-                && !(is_mysql_family && is_mysql_routine && mysql_block_depth > 0 && delimiter == ";")
+                && !(is_mysql_family
+                    && is_mysql_routine
+                    && mysql_block_depth > 0
+                    && delimiter == ";")
                 && !(is_sqlite && is_sqlite_trigger && sqlite_block_depth > 0 && delimiter == ";");
             if split_on_delim && sql[i..].starts_with(&delimiter) {
                 if let Some(st) = stmt_start.take() {
@@ -781,7 +798,9 @@ fn looks_like_sqlite_trigger(head: &str) -> bool {
         return true;
     }
     if w1.eq_ignore_ascii_case("TEMP") || w1.eq_ignore_ascii_case("TEMPORARY") {
-        return words.next().is_some_and(|w2| w2.eq_ignore_ascii_case("TRIGGER"));
+        return words
+            .next()
+            .is_some_and(|w2| w2.eq_ignore_ascii_case("TRIGGER"));
     }
     false
 }
@@ -869,9 +888,14 @@ mod tests {
         assert!(context.ends_with("FROM users u"));
         for hidden in ["'中文;''x'", "$q$FROM fake$q$", "/* JOIN t */", "-- 备注"] {
             let start = body.find(hidden).unwrap();
-            assert_eq!(context[start..start + hidden.len()], " ".repeat(hidden.len()));
+            assert_eq!(
+                context[start..start + hidden.len()],
+                " ".repeat(hidden.len())
+            );
             let inside = prefix.len() + start + hidden.len() - 1;
-            assert!(SqlSplitter::completion_context(&sql, inside, DbType::PostgreSql, None).is_none());
+            assert!(
+                SqlSplitter::completion_context(&sql, inside, DbType::PostgreSql, None).is_none()
+            );
         }
     }
 
@@ -900,7 +924,11 @@ mod tests {
     fn completion_respects_statement_boundaries_and_trailing_spaces() {
         for (db, sql, delimiter) in [
             (DbType::MySql, "SELECT 1// SELECT * FROM  //  ", Some("//")),
-            (DbType::MySql, "DELIMITER //\nSELECT 1// SELECT * FROM  //  ", None),
+            (
+                DbType::MySql,
+                "DELIMITER //\nSELECT 1// SELECT * FROM  //  ",
+                None,
+            ),
             (DbType::SqlServer, "SELECT 1; SELECT * FROM  \nGO\n ", None),
             (DbType::PostgreSql, "SELECT 1;; SELECT * FROM  ;  ", None),
         ] {
@@ -981,7 +1009,14 @@ mod tests {
         assert_eq!(pg_tag.len(), 1);
 
         // Non-PG dialects must not treat $tag$ as dollar-quoting
-        for db in [DbType::MySql, DbType::MariaDb, DbType::Oracle, DbType::SqlServer, DbType::Sqlite, DbType::ClickHouse] {
+        for db in [
+            DbType::MySql,
+            DbType::MariaDb,
+            DbType::Oracle,
+            DbType::SqlServer,
+            DbType::Sqlite,
+            DbType::ClickHouse,
+        ] {
             let stmts = SqlSplitter::split("SELECT $tag$中文; SELECT 2;", db, None);
             assert!(!stmts.is_empty());
         }
@@ -1018,7 +1053,11 @@ mod tests {
         assert_eq!(stmts.len(), 2, "got: {stmts:#?}");
         assert!(stmts[0].sql.starts_with("CREATE TRIGGER trg_users_touch"));
         assert!(stmts[0].sql.ends_with("END"));
-        assert!(stmts[0].sql.contains("INSERT INTO audit(msg) VALUES ('updated; ok');"));
+        assert!(
+            stmts[0]
+                .sql
+                .contains("INSERT INTO audit(msg) VALUES ('updated; ok');")
+        );
         assert_eq!(stmts[1].sql, "SELECT 1");
 
         let temp_sql = "CREATE TEMPORARY TRIGGER IF NOT EXISTS trg_tmp AFTER INSERT ON t BEGIN SELECT 1; END; SELECT 2;";
@@ -1032,22 +1071,37 @@ mod tests {
     fn zero_alloc_block_head_helpers_match_plsql_and_sqlite_triggers() {
         assert!(looks_like_plsql_block("begin null; end;"));
         assert!(looks_like_plsql_block("  DECLARE v INT;"));
-        assert!(looks_like_plsql_block("create or replace package body pkg as"));
-        assert!(looks_like_plsql_block("CREATE OR REPLACE TYPE my_obj AS OBJECT"));
+        assert!(looks_like_plsql_block(
+            "create or replace package body pkg as"
+        ));
+        assert!(looks_like_plsql_block(
+            "CREATE OR REPLACE TYPE my_obj AS OBJECT"
+        ));
         assert!(!looks_like_plsql_block("CREATE TABLE t (id INT)"));
         assert!(!looks_like_plsql_block("SELECT 1"));
 
-        assert!(looks_like_sqlite_trigger("create trigger trg_a after insert on t"));
+        assert!(looks_like_sqlite_trigger(
+            "create trigger trg_a after insert on t"
+        ));
         assert!(looks_like_sqlite_trigger("CREATE TEMP TRIGGER trg_b"));
-        assert!(looks_like_sqlite_trigger("CREATE TEMPORARY TRIGGER IF NOT EXISTS trg_c"));
-        assert!(!looks_like_sqlite_trigger("CREATE TABLE trigger_log (id INT)"));
+        assert!(looks_like_sqlite_trigger(
+            "CREATE TEMPORARY TRIGGER IF NOT EXISTS trg_c"
+        ));
+        assert!(!looks_like_sqlite_trigger(
+            "CREATE TABLE trigger_log (id INT)"
+        ));
         assert!(!looks_like_sqlite_trigger("SELECT 1"));
     }
 
     #[test]
-    fn p0_3_p1_2_handles_pg_escape_oracle_q_mysql_quotes_nested_comments_and_conditional_comments() {
+    fn p0_3_p1_2_handles_pg_escape_oracle_q_mysql_quotes_nested_comments_and_conditional_comments()
+    {
         // PostgreSQL E'\'' escape string
-        let pg = SqlSplitter::split(r"SELECT E'\'' ; DELETE FROM orders;", DbType::PostgreSql, None);
+        let pg = SqlSplitter::split(
+            r"SELECT E'\'' ; DELETE FROM orders;",
+            DbType::PostgreSql,
+            None,
+        );
         assert_eq!(pg.len(), 2);
         assert_eq!(pg[0].sql, r"SELECT E'\''");
         assert_eq!(pg[1].sql, "DELETE FROM orders");
@@ -1088,11 +1142,8 @@ mod tests {
 
         // MySQL/MariaDB `--1` is arithmetic `-(-1)`, NOT a comment that swallows `; DELETE ...`
         for db in [DbType::MySql, DbType::MariaDb, DbType::OceanBaseMySql] {
-            let arith = SqlSplitter::split(
-                "SELECT 1 /*!50000 --1*/ ; DELETE FROM users;",
-                db,
-                None,
-            );
+            let arith =
+                SqlSplitter::split("SELECT 1 /*!50000 --1*/ ; DELETE FROM users;", db, None);
             assert_eq!(arith.len(), 2, "{db:?} got: {arith:#?}");
             assert_eq!(arith[1].sql, "DELETE FROM users");
         }
@@ -1131,7 +1182,11 @@ mod tests {
         }
 
         // Plain BEGIN; transaction in MySQL must STILL split normally
-        let tx = SqlSplitter::split("BEGIN; INSERT INTO t VALUES (1); COMMIT;", DbType::MySql, None);
+        let tx = SqlSplitter::split(
+            "BEGIN; INSERT INTO t VALUES (1); COMMIT;",
+            DbType::MySql,
+            None,
+        );
         assert_eq!(tx.len(), 3);
 
         // MariaDB BEGIN NOT ATOMIC compound block without DELIMITER stays intact
@@ -1145,7 +1200,8 @@ mod tests {
     }
 
     #[test]
-    fn r07_oracle_plsql_missing_slash_splits_before_subsequent_create_without_breaking_package_body() {
+    fn r07_oracle_plsql_missing_slash_splits_before_subsequent_create_without_breaking_package_body()
+     {
         // Two PL/SQL procedures where standalone `/` was omitted between them
         let missing_slash = "\
             CREATE OR REPLACE PROCEDURE p1 AS\n\
@@ -1181,6 +1237,9 @@ mod tests {
         let pkg_stmts = SqlSplitter::split(pkg_pair, DbType::Oracle, None);
         assert_eq!(pkg_stmts.len(), 2, "got: {pkg_stmts:#?}");
         assert!(pkg_stmts[0].sql.contains("PACKAGE pkg AS"));
-        assert!(pkg_stmts[1].sql.contains("PROCEDURE p1 IS") && pkg_stmts[1].sql.contains("PROCEDURE p2 IS"));
+        assert!(
+            pkg_stmts[1].sql.contains("PROCEDURE p1 IS")
+                && pkg_stmts[1].sql.contains("PROCEDURE p2 IS")
+        );
     }
 }

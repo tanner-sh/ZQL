@@ -1,7 +1,7 @@
 use crate::lex;
-use zql_core::join_inference::canonical_relation_key;
-use zql_core::MinedTableRelation;
 use std::collections::{HashMap, HashSet};
+use zql_core::MinedTableRelation;
+use zql_core::join_inference::canonical_relation_key;
 
 #[derive(Clone, Debug)]
 struct Tok {
@@ -147,10 +147,7 @@ fn parse_col_ref(
     }
 
     // 两段限定：`qual.col`
-    if start + 2 < tokens.len()
-        && tokens[start + 1].text == "."
-        && is_ident(&tokens[start + 2])
-    {
+    if start + 2 < tokens.len() && tokens[start + 1].text == "." && is_ident(&tokens[start + 2]) {
         let after = start + 3;
         if tokens.get(after).is_some_and(|t| t.text == ".") {
             return None;
@@ -280,7 +277,10 @@ fn extract_pairs_from_statement(sql: &str) -> Vec<(String, String, String, Strin
 }
 
 /// Maps lowercase alias/table qualifier -> `Some(real_table_name)` or `None` if ambiguous/subquery/CTE.
-fn collect_table_aliases(tokens: &[Tok], ctes: &HashSet<String>) -> HashMap<String, Option<String>> {
+fn collect_table_aliases(
+    tokens: &[Tok],
+    ctes: &HashSet<String>,
+) -> HashMap<String, Option<String>> {
     let mut map: HashMap<String, Option<String>> = HashMap::new();
     let mut insert_alias = |alias: String, table: Option<String>| {
         let k = alias.to_lowercase();
@@ -357,11 +357,8 @@ fn collect_table_aliases(tokens: &[Tok], ctes: &HashSet<String>) -> HashMap<Stri
                 insert_alias(table_name.clone(), real.clone());
                 // Register `schema.table` qualifier for three-part column references (`schema.table.col`)
                 if parts.len() >= 2 {
-                    let schema_table = format!(
-                        "{}.{}",
-                        parts[parts.len() - 2],
-                        parts[parts.len() - 1]
-                    );
+                    let schema_table =
+                        format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
                     insert_alias(schema_table, real.clone());
                 }
 
@@ -394,7 +391,10 @@ fn collect_ctes(tokens: &[Tok]) -> HashSet<String> {
     while i < tokens.len() {
         if tokens[i].word && tokens[i].text.eq_ignore_ascii_case("WITH") {
             i += 1;
-            if i < tokens.len() && tokens[i].word && tokens[i].text.eq_ignore_ascii_case("RECURSIVE") {
+            if i < tokens.len()
+                && tokens[i].word
+                && tokens[i].text.eq_ignore_ascii_case("RECURSIVE")
+            {
                 i += 1;
             }
             loop {
@@ -453,10 +453,37 @@ fn is_alias_candidate(tok: &Tok) -> bool {
 fn is_clause_keyword(w: &str) -> bool {
     matches!(
         w.to_ascii_uppercase().as_str(),
-        "ON" | "WHERE" | "JOIN" | "LEFT" | "RIGHT" | "INNER" | "OUTER" | "FULL" | "CROSS"
-            | "GROUP" | "ORDER" | "HAVING" | "LIMIT" | "OFFSET" | "UNION" | "SET" | "USING"
-            | "SELECT" | "FROM" | "AND" | "OR" | "AS" | "FETCH" | "FOR" | "UPDATE" | "INTO"
-            | "VALUES" | "RETURNING" | "WHEN" | "THEN" | "ELSE" | "END"
+        "ON" | "WHERE"
+            | "JOIN"
+            | "LEFT"
+            | "RIGHT"
+            | "INNER"
+            | "OUTER"
+            | "FULL"
+            | "CROSS"
+            | "GROUP"
+            | "ORDER"
+            | "HAVING"
+            | "LIMIT"
+            | "OFFSET"
+            | "UNION"
+            | "SET"
+            | "USING"
+            | "SELECT"
+            | "FROM"
+            | "AND"
+            | "OR"
+            | "AS"
+            | "FETCH"
+            | "FOR"
+            | "UPDATE"
+            | "INTO"
+            | "VALUES"
+            | "RETURNING"
+            | "WHEN"
+            | "THEN"
+            | "ELSE"
+            | "END"
     )
 }
 

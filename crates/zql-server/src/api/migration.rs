@@ -231,7 +231,10 @@ pub(super) async fn plan_table(
             .find(|t| t.source_name == table)
             .map(table_view)
             .ok_or_else(|| {
-                ZqlError::not_found(ErrorCode::NotFound, ApiMsg::MigrationPlanTableNotFound.text())
+                ZqlError::not_found(
+                    ErrorCode::NotFound,
+                    ApiMsg::MigrationPlanTableNotFound.text(),
+                )
             })?,
     ))
 }

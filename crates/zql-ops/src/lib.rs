@@ -36,8 +36,7 @@ pub use coordinator::{
     OperationGuard, OperationKind,
 };
 pub use data_search::{
-    CancellationToken, DataSearchRequest, DataSearchResponse, DataSearchService,
-    DataSearchTableHit,
+    CancellationToken, DataSearchRequest, DataSearchResponse, DataSearchService, DataSearchTableHit,
 };
 pub use data_transfer::{
     DataTransferPreparedTask, DataTransferRequest, DataTransferResult, DataTransferService,
@@ -49,16 +48,16 @@ pub use diff::{
     compare_object_details_with_options, compare_snapshot_drift,
 };
 pub use migration::package::{
-    ZqlbCell, ZqlbPartReader, ZqlbPartWriter, ZqlPackageReader, ZqlPackageWriter, ZqlTableStream,
     PackageChecksums, PackageManifest, PackagePartMeta, PackageSchema, PackageTableMeta,
+    ZqlPackageReader, ZqlPackageWriter, ZqlTableStream, ZqlbCell, ZqlbPartReader, ZqlbPartWriter,
     has_precompressed_magic, should_compress_payload,
 };
 pub use migration::{
-    ColumnTypeMappingPreview, DirectMigrationRequest, ExportArtifactRequest,
-    IdentifierCasePolicy, ImportArtifactRequest, MigrationAssessRequest, MigrationAssessment,
-    MigrationConflictMode, MigrationDialectSupport, MigrationEngine, MigrationOptions,
-    MigrationRunSummary, MigrationVerificationReport, RowDigestAccumulator, TableAssessment,
-    TableVerificationResult, VerificationLevel, accumulate_rows_digest, is_valid_sql_decimal,
+    ColumnTypeMappingPreview, DirectMigrationRequest, ExportArtifactRequest, IdentifierCasePolicy,
+    ImportArtifactRequest, MigrationAssessRequest, MigrationAssessment, MigrationConflictMode,
+    MigrationDialectSupport, MigrationEngine, MigrationOptions, MigrationRunSummary,
+    MigrationVerificationReport, RowDigestAccumulator, TableAssessment, TableVerificationResult,
+    VerificationLevel, accumulate_rows_digest, is_valid_sql_decimal,
 };
 pub use native_tools::{
     NativeToolKind, NativeToolLocator, NativeToolStatus, NativeToolsResponse,
@@ -76,8 +75,8 @@ pub use sql_file::{
     StreamedStatement, StreamingSqlFileReader,
 };
 pub use storage::{
-    BackupStorage, BackupStorageRegistry, FtpBackupStorage, LocalBackupStorage,
-    MountBackedStorage, RemoteFileMeta, SftpBackupStorage,
+    BackupStorage, BackupStorageRegistry, FtpBackupStorage, LocalBackupStorage, MountBackedStorage,
+    RemoteFileMeta, SftpBackupStorage,
 };
 pub use timezone::{IanaTimeZone, parse_timezone};
 pub use zql_store::{
@@ -87,15 +86,17 @@ pub use zql_store::{
 
 use chrono::{Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
-use zql_core::{ZqlError, ZqlResult};
-use zql_dialects::DialectRegistry;
-use zql_engine::EngineHub;
-use zql_store::{AppHome, ConfigArchiveImportSummary, EncryptedConfigArchive, NewAuditEvent, Store};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
+use zql_core::{ZqlError, ZqlResult};
+use zql_dialects::DialectRegistry;
+use zql_engine::EngineHub;
+use zql_store::{
+    AppHome, ConfigArchiveImportSummary, EncryptedConfigArchive, NewAuditEvent, Store,
+};
 
 const PERIODIC_TEMP_FILE_GRACE_SECS: u64 = 3600;
 const FAILED_BACKUP_STAGING_TTL_DAYS: i64 = 7;
@@ -371,13 +372,9 @@ impl OpsHub {
                                 i18n::coordinator::format_cleanup_query_active_uploads(e),
                             )
                         })?;
-                    let rows = stmt
-                        .query_map([], |r| r.get::<_, String>(0))
-                        .map_err(|e| {
-                            ZqlError::internal(
-                                i18n::coordinator::format_cleanup_read_active_uploads(e),
-                            )
-                        })?;
+                    let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| {
+                        ZqlError::internal(i18n::coordinator::format_cleanup_read_active_uploads(e))
+                    })?;
                     for row in rows.flatten() {
                         if let Ok(canon) = std::fs::canonicalize(&row) {
                             active.insert(canon);
@@ -426,7 +423,8 @@ impl OpsHub {
         }
 
         // 4. Clean expired failed backup upload staging files (older than 7 days)
-        let staging_cutoff = (Utc::now() - ChronoDuration::days(FAILED_BACKUP_STAGING_TTL_DAYS)).to_rfc3339();
+        let staging_cutoff =
+            (Utc::now() - ChronoDuration::days(FAILED_BACKUP_STAGING_TTL_DAYS)).to_rfc3339();
         let backups_canon = std::fs::canonicalize(home.backups_dir()).ok();
         let expired_staging: Vec<(i64, String)> = self.store.with_conn(|conn| {
             let mut stmt = conn
@@ -647,7 +645,8 @@ impl AppServices {
             },
             ..Default::default()
         };
-        self.import_config_archive_with_options(archive, passphrase, &options).await
+        self.import_config_archive_with_options(archive, passphrase, &options)
+            .await
     }
 
     pub async fn import_config_archive_with_options(
@@ -696,8 +695,7 @@ mod startup_recovery_tests {
 
     #[test]
     fn split_db_recovery_and_artifact_sweep_match_full_recovery_semantics() {
-        let dir =
-            std::env::temp_dir().join(format!("zql-ops-split-rec-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("zql-ops-split-rec-{}", uuid::Uuid::new_v4()));
         let home = AppHome::new(dir.clone());
         home.ensure_dirs().unwrap();
         let store = Arc::new(
@@ -846,8 +844,14 @@ mod startup_recovery_tests {
             .find(|h| h.id == running_hist.id)
             .unwrap();
         assert_ne!(recovered_row.status, "RUNNING");
-        assert!(residual_backup.exists(), "DB-only phase must not touch disk");
-        assert!(part_file.exists(), "DB-only phase must not sweep .part files");
+        assert!(
+            residual_backup.exists(),
+            "DB-only phase must not touch disk"
+        );
+        assert!(
+            part_file.exists(),
+            "DB-only phase must not sweep .part files"
+        );
 
         // Phase 2: Artifact sweep deletes residual & orphan files while keeping valid backups.
         let cleanup = services.sweep_interrupted_job_artifacts(&report).unwrap();
@@ -1065,8 +1069,16 @@ mod tests {
         let large = vec![0xAB; 4_500];
         let lit = format_script_binary_literal(oracle.as_ref(), DbType::Oracle, &large);
         let parts: Vec<&str> = lit.split(" || ").collect();
-        assert_eq!(parts.len(), 3, "4500 bytes must split into 2000 + 2000 + 500 chunks");
-        assert!(parts.iter().all(|p| p.starts_with("HEXTORAW('") && p.ends_with("')")));
+        assert_eq!(
+            parts.len(),
+            3,
+            "4500 bytes must split into 2000 + 2000 + 500 chunks"
+        );
+        assert!(
+            parts
+                .iter()
+                .all(|p| p.starts_with("HEXTORAW('") && p.ends_with("')"))
+        );
         assert_eq!(parts[0].len(), "HEXTORAW('')".len() + 4_000);
         assert_eq!(parts[2].len(), "HEXTORAW('')".len() + 1_000);
     }
@@ -1074,9 +1086,21 @@ mod tests {
     #[test]
     fn statement_returns_rows_detects_select_and_sqlite_pragma() {
         assert!(statement_returns_rows("SELECT 1", DbType::Sqlite));
-        assert!(statement_returns_rows("-- comment\nPRAGMA journal_mode = WAL", DbType::Sqlite));
-        assert!(statement_returns_rows("/* c */ pragma foreign_keys = ON", DbType::Sqlite));
-        assert!(!statement_returns_rows("CREATE TABLE t(id INT)", DbType::Sqlite));
-        assert!(!statement_returns_rows("INSERT INTO t VALUES (1)", DbType::Sqlite));
+        assert!(statement_returns_rows(
+            "-- comment\nPRAGMA journal_mode = WAL",
+            DbType::Sqlite
+        ));
+        assert!(statement_returns_rows(
+            "/* c */ pragma foreign_keys = ON",
+            DbType::Sqlite
+        ));
+        assert!(!statement_returns_rows(
+            "CREATE TABLE t(id INT)",
+            DbType::Sqlite
+        ));
+        assert!(!statement_returns_rows(
+            "INSERT INTO t VALUES (1)",
+            DbType::Sqlite
+        ));
     }
 }

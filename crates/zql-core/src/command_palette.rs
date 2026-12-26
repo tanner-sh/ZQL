@@ -35,11 +35,7 @@ pub fn score_command(command: &PaletteCommand, query: &str) -> Option<i32> {
         return Some(0);
     }
     let title = command.title.to_lowercase();
-    let keywords = command
-        .keywords
-        .as_deref()
-        .unwrap_or("")
-        .to_lowercase();
+    let keywords = command.keywords.as_deref().unwrap_or("").to_lowercase();
     if title.starts_with(&needle) {
         return Some(100);
     }
@@ -113,7 +109,10 @@ pub fn filter_commands(
 pub fn group_commands(commands: &[ScoredCommand]) -> Vec<CommandGroup> {
     let mut groups: Vec<CommandGroup> = Vec::new();
     for item in commands {
-        if let Some(existing) = groups.iter_mut().find(|g| g.section == item.command.section) {
+        if let Some(existing) = groups
+            .iter_mut()
+            .find(|g| g.section == item.command.section)
+        {
             existing.commands.push(item.clone());
         } else {
             groups.push(CommandGroup {

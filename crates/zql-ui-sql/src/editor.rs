@@ -6,7 +6,8 @@ use gpui_kit::{
     AppContext as _, ClipboardItem, Context, CursorStyle, Entity, Focusable as _, HighlightStyle,
     HitboxBehavior, InteractiveElement as _, IntoElement, Modifiers, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, Render,
-    ScrollHandle, StatefulInteractiveElement as _, Styled as _, Subscription, UnderlineStyle, Window,
+    ScrollHandle, StatefulInteractiveElement as _, Styled as _, Subscription, UnderlineStyle,
+    Window,
     assets::IconName,
     base::input::{
         Diagnostic, DiagnosticSeverity, InputHitArea, Position, TextDecoration,
@@ -47,10 +48,10 @@ use zql_dialects::{SqlFormatter, SqlSplitter};
 use zql_engine::{CompleteSchemaCatalog, EngineHub};
 use zql_ui_shell::{
     AppState, BREADCRUMB_HEIGHT, CONTROL_SM, CatalogObjectItem, ConnectionSelectCallback,
-    DocumentTab, DocumentTabId, EditorCursorStatus, FONT_SM, ICON_SM, ICON_XS, SPACE_MD,
-    SPACE_SM, SPACE_XS, SchemaCatalog, ThemeTokens, WorkbenchEvent, active_mono_font,
-    connection_avatar, connection_env_badge, is_staging_tags, normalize_schema_key,
-    populate_connection_menu_for, readonly_badge_for, resolve_effective_default_schema,
+    DocumentTab, DocumentTabId, EditorCursorStatus, FONT_SM, ICON_SM, ICON_XS, SPACE_MD, SPACE_SM,
+    SPACE_XS, SchemaCatalog, ThemeTokens, WorkbenchEvent, active_mono_font, connection_avatar,
+    connection_env_badge, is_staging_tags, normalize_schema_key, populate_connection_menu_for,
+    readonly_badge_for, resolve_effective_default_schema,
     shortcuts::{ExecuteScript, ExecuteSql, GoToDefinition, TriggerCompletion},
     status_beacon, tinted_badge, zql_icon_button,
 };
@@ -160,36 +161,13 @@ const ORDER_GROUP_CLAUSE_KEYWORDS: &[&str] = &[
     "OR",
 ];
 
-const INSERT_CLAUSE_KEYWORDS: &[&str] = &[
-    "INTO",
-    "VALUES",
-    "SELECT",
-    "WITH",
-    "ON",
-];
+const INSERT_CLAUSE_KEYWORDS: &[&str] = &["INTO", "VALUES", "SELECT", "WITH", "ON"];
 
-const UPDATE_CLAUSE_KEYWORDS: &[&str] = &[
-    "SET",
-    "WHERE",
-    "FROM",
-    "AS",
-];
+const UPDATE_CLAUSE_KEYWORDS: &[&str] = &["SET", "WHERE", "FROM", "AS"];
 
-const SET_CLAUSE_KEYWORDS: &[&str] = &[
-    "WHERE",
-    "CASE WHEN",
-    "THEN",
-    "ELSE",
-    "END",
-    "AND",
-    "OR",
-];
+const SET_CLAUSE_KEYWORDS: &[&str] = &["WHERE", "CASE WHEN", "THEN", "ELSE", "END", "AND", "OR"];
 
-const DELETE_CLAUSE_KEYWORDS: &[&str] = &[
-    "FROM",
-    "WHERE",
-    "AS",
-];
+const DELETE_CLAUSE_KEYWORDS: &[&str] = &["FROM", "WHERE", "AS"];
 
 const WITH_CLAUSE_KEYWORDS: &[&str] = &[
     "RECURSIVE",
@@ -1351,10 +1329,8 @@ pub fn resolve_editor_catalog<'a>(
     tab_catalog: Option<&'a SchemaCatalog>,
 ) -> Option<&'a SchemaCatalog> {
     let target_schema = execution_schema.map(str::trim).filter(|s| !s.is_empty());
-    let explorer = explorer_catalog
-        .filter(|c| c.objects_loaded && c.matches_schema(target_schema));
-    let local = tab_catalog
-        .filter(|c| c.objects_loaded && c.matches_schema(target_schema));
+    let explorer = explorer_catalog.filter(|c| c.objects_loaded && c.matches_schema(target_schema));
+    let local = tab_catalog.filter(|c| c.objects_loaded && c.matches_schema(target_schema));
     match (
         explorer.filter(|c| complete_catalog(c)),
         local.filter(|c| complete_catalog(c)),
@@ -1518,12 +1494,7 @@ fn build_schema_catalog_from_complete(
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
         })
-        .or_else(|| {
-            complete
-                .objects
-                .first()
-                .and_then(|o| o.schema_name.clone())
-        })
+        .or_else(|| complete.objects.first().and_then(|o| o.schema_name.clone()))
         .or_else(|| {
             complete
                 .schema_objects
@@ -1589,8 +1560,7 @@ fn build_schema_catalog_from_complete(
     cat
 }
 
-pub type SaveSnippetCallback =
-    std::rc::Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>;
+pub type SaveSnippetCallback = std::rc::Rc<dyn Fn(String, &mut Window, &mut gpui_kit::App)>;
 
 type KnownObjectsCacheKey = (u64, String, usize);
 type CursorSyncKey = (u64, usize, usize, usize);
@@ -2299,7 +2269,10 @@ impl SqlEditorView {
         let mut ordered = Vec::new();
         let mut seen = HashSet::new();
         for ref_tbl in referenced_tables {
-            let target_sc = ref_tbl.schema.as_deref().or(self.metadata_schema.as_deref());
+            let target_sc = ref_tbl
+                .schema
+                .as_deref()
+                .or(self.metadata_schema.as_deref());
             let key = (
                 normalize_schema_key(target_sc),
                 ref_tbl.table.to_ascii_lowercase(),
@@ -2313,11 +2286,7 @@ impl SqlEditorView {
         self.known_columns = ordered;
     }
 
-    fn apply_shared_table_columns(
-        &mut self,
-        key: (String, String),
-        shared: &SharedTableColumns,
-    ) {
+    fn apply_shared_table_columns(&mut self, key: (String, String), shared: &SharedTableColumns) {
         let tbl_low = key.1.clone();
         self.loaded_column_tables.insert(key.clone());
         self.known_primary_keys
@@ -2398,7 +2367,8 @@ impl SqlEditorView {
             && !aliases.contains_key(&qual.to_ascii_lowercase())
         {
             let state = self.app_state.read(cx);
-            if let Some(cat) = self.resolve_effective_catalog(self.metadata_schema.as_deref(), state)
+            if let Some(cat) =
+                self.resolve_effective_catalog(self.metadata_schema.as_deref(), state)
                 && cat
                     .tables
                     .iter()
@@ -2442,7 +2412,8 @@ impl SqlEditorView {
                         && complete_catalog(&cached)
                     {
                         drop(shared);
-                        self.cross_schema_catalogs.insert(norm_other.clone(), cached);
+                        self.cross_schema_catalogs
+                            .insert(norm_other.clone(), cached);
                     } else if !self.pending_cross_schemas.contains(&norm_other)
                         && can_retry_after(
                             self.cross_schema_failed_at.get(&norm_other).copied(),
@@ -2457,7 +2428,10 @@ impl SqlEditorView {
 
         // Hydrate any already-cached table column metadata across tabs synchronously before completion
         for ref_tbl in &referenced {
-            let target_sc = ref_tbl.schema.as_deref().or(self.metadata_schema.as_deref());
+            let target_sc = ref_tbl
+                .schema
+                .as_deref()
+                .or(self.metadata_schema.as_deref());
             let tbl_low = ref_tbl.table.to_ascii_lowercase();
             let col_key = (normalize_schema_key(target_sc), tbl_low.clone());
             if !self.loaded_column_tables.contains(&col_key)
@@ -2642,7 +2616,10 @@ impl SqlEditorView {
 
             // Queue metadata column/PK/FK fetch for referenced tables (honoring explicit `schema.table`)
             for ref_tbl in &referenced {
-                let target_sc = ref_tbl.schema.as_deref().or(self.metadata_schema.as_deref());
+                let target_sc = ref_tbl
+                    .schema
+                    .as_deref()
+                    .or(self.metadata_schema.as_deref());
                 let tbl_low = ref_tbl.table.to_ascii_lowercase();
                 let col_key = (normalize_schema_key(target_sc), tbl_low);
                 if self.loaded_column_tables.contains(&col_key)
@@ -2688,8 +2665,7 @@ impl SqlEditorView {
                     item.kind,
                     "TABLE" | "OBJ" | "VIEW" | "MATVIEW" | "FUNC" | "PROC" | "TRIG" | "SEQ"
                 )
-            })
-        {
+            }) {
             self.diagnostics
                 .iter()
                 .position(|m| m.start < cursor && cursor <= m.end)
@@ -2979,11 +2955,7 @@ impl SqlEditorView {
         bounds.contains(&position).then_some(candidate)
     }
 
-    fn update_hovered_definition(
-        &mut self,
-        next: Option<SqlObjectRef>,
-        cx: &mut Context<Self>,
-    ) {
+    fn update_hovered_definition(&mut self, next: Option<SqlObjectRef>, cx: &mut Context<Self>) {
         if self.hovered_def_ref == next {
             return;
         }
@@ -2999,8 +2971,10 @@ impl SqlEditorView {
                 }),
                 ..Default::default()
             };
-            self.def_link_decorations
-                .set(vec![TextDecoration::new(obj_ref.start..obj_ref.end, style)], cx);
+            self.def_link_decorations.set(
+                vec![TextDecoration::new(obj_ref.start..obj_ref.end, style)],
+                cx,
+            );
         } else {
             self.def_link_decorations.clear(cx);
         }
@@ -3014,13 +2988,15 @@ impl SqlEditorView {
         cx: &gpui_kit::App,
     ) -> Option<CatalogObjectItem> {
         let state = self.app_state.read(cx);
-        let schema_matches = |item: &CatalogObjectItem, req: &str, case_insensitive: bool| {
-            match item.schema.as_deref() {
+        let schema_matches =
+            |item: &CatalogObjectItem, req: &str, case_insensitive: bool| match item
+                .schema
+                .as_deref()
+            {
                 Some(s) if case_insensitive => s.eq_ignore_ascii_case(req),
                 Some(s) => s == req,
                 None => false,
-            }
-        };
+            };
         if let Some(req_sc) = requested_schema {
             let norm_req = normalize_schema_key(Some(req_sc));
             let mut candidates = Vec::new();
@@ -3069,7 +3045,11 @@ impl SqlEditorView {
 
         let target_schema = self.resolve_target_schema(state);
         let preferred_cat = self.resolve_effective_catalog(target_schema.as_deref(), state)?;
-        if let Some(exact) = preferred_cat.all_items().into_iter().find(|i| i.name == name) {
+        if let Some(exact) = preferred_cat
+            .all_items()
+            .into_iter()
+            .find(|i| i.name == name)
+        {
             return Some(exact.clone());
         }
         preferred_cat
@@ -3114,11 +3094,7 @@ impl SqlEditorView {
             .update(cx, |s, cx| s.open_or_activate_tab(tab, cx));
     }
 
-    pub fn navigate_to_object_ref(
-        &self,
-        obj_ref: &SqlObjectRef,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub fn navigate_to_object_ref(&self, obj_ref: &SqlObjectRef, cx: &mut Context<Self>) -> bool {
         if let Some(item) =
             self.find_catalog_object(obj_ref.schema_name.as_deref(), &obj_ref.name, cx)
         {
@@ -3272,104 +3248,103 @@ impl Render for SqlEditorView {
             .unwrap_or_else(|| "default".to_string());
 
         // Interactive connection switcher for this SQL tab (independent per tab).
-        let conn_crumb_el: gpui_kit::AnyElement = if has_conns
-            && let Some(tid_conn) = effective_tab_id.clone()
-        {
-            let st_conn = self.app_state.clone();
-            let cur_cid = self.connection_id;
-            let conn_tip = match conn_opt.as_ref() {
-                Some(c) => {
-                    let env_tag = match c.environment {
-                        Environment::Prod => " · PROD",
-                        Environment::Test => " · TEST",
-                        Environment::Dev => "",
-                    };
-                    i18n_editor::format_tab_conn_tooltip(
-                        &c.name,
-                        c.db_type.label_for(locale),
-                        env_tag,
-                        c.readonly,
-                        locale,
-                    )
-                }
-                None => EditorMsg::SwitchConnTooltipEmpty.get(locale).to_string(),
-            };
-            let trigger = div()
-                .flex()
-                .items_center()
-                .gap(px(SPACE_XS))
-                .min_w_0()
-                .child(connection_avatar(
-                    conn_opt.as_ref().map(|c| c.db_type),
-                    conn_opt.as_ref().map(|c| c.environment),
-                    18.0,
-                    &tokens,
-                ))
-                .child(
-                    div()
-                        .max_w(px(180.0))
-                        .truncate()
-                        .text_size(px(FONT_SM))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(ThemeTokens::color(tokens.text))
-                        .child(conn_name.clone()),
-                );
-            Button::new("sql-ed-crumb-conn")
-                .ghost()
-                .small()
-                .h(px(CONTROL_SM))
-                .px(px(SPACE_SM))
-                .when(is_prod_conn, |b| {
-                    b.bg(ThemeTokens::color_alpha(
-                        tokens.danger,
-                        if tokens.mode.is_dark() { 0.12 } else { 0.06 },
-                    ))
-                    .border_1()
-                    .border_color(ThemeTokens::color_alpha(tokens.danger, 0.38))
-                })
-                .dropdown_caret(true)
-                .tooltip(conn_tip)
-                .child(trigger)
-                .dropdown_menu(move |menu: PopupMenu, _window, cx| {
-                    // 仅在点击展开面包屑连接菜单时按需读取，避免每次编辑器渲染全量克隆连接表。
-                    let (sorted_conns, fav_conns, menu_locale) = {
-                        let s = st_conn.read(cx);
-                        (
-                            s.sorted_connections()
-                                .into_iter()
-                                .cloned()
-                                .collect::<Vec<_>>(),
-                            s.favorite_connection_ids.clone(),
-                            s.locale(),
+        let conn_crumb_el: gpui_kit::AnyElement =
+            if has_conns && let Some(tid_conn) = effective_tab_id.clone() {
+                let st_conn = self.app_state.clone();
+                let cur_cid = self.connection_id;
+                let conn_tip = match conn_opt.as_ref() {
+                    Some(c) => {
+                        let env_tag = match c.environment {
+                            Environment::Prod => " · PROD",
+                            Environment::Test => " · TEST",
+                            Environment::Dev => "",
+                        };
+                        i18n_editor::format_tab_conn_tooltip(
+                            &c.name,
+                            c.db_type.label_for(locale),
+                            env_tag,
+                            c.readonly,
+                            locale,
                         )
-                    };
-                    let st_sel = st_conn.clone();
-                    let t_sel = tid_conn.clone();
-                    let on_select: ConnectionSelectCallback =
-                        std::rc::Rc::new(move |cid, _, cx| {
-                            st_sel.update(cx, |s, cx| {
-                                s.set_tab_connection(&t_sel, cid, None, cx);
+                    }
+                    None => EditorMsg::SwitchConnTooltipEmpty.get(locale).to_string(),
+                };
+                let trigger = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .min_w_0()
+                    .child(connection_avatar(
+                        conn_opt.as_ref().map(|c| c.db_type),
+                        conn_opt.as_ref().map(|c| c.environment),
+                        18.0,
+                        &tokens,
+                    ))
+                    .child(
+                        div()
+                            .max_w(px(180.0))
+                            .truncate()
+                            .text_size(px(FONT_SM))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child(conn_name.clone()),
+                    );
+                Button::new("sql-ed-crumb-conn")
+                    .ghost()
+                    .small()
+                    .h(px(CONTROL_SM))
+                    .px(px(SPACE_SM))
+                    .when(is_prod_conn, |b| {
+                        b.bg(ThemeTokens::color_alpha(
+                            tokens.danger,
+                            if tokens.mode.is_dark() { 0.12 } else { 0.06 },
+                        ))
+                        .border_1()
+                        .border_color(ThemeTokens::color_alpha(tokens.danger, 0.38))
+                    })
+                    .dropdown_caret(true)
+                    .tooltip(conn_tip)
+                    .child(trigger)
+                    .dropdown_menu(move |menu: PopupMenu, _window, cx| {
+                        // 仅在点击展开面包屑连接菜单时按需读取，避免每次编辑器渲染全量克隆连接表。
+                        let (sorted_conns, fav_conns, menu_locale) = {
+                            let s = st_conn.read(cx);
+                            (
+                                s.sorted_connections()
+                                    .into_iter()
+                                    .cloned()
+                                    .collect::<Vec<_>>(),
+                                s.favorite_connection_ids.clone(),
+                                s.locale(),
+                            )
+                        };
+                        let st_sel = st_conn.clone();
+                        let t_sel = tid_conn.clone();
+                        let on_select: ConnectionSelectCallback =
+                            std::rc::Rc::new(move |cid, _, cx| {
+                                st_sel.update(cx, |s, cx| {
+                                    s.set_tab_connection(&t_sel, cid, None, cx);
+                                });
                             });
-                        });
-                    populate_connection_menu_for(
-                        menu,
-                        &sorted_conns,
-                        &fav_conns,
-                        Some(cur_cid),
-                        on_select,
-                        None,
-                        menu_locale,
-                    )
-                })
-                .into_any_element()
-        } else {
-            div()
-                .truncate()
-                .max_w(px(180.0))
-                .text_color(ThemeTokens::color(tokens.text_secondary))
-                .child(conn_name)
-                .into_any_element()
-        };
+                        populate_connection_menu_for(
+                            menu,
+                            &sorted_conns,
+                            &fav_conns,
+                            Some(cur_cid),
+                            on_select,
+                            None,
+                            menu_locale,
+                        )
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .truncate()
+                    .max_w(px(180.0))
+                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                    .child(conn_name)
+                    .into_any_element()
+            };
 
         // Crisp interactive breadcrumb & context bar: sole editable Execution Schema entry
         let tx_locked = self.tx_locked;
@@ -3431,10 +3406,7 @@ impl Render for SqlEditorView {
                         ),
                 )
                 .dropdown_menu(move |mut menu: PopupMenu, _, cx| {
-                    let schemas = st_sc
-                        .read(cx)
-                        .connection_schema_names(cur_cid)
-                        .to_vec();
+                    let schemas = st_sc.read(cx).connection_schema_names(cur_cid).to_vec();
                     menu = menu.min_w(px(196.0)).max_h(px(280.0)).scrollable(true);
                     for sc in schemas {
                         let sc_val = sc.clone();
@@ -3671,43 +3643,34 @@ impl Render for SqlEditorView {
                 };
                 this.update_hovered_definition(next, cx);
             }))
-            .on_modifiers_changed(cx.listener(
-                |this, ev: &ModifiersChangedEvent, window, cx| {
-                    let next = if Self::is_definition_modifier(ev.modifiers) {
-                        this.probe_definition_at_point(window.mouse_position(), cx)
-                    } else {
-                        None
-                    };
-                    this.update_hovered_definition(next, cx);
-                },
-            ))
-            .capture_any_mouse_down(cx.listener(
-                |this, ev: &MouseDownEvent, window, cx| {
-                    if ev.button == MouseButton::Left
-                        && Self::is_definition_modifier(ev.modifiers)
-                        && let Some(obj_ref) =
-                            this.probe_definition_at_point(ev.position, cx)
-                    {
-                        cx.stop_propagation();
-                        window.prevent_default();
-                        this.dismiss_completions(cx);
-                        this.update_hovered_definition(None, cx);
-                        this.navigate_to_object_ref(&obj_ref, cx);
-                    }
-                },
-            ))
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, cx| {
+                let next = if Self::is_definition_modifier(ev.modifiers) {
+                    this.probe_definition_at_point(window.mouse_position(), cx)
+                } else {
+                    None
+                };
+                this.update_hovered_definition(next, cx);
+            }))
+            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                if ev.button == MouseButton::Left
+                    && Self::is_definition_modifier(ev.modifiers)
+                    && let Some(obj_ref) = this.probe_definition_at_point(ev.position, cx)
+                {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    this.dismiss_completions(cx);
+                    this.update_hovered_definition(None, cx);
+                    this.navigate_to_object_ref(&obj_ref, cx);
+                }
+            }))
             .child(
                 Editor::new(&self.editor_state)
                     .h_full()
                     .bordered(false)
                     .gutter_style(
                         GutterStyle::default()
-                            .with_line_number_color(ThemeTokens::color(
-                                tokens.text_disabled,
-                            ))
-                            .with_active_line_number_color(ThemeTokens::color(
-                                tokens.primary,
-                            )),
+                            .with_line_number_color(ThemeTokens::color(tokens.text_disabled))
+                            .with_active_line_number_color(ThemeTokens::color(tokens.primary)),
                     ),
             )
             .children(self.hovered_def_ref.clone().map(|hovered| {
@@ -3717,12 +3680,9 @@ impl Render for SqlEditorView {
                         ed_weak
                             .upgrade()
                             .and_then(|ed| {
-                                ed.read(cx)
-                                    .range_to_bounds(&(hovered.start..hovered.end))
+                                ed.read(cx).range_to_bounds(&(hovered.start..hovered.end))
                             })
-                            .map(|bounds| {
-                                window.insert_hitbox(bounds, HitboxBehavior::Normal)
-                            })
+                            .map(|bounds| window.insert_hitbox(bounds, HitboxBehavior::Normal))
                     },
                     move |_, hitbox, window, _| {
                         if let Some(hb) = hitbox {
@@ -3781,9 +3741,7 @@ impl Render for SqlEditorView {
                         .disabled(!has_sql)
                         .on_click(move |_, _, cx| {
                             st_run.update(cx, |_, cx| {
-                                cx.emit(WorkbenchEvent::HeaderDockActionClicked(
-                                    "sql.run".into(),
-                                ));
+                                cx.emit(WorkbenchEvent::HeaderDockActionClicked("sql.run".into()));
                             });
                         }),
                     )
@@ -3821,9 +3779,7 @@ impl Render for SqlEditorView {
                         .icon(IconName::Copy)
                         .disabled(!has_sql)
                         .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                sql_for_copy.clone(),
-                            ));
+                            cx.write_to_clipboard(ClipboardItem::new_string(sql_for_copy.clone()));
                         }),
                     )
                     .separator()
@@ -4244,14 +4200,8 @@ mod tests {
         let t0 = Instant::now();
         assert!(can_retry_after(None, t0));
         assert!(!can_retry_after(Some(t0), t0));
-        assert!(!can_retry_after(
-            Some(t0),
-            t0 + Duration::from_secs(2)
-        ));
-        assert!(can_retry_after(
-            Some(t0),
-            t0 + CATALOG_FETCH_RETRY_COOLDOWN
-        ));
+        assert!(!can_retry_after(Some(t0), t0 + Duration::from_secs(2)));
+        assert!(can_retry_after(Some(t0), t0 + CATALOG_FETCH_RETRY_COOLDOWN));
     }
 
     #[test]
@@ -4505,7 +4455,11 @@ mod tests {
     #[test]
     fn shared_editor_metadata_invalidate_normalizes_schema_and_clears_default_slot() {
         let mut store = SharedEditorMetadataStore::default();
-        store.put_catalog(1, Some("Public"), Arc::new(sample_catalog("Public", &["a"])));
+        store.put_catalog(
+            1,
+            Some("Public"),
+            Arc::new(sample_catalog("Public", &["a"])),
+        );
         store.put_catalog(
             1,
             Some("analytics"),
@@ -4595,7 +4549,14 @@ mod tests {
                     "statement start must offer starter keywords, got {kws:?}"
                 );
             }
-            for forbidden in ["WHERE", "HAVING", "ORDER BY", "GROUP BY", "LIMIT", "INNER JOIN"] {
+            for forbidden in [
+                "WHERE",
+                "HAVING",
+                "ORDER BY",
+                "GROUP BY",
+                "LIMIT",
+                "INNER JOIN",
+            ] {
                 assert!(
                     !kws.contains(&forbidden),
                     "clause keyword {forbidden:?} must not appear at statement start for {input:?}, got {kws:?}"

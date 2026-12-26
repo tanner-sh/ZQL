@@ -5,6 +5,9 @@ use crate::i18n::ops::{
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
 use crate::sql::classify_sql_batch;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 use zql_core::{
     CellValue, CompilationError, DbType, ErrorCode, ExecutionGuard, RoutineParameterMeta,
     RoutineParameterMode, SchemaObjectKind, SchemaObjectOperation, StatementKind, ZqlError,
@@ -12,9 +15,6 @@ use zql_core::{
 };
 use zql_dialects::{DetailedStatementKind, DialectRegistry, SqlSplitter};
 use zql_store::{NewAuditEvent, Store};
-use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use tokio_util::sync::CancellationToken;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -97,7 +97,9 @@ impl SchemaObjectService {
         status_filter: Option<&str>,
     ) -> ZqlResult<Vec<SchemaObjectSummary>> {
         let profile = self.store.get_connection(connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let list_sql = dialect.schema_objects().list_sql(kind).ok_or_else(|| {
             ZqlError::new(
                 400,
@@ -106,11 +108,12 @@ impl SchemaObjectService {
             )
         })?;
 
-        let params = if list_sql.contains('?') || list_sql.contains("$1") || list_sql.contains("@P1") {
-            vec![schema.map(CellValue::from).unwrap_or(CellValue::Null)]
-        } else {
-            vec![]
-        };
+        let params =
+            if list_sql.contains('?') || list_sql.contains("$1") || list_sql.contains("@P1") {
+                vec![schema.map(CellValue::from).unwrap_or(CellValue::Null)]
+            } else {
+                vec![]
+            };
 
         let pooled = self.pools.borrow(connection_id).await?;
         self.pools.ensure_current(&profile)?;
@@ -124,7 +127,10 @@ impl SchemaObjectService {
 
         let mut items = Vec::new();
         for row in raw.rows {
-            let s_name = row.first().filter(|v| !v.is_null()).map(|v| v.as_display_string());
+            let s_name = row
+                .first()
+                .filter(|v| !v.is_null())
+                .map(|v| v.as_display_string());
             let name = match row.get(1) {
                 Some(v) if !v.is_null() => v.as_display_string(),
                 _ => continue,
@@ -144,15 +150,12 @@ impl SchemaObjectService {
                 continue;
             }
             if let Some(ref sf) = st_filter
-                && !sf.is_empty() && !status.eq_ignore_ascii_case(sf) {
-                    continue;
-                }
-            let object_key = format!(
-                "{:?}:{}:{}",
-                kind,
-                s_name.as_deref().unwrap_or(""),
-                name
-            );
+                && !sf.is_empty()
+                && !status.eq_ignore_ascii_case(sf)
+            {
+                continue;
+            }
+            let object_key = format!("{:?}:{}:{}", kind, s_name.as_deref().unwrap_or(""), name);
             items.push(SchemaObjectSummary {
                 kind,
                 schema_name: s_name,
@@ -188,7 +191,9 @@ impl SchemaObjectService {
         schema: Option<&str>,
         keyword: Option<&str>,
     ) -> ZqlResult<Vec<SchemaObjectSummary>> {
-        let all = self.list_all_supported_shared(connection_id, schema).await?;
+        let all = self
+            .list_all_supported_shared(connection_id, schema)
+            .await?;
         let kw = keyword.unwrap_or("").trim().to_lowercase();
         if kw.is_empty() {
             return Ok(Arc::unwrap_or_clone(all));
@@ -230,21 +235,20 @@ impl SchemaObjectService {
         schema: Option<&str>,
         name: &str,
     ) -> ZqlResult<Vec<RoutineParameterMeta>> {
-        if !matches!(kind, SchemaObjectKind::Procedure | SchemaObjectKind::Function) {
+        if !matches!(
+            kind,
+            SchemaObjectKind::Procedure | SchemaObjectKind::Function
+        ) {
             return Ok(Vec::new());
         }
         let profile = self.store.get_connection(connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let pooled = self.pools.borrow(connection_id).await?;
         self.pools.ensure_current(&profile)?;
-        introspect_routine_params_on_session(
-            pooled.session(),
-            dialect.as_ref(),
-            kind,
-            schema,
-            name,
-        )
-        .await
+        introspect_routine_params_on_session(pooled.session(), dialect.as_ref(), kind, schema, name)
+            .await
     }
 
     pub async fn detail(
@@ -255,12 +259,17 @@ impl SchemaObjectService {
         name: &str,
     ) -> ZqlResult<SchemaObjectDetail> {
         let profile = self.store.get_connection(connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let detail_sql = dialect.schema_objects().detail_sql(kind).ok_or_else(|| {
             ZqlError::bad_request(format_db_unsupported_object_source(profile.db_type, kind))
         })?;
 
-        let params = if detail_sql.contains("$2") || detail_sql.contains("@P2") || detail_sql.matches('?').count() >= 2 {
+        let params = if detail_sql.contains("$2")
+            || detail_sql.contains("@P2")
+            || detail_sql.matches('?').count() >= 2
+        {
             vec![
                 schema.map(CellValue::from).unwrap_or(CellValue::Null),
                 CellValue::from(name),
@@ -281,7 +290,11 @@ impl SchemaObjectService {
         let source = raw
             .rows
             .iter()
-            .filter_map(|r| r.first().filter(|v| !v.is_null()).map(|v| v.as_display_string()))
+            .filter_map(|r| {
+                r.first()
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_display_string())
+            })
             .collect::<Vec<_>>()
             .join("\n");
 
@@ -298,7 +311,13 @@ impl SchemaObjectService {
         if kind == SchemaObjectKind::Trigger
             && target_table.is_none()
             && let Ok(list) = self
-                .list(connection_id, SchemaObjectKind::Trigger, schema, Some(name), None)
+                .list(
+                    connection_id,
+                    SchemaObjectKind::Trigger,
+                    schema,
+                    Some(name),
+                    None,
+                )
                 .await
         {
             target_table = list
@@ -341,9 +360,7 @@ impl SchemaObjectService {
                 || dep_sql.matches('?').count() >= 2
             {
                 vec![
-                    schema
-                        .map(CellValue::from)
-                        .unwrap_or(CellValue::Null),
+                    schema.map(CellValue::from).unwrap_or(CellValue::Null),
                     CellValue::from(name),
                 ]
             } else if dep_sql.contains('?') || dep_sql.contains("$1") || dep_sql.contains("@P1") {
@@ -370,7 +387,10 @@ impl SchemaObjectService {
             }
         }
 
-        let parameters = if matches!(kind, SchemaObjectKind::Procedure | SchemaObjectKind::Function) {
+        let parameters = if matches!(
+            kind,
+            SchemaObjectKind::Procedure | SchemaObjectKind::Function
+        ) {
             introspect_routine_params_on_session(
                 pooled.session(),
                 dialect.as_ref(),
@@ -413,7 +433,9 @@ impl SchemaObjectService {
         name: &str,
     ) -> ZqlResult<String> {
         let profile = self.store.get_connection(connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         dialect
             .schema_objects()
             .template_ddl(kind, schema, name)
@@ -439,7 +461,9 @@ impl SchemaObjectService {
         target_table: Option<&str>,
     ) -> ZqlResult<SchemaObjectLifecycleResponse> {
         let profile = self.store.get_connection(connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let objs = dialect.schema_objects();
 
         let sql = match req.operation {
@@ -453,7 +477,12 @@ impl SchemaObjectService {
                 objs.create_or_replace_sql(req.kind, ddl)
             }
             SchemaObjectOperation::Drop => objs
-                .drop_sql_for_table(req.kind, req.schema_name.as_deref(), &req.name, target_table)
+                .drop_sql_for_table(
+                    req.kind,
+                    req.schema_name.as_deref(),
+                    &req.name,
+                    target_table,
+                )
                 .ok_or_else(|| {
                     if req.kind == SchemaObjectKind::Trigger {
                         ZqlError::bad_request(OpsMsg::DropTriggerRequiresTable.text())
@@ -525,50 +554,47 @@ impl SchemaObjectService {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
 
-        let preview = match self.preview_lifecycle_for_table(
-            connection_id,
-            req,
-            resolved_table.as_deref(),
-        ) {
-            Ok(p) => p,
-            Err(first_err)
-                if resolved_table.is_none()
-                    && req.kind == SchemaObjectKind::Trigger
-                    && matches!(
-                        req.operation,
-                        SchemaObjectOperation::Drop
-                            | SchemaObjectOperation::Enable
-                            | SchemaObjectOperation::Disable
-                    )
-                    && !req.name.contains('.') =>
-            {
-                if let Ok(triggers) = self
-                    .list(
-                        connection_id,
-                        SchemaObjectKind::Trigger,
-                        req.schema_name.as_deref(),
-                        Some(&req.name),
-                        None,
-                    )
-                    .await
+        let preview =
+            match self.preview_lifecycle_for_table(connection_id, req, resolved_table.as_deref()) {
+                Ok(p) => p,
+                Err(first_err)
+                    if resolved_table.is_none()
+                        && req.kind == SchemaObjectKind::Trigger
+                        && matches!(
+                            req.operation,
+                            SchemaObjectOperation::Drop
+                                | SchemaObjectOperation::Enable
+                                | SchemaObjectOperation::Disable
+                        )
+                        && !req.name.contains('.') =>
                 {
-                    resolved_table = triggers
-                        .into_iter()
-                        .find(|t| t.name.eq_ignore_ascii_case(&req.name))
-                        .and_then(|t| t.subtype);
+                    if let Ok(triggers) = self
+                        .list(
+                            connection_id,
+                            SchemaObjectKind::Trigger,
+                            req.schema_name.as_deref(),
+                            Some(&req.name),
+                            None,
+                        )
+                        .await
+                    {
+                        resolved_table = triggers
+                            .into_iter()
+                            .find(|t| t.name.eq_ignore_ascii_case(&req.name))
+                            .and_then(|t| t.subtype);
+                    }
+                    if resolved_table.is_some() {
+                        self.preview_lifecycle_for_table(
+                            connection_id,
+                            req,
+                            resolved_table.as_deref(),
+                        )?
+                    } else {
+                        return Err(first_err);
+                    }
                 }
-                if resolved_table.is_some() {
-                    self.preview_lifecycle_for_table(
-                        connection_id,
-                        req,
-                        resolved_table.as_deref(),
-                    )?
-                } else {
-                    return Err(first_err);
-                }
-            }
-            Err(err) => return Err(err),
-        };
+                Err(err) => return Err(err),
+            };
 
         // P0-2: Classify every statement in `preview.statements` (especially raw user `req.ddl` for
         // Create/Replace) to enforce ExecutionGuard unscoped mutation checks, pooled transaction
@@ -605,7 +631,8 @@ impl SchemaObjectService {
                 unscoped.extend(stmt_unscoped);
                 if is_create_or_replace {
                     for span in SqlSplitter::split_for_classification(stmt, profile.db_type) {
-                        let part = zql_dialects::SqlClassifier::classify(&span.sql, profile.db_type);
+                        let part =
+                            zql_dialects::SqlClassifier::classify(&span.sql, profile.db_type);
                         if part.detailed_kind != DetailedStatementKind::Ddl {
                             has_non_ddl = true;
                         }
@@ -638,7 +665,9 @@ impl SchemaObjectService {
 
         let mut pooled = self.pools.borrow(connection_id).await?;
         self.pools.ensure_current(&profile)?;
-        let orig_ns = pooled.select_namespace(req.schema_name.as_deref().map(str::trim)).await?;
+        let orig_ns = pooled
+            .select_namespace(req.schema_name.as_deref().map(str::trim))
+            .await?;
         let mut executed_any = false;
         let mut exec_res: ZqlResult<()> = Ok(());
         for stmt in &exec_statements {
@@ -672,10 +701,15 @@ impl SchemaObjectService {
             req.operation,
             SchemaObjectOperation::Create | SchemaObjectOperation::Replace
         ) {
-            self.detail(connection_id, req.kind, req.schema_name.as_deref(), &req.name)
-                .await
-                .map(|d| d.compilation_errors)
-                .unwrap_or_default()
+            self.detail(
+                connection_id,
+                req.kind,
+                req.schema_name.as_deref(),
+                &req.name,
+            )
+            .await
+            .map(|d| d.compilation_errors)
+            .unwrap_or_default()
         } else {
             vec![]
         };
@@ -684,7 +718,10 @@ impl SchemaObjectService {
             actor: actor.into(),
             action: "SQL_EXECUTE".into(),
             connection_id: Some(connection_id),
-            target: Some(format!("connection:{connection_id} {:?}:{}", req.kind, req.name)),
+            target: Some(format!(
+                "connection:{connection_id} {:?}:{}",
+                req.kind, req.name
+            )),
             detail: Some(format!("{:?}", req.operation)),
             ..Default::default()
         });
@@ -904,7 +941,10 @@ mod tests {
             oracle_object_type_name(SchemaObjectKind::MaterializedView),
             "MATERIALIZED VIEW"
         );
-        assert_eq!(oracle_object_type_name(SchemaObjectKind::Procedure), "PROCEDURE");
+        assert_eq!(
+            oracle_object_type_name(SchemaObjectKind::Procedure),
+            "PROCEDURE"
+        );
     }
 
     #[test]
@@ -1049,7 +1089,10 @@ mod tests {
             ddl: Some("DELETE FROM orders".into()),
             production_confirmation: None,
         };
-        let err = svc.execute_lifecycle(conn.id, &unscoped_req, "tester").await.unwrap_err();
+        let err = svc
+            .execute_lifecycle(conn.id, &unscoped_req, "tester")
+            .await
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::UnscopedMutationConfirmationRequired);
 
         // Transaction control in req.ddl must trigger 400 TransactionStatementUnsupported (P0-2)
@@ -1061,7 +1104,10 @@ mod tests {
             ddl: Some("BEGIN TRANSACTION".into()),
             production_confirmation: None,
         };
-        let err = svc.execute_lifecycle(conn.id, &tx_req, "tester").await.unwrap_err();
+        let err = svc
+            .execute_lifecycle(conn.id, &tx_req, "tester")
+            .await
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::TransactionStatementUnsupported);
 
         // Scoped DML smuggled in Create/Replace must also be rejected
@@ -1073,7 +1119,10 @@ mod tests {
             ddl: Some("DELETE FROM orders WHERE id = 1".into()),
             production_confirmation: None,
         };
-        let err = svc.execute_lifecycle(conn.id, &dml_req, "tester").await.unwrap_err();
+        let err = svc
+            .execute_lifecycle(conn.id, &dml_req, "tester")
+            .await
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::BadRequest);
 
         // Legitimate VIEW DDL still succeeds
@@ -1085,7 +1134,10 @@ mod tests {
             ddl: Some("CREATE VIEW v_ok AS SELECT 1 AS id".into()),
             production_confirmation: None,
         };
-        let res = svc.execute_lifecycle(conn.id, &ok_req, "tester").await.unwrap();
+        let res = svc
+            .execute_lifecycle(conn.id, &ok_req, "tester")
+            .await
+            .unwrap();
         assert!(res.executed);
 
         // SQL Server routine DDL followed by GO + unscoped DELETE must block batch #2 (P0-2)
@@ -1112,10 +1164,16 @@ mod tests {
             operation: SchemaObjectOperation::Create,
             schema_name: Some("dbo".into()),
             name: "p_smuggle".into(),
-            ddl: Some("CREATE PROCEDURE dbo.p_smuggle AS BEGIN SELECT 1 END\nGO\nDELETE FROM dbo.orders".into()),
+            ddl: Some(
+                "CREATE PROCEDURE dbo.p_smuggle AS BEGIN SELECT 1 END\nGO\nDELETE FROM dbo.orders"
+                    .into(),
+            ),
             production_confirmation: None,
         };
-        let err = svc.execute_lifecycle(ms_conn.id, &ms_smuggle, "tester").await.unwrap_err();
+        let err = svc
+            .execute_lifecycle(ms_conn.id, &ms_smuggle, "tester")
+            .await
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::UnscopedMutationConfirmationRequired);
 
         // SQL Server execution splits GO batches identically to validation (no raw GO sent to TDS)

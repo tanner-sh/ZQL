@@ -296,11 +296,7 @@ pub fn format_collapsed_rows(count: usize, locale: Locale) -> String {
     }
 }
 
-pub fn format_tx_banner_text(
-    stmt_count: usize,
-    schema: Option<&str>,
-    locale: Locale,
-) -> String {
+pub fn format_tx_banner_text(stmt_count: usize, schema: Option<&str>, locale: Locale) -> String {
     match (locale, schema) {
         (Locale::ZhCn, Some(sc)) => format!(
             "手动事务进行中（已执行 {stmt_count} 条语句 · 锁定 Schema: {sc}）— 关闭前请提交或回滚"

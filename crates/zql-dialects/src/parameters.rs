@@ -1,7 +1,7 @@
 use crate::lex;
-use zql_core::{CellValue, DbType, ZqlError, ZqlResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use zql_core::{CellValue, DbType, ZqlError, ZqlResult};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -46,7 +46,11 @@ impl SqlParameters {
         params: &HashMap<String, CellValue>,
         numbered: bool,
     ) -> ZqlResult<BoundSql> {
-        let inferred_dialect = if numbered { Some(DbType::PostgreSql) } else { None };
+        let inferred_dialect = if numbered {
+            Some(DbType::PostgreSql)
+        } else {
+            None
+        };
         Self::bind_inner(sql, params, numbered, inferred_dialect)
     }
 
@@ -107,8 +111,8 @@ fn scan_param_spans(sql: &str, db_type: Option<DbType>) -> Vec<(usize, usize, St
     let nested_comments = db_type.is_some_and(lex::supports_nested_block_comments);
     let allow_pg_escape = db_type.is_none() || db_type == Some(DbType::PostgreSql);
     let allow_oracle_q = db_type.is_none() || db_type.is_some_and(|d| d.is_oracle_family());
-    let allow_dollar_quote = db_type.is_none()
-        || matches!(db_type, Some(DbType::PostgreSql | DbType::H2));
+    let allow_dollar_quote =
+        db_type.is_none() || matches!(db_type, Some(DbType::PostgreSql | DbType::H2));
     let allow_bracket_ident = db_type.is_none() || db_type == Some(DbType::SqlServer);
 
     let mut i = 0;
@@ -141,16 +145,12 @@ fn scan_param_spans(sql: &str, db_type: Option<DbType>) -> Vec<(usize, usize, St
             continue;
         }
         // PostgreSQL C-style escape string `E'...'` / `e'...'`
-        if allow_pg_escape
-            && let Some((end, _)) = lex::scan_pg_escape_string(sql, i)
-        {
+        if allow_pg_escape && let Some((end, _)) = lex::scan_pg_escape_string(sql, i) {
             i = end;
             continue;
         }
         // Oracle alternative quoting `q'[...]'`
-        if allow_oracle_q
-            && let Some((end, _)) = lex::scan_oracle_q_string(sql, i)
-        {
+        if allow_oracle_q && let Some((end, _)) = lex::scan_oracle_q_string(sql, i) {
             i = end;
             continue;
         }
@@ -193,7 +193,8 @@ fn scan_param_spans(sql: &str, db_type: Option<DbType>) -> Vec<(usize, usize, St
                 continue;
             }
             // Don't match `foo:bar` inside an identifier/URL
-            let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let prev_is_ident =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             if !prev_is_ident
                 && i + 1 < len
                 && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
@@ -229,22 +230,32 @@ mod tests {
 
         let bound_q = SqlParameters::bind(sql, &map, false).unwrap();
         assert_eq!(bound_q.values.len(), 3);
-        assert!(bound_q.sql.contains("user_id = ? AND total >= ? AND creator = ?"));
+        assert!(
+            bound_q
+                .sql
+                .contains("user_id = ? AND total >= ? AND creator = ?")
+        );
         assert!(bound_q.sql.contains("id::text"));
 
         let bound_pg = SqlParameters::bind(sql, &map, true).unwrap();
-        assert!(bound_pg.sql.contains("user_id = $1 AND total >= $2 AND creator = $3"));
+        assert!(
+            bound_pg
+                .sql
+                .contains("user_id = $1 AND total >= $2 AND creator = $3")
+        );
     }
 
     #[test]
     fn missing_param_errors_clearly() {
-        let err = SqlParameters::bind("SELECT * FROM t WHERE id = :id", &HashMap::new(), false).unwrap_err();
+        let err = SqlParameters::bind("SELECT * FROM t WHERE id = :id", &HashMap::new(), false)
+            .unwrap_err();
         assert!(err.message.contains(":id"));
     }
 
     #[test]
     fn skips_dollar_quotes_mysql_backslash_escapes_and_brackets() {
-        let pg_sql = "SELECT $$:inside_dollar$$, $tag$中文 :also_inside$tag$ FROM t WHERE id = :real_id";
+        let pg_sql =
+            "SELECT $$:inside_dollar$$, $tag$中文 :also_inside$tag$ FROM t WHERE id = :real_id";
         assert_eq!(SqlParameters::parse(pg_sql), vec!["real_id"]);
 
         let mysql_sql = r"SELECT 'it\'s :not_param', 'slash\\' FROM t WHERE name = :user_name";
@@ -276,13 +287,17 @@ mod tests {
 
         let mut map = HashMap::new();
         map.insert("id".into(), CellValue::Int(7));
-        let bound_pg = SqlParameters::bind_for_dialect(std_sql, &map, true, DbType::PostgreSql).unwrap();
+        let bound_pg =
+            SqlParameters::bind_for_dialect(std_sql, &map, true, DbType::PostgreSql).unwrap();
         assert_eq!(bound_pg.sql, r"SELECT '\', $1 FROM t WHERE x = '\''");
         assert_eq!(bound_pg.values, vec![CellValue::Int(7)]);
 
         // PG E'...' DOES use backslash escaping
         assert_eq!(
-            SqlParameters::parse_for_dialect(r"SELECT E'it\'s :not_param', :real_id FROM t", DbType::PostgreSql),
+            SqlParameters::parse_for_dialect(
+                r"SELECT E'it\'s :not_param', :real_id FROM t",
+                DbType::PostgreSql
+            ),
             vec!["real_id"]
         );
 

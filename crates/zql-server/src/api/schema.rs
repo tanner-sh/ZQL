@@ -31,7 +31,9 @@ fn authorize(
 
 fn confirm(schema: Option<&str>, name: &str, input: Option<&str>, execute: bool) -> ZqlResult<()> {
     if name.trim().is_empty() || name.contains('\0') {
-        return Err(ZqlError::bad_request(ApiMsg::ObjectNameEmptyOrNullChar.text()));
+        return Err(ZqlError::bad_request(
+            ApiMsg::ObjectNameEmptyOrNullChar.text(),
+        ));
     }
     let target = schema
         .filter(|s| !s.is_empty())
@@ -479,7 +481,9 @@ async fn load_object(
         .detail(id, kind, schema.as_deref(), &name)
         .await?;
     if detail.source.is_empty() {
-        return Err(ZqlError::bad_request(ApiMsg::ObjectNotFoundOrNoSource.text()));
+        return Err(ZqlError::bad_request(
+            ApiMsg::ObjectNotFoundOrNoSource.text(),
+        ));
     }
     Ok(detail)
 }
@@ -675,8 +679,8 @@ pub(super) async fn invoke_routine<const BACKGROUND: bool>(
     Json(d): Json<Invoke>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&s, &h, true)?;
-    ctx.require_permissions(&s.services.store,id,&[Perm::DataWrite])?;
-    let actor=ctx.actor.clone();
+    ctx.require_permissions(&s.services.store, id, &[Perm::DataWrite])?;
+    let actor = ctx.actor.clone();
     let profile = s.services.store.get_connection(id)?;
     let prod = extract_production_confirmation(&h);
     ExecutionGuard::check_execution(&profile, StatementKind::Unknown, prod.as_deref(), &[], true)?;

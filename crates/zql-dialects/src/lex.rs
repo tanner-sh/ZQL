@@ -156,20 +156,18 @@ pub(crate) fn scan_oracle_q_string(sql: &str, start: usize) -> Option<(usize, bo
     if start > 0 && is_ident_continue(bytes[start - 1]) {
         return None;
     }
-    let delim_pos = if matches!(bytes[start], b'q' | b'Q')
-        && start + 2 < len
-        && bytes[start + 1] == b'\''
-    {
-        start + 2
-    } else if matches!(bytes[start], b'n' | b'N')
-        && start + 3 < len
-        && matches!(bytes[start + 1], b'q' | b'Q')
-        && bytes[start + 2] == b'\''
-    {
-        start + 3
-    } else {
-        return None;
-    };
+    let delim_pos =
+        if matches!(bytes[start], b'q' | b'Q') && start + 2 < len && bytes[start + 1] == b'\'' {
+            start + 2
+        } else if matches!(bytes[start], b'n' | b'N')
+            && start + 3 < len
+            && matches!(bytes[start + 1], b'q' | b'Q')
+            && bytes[start + 2] == b'\''
+        {
+            start + 3
+        } else {
+            return None;
+        };
 
     let open_ch = sql[delim_pos..].chars().next()?;
     if open_ch.is_ascii_whitespace() {
@@ -427,15 +425,11 @@ pub(crate) fn prepare_appendable_sql(sql: &str, db_type: DbType) -> String {
         }
         trailing_semis.clear();
 
-        if is_pg
-            && let Some((end, _)) = scan_pg_escape_string(trimmed, i)
-        {
+        if is_pg && let Some((end, _)) = scan_pg_escape_string(trimmed, i) {
             i = end;
             continue;
         }
-        if is_oracle_family
-            && let Some((end, _)) = scan_oracle_q_string(trimmed, i)
-        {
+        if is_oracle_family && let Some((end, _)) = scan_oracle_q_string(trimmed, i) {
             i = end;
             continue;
         }

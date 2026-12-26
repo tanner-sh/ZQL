@@ -1,6 +1,5 @@
 use crate::lex;
 use crate::splitter::SqlSplitter;
-use zql_core::{DbType, StatementKind};
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, JoinConstraint, JoinOperator,
@@ -12,6 +11,7 @@ use sqlparser::dialect::{
     SQLiteDialect as ParserSqlite,
 };
 use sqlparser::parser::Parser;
+use zql_core::{DbType, StatementKind};
 
 /// Lightweight sqlparser dialect for H2 that explicitly disables nested block comments
 /// (unlike `GenericDialect` / `AnsiDialect`, H2 terminates `/* ... */` at the first `*/`).
@@ -527,7 +527,10 @@ fn is_explain_analyze(analyze: bool, options: Option<&[UtilityOption]>) -> bool 
                     Value::Boolean(b) => !*b,
                     Value::Number(n, _) => n == "0",
                     Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => {
-                        matches!(s.trim().to_ascii_lowercase().as_str(), "false" | "off" | "0")
+                        matches!(
+                            s.trim().to_ascii_lowercase().as_str(),
+                            "false" | "off" | "0"
+                        )
                     }
                     _ => false,
                 },
@@ -748,7 +751,9 @@ fn check_table_with_joins_for_mutations(twj: &TableWithJoins, flags: &mut QueryM
 fn check_table_factor_for_mutations(tf: &TableFactor, flags: &mut QueryMutationFlags) {
     match tf {
         TableFactor::Derived { subquery, .. } => check_query_for_mutations(subquery, flags),
-        TableFactor::NestedJoin { table_with_joins, .. } => {
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
             check_table_with_joins_for_mutations(table_with_joins, flags);
         }
         TableFactor::Pivot { table, .. }
@@ -813,7 +818,9 @@ fn check_expr_for_mutations(expr: &Expr, flags: &mut QueryMutationFlags) {
         | Expr::Cast { expr: inner, .. } => {
             check_expr_for_mutations(inner, flags);
         }
-        Expr::Between { expr: e, low, high, .. } => {
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
             check_expr_for_mutations(e, flags);
             check_expr_for_mutations(low, flags);
             check_expr_for_mutations(high, flags);
@@ -896,7 +903,8 @@ fn classify_lexically(
             }
         }
         "SELECT" | "VALUES" | "SHOW" | "WITH" => {
-            if let Some((write_kind, write_unscoped)) = scan_tokens_for_writes(&all_tokens, db_type) {
+            if let Some((write_kind, write_unscoped)) = scan_tokens_for_writes(&all_tokens, db_type)
+            {
                 unscoped = write_unscoped;
                 write_kind
             } else if has_select_into(&all_tokens) {
@@ -911,7 +919,8 @@ fn classify_lexically(
             // Match AST path: PRAGMA (especially write pragmas with `=` or side-effect args)
             // is never classified as readonly Query; also scan for any trailing write/DDL verbs.
             let mut kind = DetailedStatementKind::Other;
-            if let Some((write_kind, write_unscoped)) = scan_tokens_for_writes(&all_tokens, db_type) {
+            if let Some((write_kind, write_unscoped)) = scan_tokens_for_writes(&all_tokens, db_type)
+            {
                 unscoped |= write_unscoped;
                 kind = merge_kind(kind, write_kind);
             }
@@ -919,7 +928,8 @@ fn classify_lexically(
         }
         "INSERT" | "REPLACE" | "MERGE" => {
             let mut kind = DetailedStatementKind::Dml;
-            if let Some((write_kind, write_unscoped)) = scan_tokens_for_writes(&all_tokens, db_type) {
+            if let Some((write_kind, write_unscoped)) = scan_tokens_for_writes(&all_tokens, db_type)
+            {
                 unscoped |= write_unscoped;
                 kind = merge_kind(kind, write_kind);
             }
@@ -929,7 +939,8 @@ fn classify_lexically(
             // Scan EVERY token (handles semicolon-less multi-statement batches such as
             // `UPDATE a SET x=1 WHERE id=1\nDELETE FROM b` or `UPDATE a SET x=1 WHERE id=1\nDROP TABLE b`)
             let mut kind = DetailedStatementKind::Dml;
-            if let Some((write_kind, write_unscoped)) = scan_tokens_for_writes(&all_tokens, db_type) {
+            if let Some((write_kind, write_unscoped)) = scan_tokens_for_writes(&all_tokens, db_type)
+            {
                 unscoped |= write_unscoped;
                 kind = merge_kind(kind, write_kind);
             } else if !has_where_in_scope(&all_tokens, 0) {
@@ -961,7 +972,8 @@ fn classify_lexically(
             } else {
                 DetailedStatementKind::TransactionControl
             };
-            if let Some((write_kind, write_unscoped)) = scan_tokens_for_writes(&all_tokens, db_type) {
+            if let Some((write_kind, write_unscoped)) = scan_tokens_for_writes(&all_tokens, db_type)
+            {
                 unscoped |= write_unscoped;
                 kind = merge_kind(kind, write_kind);
             }
@@ -969,7 +981,8 @@ fn classify_lexically(
         }
         "CALL" | "EXEC" | "EXECUTE" | "DECLARE" | "DO" => {
             let mut kind = DetailedStatementKind::RoutineCall;
-            if let Some((write_kind, write_unscoped)) = scan_tokens_for_writes(&all_tokens, db_type) {
+            if let Some((write_kind, write_unscoped)) = scan_tokens_for_writes(&all_tokens, db_type)
+            {
                 unscoped |= write_unscoped;
                 kind = merge_kind(kind, write_kind);
             }
@@ -977,7 +990,8 @@ fn classify_lexically(
         }
         _ => {
             let mut kind = DetailedStatementKind::Other;
-            if let Some((write_kind, write_unscoped)) = scan_tokens_for_writes(&all_tokens, db_type) {
+            if let Some((write_kind, write_unscoped)) = scan_tokens_for_writes(&all_tokens, db_type)
+            {
                 unscoped |= write_unscoped;
                 kind = merge_kind(kind, write_kind);
             }
@@ -1031,7 +1045,10 @@ struct ExplainAnalyzeInfo<'a> {
     inner_sql: Option<&'a str>,
 }
 
-fn inspect_explain_analyze<'a>(sql: &'a str, tokens: &[LexToken]) -> Option<ExplainAnalyzeInfo<'a>> {
+fn inspect_explain_analyze<'a>(
+    sql: &'a str,
+    tokens: &[LexToken],
+) -> Option<ExplainAnalyzeInfo<'a>> {
     let mut has_analyze = false;
     let mut inner_start: Option<usize> = None;
 
@@ -1041,11 +1058,9 @@ fn inspect_explain_analyze<'a>(sql: &'a str, tokens: &[LexToken]) -> Option<Expl
         if tok.depth == 1 {
             // PostgreSQL `EXPLAIN (ANALYZE|ANALYSE [true|false], ...)` option list
             if matches!(tok.word.as_str(), "ANALYZE" | "ANALYSE") {
-                let next_false = tokens
-                    .get(idx + 1)
-                    .is_some_and(|n| {
-                        n.depth == 1 && matches!(n.word.as_str(), "FALSE" | "OFF" | "0")
-                    });
+                let next_false = tokens.get(idx + 1).is_some_and(|n| {
+                    n.depth == 1 && matches!(n.word.as_str(), "FALSE" | "OFF" | "0")
+                });
                 if !next_false {
                     has_analyze = true;
                 }
@@ -1055,11 +1070,9 @@ fn inspect_explain_analyze<'a>(sql: &'a str, tokens: &[LexToken]) -> Option<Expl
         }
         if tok.depth == 0 {
             if matches!(tok.word.as_str(), "ANALYZE" | "ANALYSE") {
-                let next_false = tokens
-                    .get(idx + 1)
-                    .is_some_and(|n| {
-                        n.depth == 0 && matches!(n.word.as_str(), "FALSE" | "OFF" | "0")
-                    });
+                let next_false = tokens.get(idx + 1).is_some_and(|n| {
+                    n.depth == 0 && matches!(n.word.as_str(), "FALSE" | "OFF" | "0")
+                });
                 if !next_false {
                     has_analyze = true;
                 }
@@ -1211,9 +1224,7 @@ fn has_locking_clause(tokens: &[LexToken]) -> bool {
         if w[0].preceded_by_dot {
             continue;
         }
-        if w[0].word == "FOR"
-            && matches!(w[1].word.as_str(), "UPDATE" | "SHARE" | "NO" | "KEY")
-        {
+        if w[0].word == "FOR" && matches!(w[1].word.as_str(), "UPDATE" | "SHARE" | "NO" | "KEY") {
             return true;
         }
         // MySQL `LOCK IN SHARE MODE`
@@ -1306,7 +1317,9 @@ fn scan_tokens_for_writes(
                     && (idx == 0
                         || matches!(
                             next_word,
-                            Some("DATABASE" | "TABLE" | "PARTITION" | "PART" | "DICTIONARY" | "VIEW")
+                            Some(
+                                "DATABASE" | "TABLE" | "PARTITION" | "PART" | "DICTIONARY" | "VIEW"
+                            )
                         )) =>
             {
                 Some(DetailedStatementKind::Other)
@@ -1380,7 +1393,14 @@ fn scan_tokens_for_writes(
                     None
                 }
             }
-            "COPY" if tok.depth == 0 && (idx == 0 || !matches!(prev_word, Some("SELECT" | "AS" | "WHERE" | "AND" | "OR"))) => {
+            "COPY"
+                if tok.depth == 0
+                    && (idx == 0
+                        || !matches!(
+                            prev_word,
+                            Some("SELECT" | "AS" | "WHERE" | "AND" | "OR")
+                        )) =>
+            {
                 if idx == 0 || db_type == DbType::PostgreSql {
                     Some(DetailedStatementKind::Other)
                 } else {
@@ -1445,16 +1465,12 @@ fn scan_lex_tokens(sql: &str, db_type: DbType) -> Vec<LexToken> {
             i = end;
             continue;
         }
-        if is_pg
-            && let Some((end, _)) = lex::scan_pg_escape_string(sql, i)
-        {
+        if is_pg && let Some((end, _)) = lex::scan_pg_escape_string(sql, i) {
             prev_was_dot = false;
             i = end;
             continue;
         }
-        if is_oracle_family
-            && let Some((end, _)) = lex::scan_oracle_q_string(sql, i)
-        {
+        if is_oracle_family && let Some((end, _)) = lex::scan_oracle_q_string(sql, i) {
             prev_was_dot = false;
             i = end;
             continue;
@@ -1576,12 +1592,18 @@ fn detect_routine_header(sql: &str, db_type: DbType) -> Option<RoutineHeader> {
     let first = tokens[0].to_ascii_uppercase();
     if first == "CREATE" {
         let mut idx = 1;
-        if tokens.get(idx).is_some_and(|t| t.eq_ignore_ascii_case("OR"))
-            && tokens.get(idx + 1).is_some_and(|t| t.eq_ignore_ascii_case("REPLACE"))
+        if tokens
+            .get(idx)
+            .is_some_and(|t| t.eq_ignore_ascii_case("OR"))
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|t| t.eq_ignore_ascii_case("REPLACE"))
         {
             idx += 2;
         }
-        if tokens.get(idx).is_some_and(|t| t.eq_ignore_ascii_case("EDITIONABLE") || t.eq_ignore_ascii_case("NONEDITIONABLE")) {
+        if tokens.get(idx).is_some_and(|t| {
+            t.eq_ignore_ascii_case("EDITIONABLE") || t.eq_ignore_ascii_case("NONEDITIONABLE")
+        }) {
             idx += 1;
         }
         let kind_word = tokens.get(idx)?.to_ascii_uppercase();
@@ -1591,7 +1613,9 @@ fn detect_routine_header(sql: &str, db_type: DbType) -> Option<RoutineHeader> {
         };
         idx += 1;
         if (object_type == "PACKAGE" || object_type == "TYPE")
-            && tokens.get(idx).is_some_and(|t| t.eq_ignore_ascii_case("BODY"))
+            && tokens
+                .get(idx)
+                .is_some_and(|t| t.eq_ignore_ascii_case("BODY"))
         {
             object_type.push_str(" BODY");
             idx += 1;
@@ -1625,7 +1649,10 @@ fn detect_routine_header(sql: &str, db_type: DbType) -> Option<RoutineHeader> {
 }
 
 fn split_qualified(raw: &str) -> (Option<String>, String) {
-    let unquote = |s: &str| s.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']')).to_string();
+    let unquote = |s: &str| {
+        s.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'))
+            .to_string()
+    };
     match raw.split_once('.') {
         Some((s, n)) => (Some(unquote(s)), unquote(n)),
         None => (None, unquote(raw)),
@@ -1637,9 +1664,17 @@ fn strip_leading_comments(sql: &str, db_type: DbType) -> &str {
     let mut s = sql.trim_start();
     loop {
         if lex::is_dash_line_comment(s.as_bytes(), 0, db_type) {
-            s = s[2..].split_once('\n').map(|(_, tail)| tail).unwrap_or("").trim_start();
+            s = s[2..]
+                .split_once('\n')
+                .map(|(_, tail)| tail)
+                .unwrap_or("")
+                .trim_start();
         } else if db_type.is_mysql_compatible() && s.starts_with('#') {
-            s = s.split_once('\n').map(|(_, tail)| tail).unwrap_or("").trim_start();
+            s = s
+                .split_once('\n')
+                .map(|(_, tail)| tail)
+                .unwrap_or("")
+                .trim_start();
         } else if s.starts_with("/*") {
             let (end, _) = lex::scan_block_comment(s, 0, nested);
             s = s[end..].trim_start();
@@ -1659,7 +1694,10 @@ mod tests {
         assert_eq!(u1.detailed_kind, DetailedStatementKind::Dml);
         assert!(u1.is_unscoped_mutation);
 
-        let u2 = SqlClassifier::classify("UPDATE orders SET status = 'X' WHERE id = 1", DbType::PostgreSql);
+        let u2 = SqlClassifier::classify(
+            "UPDATE orders SET status = 'X' WHERE id = 1",
+            DbType::PostgreSql,
+        );
         assert!(!u2.is_unscoped_mutation);
 
         let d1 = SqlClassifier::classify("DELETE FROM orders", DbType::MySql);
@@ -1675,17 +1713,32 @@ mod tests {
 
     #[test]
     fn detects_readonly_queries_and_rejects_cte_mutations() {
-        assert!(SqlClassifier::is_readonly_query("SELECT * FROM users", DbType::PostgreSql));
-        assert!(SqlClassifier::is_readonly_query("WITH x AS (SELECT 1) SELECT * FROM x", DbType::PostgreSql));
-        assert!(!SqlClassifier::is_readonly_query("SELECT * FROM users FOR UPDATE", DbType::PostgreSql));
-        assert!(!SqlClassifier::is_readonly_query("WITH d AS (SELECT 1) DELETE FROM users", DbType::PostgreSql));
+        assert!(SqlClassifier::is_readonly_query(
+            "SELECT * FROM users",
+            DbType::PostgreSql
+        ));
+        assert!(SqlClassifier::is_readonly_query(
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            DbType::PostgreSql
+        ));
+        assert!(!SqlClassifier::is_readonly_query(
+            "SELECT * FROM users FOR UPDATE",
+            DbType::PostgreSql
+        ));
+        assert!(!SqlClassifier::is_readonly_query(
+            "WITH d AS (SELECT 1) DELETE FROM users",
+            DbType::PostgreSql
+        ));
         let cte_del = SqlClassifier::classify(
             "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
             DbType::PostgreSql,
         );
         assert!(!cte_del.readonly_safe);
         assert!(cte_del.is_unscoped_mutation);
-        assert!(!SqlClassifier::is_readonly_query("DROP TABLE users", DbType::MySql));
+        assert!(!SqlClassifier::is_readonly_query(
+            "DROP TABLE users",
+            DbType::MySql
+        ));
     }
 
     #[test]
@@ -1736,7 +1789,8 @@ mod tests {
         assert!(lex_del.is_unscoped_mutation);
 
         // EXPLAIN ANALYZE SELECT remains read-only Query
-        let sel = SqlClassifier::classify("EXPLAIN ANALYZE SELECT * FROM orders", DbType::PostgreSql);
+        let sel =
+            SqlClassifier::classify("EXPLAIN ANALYZE SELECT * FROM orders", DbType::PostgreSql);
         assert_eq!(sel.detailed_kind, DetailedStatementKind::Query);
         assert!(sel.readonly_safe);
         assert!(!sel.is_unscoped_mutation);
@@ -1752,10 +1806,7 @@ mod tests {
     #[test]
     fn bug02_multi_statement_and_lexical_fallback_block_readonly_bypass() {
         // Multi-statement parsed by sqlparser (parsed.len() > 1)
-        let ms = SqlClassifier::classify(
-            "SELECT 1; DELETE FROM dbo.orders",
-            DbType::SqlServer,
-        );
+        let ms = SqlClassifier::classify("SELECT 1; DELETE FROM dbo.orders", DbType::SqlServer);
         assert_eq!(ms.detailed_kind, DetailedStatementKind::Dml);
         assert_eq!(ms.kind, StatementKind::Mutation);
         assert!(!ms.readonly_safe);
@@ -1794,10 +1845,8 @@ mod tests {
         assert!(lex_cte.is_unscoped_mutation);
 
         // DO $$ ... $$ block is not readonly
-        let do_blk = SqlClassifier::classify(
-            "DO $$ BEGIN DELETE FROM users; END $$;",
-            DbType::PostgreSql,
-        );
+        let do_blk =
+            SqlClassifier::classify("DO $$ BEGIN DELETE FROM users; END $$;", DbType::PostgreSql);
         assert!(!do_blk.readonly_safe);
 
         // String function REPLACE(...) / INSERT(...) in SELECT must remain readonly Query
@@ -1820,11 +1869,8 @@ mod tests {
         assert!(matches!(single.single_ast(), Some(Statement::Query(_))));
 
         // Multi-statement readonly + mutation must merge strictly and never claim readonly_safe
-        let multi = SqlClassifier::parse_batch(
-            "SELECT 1; DELETE FROM dbo.orders",
-            DbType::SqlServer,
-            None,
-        );
+        let multi =
+            SqlClassifier::parse_batch("SELECT 1; DELETE FROM dbo.orders", DbType::SqlServer, None);
         assert_eq!(multi.statement_count(), 2);
         assert!(!multi.merged.readonly_safe);
         assert!(multi.merged.is_unscoped_mutation);
@@ -1845,7 +1891,10 @@ mod tests {
         assert_eq!(unscoped.statement_count(), 1);
         assert!(!unscoped.merged.readonly_safe);
         assert!(unscoped.merged.is_unscoped_mutation);
-        assert_eq!(unscoped.unscoped_mutations, vec!["UPDATE users SET flag = 1"]);
+        assert_eq!(
+            unscoped.unscoped_mutations,
+            vec!["UPDATE users SET flag = 1"]
+        );
         assert!(matches!(unscoped.single_ast(), Some(Statement::Update(_))));
     }
 
@@ -1925,10 +1974,8 @@ mod tests {
 
     #[test]
     fn p0_2_blocks_pg_british_explain_analyse_both_ast_and_lexical() {
-        let bare = SqlClassifier::classify(
-            "EXPLAIN ANALYSE DELETE FROM orders",
-            DbType::PostgreSql,
-        );
+        let bare =
+            SqlClassifier::classify("EXPLAIN ANALYSE DELETE FROM orders", DbType::PostgreSql);
         assert_eq!(bare.detailed_kind, DetailedStatementKind::Dml);
         assert!(!bare.readonly_safe);
         assert!(bare.is_unscoped_mutation);
@@ -1965,10 +2012,8 @@ mod tests {
     #[test]
     fn p0_3_r01_handles_mysql_conditional_comments_and_nested_block_comments() {
         // MySQL conditional comments
-        let explain_cond = SqlClassifier::classify(
-            "EXPLAIN /*! ANALYZE */ DELETE FROM orders",
-            DbType::MySql,
-        );
+        let explain_cond =
+            SqlClassifier::classify("EXPLAIN /*! ANALYZE */ DELETE FROM orders", DbType::MySql);
         assert_eq!(explain_cond.detailed_kind, DetailedStatementKind::Dml);
         assert!(!explain_cond.readonly_safe);
         assert!(explain_cond.is_unscoped_mutation);
@@ -1979,25 +2024,17 @@ mod tests {
         );
         assert!(!into_outfile.readonly_safe);
 
-        let for_update = SqlClassifier::classify(
-            "SELECT * FROM users /*! FOR UPDATE */",
-            DbType::MySql,
-        );
+        let for_update =
+            SqlClassifier::classify("SELECT * FROM users /*! FOR UPDATE */", DbType::MySql);
         assert!(!for_update.readonly_safe);
 
-        let cond_delete = SqlClassifier::classify(
-            "/*!50000 DELETE FROM orders */",
-            DbType::MySql,
-        );
+        let cond_delete = SqlClassifier::classify("/*!50000 DELETE FROM orders */", DbType::MySql);
         assert_eq!(cond_delete.detailed_kind, DetailedStatementKind::Dml);
         assert!(!cond_delete.readonly_safe);
         assert!(cond_delete.is_unscoped_mutation);
 
         // MariaDB /*M!...*/ conditional comment
-        let maria_cond = SqlClassifier::classify(
-            "/*M!100000 DROP TABLE users */",
-            DbType::MariaDb,
-        );
+        let maria_cond = SqlClassifier::classify("/*M!100000 DROP TABLE users */", DbType::MariaDb);
         assert_eq!(maria_cond.detailed_kind, DetailedStatementKind::Ddl);
         assert!(!maria_cond.readonly_safe);
 
@@ -2025,20 +2062,20 @@ mod tests {
         assert!(pg_nested.is_unscoped_mutation);
 
         // MySQL/MariaDB `--1` is arithmetic `-(-1)`, NEVER a line comment
-        let maria_dash_arith = SqlClassifier::classify(
-            "SELECT 1--1; /*M! DELETE FROM users */",
-            DbType::MariaDb,
-        );
+        let maria_dash_arith =
+            SqlClassifier::classify("SELECT 1--1; /*M! DELETE FROM users */", DbType::MariaDb);
         assert_eq!(maria_dash_arith.detailed_kind, DetailedStatementKind::Dml);
         assert!(!maria_dash_arith.readonly_safe);
         assert!(maria_dash_arith.is_unscoped_mutation);
 
         for db in [DbType::MySql, DbType::MariaDb, DbType::OceanBaseMySql] {
-            let cond_dash = SqlClassifier::classify(
-                "SELECT 1 /*!50000 --1*/ ; DELETE FROM users",
-                db,
+            let cond_dash =
+                SqlClassifier::classify("SELECT 1 /*!50000 --1*/ ; DELETE FROM users", db);
+            assert_eq!(
+                cond_dash.detailed_kind,
+                DetailedStatementKind::Dml,
+                "{db:?}"
             );
-            assert_eq!(cond_dash.detailed_kind, DetailedStatementKind::Dml, "{db:?}");
             assert!(!cond_dash.readonly_safe, "{db:?}");
             assert!(cond_dash.is_unscoped_mutation, "{db:?}");
         }
@@ -2055,7 +2092,11 @@ mod tests {
                 "SELECT 1 FROM DUAL /* /* */ ; DELETE FROM users -- */",
                 db,
             );
-            assert_eq!(non_nested.detailed_kind, DetailedStatementKind::Dml, "{db:?}");
+            assert_eq!(
+                non_nested.detailed_kind,
+                DetailedStatementKind::Dml,
+                "{db:?}"
+            );
             assert!(!non_nested.readonly_safe, "{db:?}");
             assert!(non_nested.is_unscoped_mutation, "{db:?}");
         }
@@ -2078,10 +2119,8 @@ mod tests {
         assert_eq!(union_into.detailed_kind, DetailedStatementKind::Dml);
         assert!(!union_into.readonly_safe);
 
-        let paren_lock = SqlClassifier::classify(
-            "(SELECT * FROM users FOR UPDATE)",
-            DbType::PostgreSql,
-        );
+        let paren_lock =
+            SqlClassifier::classify("(SELECT * FROM users FOR UPDATE)", DbType::PostgreSql);
         assert!(!paren_lock.readonly_safe);
 
         let cte_lock = SqlClassifier::classify(

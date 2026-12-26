@@ -5,10 +5,8 @@
 
 use gpui_kit::{
     AnyElement, Div, ElementId, InteractiveElement as _, ParentElement as _, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _,
-    assets::IconName,
-    component::Icon,
-    div, px,
+    Stateful, StatefulInteractiveElement as _, Styled as _, assets::IconName, component::Icon, div,
+    px,
 };
 use zql_ui_shell::{
     BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_MD, ICON_SM, ICON_XS, SPACE_2XS,

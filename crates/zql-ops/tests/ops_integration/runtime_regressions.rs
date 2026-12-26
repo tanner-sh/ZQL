@@ -335,8 +335,11 @@ async fn wave2b_paged_backup_fk_order_and_sqlite_pragma_select_in_restore_and_sq
     let (dst_id, _) = env.create_sqlite_conn("paged-dst", Environment::Dev, false);
 
     // Create child table BEFORE parent (alphabetically `a_child` < `z_parent`) to test FK topological sort (P3-1)
-    env.exec(src_id, "CREATE TABLE z_parent (id INTEGER PRIMARY KEY, label TEXT)")
-        .await;
+    env.exec(
+        src_id,
+        "CREATE TABLE z_parent (id INTEGER PRIMARY KEY, label TEXT)",
+    )
+    .await;
     env.exec(
         src_id,
         "CREATE TABLE a_child (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES z_parent(id), note TEXT)",
@@ -352,7 +355,10 @@ async fn wave2b_paged_backup_fk_order_and_sqlite_pragma_select_in_restore_and_sq
     for chunk in parent_vals.chunks(200) {
         env.exec(
             src_id,
-            &format!("INSERT INTO z_parent (id, label) VALUES {}", chunk.join(",")),
+            &format!(
+                "INSERT INTO z_parent (id, label) VALUES {}",
+                chunk.join(",")
+            ),
         )
         .await;
     }
@@ -491,8 +497,11 @@ async fn wave2b_data_search_single_pool_no_deadlock_and_hard_caps() {
     let env = TestEnv::new("wave2b-data-search-pool1");
     env.services.store.update_remote_pool_settings(1).unwrap();
     let (conn_id, _) = env.create_sqlite_conn("search-pool1", Environment::Dev, false);
-    env.exec(conn_id, "CREATE TABLE big_hits (id INTEGER PRIMARY KEY, txt TEXT)")
-        .await;
+    env.exec(
+        conn_id,
+        "CREATE TABLE big_hits (id INTEGER PRIMARY KEY, txt TEXT)",
+    )
+    .await;
     let mut vals = Vec::with_capacity(1100);
     for i in 1..=1100 {
         vals.push(format!("({i}, 'needle-match-{i}')"));
@@ -506,7 +515,11 @@ async fn wave2b_data_search_single_pool_no_deadlock_and_hard_caps() {
     }
 
     // Clear metadata cache to force uncached `object_detail` with `max_pool_size == 1` (P1-8)
-    env.services.engine.metadata.invalidate_connection(conn_id).await;
+    env.services
+        .engine
+        .metadata
+        .invalidate_connection(conn_id)
+        .await;
 
     let res = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -540,14 +553,20 @@ async fn wave2b_migration_retry_runs_verification_and_data_transfer_blocks_sqlit
     let (src_id, _) = env.create_sqlite_conn("mig-src", Environment::Dev, false);
     let (dst_id, _) = env.create_sqlite_conn("mig-dst", Environment::Dev, false);
 
-    env.exec(src_id, "CREATE TABLE orders (id INTEGER PRIMARY KEY, code TEXT)")
-        .await;
+    env.exec(
+        src_id,
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, code TEXT)",
+    )
+    .await;
     env.exec(src_id, "INSERT INTO orders VALUES (1, 'A'), (2, 'B')")
         .await;
 
     // Pre-create conflicting table on target so initial Fail run marks `orders` FAILED
-    env.exec(dst_id, "CREATE TABLE orders (id INTEGER PRIMARY KEY, code TEXT)")
-        .await;
+    env.exec(
+        dst_id,
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, code TEXT)",
+    )
+    .await;
     env.exec(dst_id, "INSERT INTO orders VALUES (99, 'OLD')")
         .await;
 
@@ -587,15 +606,24 @@ async fn wave2b_migration_retry_runs_verification_and_data_transfer_blocks_sqlit
         .expect("P2-11: retry_with_confirmations must run verify_before_finish");
     assert!(verification.passed);
     assert_eq!(retried.job.verify_status.as_deref(), Some("PASSED"));
-    assert_eq!(env.query(dst_id, "SELECT COUNT(*) FROM orders").await[0][0], CellValue::Int(2));
+    assert_eq!(
+        env.query(dst_id, "SELECT COUNT(*) FROM orders").await[0][0],
+        CellValue::Int(2)
+    );
 
     // P2-13: DataTransferService rejects SQLite source BLOB column (previously bypassed when type_name == None)
-    env.exec(src_id, "CREATE TABLE blob_src (id INTEGER PRIMARY KEY, raw BLOB)")
-        .await;
+    env.exec(
+        src_id,
+        "CREATE TABLE blob_src (id INTEGER PRIMARY KEY, raw BLOB)",
+    )
+    .await;
     env.exec(src_id, "INSERT INTO blob_src VALUES (1, X'DEADBEEF')")
         .await;
-    env.exec(dst_id, "CREATE TABLE blob_dst (id INTEGER PRIMARY KEY, raw TEXT)")
-        .await;
+    env.exec(
+        dst_id,
+        "CREATE TABLE blob_dst (id INTEGER PRIMARY KEY, raw TEXT)",
+    )
+    .await;
     let blob_err = env
         .services
         .ops
@@ -828,6 +856,12 @@ async fn wave2b_backup_mount_reuse_retention_scope_url_sanitization_and_cancel_p
     );
     let (s1, _) = r1.expect("snapshot 1");
     let (s2, _) = r2.expect("snapshot 2");
-    assert_eq!(s1.snapshot.id, s2.snapshot.id, "identical concurrent snapshots should deduplicate");
-    assert!(s1.deduplicated != s2.deduplicated, "exactly one concurrent capture should be deduplicated");
+    assert_eq!(
+        s1.snapshot.id, s2.snapshot.id,
+        "identical concurrent snapshots should deduplicate"
+    );
+    assert!(
+        s1.deduplicated != s2.deduplicated,
+        "exactly one concurrent capture should be deduplicated"
+    );
 }

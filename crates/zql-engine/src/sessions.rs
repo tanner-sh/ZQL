@@ -5,18 +5,18 @@ use crate::i18n::sql::{
     format_read_blocking_sessions_failed,
 };
 use crate::pool::PoolRegistry;
-use zql_core::blocking_chain::{analyze_blocking, BlockingAnalysis};
+use zql_core::blocking_chain::{BlockingAnalysis, analyze_blocking};
 use zql_core::{
     CellValue, DatabaseSession, DatabaseSessionPage, DbType, ErrorCode, ExecutionGuard,
     SessionBlock, StatementKind, ZqlError, ZqlResult,
 };
 
 const MAX_SESSION_SQL_CHARS: usize = 4000;
-use zql_dialects::DialectRegistry;
-use zql_store::{NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+use zql_dialects::DialectRegistry;
+use zql_store::{NewAuditEvent, Store};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -47,7 +47,9 @@ impl DatabaseSessionService {
     /// List active sessions and direct lock-blocking edges (with graceful degradation if blocking query lacks privileges).
     pub async fn inspect_sessions(&self, connection_id: i64) -> ZqlResult<SessionOverview> {
         let profile = self.store.get_connection(connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
 
         let Some(active_sql) = dialect.active_sessions_sql() else {
             let page = DatabaseSessionPage {
@@ -172,7 +174,9 @@ impl DatabaseSessionService {
             &[],
             true,
         )?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         if !dialect.supports_kill_session() {
             return Err(ZqlError::new(
                 400,
@@ -180,13 +184,16 @@ impl DatabaseSessionService {
                 format_kill_session_unsupported(profile.db_type),
             ));
         }
-        let kill_sql = dialect.kill_session_sql(session_id).ok_or_else(|| {
-            ZqlError::bad_request(format_invalid_session_id(session_id))
-        })?;
+        let kill_sql = dialect
+            .kill_session_sql(session_id)
+            .ok_or_else(|| ZqlError::bad_request(format_invalid_session_id(session_id)))?;
 
         let pooled = self.pools.borrow(connection_id).await?;
         let is_pg_terminate = profile.db_type == DbType::PostgreSql
-            || kill_sql.trim_start().to_ascii_uppercase().starts_with("SELECT ");
+            || kill_sql
+                .trim_start()
+                .to_ascii_uppercase()
+                .starts_with("SELECT ");
         if is_pg_terminate {
             let res = pooled
                 .session()
@@ -380,17 +387,25 @@ for raw in sys.stdin:
         let ov = svc.inspect_sessions(pg.id).await.unwrap();
         assert_eq!(ov.page.sessions.len(), 2);
         // Long SQL truncated to 4000 chars + "..."
-        assert_eq!(ov.page.sessions[0].sql.as_deref().unwrap().chars().count(), 4003);
+        assert_eq!(
+            ov.page.sessions[0].sql.as_deref().unwrap().chars().count(),
+            4003
+        );
         // Self-blocking edge (101 -> 101) filtered out, keeping only 202 -> 101
         assert_eq!(ov.page.blocks.len(), 1);
         assert_eq!(ov.page.blocks[0].blocked_session_id, "202");
         assert_eq!(ov.page.blocks[0].blocking_session_id, "101");
 
         // pg_terminate_backend(101) -> true succeeds
-        svc.kill_session(pg.id, "101", None, "tester").await.unwrap();
+        svc.kill_session(pg.id, "101", None, "tester")
+            .await
+            .unwrap();
 
         // pg_terminate_backend(999) -> false MUST return SessionKillFailed error!
-        let err = svc.kill_session(pg.id, "999", None, "tester").await.unwrap_err();
+        let err = svc
+            .kill_session(pg.id, "999", None, "tester")
+            .await
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::SessionKillFailed);
 
         let _ = std::fs::remove_dir_all(dir);

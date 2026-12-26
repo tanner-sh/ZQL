@@ -160,9 +160,11 @@ impl MigrationEngine {
         let item = self.get_artifact(id)?;
         let path = self.package_path(&item)?;
         let locale = zql_core::i18n::current_locale();
-        tokio::task::spawn_blocking(move || zql_core::i18n::with_locale(locale, || check_digest(&item)))
-            .await
-            .map_err(|_| ZqlError::internal(MigrationMsg::PackageVerifyTaskFailed.text()))??;
+        tokio::task::spawn_blocking(move || {
+            zql_core::i18n::with_locale(locale, || check_digest(&item))
+        })
+        .await
+        .map_err(|_| ZqlError::internal(MigrationMsg::PackageVerifyTaskFailed.text()))??;
         tokio::fs::File::open(path)
             .await
             .map_err(|_| ZqlError::bad_request(MigrationMsg::PackageReadFailed.text()))

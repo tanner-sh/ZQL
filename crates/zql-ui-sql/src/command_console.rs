@@ -12,6 +12,9 @@ use gpui_kit::{
     },
     div, px, uniform_list,
 };
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use zql_core::i18n::Locale;
 use zql_core::{CompilationError, ErrorCode, StatusKind, WorkspaceStatus};
 use zql_dialects::SqlSplitter;
@@ -25,9 +28,6 @@ use zql_ui_shell::{
     shortcuts::{ExecuteScript, ExecuteSql},
     status_beacon, tinted_badge, workspace_toolbar, zql_icon_button, zql_tool_button,
 };
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 /// 命令窗口日志条数上限（环形淘汰最旧条目，防止大脚本日志无限膨胀）。
 const MAX_CONSOLE_LOG_ENTRIES: usize = 2_000;
@@ -105,48 +105,49 @@ impl CommandConsoleView {
             st
         });
         let tid_for_sub = tab_id.clone();
-        let app_sub = cx.subscribe(&app_state, move |this, _, ev: &WorkbenchEvent, cx| match ev {
-            WorkbenchEvent::ActivateTab(id) if id == &tid_for_sub => {
-                this.sync_header_dock(cx);
-                cx.notify();
-            }
-            WorkbenchEvent::CloseTab(id) if id == &tid_for_sub => {
-                if this.running {
-                    this.cancel_script(cx);
+        let app_sub = cx.subscribe(
+            &app_state,
+            move |this, _, ev: &WorkbenchEvent, cx| match ev {
+                WorkbenchEvent::ActivateTab(id) if id == &tid_for_sub => {
+                    this.sync_header_dock(cx);
+                    cx.notify();
                 }
-                let tid = this.tab_id.clone();
-                this.app_state.update(cx, |s, _| {
-                    s.clear_tab_running_guards(&tid);
-                });
-            }
-            WorkbenchEvent::LanguageChanged(_) => {
-                this.sync_header_dock(cx);
-                cx.notify();
-            }
-            WorkbenchEvent::HeaderDockActionClicked(action_id)
-                if this.app_state.read(cx).active_tab_id.as_ref() == Some(&this.tab_id) =>
-            {
-                match action_id.as_str() {
-                    "cmd.run" => this.run_script(cx),
-                    "cmd.cancel" => this.cancel_script(cx),
-                    "cmd.on_error.stop" => this.set_on_error(CommandOnError::Stop, cx),
-                    "cmd.on_error.continue" => this.set_on_error(CommandOnError::Continue, cx),
-                    "cmd.clear" => {
-                        this.logs.clear();
-                        this.located_line = None;
-                        this.sync_header_dock(cx);
-                        cx.notify();
+                WorkbenchEvent::CloseTab(id) if id == &tid_for_sub => {
+                    if this.running {
+                        this.cancel_script(cx);
                     }
-                    _ => {}
+                    let tid = this.tab_id.clone();
+                    this.app_state.update(cx, |s, _| {
+                        s.clear_tab_running_guards(&tid);
+                    });
                 }
-            }
-            _ => {}
-        });
+                WorkbenchEvent::LanguageChanged(_) => {
+                    this.sync_header_dock(cx);
+                    cx.notify();
+                }
+                WorkbenchEvent::HeaderDockActionClicked(action_id)
+                    if this.app_state.read(cx).active_tab_id.as_ref() == Some(&this.tab_id) =>
+                {
+                    match action_id.as_str() {
+                        "cmd.run" => this.run_script(cx),
+                        "cmd.cancel" => this.cancel_script(cx),
+                        "cmd.on_error.stop" => this.set_on_error(CommandOnError::Stop, cx),
+                        "cmd.on_error.continue" => this.set_on_error(CommandOnError::Continue, cx),
+                        "cmd.clear" => {
+                            this.logs.clear();
+                            this.located_line = None;
+                            this.sync_header_dock(cx);
+                            cx.notify();
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            },
+        );
         let tid_for_content = tab_id.clone();
         let state_for_content = app_state.clone();
-        let last_synced_sql = std::cell::RefCell::new(
-            editor_state.read(cx).value().to_string(),
-        );
+        let last_synced_sql = std::cell::RefCell::new(editor_state.read(cx).value().to_string());
         let editor_obs = cx.observe(&editor_state, move |_, ed, cx| {
             let cur = ed.read(cx).value().to_string();
             if *last_synced_sql.borrow() != cur {
@@ -341,7 +342,12 @@ impl CommandConsoleView {
             .read(cx)
             .connection_by_id(self.connection_id)
             .map(|c| (c.db_type, c.name.clone()))
-            .unwrap_or_else(|| (zql_core::DbType::Sqlite, format!("conn#{}", self.connection_id)));
+            .unwrap_or_else(|| {
+                (
+                    zql_core::DbType::Sqlite,
+                    format!("conn#{}", self.connection_id),
+                )
+            });
         let spans = SqlSplitter::split(&script, db_type, None);
         if spans.is_empty() {
             return;
@@ -425,8 +431,14 @@ impl CommandConsoleView {
                         .spawn(async move { eng.sql.execute(&req, false).await })
                         .await;
                     let elapsed_ms = t0.elapsed().as_millis() as u64;
-                    let preview: String =
-                        span.sql.lines().next().unwrap_or("").chars().take(120).collect();
+                    let preview: String = span
+                        .sql
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(120)
+                        .collect();
 
                     let cur_locale = app_state.read_with(cx, |s, _| s.locale());
                     match res {
@@ -571,8 +583,7 @@ impl CommandConsoleView {
                     break;
                 };
                 let failed = !entry.ok;
-                let should_flush_now =
-                    failed || last_ui_flush.elapsed() >= CONSOLE_LOG_BATCH_FLUSH;
+                let should_flush_now = failed || last_ui_flush.elapsed() >= CONSOLE_LOG_BATCH_FLUSH;
                 let keep_going = this
                     .update(cx, |this, cx| {
                         if this.run_id != current_run_id {
@@ -714,10 +725,10 @@ impl Render for CommandConsoleView {
         let viewport_h: f32 = viewport.height.into();
         let is_wide = viewport_w >= WIDE_DOCK_BREAKPOINT;
         let inline_toolbar_h = if is_wide { 0.0 } else { TOOLBAR_HEIGHT };
-        let top_chrome_h =
-            SHELL_INSET + TAB_STRIP_HEIGHT + inline_toolbar_h + BREADCRUMB_HEIGHT;
-        let available_h =
-            (viewport_h - (SHELL_VERTICAL_CHROME + inline_toolbar_h + BREADCRUMB_HEIGHT)).max(220.0);
+        let top_chrome_h = SHELL_INSET + TAB_STRIP_HEIGHT + inline_toolbar_h + BREADCRUMB_HEIGHT;
+        let available_h = (viewport_h
+            - (SHELL_VERTICAL_CHROME + inline_toolbar_h + BREADCRUMB_HEIGHT))
+            .max(220.0);
         let has_log_output = !self.logs.is_empty() || self.running;
         let compact_clear = viewport_w < 1000.0 || locale == Locale::En;
 
@@ -1083,12 +1094,11 @@ impl Render for CommandConsoleView {
                                                         .cursor_pointer()
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
-                                                                this.located_line =
-                                                                    Some(start_ln);
+                                                                this.located_line = Some(start_ln);
                                                                 this.sync_header_dock(cx);
-                                                                let line_0 =
-                                                                    start_ln.saturating_sub(1)
-                                                                        as u32;
+                                                                let line_0 = start_ln
+                                                                    .saturating_sub(1)
+                                                                    as u32;
                                                                 this.editor_state.update(
                                                                     cx,
                                                                     |ed, cx| {
@@ -1207,8 +1217,8 @@ impl Render for CommandConsoleView {
             );
 
         let use_compact_empty = !has_log_output && !self.user_resized_empty;
-        let editor_px = (available_h * self.editor_split_ratio)
-            .clamp(120.0, (available_h - 100.0).max(120.0));
+        let editor_px =
+            (available_h * self.editor_split_ratio).clamp(120.0, (available_h - 100.0).max(120.0));
 
         let mut root = div()
             .id("cmd-console-root")
@@ -1309,7 +1319,14 @@ impl Render for CommandConsoleView {
                     cx.notify();
                 }),
             ))
-            .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(log_panel))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(log_panel),
+            )
         }
     }
 }
@@ -1557,7 +1574,11 @@ mod tests {
                 !state.read(cx).is_tab_running_guarded(&tab_id),
                 "running guard must be cleared after completion"
             );
-            assert_eq!(c.logs.len(), 1, "selection execution must run only selected statement");
+            assert_eq!(
+                c.logs.len(),
+                1,
+                "selection execution must run only selected statement"
+            );
             assert!(c.logs[0].ok);
             assert_eq!(
                 c.logs[0].start_line, 2,
@@ -1632,7 +1653,10 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         cx.update(|cx| {
-            assert!(!cmd.read(cx).is_running(), "CloseTab must cancel running script");
+            assert!(
+                !cmd.read(cx).is_running(),
+                "CloseTab must cancel running script"
+            );
             assert!(
                 !state.read(cx).is_tab_running_guarded(&tab_id),
                 "CloseTab must clear command_console running guard"

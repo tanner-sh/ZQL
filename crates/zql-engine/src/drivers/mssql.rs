@@ -1,25 +1,27 @@
+use super::{
+    ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult, parse_endpoint,
+    sanitize_jdbc_url_for_display,
+};
 use crate::i18n::drivers::{
     DriverMsg, format_mssql_exec_failed, format_mssql_parse_url_failed, format_mssql_tcp_failed,
     format_mssql_tds_handshake_failed, format_sql_timeout,
 };
-use super::{
-    parse_endpoint, sanitize_jdbc_url_for_display, ConnectParams, DatabaseServerInfo, DbSession,
-    RawObjectSummary, RawQueryResult,
-};
 use async_trait::async_trait;
-use zql_core::{
-    CellValue, ColumnInfo, DbType, ErrorCode, ExtraResultSet, ForeignKeyInfo, IndexInfo,
-    ResultColumn, ZqlError, ZqlResult,
-};
 use futures::TryStreamExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, FromSql, Query, QueryItem};
+use tiberius::{
+    AuthMethod, Client, ColumnData, Config, EncryptionLevel, FromSql, Query, QueryItem,
+};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use tokio_util::sync::CancellationToken;
+use zql_core::{
+    CellValue, ColumnInfo, DbType, ErrorCode, ExtraResultSet, ForeignKeyInfo, IndexInfo,
+    ResultColumn, ZqlError, ZqlResult,
+};
 
 const MAX_EXTRA_RESULT_SETS: usize = 20;
 
@@ -69,8 +71,9 @@ pub(crate) fn parse_mssql_tls_flags(params: &HashMap<String, String>) -> (bool, 
     };
     let trust_cert = get_ci("trustServerCertificate")
         .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
-    let encrypt_disabled = get_ci("encrypt")
-        .is_some_and(|v| v.eq_ignore_ascii_case("false") || v == "0" || v.eq_ignore_ascii_case("no"));
+    let encrypt_disabled = get_ci("encrypt").is_some_and(|v| {
+        v.eq_ignore_ascii_case("false") || v == "0" || v.eq_ignore_ascii_case("no")
+    });
     (trust_cert, encrypt_disabled)
 }
 
@@ -112,25 +115,29 @@ impl MsSqlSession {
             })?;
         tcp.set_nodelay(true).ok();
 
-        let mut client = tokio::time::timeout(connect_timeout, Client::connect(config, tcp.compat_write()))
-            .await
-            .map_err(|_| {
-                ZqlError::new(
-                    504,
-                    ErrorCode::ConnectionTestFailed,
-                    DriverMsg::MsSqlHandshakeTimeout.text(),
-                )
-            })?
-            .map_err(|e| {
-                ZqlError::new(
-                    502,
-                    ErrorCode::ConnectionTestFailed,
-                    format_mssql_tds_handshake_failed(e),
-                )
-            })?;
+        let mut client =
+            tokio::time::timeout(connect_timeout, Client::connect(config, tcp.compat_write()))
+                .await
+                .map_err(|_| {
+                    ZqlError::new(
+                        504,
+                        ErrorCode::ConnectionTestFailed,
+                        DriverMsg::MsSqlHandshakeTimeout.text(),
+                    )
+                })?
+                .map_err(|e| {
+                    ZqlError::new(
+                        502,
+                        ErrorCode::ConnectionTestFailed,
+                        format_mssql_tds_handshake_failed(e),
+                    )
+                })?;
 
         let spid_fut = async {
-            let stream = client.simple_query("SELECT CAST(@@SPID AS INT)").await.ok()?;
+            let stream = client
+                .simple_query("SELECT CAST(@@SPID AS INT)")
+                .await
+                .ok()?;
             stream
                 .into_row()
                 .await
@@ -344,12 +351,7 @@ fn is_mssql_batch_first_ddl(sql: &str) -> bool {
         break;
     }
 
-    let is_prog_obj = |w: &str| {
-        matches!(
-            w,
-            "VIEW" | "PROCEDURE" | "PROC" | "FUNCTION" | "TRIGGER"
-        )
-    };
+    let is_prog_obj = |w: &str| matches!(w, "VIEW" | "PROCEDURE" | "PROC" | "FUNCTION" | "TRIGGER");
     match words.as_slice() {
         [w0, w1, ..] if w0 == "CREATE" && (is_prog_obj(w1) || w1 == "SCHEMA") => true,
         [w0, w1, ..] if w0 == "ALTER" && is_prog_obj(w1) => true,
@@ -513,15 +515,13 @@ fn from_tds_col(data: &ColumnData<'_>) -> CellValue {
 
 /// Fast-path SQL Server object listing query: skips `sys.extended_properties` join and
 /// executes without a 5,000-row cap (`max_rows = 0`) so large schemas are never silently truncated.
-pub(crate) const MSSQL_LIST_OBJECTS_SQL: &str =
-    "SELECT s.name, o.name, CASE o.type WHEN 'V' THEN 'VIEW' ELSE 'TABLE' END \
+pub(crate) const MSSQL_LIST_OBJECTS_SQL: &str = "SELECT s.name, o.name, CASE o.type WHEN 'V' THEN 'VIEW' ELSE 'TABLE' END \
      FROM sys.objects o \
      JOIN sys.schemas s ON s.schema_id = o.schema_id \
      WHERE o.type IN ('U','V') AND s.name = COALESCE(@P1, SCHEMA_NAME()) ORDER BY o.type, o.name";
 
 /// On-demand batch table/view remarks query for SQL Server (`MS_Description`).
-pub(crate) const MSSQL_LIST_OBJECT_REMARKS_SQL: &str =
-    "SELECT o.name, CAST(ep.value AS NVARCHAR(4000)) \
+pub(crate) const MSSQL_LIST_OBJECT_REMARKS_SQL: &str = "SELECT o.name, CAST(ep.value AS NVARCHAR(4000)) \
      FROM sys.objects o \
      JOIN sys.schemas s ON s.schema_id = o.schema_id \
      JOIN sys.extended_properties ep \
@@ -597,7 +597,11 @@ impl DbSession for MsSqlSession {
     async fn ping(&self) -> ZqlResult<()> {
         let mut client = self.client.lock().await;
         let fut = async {
-            client.simple_query("SELECT 1").await?.into_results().await?;
+            client
+                .simple_query("SELECT 1")
+                .await?
+                .into_results()
+                .await?;
             Ok::<(), tiberius::error::Error>(())
         };
         match tokio::time::timeout(std::time::Duration::from_secs(10), fut).await {
@@ -609,7 +613,11 @@ impl DbSession for MsSqlSession {
             Err(_) => {
                 self.broken.store(true, Ordering::Release);
                 self.spawn_server_kill();
-                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(10)))
+                Err(ZqlError::new(
+                    408,
+                    ErrorCode::SqlTimeout,
+                    format_sql_timeout(10),
+                ))
             }
         }
     }
@@ -629,7 +637,11 @@ impl DbSession for MsSqlSession {
             Err(_) => {
                 self.broken.store(true, Ordering::Release);
                 self.spawn_server_kill();
-                return Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(10)));
+                return Err(ZqlError::new(
+                    408,
+                    ErrorCode::SqlTimeout,
+                    format_sql_timeout(10),
+                ));
             }
         };
         let (ver, ns, user) = row
@@ -691,7 +703,9 @@ impl DbSession for MsSqlSession {
                     QueryItem::Metadata(meta) => {
                         if !meta.columns().is_empty() {
                             let ridx = meta.result_index();
-                            if !sets_cols.contains_key(&ridx) && order.len() <= MAX_EXTRA_RESULT_SETS {
+                            if !sets_cols.contains_key(&ridx)
+                                && order.len() <= MAX_EXTRA_RESULT_SETS
+                            {
                                 order.push(ridx);
                                 let col_len = meta.columns().len();
                                 sets_cols.insert(ridx, build_tds_columns(meta.columns()));
@@ -706,7 +720,8 @@ impl DbSession for MsSqlSession {
                     }
                     QueryItem::Row(row) => {
                         let ridx = row.result_index();
-                        if let std::collections::hash_map::Entry::Vacant(e) = sets_cols.entry(ridx) {
+                        if let std::collections::hash_map::Entry::Vacant(e) = sets_cols.entry(ridx)
+                        {
                             if order.len() > MAX_EXTRA_RESULT_SETS {
                                 continue;
                             }
@@ -726,7 +741,8 @@ impl DbSession for MsSqlSession {
                     }
                 }
             }
-            let mut collected: Vec<(Vec<ResultColumn>, zql_core::CellRows, bool)> = Vec::with_capacity(order.len());
+            let mut collected: Vec<(Vec<ResultColumn>, zql_core::CellRows, bool)> =
+                Vec::with_capacity(order.len());
             for ridx in order {
                 let cols = sets_cols.remove(&ridx).unwrap_or_default();
                 let rows = sets_rows.remove(&ridx).unwrap_or_default();
@@ -842,13 +858,15 @@ impl DbSession for MsSqlSession {
                             has_more = true;
                             continue;
                         }
-                        let vals: Vec<CellValue> = row.into_iter().map(|c| from_tds_col(&c)).collect();
+                        let vals: Vec<CellValue> =
+                            row.into_iter().map(|c| from_tds_col(&c)).collect();
                         batch.push(vals);
                         total_rows += 1;
 
                         if batch.len() >= step {
                             let cols_arc = columns.clone().unwrap_or_else(|| Arc::new(Vec::new()));
-                            let out = std::mem::replace(&mut batch, Vec::with_capacity(step.min(4096)));
+                            let out =
+                                std::mem::replace(&mut batch, Vec::with_capacity(step.min(4096)));
                             if tx
                                 .send(super::QueryBatch {
                                     columns: cols_arc,
@@ -925,7 +943,11 @@ impl DbSession for MsSqlSession {
         let use_simple_batch = params.is_empty() && is_mssql_batch_first_ddl(&translated);
         let fut = async {
             if use_simple_batch {
-                client.simple_query(&translated).await?.into_results().await?;
+                client
+                    .simple_query(&translated)
+                    .await?
+                    .into_results()
+                    .await?;
                 return Ok::<i64, tiberius::error::Error>(0);
             }
             let mut q = Query::new(&translated);
@@ -976,7 +998,11 @@ impl DbSession for MsSqlSession {
             Err(_) => {
                 self.broken.store(true, Ordering::Release);
                 self.spawn_server_kill();
-                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(30)))
+                Err(ZqlError::new(
+                    408,
+                    ErrorCode::SqlTimeout,
+                    format_sql_timeout(30),
+                ))
             }
         }
     }
@@ -995,13 +1021,23 @@ impl DbSession for MsSqlSession {
             Err(_) => {
                 self.broken.store(true, Ordering::Release);
                 self.spawn_server_kill();
-                Err(ZqlError::new(408, ErrorCode::SqlTimeout, format_sql_timeout(15)))
+                Err(ZqlError::new(
+                    408,
+                    ErrorCode::SqlTimeout,
+                    format_sql_timeout(15),
+                ))
             }
         }
     }
     async fn current_namespace(&self) -> ZqlResult<Option<String>> {
-        let res = self.execute_query("SELECT SCHEMA_NAME()", &[], 1, 15, CancellationToken::new()).await?;
-        Ok(res.rows.first().and_then(|r| r.first()).map(|v| v.as_display_string()))
+        let res = self
+            .execute_query("SELECT SCHEMA_NAME()", &[], 1, 15, CancellationToken::new())
+            .await?;
+        Ok(res
+            .rows
+            .first()
+            .and_then(|r| r.first())
+            .map(|v| v.as_display_string()))
     }
     async fn activate_namespace(&self, namespace: &str) -> ZqlResult<()> {
         if self.current_namespace().await?.as_deref() == Some(namespace) {
@@ -1021,7 +1057,11 @@ impl DbSession for MsSqlSession {
                 CancellationToken::new(),
             )
             .await?;
-        Ok(res.rows.into_iter().filter_map(|r| r.into_iter().next().map(|v| v.as_display_string())).collect())
+        Ok(res
+            .rows
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().map(|v| v.as_display_string()))
+            .collect())
     }
     async fn list_objects(&self, namespace: Option<&str>) -> ZqlResult<Vec<RawObjectSummary>> {
         let ns_param = namespace.map(CellValue::from).unwrap_or(CellValue::Null);
@@ -1076,7 +1116,11 @@ impl DbSession for MsSqlSession {
             })
             .collect())
     }
-    async fn inspect_columns(&self, namespace: Option<&str>, table: &str) -> ZqlResult<Vec<ColumnInfo>> {
+    async fn inspect_columns(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> ZqlResult<Vec<ColumnInfo>> {
         let ns_param = namespace.map(CellValue::from).unwrap_or(CellValue::Null);
         let tbl_param = CellValue::from(table);
         let pk_res = self
@@ -1101,7 +1145,11 @@ impl DbSession for MsSqlSession {
             .map(|r| {
                 r.rows
                     .into_iter()
-                    .filter_map(|row| row.into_iter().next().map(|v| v.as_display_string().to_lowercase()))
+                    .filter_map(|row| {
+                        row.into_iter()
+                            .next()
+                            .map(|v| v.as_display_string().to_lowercase())
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -1134,7 +1182,8 @@ impl DbSession for MsSqlSession {
                 let max_length = cell_as_i64(r.get(2));
                 let precision = cell_as_i64(r.get(3));
                 let scale = cell_as_i64(r.get(4));
-                let is_user_defined = matches!(r.get(5), Some(CellValue::Bool(true) | CellValue::Int(1)));
+                let is_user_defined =
+                    matches!(r.get(5), Some(CellValue::Bool(true) | CellValue::Int(1)));
                 let (type_name, column_size, decimal_digits) = format_mssql_column_type(
                     &base_type,
                     max_length,
@@ -1148,9 +1197,15 @@ impl DbSession for MsSqlSession {
                     column_size,
                     decimal_digits,
                     nullable: matches!(r.get(6), Some(CellValue::Bool(true) | CellValue::Int(1))),
-                    default_value: r.get(8).filter(|v| !v.is_null()).map(|v| v.as_display_string()),
+                    default_value: r
+                        .get(8)
+                        .filter(|v| !v.is_null())
+                        .map(|v| v.as_display_string()),
                     primary_key: is_pk,
-                    auto_increment: matches!(r.get(7), Some(CellValue::Bool(true) | CellValue::Int(1))),
+                    auto_increment: matches!(
+                        r.get(7),
+                        Some(CellValue::Bool(true) | CellValue::Int(1))
+                    ),
                     remarks: r
                         .get(9)
                         .filter(|v| !v.is_null())
@@ -1161,7 +1216,11 @@ impl DbSession for MsSqlSession {
             })
             .collect())
     }
-    async fn inspect_indexes(&self, namespace: Option<&str>, table: &str) -> ZqlResult<Vec<IndexInfo>> {
+    async fn inspect_indexes(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> ZqlResult<Vec<IndexInfo>> {
         let ns_param = namespace.map(CellValue::from).unwrap_or(CellValue::Null);
         let res = self
             .execute_query(
@@ -1182,13 +1241,24 @@ impl DbSession for MsSqlSession {
         let mut order = Vec::new();
         let mut map: HashMap<String, IndexInfo> = HashMap::new();
         for r in res.rows {
-            let Some(name) = r.first().filter(|v| !v.is_null()).map(|v| v.as_display_string()) else {
+            let Some(name) = r
+                .first()
+                .filter(|v| !v.is_null())
+                .map(|v| v.as_display_string())
+            else {
                 continue;
             };
             let unique = matches!(r.get(1), Some(CellValue::Bool(true) | CellValue::Int(1)));
             let is_pk = matches!(r.get(2), Some(CellValue::Bool(true) | CellValue::Int(1)));
-            let ty = r.get(3).filter(|v| !v.is_null()).map(|v| v.as_display_string());
-            let Some(col) = r.get(4).filter(|v| !v.is_null()).map(|v| v.as_display_string()) else {
+            let ty = r
+                .get(3)
+                .filter(|v| !v.is_null())
+                .map(|v| v.as_display_string());
+            let Some(col) = r
+                .get(4)
+                .filter(|v| !v.is_null())
+                .map(|v| v.as_display_string())
+            else {
                 continue;
             };
             if let Some(existing) = map.get_mut(&name) {
@@ -1209,7 +1279,11 @@ impl DbSession for MsSqlSession {
         }
         Ok(order.into_iter().filter_map(|k| map.remove(&k)).collect())
     }
-    async fn inspect_foreign_keys(&self, namespace: Option<&str>, table: &str) -> ZqlResult<Vec<ForeignKeyInfo>> {
+    async fn inspect_foreign_keys(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> ZqlResult<Vec<ForeignKeyInfo>> {
         let ns_param = namespace.map(CellValue::from).unwrap_or(CellValue::Null);
         let res = self
             .execute_query(
@@ -1235,9 +1309,15 @@ impl DbSession for MsSqlSession {
             .into_iter()
             .filter_map(|r| {
                 Some(ForeignKeyInfo {
-                    name: r.first().filter(|v| !v.is_null()).map(|v| v.as_display_string()),
+                    name: r
+                        .first()
+                        .filter(|v| !v.is_null())
+                        .map(|v| v.as_display_string()),
                     column: r.get(1)?.as_display_string(),
-                    referenced_schema: r.get(2).filter(|v| !v.is_null()).map(|v| v.as_display_string()),
+                    referenced_schema: r
+                        .get(2)
+                        .filter(|v| !v.is_null())
+                        .map(|v| v.as_display_string()),
                     referenced_table: r.get(3)?.as_display_string(),
                     referenced_column: r.get(4)?.as_display_string(),
                 })
@@ -1248,9 +1328,7 @@ impl DbSession for MsSqlSession {
         &self,
         namespace: Option<&str>,
     ) -> ZqlResult<Option<super::SchemaColumnsAndFks>> {
-        let ns_param = namespace
-            .map(CellValue::from)
-            .unwrap_or(CellValue::Null);
+        let ns_param = namespace.map(CellValue::from).unwrap_or(CellValue::Null);
         let pk_res = self
             .execute_query(
                 "SELECT tc.TABLE_NAME, kcu.COLUMN_NAME \
@@ -1313,31 +1391,36 @@ impl DbSession for MsSqlSession {
             let max_length = cell_as_i64(r.get(3));
             let precision = cell_as_i64(r.get(4));
             let scale = cell_as_i64(r.get(5));
-            let is_user_defined = matches!(r.get(6), Some(CellValue::Bool(true) | CellValue::Int(1)));
-            let (type_name, column_size, decimal_digits) = format_mssql_column_type(
-                &base_type,
-                max_length,
-                precision,
-                scale,
-                is_user_defined,
-            );
+            let is_user_defined =
+                matches!(r.get(6), Some(CellValue::Bool(true) | CellValue::Int(1)));
+            let (type_name, column_size, decimal_digits) =
+                format_mssql_column_type(&base_type, max_length, precision, scale, is_user_defined);
             let is_pk = pk_set.contains(&(table_name.to_lowercase(), name.to_lowercase()));
-            cols_by_table.entry(table_name).or_default().push(ColumnInfo {
-                name,
-                type_name,
-                column_size,
-                decimal_digits,
-                nullable: matches!(r.get(7), Some(CellValue::Bool(true) | CellValue::Int(1))),
-                default_value: r.get(9).filter(|v| !v.is_null()).map(|v| v.as_display_string()),
-                primary_key: is_pk,
-                auto_increment: matches!(r.get(8), Some(CellValue::Bool(true) | CellValue::Int(1))),
-                remarks: r
-                    .get(10)
-                    .filter(|v| !v.is_null())
-                    .map(|v| v.as_display_string())
-                    .filter(|s| !s.is_empty()),
-                extra: None,
-            });
+            cols_by_table
+                .entry(table_name)
+                .or_default()
+                .push(ColumnInfo {
+                    name,
+                    type_name,
+                    column_size,
+                    decimal_digits,
+                    nullable: matches!(r.get(7), Some(CellValue::Bool(true) | CellValue::Int(1))),
+                    default_value: r
+                        .get(9)
+                        .filter(|v| !v.is_null())
+                        .map(|v| v.as_display_string()),
+                    primary_key: is_pk,
+                    auto_increment: matches!(
+                        r.get(8),
+                        Some(CellValue::Bool(true) | CellValue::Int(1))
+                    ),
+                    remarks: r
+                        .get(10)
+                        .filter(|v| !v.is_null())
+                        .map(|v| v.as_display_string())
+                        .filter(|s| !s.is_empty()),
+                    extra: None,
+                });
         }
 
         let fk_res = self
@@ -1368,24 +1451,32 @@ impl DbSession for MsSqlSession {
             let (Some(col), Some(ref_tbl), Some(ref_col)) = (r.get(2), r.get(4), r.get(5)) else {
                 continue;
             };
-            fks_by_table.entry(table_name).or_default().push(ForeignKeyInfo {
-                name: r.get(1).filter(|v| !v.is_null()).map(|v| v.as_display_string()),
-                column: col.as_display_string(),
-                referenced_schema: r
-                    .get(3)
-                    .filter(|v| !v.is_null())
-                    .map(|v| v.as_display_string()),
-                referenced_table: ref_tbl.as_display_string(),
-                referenced_column: ref_col.as_display_string(),
-            });
+            fks_by_table
+                .entry(table_name)
+                .or_default()
+                .push(ForeignKeyInfo {
+                    name: r
+                        .get(1)
+                        .filter(|v| !v.is_null())
+                        .map(|v| v.as_display_string()),
+                    column: col.as_display_string(),
+                    referenced_schema: r
+                        .get(3)
+                        .filter(|v| !v.is_null())
+                        .map(|v| v.as_display_string()),
+                    referenced_table: ref_tbl.as_display_string(),
+                    referenced_column: ref_col.as_display_string(),
+                });
         }
 
         Ok(Some((cols_by_table, fks_by_table)))
     }
-    async fn inspect_ddl(&self, namespace: Option<&str>, object_name: &str) -> ZqlResult<Option<String>> {
-        let ns_param = namespace
-            .map(CellValue::from)
-            .unwrap_or(CellValue::Null);
+    async fn inspect_ddl(
+        &self,
+        namespace: Option<&str>,
+        object_name: &str,
+    ) -> ZqlResult<Option<String>> {
+        let ns_param = namespace.map(CellValue::from).unwrap_or(CellValue::Null);
         let res = self
             .execute_query(
                 "SELECT m.definition \
@@ -1464,12 +1555,16 @@ mod tests {
             480,
         ))));
         match dto_val {
-            CellValue::String(s) => assert!(s.contains("2025-01-01") && s.contains("+08:00"), "got {s}"),
+            CellValue::String(s) => {
+                assert!(s.contains("2025-01-01") && s.contains("+08:00"), "got {s}")
+            }
             other => panic!("expected String for DateTimeOffset, got {other:?}"),
         }
 
         // Numeric
-        let num_val = from_tds_col(&ColumnData::Numeric(Some(Numeric::new_with_scale(12345, 2))));
+        let num_val = from_tds_col(&ColumnData::Numeric(Some(Numeric::new_with_scale(
+            12345, 2,
+        ))));
         assert_eq!(num_val, CellValue::String("123.45".into()));
 
         // Explicit None returns Null
@@ -1479,14 +1574,24 @@ mod tests {
 
     #[test]
     fn f01_detects_mssql_batch_first_ddl_with_leading_comments() {
-        assert!(is_mssql_batch_first_ddl("CREATE VIEW dbo.v_test AS SELECT 1"));
-        assert!(is_mssql_batch_first_ddl("/* comment */\n-- header\nCREATE OR ALTER PROCEDURE dbo.p_test AS BEGIN SELECT 1 END"));
-        assert!(is_mssql_batch_first_ddl("CREATE FUNCTION dbo.fn_add(@a INT) RETURNS INT AS BEGIN RETURN @a + 1 END"));
-        assert!(is_mssql_batch_first_ddl("ALTER TRIGGER dbo.tr_u ON dbo.users AFTER INSERT AS BEGIN SELECT 1 END"));
+        assert!(is_mssql_batch_first_ddl(
+            "CREATE VIEW dbo.v_test AS SELECT 1"
+        ));
+        assert!(is_mssql_batch_first_ddl(
+            "/* comment */\n-- header\nCREATE OR ALTER PROCEDURE dbo.p_test AS BEGIN SELECT 1 END"
+        ));
+        assert!(is_mssql_batch_first_ddl(
+            "CREATE FUNCTION dbo.fn_add(@a INT) RETURNS INT AS BEGIN RETURN @a + 1 END"
+        ));
+        assert!(is_mssql_batch_first_ddl(
+            "ALTER TRIGGER dbo.tr_u ON dbo.users AFTER INSERT AS BEGIN SELECT 1 END"
+        ));
         assert!(is_mssql_batch_first_ddl("CREATE SCHEMA reporting"));
         assert!(!is_mssql_batch_first_ddl("CREATE TABLE dbo.t (id INT)"));
         assert!(!is_mssql_batch_first_ddl("INSERT INTO dbo.t VALUES (1)"));
-        assert!(!is_mssql_batch_first_ddl("UPDATE dbo.t SET x = 1 WHERE id = 1"));
+        assert!(!is_mssql_batch_first_ddl(
+            "UPDATE dbo.t SET x = 1 WHERE id = 1"
+        ));
     }
 
     #[test]
@@ -1549,6 +1654,8 @@ mod tests {
             translate_question_marks_to_mssql("SELECT /* outer /* ? */ ? */ ? FROM [col?name]"),
             "SELECT /* outer /* ? */ ? */ @P1 FROM [col?name]"
         );
-        assert!(is_mssql_batch_first_ddl("/* a /* b */ c */ CREATE VIEW dbo.v AS SELECT 1"));
+        assert!(is_mssql_batch_first_ddl(
+            "/* a /* b */ c */ CREATE VIEW dbo.v AS SELECT 1"
+        ));
     }
 }

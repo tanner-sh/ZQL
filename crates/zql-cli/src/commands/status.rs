@@ -46,7 +46,10 @@ pub async fn handle_status(ctx: &CommandContext) -> CliResult<()> {
     let target_text = if ctx.client.instance.source == InstanceSource::Desktop {
         format!("ZQL Desktop ({})", ctx.client.instance.url)
     } else {
-        format!("{} ({})", ctx.client.instance.label, ctx.client.instance.url)
+        format!(
+            "{} ({})",
+            ctx.client.instance.label, ctx.client.instance.url
+        )
     };
 
     let mut entries: Vec<(String, Value)> = vec![
@@ -55,8 +58,14 @@ pub async fn handle_status(ctx: &CommandContext) -> CliResult<()> {
             key(CliMsg::ColVersion, "Version"),
             Value::String(format!("{} (api v{})", info.version, info.api_version)),
         ),
-        (key(CliMsg::ColMode, "Mode"), Value::String(info.mode.clone())),
-        (key(CliMsg::ColAuth, "Auth"), Value::String(info.auth_mode.clone())),
+        (
+            key(CliMsg::ColMode, "Mode"),
+            Value::String(info.mode.clone()),
+        ),
+        (
+            key(CliMsg::ColAuth, "Auth"),
+            Value::String(info.auth_mode.clone()),
+        ),
     ];
 
     if let Some(w) = whoami.as_ref().filter(|w| w.authenticated) {
@@ -117,6 +126,9 @@ pub async fn handle_status(ctx: &CommandContext) -> CliResult<()> {
         "identity": whoami,
     });
 
-    println!("{}", format_key_value(ctx.format, &entries, Some(&raw_json)));
+    println!(
+        "{}",
+        format_key_value(ctx.format, &entries, Some(&raw_json))
+    );
     Ok(())
 }

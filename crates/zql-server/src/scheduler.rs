@@ -228,7 +228,11 @@ pub async fn sweep_due_schedules(
     let (backup_tasks, scheduled_queries, snapshot_targets) =
         match tokio::task::spawn_blocking(move || {
             zql_core::i18n::with_locale(locale, || {
-                if !svc_for_load.store.has_any_enabled_schedules().unwrap_or(true) {
+                if !svc_for_load
+                    .store
+                    .has_any_enabled_schedules()
+                    .unwrap_or(true)
+                {
                     return (Vec::new(), Vec::new(), Vec::new());
                 }
                 let backups = svc_for_load.ops.backup.list_tasks(None).unwrap_or_default();

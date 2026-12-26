@@ -19,14 +19,14 @@ use crate::i18n::drivers::{
     format_jre_create_extract_dir_failed, format_jre_create_parent_dir_failed,
     format_jre_extract_file_failed, format_jre_invalid_zip, format_jre_open_archive_failed,
     format_jre_read_path_failed, format_jre_read_tar_entry_failed, format_jre_read_tar_failed,
-    format_jre_read_zip_entry_failed, format_jre_write_file_failed,
-    format_labeled_sha256_mismatch, format_maven_charset_ext_installed,
-    format_maven_driver_installed, format_no_trusted_download_source,
-    format_open_component_file_failed, format_parse_java_info_failed,
-    format_persist_download_staging_failed, format_read_component_file_failed,
-    format_read_download_component_failed, format_read_jdbc_driver_failed,
-    format_sync_download_staging_failed, format_verifying_and_installing_component,
-    format_write_component_file_failed, format_write_download_staging_failed,
+    format_jre_read_zip_entry_failed, format_jre_write_file_failed, format_labeled_sha256_mismatch,
+    format_maven_charset_ext_installed, format_maven_driver_installed,
+    format_no_trusted_download_source, format_open_component_file_failed,
+    format_parse_java_info_failed, format_persist_download_staging_failed,
+    format_read_component_file_failed, format_read_download_component_failed,
+    format_read_jdbc_driver_failed, format_sync_download_staging_failed,
+    format_verifying_and_installing_component, format_write_component_file_failed,
+    format_write_download_staging_failed,
 };
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
@@ -107,7 +107,9 @@ async fn download_maven_with_progress(
 ) -> ZqlResult<DriverComponentState> {
     let allowed = default_maven_artifacts(artifact.db_type);
     if !allowed.iter().any(|entry| entry.matches_pinned(artifact)) {
-        return Err(ZqlError::bad_request(DriverMsg::MavenArtifactMismatch.text()));
+        return Err(ZqlError::bad_request(
+            DriverMsg::MavenArtifactMismatch.text(),
+        ));
     }
     let is_primary = default_maven_artifact(artifact.db_type)
         .as_ref()
@@ -282,10 +284,9 @@ pub(super) async fn prepare_jdbc_components_with_progress(
     }
 
     for companion in companion_maven_artifacts(db_type) {
-        if let Some(path) = jars
-            .iter()
-            .find(|p| super::registry::matches_companion_jdbc_jar(db_type, &companion.artifact_id, p))
-        {
+        if let Some(path) = jars.iter().find(|p| {
+            super::registry::matches_companion_jdbc_jar(db_type, &companion.artifact_id, p)
+        }) {
             states.push(DriverComponentState {
                 component_id: companion.component_id,
                 version: None,
@@ -444,7 +445,9 @@ fn extract_jre_archive_file(
         }
         return Ok(());
     }
-    Err(ZqlError::bad_request(DriverMsg::JreArchiveFormatUnsupported.text()))
+    Err(ZqlError::bad_request(
+        DriverMsg::JreArchiveFormatUnsupported.text(),
+    ))
 }
 
 fn prune_superseded_jre_dirs(jre_root: &Path, keep_dir: &Path) {
@@ -629,7 +632,10 @@ pub(super) async fn ensure_jre_with_progress(
         progress,
     )
     .await?;
-    report(progress, DriverMsg::VerifyingAndInstallingJavaRuntime.text());
+    report(
+        progress,
+        DriverMsg::VerifyingAndInstallingJavaRuntime.text(),
+    );
     let extracted = staging.join("extracted");
     extract_jre_archive_file(&archive_file_path, name, &extracted)?;
     // Remove downloaded archive immediately after extraction to reduce peak temporary disk footprint
@@ -745,8 +751,9 @@ fn ensure_parent(path: &Path) -> ZqlResult<()> {
     let parent = path
         .parent()
         .ok_or_else(|| ZqlError::bad_request(DriverMsg::ComponentMissingParentDir.text()))?;
-    fs::create_dir_all(parent)
-        .map_err(|err| ZqlError::internal(format_create_component_dir_failed(parent.display(), err)))
+    fs::create_dir_all(parent).map_err(|err| {
+        ZqlError::internal(format_create_component_dir_failed(parent.display(), err))
+    })
 }
 
 /// Copy a component into place through a same-directory temporary file.
@@ -811,7 +818,12 @@ pub fn import_local_driver(source: &Path, drivers_root: &Path) -> ZqlResult<DbTy
         .map_err(|_| ZqlError::bad_request(DriverMsg::SelectedFileNotValidJar.text()))?;
     let (db, _, prefix, companion_id) = [
         (DbType::H2, "org/h2/Driver.class", "h2", None),
-        (DbType::Oracle, "oracle/jdbc/OracleDriver.class", "ojdbc", None),
+        (
+            DbType::Oracle,
+            "oracle/jdbc/OracleDriver.class",
+            "ojdbc",
+            None,
+        ),
         (
             DbType::Oracle,
             "oracle/jdbc/driver/OracleDriver.class",
@@ -1098,9 +1110,9 @@ async fn download_to_file_verified(
                 ));
             }
             hasher.update(&chunk);
-            writer
-                .write_all(&chunk)
-                .map_err(|err| ZqlError::internal(format_write_download_staging_failed(label, err)))?;
+            writer.write_all(&chunk).map_err(|err| {
+                ZqlError::internal(format_write_download_staging_failed(label, err))
+            })?;
             written = next_len;
             if progress.is_some() && written - reported >= 128 * 1024 {
                 reported = written;
@@ -1108,15 +1120,18 @@ async fn download_to_file_verified(
                     Some(total) => format!("{}%", (reported * 100 / total).min(100)),
                     None => format!("{} KiB", reported / 1024),
                 };
-                report(progress, format_downloading_component_progress(label, &amount));
+                report(
+                    progress,
+                    format_downloading_component_progress(label, &amount),
+                );
             }
         }
         writer
             .flush()
             .map_err(|err| ZqlError::internal(format_flush_download_staging_failed(label, err)))?;
-        let file = writer
-            .into_inner()
-            .map_err(|err| ZqlError::internal(format_persist_download_staging_failed(label, err)))?;
+        let file = writer.into_inner().map_err(|err| {
+            ZqlError::internal(format_persist_download_staging_failed(label, err))
+        })?;
         file.sync_all()
             .map_err(|err| ZqlError::internal(format_sync_download_staging_failed(label, err)))?;
         let actual = format!("{:x}", hasher.finalize());
@@ -1244,7 +1259,10 @@ mod tests {
             )
             .unwrap();
         ojdbc.finish().unwrap();
-        assert_eq!(import_local_driver(&ojdbc_src, &dir).unwrap(), DbType::Oracle);
+        assert_eq!(
+            import_local_driver(&ojdbc_src, &dir).unwrap(),
+            DbType::Oracle
+        );
 
         let i18n_src = dir.join("charset-ext.jar");
         let mut i18n = zip::ZipWriter::new(File::create(&i18n_src).unwrap());
@@ -1254,7 +1272,10 @@ mod tests {
         )
         .unwrap();
         i18n.finish().unwrap();
-        assert_eq!(import_local_driver(&i18n_src, &dir).unwrap(), DbType::Oracle);
+        assert_eq!(
+            import_local_driver(&i18n_src, &dir).unwrap(),
+            DbType::Oracle
+        );
 
         let i18n_digest = sha256_file(&i18n_src).unwrap();
         let installed_i18n = dir

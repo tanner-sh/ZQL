@@ -68,12 +68,10 @@ pub(crate) fn format_missing_sql_param(name: &str) -> String {
 
 pub(crate) fn format_pushdown_duplicate_column(label: &str) -> String {
     match current_locale() {
-        Locale::ZhCn => format!(
-            "结果中存在同名列「{label}」，筛选与排序已退回当前页本地处理。"
-        ),
-        Locale::ZhTw => format!(
-            "結果中存在同名欄位「{label}」，篩選與排序已退回目前頁面本機處理。"
-        ),
+        Locale::ZhCn => format!("结果中存在同名列「{label}」，筛选与排序已退回当前页本地处理。"),
+        Locale::ZhTw => {
+            format!("結果中存在同名欄位「{label}」，篩選與排序已退回目前頁面本機處理。")
+        }
         Locale::En => format!(
             "Result contains duplicate column name \"{label}\"; falling back to local filtering and sorting on the current page."
         ),
@@ -84,7 +82,9 @@ pub(crate) fn format_pushdown_between_bounds(column: &str) -> String {
     match current_locale() {
         Locale::ZhCn => format!("列「{column}」的 BETWEEN 筛选需要两个边界值。"),
         Locale::ZhTw => format!("欄位「{column}」的 BETWEEN 篩選需要兩個邊界值。"),
-        Locale::En => format!("BETWEEN filter on column \"{column}\" requires two boundary values."),
+        Locale::En => {
+            format!("BETWEEN filter on column \"{column}\" requires two boundary values.")
+        }
     }
 }
 

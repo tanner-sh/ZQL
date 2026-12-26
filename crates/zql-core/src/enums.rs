@@ -1218,7 +1218,9 @@ pub fn audit_action_meta_for(action: &str, locale: Locale) -> Option<AuditAction
         "SQL_EXPLAIN" => m(CoreMsg::AuditSqlExplain, Sql, false),
         "SQL_EXPORT" => m(CoreMsg::AuditSqlExport, Sql, false),
         "SQL_EXPORT_DOWNLOAD" => m(CoreMsg::AuditSqlExportDownload, Sql, false),
-        "SQL_UNSCOPED_MUTATION_CONFIRMED" => m(CoreMsg::AuditSqlUnscopedMutationConfirmed, Sql, true),
+        "SQL_UNSCOPED_MUTATION_CONFIRMED" => {
+            m(CoreMsg::AuditSqlUnscopedMutationConfirmed, Sql, true)
+        }
         "SQL_TRANSACTION_BEGIN" => m(CoreMsg::AuditSqlTransactionBegin, Sql, false),
         "SQL_TRANSACTION_COMMIT" => m(CoreMsg::AuditSqlTransactionCommit, Sql, true),
         "SQL_TRANSACTION_ROLLBACK" => m(CoreMsg::AuditSqlTransactionRollback, Sql, false),
@@ -1265,7 +1267,11 @@ pub fn audit_action_meta_for(action: &str, locale: Locale) -> Option<AuditAction
         "CONNECTION_UPDATE" => m(CoreMsg::AuditConnectionUpdate, Connection, false),
         "CONNECTION_DELETE" => m(CoreMsg::AuditConnectionDelete, Connection, true),
         "CONNECTION_POOL_CLOSE" => m(CoreMsg::AuditConnectionPoolClose, Connection, false),
-        "CONNECTION_POOL_SETTINGS_UPDATE" => m(CoreMsg::AuditConnectionPoolSettingsUpdate, Connection, false),
+        "CONNECTION_POOL_SETTINGS_UPDATE" => m(
+            CoreMsg::AuditConnectionPoolSettingsUpdate,
+            Connection,
+            false,
+        ),
         "SESSION_KILL" => m(CoreMsg::AuditSessionKill, Connection, true),
         "CONNECTION_ARCHIVE_EXPORT" => m(CoreMsg::AuditConnectionArchiveExport, Security, true),
         "CONNECTION_ARCHIVE_IMPORT" => m(CoreMsg::AuditConnectionArchiveImport, Security, true),
@@ -1358,9 +1364,7 @@ pub fn audit_action_meta_for(action: &str, locale: Locale) -> Option<AuditAction
         "AUDIT_ALERT_TEST" => m(CoreMsg::AuditAlertTest, Security, false),
         "ADMIN_BOOTSTRAP" => m(CoreMsg::AuditAdminBootstrap, Security, true),
         "DRIVER_JAR_IMPORT" => m(CoreMsg::AuditDriverJarImport, Security, true),
-        "INTERRUPTED_JOBS_RECOVERED" => {
-            m(CoreMsg::AuditInterruptedJobsRecovered, Security, false)
-        }
+        "INTERRUPTED_JOBS_RECOVERED" => m(CoreMsg::AuditInterruptedJobsRecovered, Security, false),
         _ => None,
     }
 }
@@ -1426,7 +1430,10 @@ mod tests {
         });
         with_locale(Locale::En, || {
             assert_eq!(ManagementSection::Connections.label(), "Connections");
-            assert_eq!(ManagementSection::DatabaseMigration.label(), "Database Migration");
+            assert_eq!(
+                ManagementSection::DatabaseMigration.label(),
+                "Database Migration"
+            );
         });
 
         for meta in MANAGEMENT_SECTIONS {
@@ -1460,7 +1467,11 @@ mod tests {
                 mode.label_for(Locale::En),
             );
         }
-        for tier in [DriverTier::Native, DriverTier::SidecarNative, DriverTier::JdbcAgent] {
+        for tier in [
+            DriverTier::Native,
+            DriverTier::SidecarNative,
+            DriverTier::JdbcAgent,
+        ] {
             assert_trilingual_entry(
                 &format!("DriverTier::{tier:?}"),
                 tier.label_for(Locale::ZhCn),
@@ -1534,7 +1545,11 @@ mod tests {
             ("GROUP_UPDATE", AuditCategory::Security, false),
             ("GROUP_DELETE", AuditCategory::Security, true),
             ("TOKEN_UPDATE_SCOPE", AuditCategory::Security, false),
-            ("MIGRATION_ARTIFACT_FROM_STORAGE", AuditCategory::Data, false),
+            (
+                "MIGRATION_ARTIFACT_FROM_STORAGE",
+                AuditCategory::Data,
+                false,
+            ),
             ("MIGRATION_ARTIFACT_DOWNLOAD", AuditCategory::Data, false),
             ("MIGRATION_DIRECT", AuditCategory::Data, true),
             ("MIGRATION_EXPORT_ARTIFACT", AuditCategory::Data, false),
@@ -1554,27 +1569,39 @@ mod tests {
             }
         }
         assert_eq!(
-            audit_action_meta_for("DRIVER_JAR_IMPORT", Locale::ZhCn).unwrap().label,
+            audit_action_meta_for("DRIVER_JAR_IMPORT", Locale::ZhCn)
+                .unwrap()
+                .label,
             "导入 JDBC 驱动 JAR"
         );
         assert_eq!(
-            audit_action_meta_for("DRIVER_JAR_IMPORT", Locale::ZhTw).unwrap().label,
+            audit_action_meta_for("DRIVER_JAR_IMPORT", Locale::ZhTw)
+                .unwrap()
+                .label,
             "匯入 JDBC 驅動 JAR"
         );
         assert_eq!(
-            audit_action_meta_for("DRIVER_JAR_IMPORT", Locale::En).unwrap().label,
+            audit_action_meta_for("DRIVER_JAR_IMPORT", Locale::En)
+                .unwrap()
+                .label,
             "Import JDBC Driver JAR"
         );
         assert_eq!(
-            audit_action_meta_for("MCP_STATUS_UPDATE", Locale::ZhCn).unwrap().label,
+            audit_action_meta_for("MCP_STATUS_UPDATE", Locale::ZhCn)
+                .unwrap()
+                .label,
             "切换 MCP 服务状态"
         );
         assert_eq!(
-            audit_action_meta_for("MCP_STATUS_UPDATE", Locale::ZhTw).unwrap().label,
+            audit_action_meta_for("MCP_STATUS_UPDATE", Locale::ZhTw)
+                .unwrap()
+                .label,
             "切換 MCP 服務狀態"
         );
         assert_eq!(
-            audit_action_meta_for("MCP_STATUS_UPDATE", Locale::En).unwrap().label,
+            audit_action_meta_for("MCP_STATUS_UPDATE", Locale::En)
+                .unwrap()
+                .label,
             "Update MCP Server Status"
         );
         assert_eq!(
@@ -1583,9 +1610,17 @@ mod tests {
         );
 
         with_locale(Locale::En, || {
-            assert_eq!(audit_action_meta("SQL_EXECUTE").unwrap().label, "Execute SQL");
+            assert_eq!(
+                audit_action_meta("SQL_EXECUTE").unwrap().label,
+                "Execute SQL"
+            );
             assert_eq!(DbType::Dameng.label(), "Dameng");
-            assert!("unknown-db".parse::<DbType>().unwrap_err().contains("Unsupported database type"));
+            assert!(
+                "unknown-db"
+                    .parse::<DbType>()
+                    .unwrap_err()
+                    .contains("Unsupported database type")
+            );
         });
         with_locale(Locale::ZhTw, || {
             assert_eq!(audit_action_meta("SQL_EXECUTE").unwrap().label, "執行 SQL");

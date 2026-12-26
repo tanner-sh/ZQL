@@ -183,9 +183,9 @@ pub(crate) fn format_schema_diff_alter_ddl_failed(table: &str, err: impl Display
     match current_locale() {
         Locale::ZhCn => format!("表「{table}」未能自动生成同步 DDL（已保留差异明细）：{err}"),
         Locale::ZhTw => format!("資料表「{table}」無法自動產生同步 DDL（已保留差異明細）：{err}"),
-        Locale::En => format!(
-            "Failed to generate sync DDL for \"{table}\" (diff details preserved): {err}"
-        ),
+        Locale::En => {
+            format!("Failed to generate sync DDL for \"{table}\" (diff details preserved): {err}")
+        }
     }
 }
 
@@ -313,9 +313,9 @@ pub(crate) fn format_data_diff_src_only_col(col: &str) -> String {
     match current_locale() {
         Locale::ZhCn => format!("源表独有列「{col}」在目标表不存在，已跳过。"),
         Locale::ZhTw => format!("來源資料表獨有欄位「{col}」在目標資料表不存在，已略過。"),
-        Locale::En => format!(
-            "Source-only column \"{col}\" does not exist in target table and was skipped."
-        ),
+        Locale::En => {
+            format!("Source-only column \"{col}\" does not exist in target table and was skipped.")
+        }
     }
 }
 
@@ -323,7 +323,9 @@ pub(crate) fn format_data_diff_binary_col_skipped(col: &str) -> String {
     match current_locale() {
         Locale::ZhCn => format!("二进制/大对象列「{col}」不参与数据对比，已跳过。"),
         Locale::ZhTw => format!("二進位/大物件欄位「{col}」不參與資料比對，已略過。"),
-        Locale::En => format!("Binary/LOB column \"{col}\" is excluded from data diff and was skipped."),
+        Locale::En => {
+            format!("Binary/LOB column \"{col}\" is excluded from data diff and was skipped.")
+        }
     }
 }
 
@@ -331,9 +333,9 @@ pub(crate) fn format_data_diff_dst_only_col(col: &str) -> String {
     match current_locale() {
         Locale::ZhCn => format!("目标表独有列「{col}」在源表不存在，已跳过。"),
         Locale::ZhTw => format!("目標資料表獨有欄位「{col}」在來源資料表不存在，已略過。"),
-        Locale::En => format!(
-            "Target-only column \"{col}\" does not exist in source table and was skipped."
-        ),
+        Locale::En => {
+            format!("Target-only column \"{col}\" does not exist in source table and was skipped.")
+        }
     }
 }
 
@@ -341,9 +343,9 @@ pub(crate) fn format_data_diff_key_not_comparable(name: &str) -> String {
     match current_locale() {
         Locale::ZhCn => format!("比对键 {name} 必须是两表共有的可比较列。"),
         Locale::ZhTw => format!("比對鍵 {name} 必須是兩張資料表共有的可比對欄位。"),
-        Locale::En => format!(
-            "Comparison key \"{name}\" must be a comparable column present in both tables."
-        ),
+        Locale::En => {
+            format!("Comparison key \"{name}\" must be a comparable column present in both tables.")
+        }
     }
 }
 
@@ -460,20 +462,20 @@ pub(crate) fn format_snapshot_read_table_failed(table: &str, err: impl Display) 
     match current_locale() {
         Locale::ZhCn => format!("未能读取表「{table}」的结构（快照不完整）：{err}"),
         Locale::ZhTw => format!("無法讀取資料表「{table}」的結構（快照不完整）：{err}"),
-        Locale::En => format!(
-            "Failed to read schema for table \"{table}\" (snapshot incomplete): {err}"
-        ),
+        Locale::En => {
+            format!("Failed to read schema for table \"{table}\" (snapshot incomplete): {err}")
+        }
     }
 }
 
 pub(crate) fn format_transfer_binary_col_unsupported(col: &str) -> String {
     match current_locale() {
-        Locale::ZhCn => format!(
-            "跨连接数据传输暂不支持二进制/大对象列「{col}」（请改用「数据库转换」）。"
-        ),
-        Locale::ZhTw => format!(
-            "跨連線資料傳輸暫不支援二進位/大物件欄位「{col}」（請改用「資料庫轉換」）。"
-        ),
+        Locale::ZhCn => {
+            format!("跨连接数据传输暂不支持二进制/大对象列「{col}」（请改用「数据库转换」）。")
+        }
+        Locale::ZhTw => {
+            format!("跨連線資料傳輸暫不支援二進位/大物件欄位「{col}」（請改用「資料庫轉換」）。")
+        }
         Locale::En => format!(
             "Cross-connection data transfer does not support binary/LOB column \"{col}\" (use Database Migration instead)."
         ),
@@ -512,7 +514,10 @@ pub(crate) fn format_transfer_write_script_failed(err: impl Display) -> String {
     }
 }
 
-pub(crate) fn format_transfer_conflict_mode_unsupported(db_label: &str, mode: impl Debug) -> String {
+pub(crate) fn format_transfer_conflict_mode_unsupported(
+    db_label: &str,
+    mode: impl Debug,
+) -> String {
     match current_locale() {
         Locale::ZhCn => format!("{db_label} 不支持导入冲突策略 {mode:?}。"),
         Locale::ZhTw => format!("{db_label} 不支援匯入衝突策略 {mode:?}。"),
@@ -599,9 +604,9 @@ pub(crate) fn format_search_table_limit(limit: usize, total: usize) -> String {
 
 pub(crate) fn format_search_time_budget(secs: u64, scanned: usize, total: usize) -> String {
     match current_locale() {
-        Locale::ZhCn => format!(
-            "已达到总时间预算（{secs} 秒），已扫描 {scanned}/{total} 张表，结果不完整。"
-        ),
+        Locale::ZhCn => {
+            format!("已达到总时间预算（{secs} 秒），已扫描 {scanned}/{total} 张表，结果不完整。")
+        }
         Locale::ZhTw => format!(
             "已達到總時間預算（{secs} 秒），已掃描 {scanned}/{total} 張資料表，結果不完整。"
         ),

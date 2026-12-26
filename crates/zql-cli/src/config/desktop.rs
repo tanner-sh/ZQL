@@ -52,10 +52,7 @@ pub fn resolve_desktop_home_with(
         .unwrap_or_else(|| PathBuf::from("."));
 
     match os {
-        "macos" => home
-            .join("Library")
-            .join("Application Support")
-            .join("ZQL"),
+        "macos" => home.join("Library").join("Application Support").join("ZQL"),
         "windows" => {
             if let Some(local_app_data) = env
                 .get("LOCALAPPDATA")
@@ -137,10 +134,7 @@ pub fn is_process_alive(pid: u32) -> bool {
                 bInheritHandle: i32,
                 dwProcessId: u32,
             ) -> *mut std::ffi::c_void;
-            fn GetExitCodeProcess(
-                hProcess: *mut std::ffi::c_void,
-                lpExitCode: *mut u32,
-            ) -> i32;
+            fn GetExitCodeProcess(hProcess: *mut std::ffi::c_void, lpExitCode: *mut u32) -> i32;
             fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
         }
 
@@ -162,10 +156,7 @@ pub fn is_process_alive(pid: u32) -> bool {
 }
 
 /// Discover a running Desktop instance from a specific `cli-endpoint.json` file path.
-pub fn discover_desktop_from_file<F>(
-    endpoint_file: &Path,
-    is_alive: F,
-) -> Option<DiscoveredDesktop>
+pub fn discover_desktop_from_file<F>(endpoint_file: &Path, is_alive: F) -> Option<DiscoveredDesktop>
 where
     F: Fn(u32) -> bool,
 {

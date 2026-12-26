@@ -105,9 +105,10 @@ pub fn session_summary_for(page: &DatabaseSessionPage, locale: Locale) -> String
             .unwrap_or_else(|| CoreMsg::ActiveSessionsUnsupported.get(locale).into());
     }
     if let Some(msg) = &page.message
-        && !msg.is_empty() {
-            return msg.clone();
-        }
+        && !msg.is_empty()
+    {
+        return msg.clone();
+    }
     let active = page.sessions.iter().filter(|s| !is_idle(s)).count();
     let idle = page.sessions.len().saturating_sub(active);
     if idle == 0 {
@@ -412,7 +413,11 @@ mod tests {
         assert_eq!(analysis.cycle_session_ids.len(), 4);
         assert_eq!(analysis.blocked_sessions, 5);
         assert_eq!(analysis.trees.len(), 3, "trees: {:#?}", analysis.trees);
-        let root_ids: Vec<&str> = analysis.trees.iter().map(|t| t.session_id.as_str()).collect();
+        let root_ids: Vec<&str> = analysis
+            .trees
+            .iter()
+            .map(|t| t.session_id.as_str())
+            .collect();
         assert_eq!(root_ids[0], "1");
         assert!(root_ids.contains(&"10") || root_ids.contains(&"20"));
         assert!(root_ids.contains(&"30") || root_ids.contains(&"40"));

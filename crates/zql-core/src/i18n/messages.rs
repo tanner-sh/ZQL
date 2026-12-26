@@ -749,16 +749,13 @@ pub(crate) fn format_join_same_name_pk(referrer: &str, ref_col: &str, owner: &st
     }
 }
 
-pub(crate) fn format_join_id_suffix(
-    referrer: &str,
-    col: &str,
-    owner: &str,
-    stem: &str,
-) -> String {
+pub(crate) fn format_join_id_suffix(referrer: &str, col: &str, owner: &str, stem: &str) -> String {
     match current_locale() {
         Locale::ZhCn => format!("{referrer}.{col} 指向 {owner}（按 {stem}_id 命名推断）"),
         Locale::ZhTw => format!("{referrer}.{col} 指向 {owner}（依 {stem}_id 命名推斷）"),
-        Locale::En => format!("{referrer}.{col} references {owner} (inferred from {stem}_id naming)"),
+        Locale::En => {
+            format!("{referrer}.{col} references {owner} (inferred from {stem}_id naming)")
+        }
     }
 }
 

@@ -95,9 +95,7 @@ pub fn format_drop_confirm_desc(name: &str, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("此操作将永久删除 {name}，请输入对象名称确认。"),
         Locale::ZhTw => format!("此操作將永久刪除 {name}，請輸入物件名稱確認。"),
-        Locale::En => format!(
-            "This permanently drops {name}. Type the object name to confirm."
-        ),
+        Locale::En => format!("This permanently drops {name}. Type the object name to confirm."),
     }
 }
 

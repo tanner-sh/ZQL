@@ -6,9 +6,7 @@ use crate::commands::{CommandContext, resolve_connection};
 use crate::errors::{CliError, CliResult};
 use crate::format::{format_key_value, format_tabular};
 use crate::i18n::CliMsg;
-use crate::types::{
-    ConnectionDto, ConnectionTestResponseDto, DatabaseServerInfoDto, OutputFormat,
-};
+use crate::types::{ConnectionDto, ConnectionTestResponseDto, DatabaseServerInfoDto, OutputFormat};
 
 /// Redact inline passwords from JDBC / database connection URLs before displaying them in CLI
 /// tables, details, or JSON/NDJSON/CSV output.
@@ -40,13 +38,10 @@ fn redact_oracle_inline_creds(input: &str) -> String {
     }
 
     // Locate the `@` separating `user/pass` from target descriptor/EZConnect/host.
-    let at_rel = rest
-        .find("@(")
-        .or_else(|| rest.find("@//"))
-        .or_else(|| {
-            let limit = rest.find(['?', ';']).unwrap_or(rest.len());
-            rest[..limit].rfind('@')
-        });
+    let at_rel = rest.find("@(").or_else(|| rest.find("@//")).or_else(|| {
+        let limit = rest.find(['?', ';']).unwrap_or(rest.len());
+        rest[..limit].rfind('@')
+    });
     let Some(at_rel) = at_rel else {
         return input.to_string();
     };
@@ -332,13 +327,17 @@ pub async fn handle_conn_ls(ctx: &CommandContext) -> CliResult<()> {
         .collect();
 
     let raw = serde_json::to_value(&safe_connections).ok();
-    println!("{}", format_tabular(ctx.format, &headers, &rows, raw.as_ref()));
+    println!(
+        "{}",
+        format_tabular(ctx.format, &headers, &rows, raw.as_ref())
+    );
     Ok(())
 }
 
 pub async fn handle_conn_info(ctx: &CommandContext, conn_ref: &str) -> CliResult<()> {
     let locale = ctx.locale();
-    let connection = sanitize_connection_for_display(&resolve_connection(&ctx.client, conn_ref).await?);
+    let connection =
+        sanitize_connection_for_display(&resolve_connection(&ctx.client, conn_ref).await?);
     let server_info: Option<DatabaseServerInfoDto> = ctx
         .client
         .request_json(
@@ -358,12 +357,30 @@ pub async fn handle_conn_info(ctx: &CommandContext, conn_ref: &str) -> CliResult
     };
 
     let mut entries: Vec<(String, Value)> = vec![
-        (key(CliMsg::ColId, "ID"), Value::Number(connection.id.into())),
-        (key(CliMsg::ColName, "Name"), Value::String(connection.name.clone())),
-        (key(CliMsg::ColType, "Type"), Value::String(connection.db_type.clone())),
-        (key(CliMsg::ColEnv, "Env"), Value::String(connection.environment.clone())),
-        (key(CliMsg::ColReadonly, "Readonly"), Value::Bool(connection.readonly)),
-        (key(CliMsg::ColJdbcUrl, "JDBC URL"), Value::String(connection.jdbc_url.clone())),
+        (
+            key(CliMsg::ColId, "ID"),
+            Value::Number(connection.id.into()),
+        ),
+        (
+            key(CliMsg::ColName, "Name"),
+            Value::String(connection.name.clone()),
+        ),
+        (
+            key(CliMsg::ColType, "Type"),
+            Value::String(connection.db_type.clone()),
+        ),
+        (
+            key(CliMsg::ColEnv, "Env"),
+            Value::String(connection.environment.clone()),
+        ),
+        (
+            key(CliMsg::ColReadonly, "Readonly"),
+            Value::Bool(connection.readonly),
+        ),
+        (
+            key(CliMsg::ColJdbcUrl, "JDBC URL"),
+            Value::String(connection.jdbc_url.clone()),
+        ),
     ];
 
     if let Some(info) = &server_info {
@@ -376,7 +393,10 @@ pub async fn handle_conn_info(ctx: &CommandContext, conn_ref: &str) -> CliResult
             entries.push((key(CliMsg::ColServer, "Server"), Value::String(label)));
         }
         if let Some(db) = &info.database_name {
-            entries.push((key(CliMsg::ColDatabase, "Database"), Value::String(db.clone())));
+            entries.push((
+                key(CliMsg::ColDatabase, "Database"),
+                Value::String(db.clone()),
+            ));
         }
         if let Some(schema) = &info.current_schema {
             entries.push((
@@ -385,7 +405,10 @@ pub async fn handle_conn_info(ctx: &CommandContext, conn_ref: &str) -> CliResult
             ));
         }
         if let Some(user) = &info.current_user {
-            entries.push((key(CliMsg::ColDbUser, "DB User"), Value::String(user.clone())));
+            entries.push((
+                key(CliMsg::ColDbUser, "DB User"),
+                Value::String(user.clone()),
+            ));
         }
     }
 

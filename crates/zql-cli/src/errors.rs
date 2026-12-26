@@ -1,6 +1,6 @@
-use zql_core::ZqlError;
 use serde_json::Value;
 use std::fmt;
+use zql_core::ZqlError;
 
 /// Standardized CLI process exit codes matching ZQL CLI contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,11 +32,7 @@ pub struct CliError {
 }
 
 impl CliError {
-    pub fn new(
-        exit_code: ExitCode,
-        code: impl Into<String>,
-        message: impl Into<String>,
-    ) -> Self {
+    pub fn new(exit_code: ExitCode, code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             exit_code,
             code: code.into(),

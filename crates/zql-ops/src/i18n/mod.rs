@@ -114,8 +114,12 @@ mod tests {
         assert_trilingual_formatter("sftp_sub", || format_sftp_request_subsystem_failed("eof"));
         assert_trilingual_formatter("sftp_init", || format_sftp_init_session_failed("eof"));
         assert_trilingual_formatter("sftp_rddir", || format_sftp_read_dir_failed("/bak", "perm"));
-        assert_trilingual_formatter("sftp_mkdir", || format_sftp_mkdir_failed("/bak/sub", "perm"));
-        assert_trilingual_formatter("sftp_probe", || format_sftp_probe_ok("10.0.0.1", 22, "/bak"));
+        assert_trilingual_formatter("sftp_mkdir", || {
+            format_sftp_mkdir_failed("/bak/sub", "perm")
+        });
+        assert_trilingual_formatter("sftp_probe", || {
+            format_sftp_probe_ok("10.0.0.1", 22, "/bak")
+        });
         assert_trilingual_formatter("open_staging", || format_open_local_staging_failed("io"));
         assert_trilingual_formatter("sftp_tmp", || format_sftp_create_temp_failed("io"));
         assert_trilingual_formatter("sftp_wr", || format_sftp_write_failed("io"));
@@ -152,7 +156,9 @@ mod tests {
         assert_trilingual_formatter("net_timeout", || format_network_connect_timeout("SMB"));
         assert_trilingual_formatter("net_probe", || format_network_probe_ok("NFSv3"));
         assert_trilingual_formatter("nfs_to", || format_nfs_rpc_timeout(StorageMsg::NfsOpLookup));
-        assert_trilingual_formatter("nfs_comm", || format_nfs_rpc_comm_failed(StorageMsg::NfsOpWrite));
+        assert_trilingual_formatter("nfs_comm", || {
+            format_nfs_rpc_comm_failed(StorageMsg::NfsOpWrite)
+        });
         assert_trilingual_formatter("nfs_err", || {
             format_nfs_rpc_failed(StorageMsg::NfsOpReadFile, "NFS3ERR_ACCES")
         });
@@ -219,16 +225,22 @@ mod tests {
         assert_trilingual_formatter("bk_fl", || format_backup_flush_file_failed("io"));
         assert_trilingual_formatter("bk_meth", || format_backup_unsupported_native_method("FOO"));
         assert_trilingual_formatter("bk_ep", || format_backup_parse_endpoint_failed("jdbc:x"));
-        assert_trilingual_formatter("bk_nat_cr", || format_backup_create_native_file_failed("io"));
+        assert_trilingual_formatter("bk_nat_cr", || {
+            format_backup_create_native_file_failed("io")
+        });
         assert_trilingual_formatter("bk_nat_tool", || format_backup_unsupported_native_tool("x"));
-        assert_trilingual_formatter("bk_spawn", || format_backup_spawn_native_failed("pg_dump", "io"));
+        assert_trilingual_formatter("bk_spawn", || {
+            format_backup_spawn_native_failed("pg_dump", "io")
+        });
         assert_trilingual_formatter("bk_wait", || format_backup_wait_native_failed("io"));
         assert_trilingual_formatter("bk_exit", || {
             format_backup_native_exit_failed("pg_dump", Some(1), "")
         });
         assert_trilingual_formatter("bk_open", || format_backup_file_open_failed("io"));
         assert_trilingual_formatter("bk_read", || format_backup_file_read_failed("io"));
-        assert_trilingual_formatter("nt_unavail", || format_native_tool_unavailable("pg_dump", "missing"));
+        assert_trilingual_formatter("nt_unavail", || {
+            format_native_tool_unavailable("pg_dump", "missing")
+        });
         assert_trilingual_formatter("nt_ov", || format_native_tool_override_failed("perm"));
         assert_trilingual_formatter("nt_name", || {
             format_native_tool_name_not_allowed("mysqldump", "sh", "mysqldump / mariadb-dump")
@@ -237,7 +249,9 @@ mod tests {
         assert_trilingual_formatter("nt_probe_sig", || {
             format_native_probe_unrecognized_output("pg_dump", Some(1))
         });
-        assert_trilingual_formatter("nt_nf", || format_native_tool_not_found("mysqldump / mariadb-dump"));
+        assert_trilingual_formatter("nt_nf", || {
+            format_native_tool_not_found("mysqldump / mariadb-dump")
+        });
         assert_trilingual_formatter("nt_to", || format_native_probe_timeout(3));
         assert_trilingual_formatter("nt_ec", || format_native_probe_exit_code(Some(127)));
         assert_trilingual_formatter("ora_dir", || format_oracle_parfile_dir_failed("io"));
@@ -247,7 +261,9 @@ mod tests {
             format_native_extra_arg_not_allowed("pg_dump", "-f")
         });
         assert_trilingual_formatter("arg_miss", || format_native_extra_arg_missing_value("-j"));
-        assert_trilingual_formatter("arg_bad", || format_native_extra_arg_invalid_value("-j", "../x"));
+        assert_trilingual_formatter("arg_bad", || {
+            format_native_extra_arg_invalid_value("-j", "../x")
+        });
         assert_trilingual_formatter("rs_cdir", || format_restore_create_cache_dir_failed("io"));
         assert_trilingual_formatter("rs_pub", || format_restore_publish_cache_failed("io"));
         assert_trilingual_formatter("rs_udir", || format_restore_create_upload_dir_failed("io"));
@@ -261,18 +277,24 @@ mod tests {
         assert_trilingual_formatter("rs_over_2", || {
             format_restore_conflict_overwrite(2, &["users".into(), "orders".into()])
         });
-        assert_trilingual_formatter("rs_xdb", || format_restore_cross_db_warning("mysql", "postgres"));
+        assert_trilingual_formatter("rs_xdb", || {
+            format_restore_cross_db_warning("mysql", "postgres")
+        });
         assert_trilingual_formatter("rs_acc", || format_restore_file_access_failed("io"));
         assert_trilingual_formatter("rs_ntm", || {
             format_restore_native_tool_mismatch("PG_DUMP", "pg_restore", "MySQL")
         });
-        assert_trilingual_formatter("rs_notx", || format_restore_no_transactions_warning("ClickHouse"));
+        assert_trilingual_formatter("rs_notx", || {
+            format_restore_no_transactions_warning("ClickHouse")
+        });
         assert_trilingual_formatter("rs_impddl", || format_restore_implicit_ddl_warning("MySQL"));
         assert_trilingual_formatter("rs_title", || format_restore_op_title("backup.sql"));
         assert_trilingual_formatter("rs_ep", || format_restore_parse_endpoint_failed("jdbc:x"));
         assert_trilingual_formatter("rs_osql", || format_restore_open_sql_failed("io"));
         assert_trilingual_formatter("rs_unt", || format_restore_unsupported_native_tool("x"));
-        assert_trilingual_formatter("rs_sp", || format_restore_spawn_native_failed("mysql", "io"));
+        assert_trilingual_formatter("rs_sp", || {
+            format_restore_spawn_native_failed("mysql", "io")
+        });
         assert_trilingual_formatter("rs_wt", || format_restore_wait_native_failed("io"));
         assert_trilingual_formatter("rs_ex", || {
             format_restore_native_exit_failed("mysql", Some(1), "boom")
@@ -280,14 +302,20 @@ mod tests {
         assert_trilingual_formatter("rs_ok", || format_restore_native_success("pg_restore"));
         assert_trilingual_formatter("rs_drop", || format_restore_overwrite_drop_failed("locked"));
         assert_trilingual_formatter("rs_stmt", || format_restore_stmt_failed(3, 12, "syntax"));
-        assert_trilingual_formatter("rs_cmt_unk", || format_restore_commit_unknown("reset by peer"));
+        assert_trilingual_formatter("rs_cmt_unk", || {
+            format_restore_commit_unknown("reset by peer")
+        });
         assert_trilingual_formatter("rs_done_skip", || {
             format_restore_executed_with_skipped_ddl(5, 1)
         });
         assert_trilingual_formatter("rs_done", || format_restore_executed(1));
         assert_trilingual_formatter("rs_pg", || format_restore_pg_dump_target_mismatch("MySQL"));
-        assert_trilingual_formatter("rs_ora", || format_restore_oracle_dmp_target_mismatch("MySQL"));
-        assert_trilingual_formatter("rs_ncli", || format_restore_native_cli_unsupported("SQLite"));
+        assert_trilingual_formatter("rs_ora", || {
+            format_restore_oracle_dmp_target_mismatch("MySQL")
+        });
+        assert_trilingual_formatter("rs_ncli", || {
+            format_restore_native_cli_unsupported("SQLite")
+        });
         assert_trilingual_formatter("rs_fmt", || format_restore_unsupported_format("ZIP"));
         assert_trilingual_formatter("rs_unrel", || format_restore_unreliable_target(7));
     }
@@ -301,16 +329,26 @@ mod tests {
         assert_trilingual_formatter("sd_dst", || {
             format_schema_diff_read_table_failed(DiffSide::Target, "users", "denied")
         });
-        assert_trilingual_formatter("sd_cddl", || format_schema_diff_create_ddl_failed("t", "err"));
+        assert_trilingual_formatter("sd_cddl", || {
+            format_schema_diff_create_ddl_failed("t", "err")
+        });
         assert_trilingual_formatter("sd_add_1", || format_schema_diff_added_table(1));
         assert_trilingual_formatter("sd_add_3", || format_schema_diff_added_table(3));
-        assert_trilingual_formatter("sd_addl", || format_schema_diff_alter_ddl_failed("t", "err"));
+        assert_trilingual_formatter("sd_addl", || {
+            format_schema_diff_alter_ddl_failed("t", "err")
+        });
         assert_trilingual_formatter("dr_add", || format_snapshot_drift_added_table(2));
         assert_trilingual_formatter("d_acol", || format_diff_added_column("c", "INT"));
-        assert_trilingual_formatter("d_type", || format_diff_column_type_changed("c", "INT", "BIGINT"));
-        assert_trilingual_formatter("d_null", || format_diff_column_nullable_changed("c", true, false));
+        assert_trilingual_formatter("d_type", || {
+            format_diff_column_type_changed("c", "INT", "BIGINT")
+        });
+        assert_trilingual_formatter("d_null", || {
+            format_diff_column_nullable_changed("c", true, false)
+        });
         assert_trilingual_formatter("d_def", || format_diff_column_default_changed("c", "", "0"));
-        assert_trilingual_formatter("d_ai", || format_diff_column_auto_inc_changed("c", false, true));
+        assert_trilingual_formatter("d_ai", || {
+            format_diff_column_auto_inc_changed("c", false, true)
+        });
         assert_trilingual_formatter("d_cmt", || format_diff_column_comment_changed("c"));
         assert_trilingual_formatter("d_ecol_s", || format_diff_extra_column("c", false));
         assert_trilingual_formatter("d_ecol_d", || format_diff_extra_column("c", true));
@@ -335,7 +373,9 @@ mod tests {
         assert_trilingual_formatter("sn_aud_1", || format_snapshot_audit_found(1));
         assert_trilingual_formatter("sn_aud_3", || format_snapshot_audit_found(3));
         assert_trilingual_formatter("sn_rd", || format_snapshot_read_table_failed("t", "err"));
-        assert_trilingual_formatter("tx_bin", || format_transfer_binary_col_unsupported("blob_c"));
+        assert_trilingual_formatter("tx_bin", || {
+            format_transfer_binary_col_unsupported("blob_c")
+        });
         assert_trilingual_formatter("tx_pt", || format_transfer_prepare_title("orders"));
         assert_trilingual_formatter("tx_dir", || format_transfer_create_dir_failed("io"));
         assert_trilingual_formatter("tx_stg", || format_transfer_create_staging_failed("io"));
@@ -357,7 +397,9 @@ mod tests {
         assert_trilingual_formatter("ds_samp", || format_search_sample_limit(20));
         assert_trilingual_formatter("ds_fail", || format_search_table_failed("t", "err"));
         assert_trilingual_formatter("ds_pfail", || format_search_partial_failures(2, 10));
-        assert_trilingual_formatter("se_ddl", || format_schema_export_ddl_failed("TABLE", "t", "err"));
+        assert_trilingual_formatter("se_ddl", || {
+            format_schema_export_ddl_failed("TABLE", "t", "err")
+        });
     }
 
     #[test]
@@ -377,12 +419,16 @@ mod tests {
         assert_trilingual_formatter("mig_vdig", || format_verify_digest_mismatch("aaa", "bbb"));
         assert_trilingual_formatter("mig_job_nf", || format_job_not_found(9));
         assert_trilingual_formatter("mig_art_nf", || format_artifact_not_found(3));
-        assert_trilingual_formatter("mig_prog", || format_program_object_warning("VIEW", "v_orders"));
+        assert_trilingual_formatter("mig_prog", || {
+            format_program_object_warning("VIEW", "v_orders")
+        });
         assert_trilingual_formatter("mig_exists", || format_target_table_exists_fail("orders"));
         assert_trilingual_formatter("mig_unk", || {
             format_unknown_type_fallback("t", "c", "MYTYPE", "TEXT")
         });
-        assert_trilingual_formatter("mig_dec", || format_invalid_decimal_literal("1; DROP TABLE x"));
+        assert_trilingual_formatter("mig_dec", || {
+            format_invalid_decimal_literal("1; DROP TABLE x")
+        });
         assert_trilingual_formatter("mig_sql", || format_metadata_sqlite_err("busy"));
         assert_trilingual_formatter("mig_io", || format_migration_io_err("eof"));
         assert_trilingual_formatter("zqlb_cell", || format_zqlb_cell_limit(1024));
@@ -404,7 +450,9 @@ mod tests {
         assert_trilingual_formatter("pkg_pcs", || {
             format_zqlpkg_part_checksum_failed("data/t_0001/part-00001.zqlb")
         });
-        assert_trilingual_formatter("pkg_miss", || format_zqlpkg_missing_entry("manifest.json", "nf"));
+        assert_trilingual_formatter("pkg_miss", || {
+            format_zqlpkg_missing_entry("manifest.json", "nf")
+        });
         assert_trilingual_formatter("pkg_decl", || {
             format_zqlpkg_entry_declared_too_large("schema.json", 1024)
         });

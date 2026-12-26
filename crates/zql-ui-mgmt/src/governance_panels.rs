@@ -91,7 +91,10 @@ fn build_pat_scope_items(locale: Locale) -> Vec<PlainSelectItem<bool>> {
 
 fn build_access_mode_items(locale: Locale) -> Vec<ToneSelectItem<String>> {
     vec![
-        ToneSelectItem::new("OPEN".to_string(), GovernanceMsg::AccessModeOpen.get(locale)),
+        ToneSelectItem::new(
+            "OPEN".to_string(),
+            GovernanceMsg::AccessModeOpen.get(locale),
+        ),
         ToneSelectItem::new(
             "RESTRICTED".to_string(),
             GovernanceMsg::AccessModeRestricted.get(locale),
@@ -217,7 +220,11 @@ pub(crate) fn parse_date_filter_strict(
     }
     parse_date_to_ms(trimmed, end_of_day)
         .map(Some)
-        .ok_or_else(|| GovernanceMsg::AuditInvalidDateFilter.get(locale).to_string())
+        .ok_or_else(|| {
+            GovernanceMsg::AuditInvalidDateFilter
+                .get(locale)
+                .to_string()
+        })
 }
 
 /// Strictly parse an optional integer connection ID filter (`P2-16`).
@@ -336,8 +343,7 @@ fn audit_channel_badge(entry: &AuditLogEntry, tokens: &ThemeTokens) -> gpui_kit:
         .to_ascii_lowercase();
     if actor_low.contains("mcp") || ua_low.contains("mcp") {
         tinted_badge("MCP", tokens.object_routine, tokens)
-    } else if actor_low.contains("cli") || actor_low.contains("pat") || ua_low.contains("zql-cli")
-    {
+    } else if actor_low.contains("cli") || actor_low.contains("pat") || ua_low.contains("zql-cli") {
         tinted_badge("CLI / PAT", tokens.object_matview, tokens)
     } else {
         neutral_badge("DESKTOP", tokens)
@@ -413,7 +419,11 @@ pub fn pat_lifecycle_spec_for(
             false,
         );
     }
-    (GovernanceMsg::PatStatusNeverExpires.get(locale), None, false)
+    (
+        GovernanceMsg::PatStatusNeverExpires.get(locale),
+        None,
+        false,
+    )
 }
 
 fn execution_guard_summary_bar(
@@ -613,12 +623,14 @@ impl AuditLogPanelView {
             &from_date_input,
             &to_date_input,
         ] {
-            subs.push(cx.subscribe_in(inp, window, |this, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) && !this.busy {
-                    this.page_offset = 0;
-                    this.query(cx);
-                }
-            }));
+            subs.push(
+                cx.subscribe_in(inp, window, |this, _, ev: &InputEvent, _, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. }) && !this.busy {
+                        this.page_offset = 0;
+                        this.query(cx);
+                    }
+                }),
+            );
         }
 
         let mut view = Self {
@@ -784,7 +796,12 @@ impl AuditLogPanelView {
             return;
         }
         let secret = {
-            let s = self.webhook_secret_input.read(cx).value().trim().to_string();
+            let s = self
+                .webhook_secret_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
             if s.is_empty() { None } else { Some(s) }
         };
         self.busy = true;
@@ -1767,7 +1784,8 @@ impl UserManagementPanelView {
             .create_local_user(&u, &disp, &p, &self.new_role)
         {
             Ok(rec) => {
-                self.status_msg = Some((true, format_user_created(&rec.username, &rec.role, locale)));
+                self.status_msg =
+                    Some((true, format_user_created(&rec.username, &rec.role, locale)));
                 self.username_input
                     .update(cx, |i, cx| i.set_value("", window, cx));
                 self.display_name_input
@@ -2295,10 +2313,7 @@ impl AccessTokenModal {
     fn create_pat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = self.app_state.read(cx).locale();
         let Some(uid) = self.selected_user_id else {
-            self.status_msg = Some((
-                false,
-                GovernanceMsg::PatRequireUserFirst.get(locale).into(),
-            ));
+            self.status_msg = Some((false, GovernanceMsg::PatRequireUserFirst.get(locale).into()));
             cx.notify();
             return;
         };
@@ -2320,7 +2335,11 @@ impl AccessTokenModal {
                 return;
             }
         };
-        let scope = if self.scope_selected { "SELECTED" } else { "ALL" };
+        let scope = if self.scope_selected {
+            "SELECTED"
+        } else {
+            "ALL"
+        };
         let ids: Vec<i64> = self.scoped_conn_ids.iter().copied().collect();
 
         match self.services.store.create_access_token(
@@ -2334,8 +2353,7 @@ impl AccessTokenModal {
                 self.revealed_token = Some(created.plaintext);
                 self.token_name_input
                     .update(cx, |i, cx| i.set_value("", window, cx));
-                self.status_msg =
-                    Some((true, GovernanceMsg::PatCreatedNotice.get(locale).into()));
+                self.status_msg = Some((true, GovernanceMsg::PatCreatedNotice.get(locale).into()));
                 self.reload(cx);
             }
             Err(e) => {
@@ -2774,10 +2792,8 @@ impl AccessManagementPanelView {
                     Some("desktop"),
                 ) {
                     Ok(policy) => {
-                        this.status_msg = Some((
-                            true,
-                            format_access_mode_updated(&policy.access_mode, loc),
-                        ));
+                        this.status_msg =
+                            Some((true, format_access_mode_updated(&policy.access_mode, loc)));
                         this.reload(cx);
                     }
                     Err(e) => {
@@ -2872,12 +2888,7 @@ impl AccessManagementPanelView {
         self.users = self.services.store.list_users().unwrap_or_default();
         self.groups = self.services.store.list_user_groups().unwrap_or_default();
         if self.selected_conn_id.is_none() {
-            self.selected_conn_id = self
-                .app_state
-                .read(cx)
-                .connections
-                .first()
-                .map(|c| c.id);
+            self.selected_conn_id = self.app_state.read(cx).connections.first().map(|c| c.id);
         }
         let valid_grantee = self.selected_grantee_id.is_some_and(|gid| {
             if self.selected_grantee_is_group {
@@ -3684,7 +3695,10 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         // Blank explicitly means never expires.
-        assert_eq!(parse_pat_expiry_days_for("", now, Locale::En).unwrap(), None);
+        assert_eq!(
+            parse_pat_expiry_days_for("", now, Locale::En).unwrap(),
+            None
+        );
         assert_eq!(
             parse_pat_expiry_days_for("   ", now, Locale::En).unwrap(),
             None
@@ -3718,7 +3732,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(end - start, 86_399_999);
-        assert_eq!(parse_date_filter_strict("", false, Locale::En).unwrap(), None);
+        assert_eq!(
+            parse_date_filter_strict("", false, Locale::En).unwrap(),
+            None
+        );
         assert!(parse_date_filter_strict("2026-13-40", false, Locale::En).is_err());
         assert!(parse_date_filter_strict("yesterday", true, Locale::En).is_err());
 

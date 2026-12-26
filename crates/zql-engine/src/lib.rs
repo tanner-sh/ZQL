@@ -22,20 +22,21 @@ pub use design::{
     MySqlTablePropertiesChange, TableDesignResponse, TableDesignService, TableLifecycleAction,
 };
 pub use drivers::{
+    AgentProbeInfo, AgentRoutineInvokeParams, AgentRoutineInvokeResult, AgentRoutineParam,
+    ConnectParams, DatabaseServerInfo, DbSession, ParsedEndpoint, QueryBatch, QueryBatchSummary,
+    RawObjectSummary, RawQueryResult,
     agent::AgentSession,
-    summary::DriverRuntimeSummary,
     open_session, parse_endpoint,
     registry::{
         DriverRoute, inspect_driver_overview, probe_external_agent, probe_jdbc_agent,
         resolve_driver_route,
     },
-    rewrite_url_for_tunnel, sanitize_jdbc_url_for_display, uses_postgres_wire_protocol,
-    AgentProbeInfo, AgentRoutineInvokeParams, AgentRoutineInvokeResult, AgentRoutineParam,
-    ConnectParams, DatabaseServerInfo, DbSession, ParsedEndpoint, QueryBatch, QueryBatchSummary,
-    RawObjectSummary, RawQueryResult,
+    rewrite_url_for_tunnel, sanitize_jdbc_url_for_display,
+    summary::DriverRuntimeSummary,
+    uses_postgres_wire_protocol,
 };
 pub use import::{
-    join_import_script, DataImportService, ImportFormat, ImportRequest, ImportResult,
+    DataImportService, ImportFormat, ImportRequest, ImportResult, join_import_script,
 };
 pub use metadata::{
     CompleteSchemaCatalog, CompletionCatalog, MetadataCacheService, MySqlTableProperties,
@@ -59,15 +60,15 @@ pub use sql::{
 };
 pub use ssh::{SshTunnelGuard, SshTunnelManager};
 
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Instant;
 use zql_core::{
     ConnectionProfile, ConnectionRequest, DbType, DriverComponentState, DriverMode,
     DriverRuntimeOverview, SshTunnelConfig, ZqlResult,
 };
 use zql_dialects::{DialectCapabilities, DialectRegistry};
 use zql_store::{ConnectionSecrets, NewAuditEvent, RemotePoolSettings, Store};
-use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use std::time::Instant;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -211,7 +212,10 @@ impl EngineHub {
             action: "CONNECTION_CREATE".into(),
             connection_id: Some(profile.id),
             target: Some(format!("connection:{} {}", profile.id, profile.name)),
-            detail: Some(format!("dbType={:?}, env={:?}", profile.db_type, profile.environment)),
+            detail: Some(format!(
+                "dbType={:?}, env={:?}",
+                profile.db_type, profile.environment
+            )),
             ..Default::default()
         });
         Ok(profile)
@@ -278,18 +282,16 @@ impl EngineHub {
             action: "CONNECTION_UPDATE".into(),
             connection_id: Some(profile.id),
             target: Some(format!("connection:{} {}", profile.id, profile.name)),
-            detail: Some(format!("dbType={:?}, env={:?}", profile.db_type, profile.environment)),
+            detail: Some(format!(
+                "dbType={:?}, env={:?}",
+                profile.db_type, profile.environment
+            )),
             ..Default::default()
         });
         Ok(profile)
     }
 
-    pub async fn delete_connection(
-        &self,
-        id: i64,
-        force: bool,
-        actor: &str,
-    ) -> ZqlResult<()> {
+    pub async fn delete_connection(&self, id: i64, force: bool, actor: &str) -> ZqlResult<()> {
         if !force {
             self.ensure_no_active_transaction(id).await?;
         }
@@ -327,7 +329,9 @@ impl EngineHub {
 
     /// 系统信息仅需代理就绪状态与组件计数。
     pub async fn driver_runtime_summary(&self) -> ZqlResult<DriverRuntimeSummary> {
-        self.driver_summary.get(self.store.home().drivers_dir()).await
+        self.driver_summary
+            .get(self.store.home().drivers_dir())
+            .await
     }
 
     /// 按默认路由准备组件。纯原生驱动与已安装的独立代理无需联网。
@@ -351,7 +355,10 @@ impl EngineHub {
         drivers::prepare_components(db_type, &self.store.home().drivers_dir(), Some(progress)).await
     }
 
-    pub async fn test_draft_connection(&self, req: &TestConnectionRequest) -> ConnectionTestResponse {
+    pub async fn test_draft_connection(
+        &self,
+        req: &TestConnectionRequest,
+    ) -> ConnectionTestResponse {
         let started = Instant::now();
         let profile = ConnectionProfile {
             id: 0,
@@ -394,9 +401,12 @@ impl EngineHub {
         };
 
         let result = async {
-            let (params, _tunnel) =
-                pool::build_connect_params(&profile, &secrets, Some(self.store.home().drivers_dir()))
-                    .await?;
+            let (params, _tunnel) = pool::build_connect_params(
+                &profile,
+                &secrets,
+                Some(self.store.home().drivers_dir()),
+            )
+            .await?;
             let sess = open_session(&params).await?;
             sess.ping().await?;
             sess.server_info().await
@@ -423,7 +433,10 @@ impl EngineHub {
         }
     }
 
-    pub async fn test_saved_connection(&self, connection_id: i64) -> ZqlResult<ConnectionTestResponse> {
+    pub async fn test_saved_connection(
+        &self,
+        connection_id: i64,
+    ) -> ZqlResult<ConnectionTestResponse> {
         let started = Instant::now();
         let res = async {
             let (sess, _tunnel) = self.pools.open_dedicated(connection_id).await?;
@@ -458,7 +471,9 @@ impl EngineHub {
 
     pub async fn capability_report(&self, connection_id: i64) -> ZqlResult<CapabilityReport> {
         let profile = self.store.get_connection(connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let server_info = self.server_info(connection_id).await.ok();
         Ok(CapabilityReport {
             connection_id,
@@ -515,10 +530,7 @@ impl EngineHub {
     pub async fn reap_idle_resources(&self) -> (usize, usize, usize) {
         let (sessions, pools) = self
             .pools
-            .reap_idle(
-                pool::DEFAULT_IDLE_SESSION_TTL,
-                pool::DEFAULT_IDLE_POOL_TTL,
-            )
+            .reap_idle(pool::DEFAULT_IDLE_SESSION_TTL, pool::DEFAULT_IDLE_POOL_TTL)
             .await;
         let agents =
             drivers::agent::reap_idle_agents(drivers::agent::DEFAULT_AGENT_IDLE_TIMEOUT).await;
@@ -538,22 +550,20 @@ mod execution_regression;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zql_core::{
-        CellValue, ColumnDesign, Environment, ErrorCode, ExportFormat, FilterLogic, FilterOperator,
-        ImportConflictMode, IndexDesign, SchemaObjectKind, SchemaObjectOperation,
-        ScriptEofAction, ScriptTransactionMode, SortDirection, TableDesignRequest,
-        TableFilterRule, TableQuery, TableSortRule,
-    };
-    use zql_store::{AuditLogQuery, SqlHistoryQuery};
     use std::collections::HashMap;
     use std::path::PathBuf;
     use uuid::Uuid;
+    use zql_core::{
+        CellValue, ColumnDesign, Environment, ErrorCode, ExportFormat, FilterLogic, FilterOperator,
+        ImportConflictMode, IndexDesign, SchemaObjectKind, SchemaObjectOperation, ScriptEofAction,
+        ScriptTransactionMode, SortDirection, TableDesignRequest, TableFilterRule, TableQuery,
+        TableSortRule,
+    };
+    use zql_store::{AuditLogQuery, SqlHistoryQuery};
 
     fn temp_sqlite_url(tag: &str) -> (String, PathBuf) {
-        let path = std::env::temp_dir().join(format!(
-            "zql_engine_test_{tag}_{}.db",
-            Uuid::new_v4()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("zql_engine_test_{tag}_{}.db", Uuid::new_v4()));
         (format!("jdbc:sqlite:{}", path.display()), path)
     }
 
@@ -624,23 +634,45 @@ mod tests {
         // Pool stats & eviction
         let pool_view = hub.pool_overview().await;
         assert!(pool_view.active_pools <= 1);
-        assert!(hub.metadata.list_namespaces(conn.id).await.unwrap().contains(&"main".to_string()));
+        assert!(
+            hub.metadata
+                .list_namespaces(conn.id)
+                .await
+                .unwrap()
+                .contains(&"main".to_string())
+        );
         let overview2 = hub.pool_overview().await;
         assert_eq!(overview2.active_pools, 1);
         assert!(hub.close_pool(conn.id, "tester").await.unwrap());
         assert_eq!(hub.pool_overview().await.active_pools, 0);
 
         // Metadata object detail + DDL + ER diagram
-        let objs = hub.metadata.list_objects_page(conn.id, Some("main"), None, Some("TABLE"), 0, 50).await.unwrap();
+        let objs = hub
+            .metadata
+            .list_objects_page(conn.id, Some("main"), None, Some("TABLE"), 0, 50)
+            .await
+            .unwrap();
         assert_eq!(objs.items.len(), 2);
-        let detail = hub.metadata.object_detail(conn.id, Some("main"), "orders").await.unwrap();
+        let detail = hub
+            .metadata
+            .object_detail(conn.id, Some("main"), "orders")
+            .await
+            .unwrap();
         assert_eq!(detail.primary_keys, vec!["id"]);
         assert_eq!(detail.foreign_keys.len(), 1);
         assert_eq!(detail.foreign_keys[0].referenced_table, "users");
-        let ddl = hub.metadata.object_ddl(conn.id, Some("main"), "orders").await.unwrap();
+        let ddl = hub
+            .metadata
+            .object_ddl(conn.id, Some("main"), "orders")
+            .await
+            .unwrap();
         assert!(ddl.contains("CREATE TABLE orders"));
 
-        let diagram = hub.metadata.schema_diagram(conn.id, Some("main")).await.unwrap();
+        let diagram = hub
+            .metadata
+            .schema_diagram(conn.id, Some("main"))
+            .await
+            .unwrap();
         assert_eq!(diagram.tables.len(), 2);
         assert_eq!(diagram.relations.len(), 1);
 
@@ -783,11 +815,31 @@ mod tests {
         assert!(!exp.insights.is_empty());
 
         // Manual transaction: insert, rollback, verify row not persisted; reject DDL inside tx
-        let tx = hub.sql.begin_transaction(dev.id, None, "tester", None).await.unwrap();
+        let tx = hub
+            .sql
+            .begin_transaction(dev.id, None, "tester", None)
+            .await
+            .unwrap();
         assert!(hub.sql.active_transaction(dev.id, "tester").await.is_some());
-        assert!(hub.sql.execute_in_transaction(&tx.id, "CREATE TABLE bad (x INT)", "tester", false).await.is_err());
-        hub.sql.execute_in_transaction(&tx.id, "INSERT INTO items VALUES (99, 'temp', 1)", "tester", false).await.unwrap();
-        hub.sql.finish_transaction(&tx.id, false, "tester").await.unwrap();
+        assert!(
+            hub.sql
+                .execute_in_transaction(&tx.id, "CREATE TABLE bad (x INT)", "tester", false)
+                .await
+                .is_err()
+        );
+        hub.sql
+            .execute_in_transaction(
+                &tx.id,
+                "INSERT INTO items VALUES (99, 'temp', 1)",
+                "tester",
+                false,
+            )
+            .await
+            .unwrap();
+        hub.sql
+            .finish_transaction(&tx.id, false, "tester")
+            .await
+            .unwrap();
         let after_rb = hub
             .sql
             .execute(
@@ -814,7 +866,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(script_tx.transaction_outcome.as_deref(), Some("ROLLED_BACK"));
+        assert_eq!(
+            script_tx.transaction_outcome.as_deref(),
+            Some("ROLLED_BACK")
+        );
 
         let _ = std::fs::remove_file(path);
     }
@@ -825,27 +880,56 @@ mod tests {
         let (url, path) = temp_sqlite_url("keyset");
         let conn = create_sqlite_conn(&hub, "seek", &url, Environment::Dev, false);
         let execute = |sql: &str| SqlScriptRequest {
-            connection_id: conn.id, script: sql.into(), ..Default::default()
+            connection_id: conn.id,
+            script: sql.into(),
+            ..Default::default()
         };
-        hub.sql.execute_script(&execute("CREATE TABLE t (a INTEGER, b INTEGER, PRIMARY KEY(a,b));
-            INSERT INTO t VALUES (1,1),(1,2),(1,3),(2,1),(3,1);")).await.unwrap();
+        hub.sql
+            .execute_script(&execute(
+                "CREATE TABLE t (a INTEGER, b INTEGER, PRIMARY KEY(a,b));
+            INSERT INTO t VALUES (1,1),(1,2),(1,3),(2,1),(3,1);",
+            ))
+            .await
+            .unwrap();
         let mut req = TableDataRequest {
-            connection_id: conn.id, table_name: "t".into(), page_size: Some(2), ..Default::default()
+            connection_id: conn.id,
+            table_name: "t".into(),
+            page_size: Some(2),
+            ..Default::default()
         };
         let first = hub.data_edit.browse_table(&req).await.unwrap();
         req.cursor = first.next_cursor;
-        hub.sql.execute_script(&execute("DELETE FROM t WHERE a=1 AND b=1;")).await.unwrap();
+        hub.sql
+            .execute_script(&execute("DELETE FROM t WHERE a=1 AND b=1;"))
+            .await
+            .unwrap();
         let second = hub.data_edit.browse_table(&req).await.unwrap();
-        assert_eq!(second.rows, zql_core::CellRows::from(vec![vec![CellValue::Int(1), CellValue::Int(3)],
-                                    vec![CellValue::Int(2), CellValue::Int(1)]]));
-        hub.sql.execute_script(&execute("INSERT INTO t VALUES (0,1),(0,2);")).await.unwrap();
+        assert_eq!(
+            second.rows,
+            zql_core::CellRows::from(vec![
+                vec![CellValue::Int(1), CellValue::Int(3)],
+                vec![CellValue::Int(2), CellValue::Int(1)]
+            ])
+        );
+        hub.sql
+            .execute_script(&execute("INSERT INTO t VALUES (0,1),(0,2);"))
+            .await
+            .unwrap();
         req.cursor = second.prev_cursor;
         let previous = hub.data_edit.browse_table(&req).await.unwrap();
-        assert_eq!(previous.rows, zql_core::CellRows::from(vec![vec![CellValue::Int(0), CellValue::Int(2)],
-                                      vec![CellValue::Int(1), CellValue::Int(2)]]));
+        assert_eq!(
+            previous.rows,
+            zql_core::CellRows::from(vec![
+                vec![CellValue::Int(0), CellValue::Int(2)],
+                vec![CellValue::Int(1), CellValue::Int(2)]
+            ])
+        );
         assert!(previous.prev_cursor.is_some());
         req.cursor = previous.next_cursor;
-        assert_eq!(hub.data_edit.browse_table(&req).await.unwrap().rows, second.rows);
+        assert_eq!(
+            hub.data_edit.browse_table(&req).await.unwrap().rows,
+            second.rows
+        );
         req.query.filter_logic = zql_core::FilterLogic::Or;
         assert!(hub.data_edit.browse_table(&req).await.is_err());
         let _ = std::fs::remove_file(path);
@@ -894,7 +978,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(page2.rows[0][0], CellValue::Int(2));
-        assert_eq!(hub.data_edit.count_rows(conn.id, None, "products", 10).await.unwrap(), 2);
+        assert_eq!(
+            hub.data_edit
+                .count_rows(conn.id, None, "products", 10)
+                .await
+                .unwrap(),
+            2
+        );
 
         // Preview + commit insert & update
         let batch = DataChangeBatch {
@@ -935,7 +1025,11 @@ mod tests {
             production_confirmation: None,
             actor: Some("tester".into()),
         };
-        let conflict_err = hub.data_edit.commit_changes(&stale_batch).await.unwrap_err();
+        let conflict_err = hub
+            .data_edit
+            .commit_changes(&stale_batch)
+            .await
+            .unwrap_err();
         assert_eq!(conflict_err.code, ErrorCode::DataEditConflict);
         let live_row = hub
             .data_edit
@@ -991,7 +1085,13 @@ mod tests {
             .unwrap();
         assert_eq!(imp.rows_imported, 1);
         assert_eq!(imp.rows_skipped, 1);
-        assert_eq!(hub.data_edit.count_rows(conn.id, None, "products", 10).await.unwrap(), 4);
+        assert_eq!(
+            hub.data_edit
+                .count_rows(conn.id, None, "products", 10)
+                .await
+                .unwrap(),
+            4
+        );
 
         let _ = std::fs::remove_file(path);
     }
@@ -1038,11 +1138,20 @@ mod tests {
             production_confirmation: None,
         };
         hub.design
-            .execute_lifecycle(conn.id, &TableLifecycleAction::Create { design: create_req }, None, "tester")
+            .execute_lifecycle(
+                conn.id,
+                &TableLifecycleAction::Create { design: create_req },
+                None,
+                "tester",
+            )
             .await
             .unwrap();
 
-        let detail = hub.metadata.object_detail(conn.id, None, "widgets").await.unwrap();
+        let detail = hub
+            .metadata
+            .object_detail(conn.id, None, "widgets")
+            .await
+            .unwrap();
         assert_eq!(detail.columns.len(), 2);
 
         // Stale structure version rejected
@@ -1108,11 +1217,18 @@ mod tests {
             )
             .await
             .unwrap();
-        let detail2 = hub.metadata.object_detail(conn.id, None, "widgets").await.unwrap();
+        let detail2 = hub
+            .metadata
+            .object_detail(conn.id, None, "widgets")
+            .await
+            .unwrap();
         assert_eq!(detail2.columns.len(), 3);
 
         // SchemaObjectService: create & list & detail & drop VIEW on SQLite
-        let view_ddl = hub.schema_objects.template(conn.id, SchemaObjectKind::View, None, "v_widgets").unwrap();
+        let view_ddl = hub
+            .schema_objects
+            .template(conn.id, SchemaObjectKind::View, None, "v_widgets")
+            .unwrap();
         assert!(view_ddl.contains("CREATE VIEW"));
         hub.schema_objects
             .execute_lifecycle(
@@ -1129,10 +1245,18 @@ mod tests {
             )
             .await
             .unwrap();
-        let views = hub.schema_objects.list(conn.id, SchemaObjectKind::View, None, None, None).await.unwrap();
+        let views = hub
+            .schema_objects
+            .list(conn.id, SchemaObjectKind::View, None, None, None)
+            .await
+            .unwrap();
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].name, "v_widgets");
-        let v_detail = hub.schema_objects.detail(conn.id, SchemaObjectKind::View, None, "v_widgets").await.unwrap();
+        let v_detail = hub
+            .schema_objects
+            .detail(conn.id, SchemaObjectKind::View, None, "v_widgets")
+            .await
+            .unwrap();
         assert!(v_detail.source.contains("SELECT id, title FROM widgets"));
 
         hub.schema_objects
@@ -1150,7 +1274,13 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(hub.schema_objects.list(conn.id, SchemaObjectKind::View, None, None, None).await.unwrap().is_empty());
+        assert!(
+            hub.schema_objects
+                .list(conn.id, SchemaObjectKind::View, None, None, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         // Drop table + verify audit trail recorded all events
         hub.design
@@ -1248,10 +1378,7 @@ mod tests {
                 disable_auto_download: true,
             },
         );
-        let native_sqlite = hub
-            .prepare_driver_components(DbType::Sqlite)
-            .await
-            .unwrap();
+        let native_sqlite = hub.prepare_driver_components(DbType::Sqlite).await.unwrap();
         assert!(native_sqlite.is_empty());
 
         #[cfg(feature = "driver-postgres")]
@@ -1349,7 +1476,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reimp.rows_imported, 2);
-        assert_eq!(hub.data_edit.count_rows(conn.id, None, "logs", 10).await.unwrap(), 2);
+        assert_eq!(
+            hub.data_edit
+                .count_rows(conn.id, None, "logs", 10)
+                .await
+                .unwrap(),
+            2
+        );
 
         // SQLite trigger creation & listing
         hub.schema_objects
@@ -1360,14 +1493,20 @@ mod tests {
                     operation: SchemaObjectOperation::Create,
                     schema_name: None,
                     name: "trg_logs".into(),
-                    ddl: Some("CREATE TRIGGER trg_logs AFTER INSERT ON logs BEGIN SELECT 1; END".into()),
+                    ddl: Some(
+                        "CREATE TRIGGER trg_logs AFTER INSERT ON logs BEGIN SELECT 1; END".into(),
+                    ),
                     production_confirmation: None,
                 },
                 "tester",
             )
             .await
             .unwrap();
-        let trigs = hub.schema_objects.list(conn.id, SchemaObjectKind::Trigger, None, None, None).await.unwrap();
+        let trigs = hub
+            .schema_objects
+            .list(conn.id, SchemaObjectKind::Trigger, None, None, None)
+            .await
+            .unwrap();
         assert_eq!(trigs.len(), 1);
         assert_eq!(trigs[0].name, "trg_logs");
 
@@ -1414,7 +1553,10 @@ mod tests {
             updates: vec![],
             deletes: vec![RowDeleteChange {
                 row_locator: loc1.clone(),
-                original_values: HashMap::from([("label".into(), CellValue::String("STALE".into()))]),
+                original_values: HashMap::from([(
+                    "label".into(),
+                    CellValue::String("STALE".into()),
+                )]),
             }],
             production_confirmation: None,
             actor: Some("tester".into()),
@@ -1427,7 +1569,12 @@ mod tests {
             schema_name: Some("other_schema".into()),
             ..stale_del.clone()
         };
-        assert!(hub.data_edit.commit_changes(&cross_schema_del).await.is_err());
+        assert!(
+            hub.data_edit
+                .commit_changes(&cross_schema_del)
+                .await
+                .is_err()
+        );
         assert!(
             hub.data_edit
                 .fetch_conflict_row(conn.id, Some("other_schema"), "items", &loc1, "tester")
@@ -1477,7 +1624,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(tx_err.code, ErrorCode::TransactionStatementUnsupported);
-        hub.sql.finish_transaction(&tx.id, false, "tester").await.unwrap();
+        hub.sql
+            .finish_transaction(&tx.id, false, "tester")
+            .await
+            .unwrap();
 
         let obj_err = hub
             .schema_objects
@@ -1500,7 +1650,11 @@ mod tests {
             pooled.mark_broken();
         }
         let overview = hub.pools.overview().await;
-        let stats = overview.pools.iter().find(|p| p.connection_id == conn.id).unwrap();
+        let stats = overview
+            .pools
+            .iter()
+            .find(|p| p.connection_id == conn.id)
+            .unwrap();
         assert_eq!(stats.idle, 0);
 
         let _ = std::fs::remove_file(path);
@@ -1573,7 +1727,10 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(err_unscoped.code, ErrorCode::UnscopedMutationConfirmationRequired);
+        assert_eq!(
+            err_unscoped.code,
+            ErrorCode::UnscopedMutationConfirmationRequired
+        );
 
         // BUG-13: SQL format import enforces unscoped mutation guard & invalidates metadata cache on DDL
         let before_objs = hub.metadata.list_all_objects(conn.id, None).await.unwrap();
@@ -1593,9 +1750,18 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert_eq!(err_imp_unscoped.code, ErrorCode::UnscopedMutationConfirmationRequired);
+        assert_eq!(
+            err_imp_unscoped.code,
+            ErrorCode::UnscopedMutationConfirmationRequired
+        );
         // Verify rows survived intact
-        assert_eq!(hub.data_edit.count_rows(conn.id, None, "orders", 10).await.unwrap(), 2);
+        assert_eq!(
+            hub.data_edit
+                .count_rows(conn.id, None, "orders", 10)
+                .await
+                .unwrap(),
+            2
+        );
 
         hub.import
             .execute_import(&ImportRequest {
@@ -1633,12 +1799,22 @@ mod tests {
         }
         assert_eq!(ok_txs.len(), 1);
         assert_eq!(conflicts, 7);
-        assert!(hub.sql.active_transaction(conn.id, "race-actor").await.is_some());
+        assert!(
+            hub.sql
+                .active_transaction(conn.id, "race-actor")
+                .await
+                .is_some()
+        );
         hub.sql
             .finish_transaction(&ok_txs[0].id, false, "race-actor")
             .await
             .unwrap();
-        assert!(hub.sql.active_transaction(conn.id, "race-actor").await.is_none());
+        assert!(
+            hub.sql
+                .active_transaction(conn.id, "race-actor")
+                .await
+                .is_none()
+        );
 
         // BUG-25: RAII execution guard cleans up on early borrow failure
         let bad_conn = hub
@@ -1684,17 +1860,30 @@ mod tests {
         .expect("dropping PooledSession outside Tokio runtime must not panic");
 
         // BUG-28 (H2-PG): uses_postgres_wire_protocol
-        assert!(uses_postgres_wire_protocol(DbType::PostgreSql, "jdbc:postgresql://h:5432/db"));
-        assert!(uses_postgres_wire_protocol(DbType::H2, "jdbc:postgresql://h:5435/db"));
-        assert!(uses_postgres_wire_protocol(DbType::H2, "postgresql://h:5435/db"));
+        assert!(uses_postgres_wire_protocol(
+            DbType::PostgreSql,
+            "jdbc:postgresql://h:5432/db"
+        ));
+        assert!(uses_postgres_wire_protocol(
+            DbType::H2,
+            "jdbc:postgresql://h:5435/db"
+        ));
+        assert!(uses_postgres_wire_protocol(
+            DbType::H2,
+            "postgresql://h:5435/db"
+        ));
         assert!(!uses_postgres_wire_protocol(DbType::H2, "jdbc:h2:mem:test"));
-        assert!(!uses_postgres_wire_protocol(DbType::MySql, "jdbc:mysql://h:3306/db"));
+        assert!(!uses_postgres_wire_protocol(
+            DbType::MySql,
+            "jdbc:mysql://h:3306/db"
+        ));
 
         let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
-    async fn wave2_typed_filter_conflict_target_validation_import_init_sql_pool_resize_and_relations_cache() {
+    async fn wave2_typed_filter_conflict_target_validation_import_init_sql_pool_resize_and_relations_cache()
+     {
         let hub = make_hub();
         let (url, path) = temp_sqlite_url("wave2_sqlite");
 
@@ -1776,9 +1965,18 @@ mod tests {
             .unwrap();
         let csv_text = String::from_utf8(exp.bytes).unwrap();
         let lines: Vec<&str> = csv_text.lines().collect();
-        assert!(lines[1].starts_with("1,"), "expected PK-ordered first row id=1, got: {csv_text}");
-        assert!(lines[2].starts_with("2,"), "expected PK-ordered second row id=2, got: {csv_text}");
-        assert!(lines[3].starts_with("3,"), "expected PK-ordered third row id=3, got: {csv_text}");
+        assert!(
+            lines[1].starts_with("1,"),
+            "expected PK-ordered first row id=1, got: {csv_text}"
+        );
+        assert!(
+            lines[2].starts_with("2,"),
+            "expected PK-ordered second row id=2, got: {csv_text}"
+        );
+        assert!(
+            lines[3].starts_with("3,"),
+            "expected PK-ordered third row id=3, got: {csv_text}"
+        );
 
         // 3. Optimistic conflict returns 409 DATA_EDIT_CONFLICT with change_index & key_token
         let all_page = hub
@@ -1818,7 +2016,10 @@ mod tests {
         assert_eq!(conflict_err.status, 409);
         assert_eq!(conflict_err.code, ErrorCode::DataEditConflict);
         assert_eq!(conflict_err.change_index, Some(0));
-        assert_eq!(conflict_err.key_token.as_deref(), Some(locator_row1.as_str()));
+        assert_eq!(
+            conflict_err.key_token.as_deref(),
+            Some(locator_row1.as_str())
+        );
 
         // 4. Commit validation: unknown column, BLOB column, and >1000 change limit
         let mut unknown_col = HashMap::new();
@@ -1877,7 +2078,10 @@ mod tests {
 
         // 5. export_bound_query redacts bound parameter values in sql_history on failure
         let mut secret_params = HashMap::new();
-        secret_params.insert("tok".into(), CellValue::String("SUPER_SECRET_TOKEN_123".into()));
+        secret_params.insert(
+            "tok".into(),
+            CellValue::String("SUPER_SECRET_TOKEN_123".into()),
+        );
         let _ = hub
             .data_edit
             .export_bound_query(
@@ -1993,11 +2197,20 @@ mod tests {
         assert_eq!(triggers[0].subtype.as_deref(), Some("products"));
         let trig_detail = hub
             .schema_objects
-            .get_detail(conn.id, SchemaObjectKind::Trigger, Some("main"), "trg_products_ins")
+            .get_detail(
+                conn.id,
+                SchemaObjectKind::Trigger,
+                Some("main"),
+                "trg_products_ins",
+            )
             .await
             .unwrap();
         assert_eq!(trig_detail.target_table.as_deref(), Some("products"));
-        assert!(trig_detail.operations.contains(&SchemaObjectOperation::Drop));
+        assert!(
+            trig_detail
+                .operations
+                .contains(&SchemaObjectOperation::Drop)
+        );
 
         let _ = std::fs::remove_file(path);
     }
@@ -2161,7 +2374,10 @@ for raw in sys.stdin:
             .unwrap();
         assert_eq!(multi.primary.rows.len(), 1);
         assert_eq!(multi.extra_result_sets.len(), 1);
-        assert_eq!(multi.extra_result_sets[0].rows[0][0], CellValue::String("two".into()));
+        assert_eq!(
+            multi.extra_result_sets[0].rows[0][0],
+            CellValue::String("two".into())
+        );
 
         // 2. Oracle two-step EXPLAIN (EXPLAIN PLAN -> DBMS_XPLAN.DISPLAY -> DELETE FROM PLAN_TABLE)
         let exp = hub
@@ -2173,16 +2389,21 @@ for raw in sys.stdin:
             })
             .await
             .unwrap();
-        assert!(
-            exp.insights
-                .iter()
-                .any(|i| i.severity == "warning"
-                    && i.title == crate::i18n::SqlMsg::ExplainFullScanTitle.text())
-        );
+        assert!(exp.insights.iter().any(|i| i.severity == "warning"
+            && i.title == crate::i18n::SqlMsg::ExplainFullScanTitle.text()));
         let ops_log = std::fs::read_to_string(&log_file).unwrap();
-        assert!(ops_log.contains("UPDATE:EXPLAIN PLAN SET STATEMENT_ID = 'ZQL_"), "log={ops_log}");
-        assert!(ops_log.contains("QUERY:SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY"), "log={ops_log}");
-        assert!(ops_log.contains("UPDATE:DELETE FROM PLAN_TABLE WHERE STATEMENT_ID = 'ZQL_"), "log={ops_log}");
+        assert!(
+            ops_log.contains("UPDATE:EXPLAIN PLAN SET STATEMENT_ID = 'ZQL_"),
+            "log={ops_log}"
+        );
+        assert!(
+            ops_log.contains("QUERY:SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY"),
+            "log={ops_log}"
+        );
+        assert!(
+            ops_log.contains("UPDATE:DELETE FROM PLAN_TABLE WHERE STATEMENT_ID = 'ZQL_"),
+            "log={ops_log}"
+        );
 
         // 3. Oracle table storage & partitions inspection (replaces 501)
         let storage = hub
@@ -2212,8 +2433,16 @@ for raw in sys.stdin:
             .unwrap();
         assert_eq!(proc_detail.parameters.len(), 3);
         assert_eq!(proc_detail.parameters[2].data_type, "SYS_REFCURSOR");
-        assert!(proc_detail.operations.contains(&SchemaObjectOperation::Replace));
-        assert!(proc_detail.operations.contains(&SchemaObjectOperation::Invoke));
+        assert!(
+            proc_detail
+                .operations
+                .contains(&SchemaObjectOperation::Replace)
+        );
+        assert!(
+            proc_detail
+                .operations
+                .contains(&SchemaObjectOperation::Invoke)
+        );
 
         // 5. RoutineInvocationService::invoke uses Agent session.invoke_routine (OUT + SYS_REFCURSOR + DBMS_OUTPUT + history)
         let inv = hub
@@ -2242,10 +2471,17 @@ for raw in sys.stdin:
             })
             .await
             .unwrap();
-        assert_eq!(inv.out_params, vec![("P_OUT".into(), CellValue::String("DONE".into()))]);
+        assert_eq!(
+            inv.out_params,
+            vec![("P_OUT".into(), CellValue::String("DONE".into()))]
+        );
         assert_eq!(inv.result_sets.len(), 1);
         assert_eq!(inv.result_sets[0].rows.len(), 2);
-        assert!(inv.output_lines.iter().any(|l| l.contains("DBMS_OUTPUT: processed 2 orders")));
+        assert!(
+            inv.output_lines
+                .iter()
+                .any(|l| l.contains("DBMS_OUTPUT: processed 2 orders"))
+        );
         assert_eq!(inv.warnings, vec!["SQLWarning: minor note"]);
 
         let hist = hub
@@ -2275,11 +2511,12 @@ for raw in sys.stdin:
             .sql
             .execute_script(&SqlScriptRequest {
                 connection_id: conn.id,
-                script: "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT NOT NULL, note TEXT);\n\
+                script:
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT NOT NULL, note TEXT);\n\
                          INSERT INTO items VALUES (1, 'Alpha', NULL), (2, 'Beta', 'ok');\n\
                          CREATE VIEW v_items AS SELECT id, title FROM items;\n\
                          CREATE TRIGGER trg_items_ins AFTER INSERT ON items BEGIN SELECT 1; END;"
-                    .into(),
+                        .into(),
                 ..Default::default()
             })
             .await
@@ -2292,7 +2529,11 @@ for raw in sys.stdin:
             .list_all_supported(conn.id, Some("main"), None)
             .await
             .unwrap();
-        assert!(all_objs.iter().any(|o| o.kind == SchemaObjectKind::View && o.name == "v_items"));
+        assert!(
+            all_objs
+                .iter()
+                .any(|o| o.kind == SchemaObjectKind::View && o.name == "v_items")
+        );
         assert!(
             all_objs
                 .iter()
@@ -2374,7 +2615,8 @@ for raw in sys.stdin:
             .execute(
                 &SqlExecuteRequest {
                     connection_id: conn.id,
-                    sql: "CREATE TABLE orders (id INTEGER PRIMARY KEY, tag TEXT, amount INTEGER)".into(),
+                    sql: "CREATE TABLE orders (id INTEGER PRIMARY KEY, tag TEXT, amount INTEGER)"
+                        .into(),
                     ..Default::default()
                 },
                 false,
@@ -2459,7 +2701,8 @@ for raw in sys.stdin:
                 &SqlPageRequest {
                     connection_id: conn.id,
                     schema_name: None,
-                    sql: "SELECT id, tag, amount FROM orders WHERE amount >= :min_amt ORDER BY id".into(),
+                    sql: "SELECT id, tag, amount FROM orders WHERE amount >= :min_amt ORDER BY id"
+                        .into(),
                     offset: 0,
                     page_size: 1,
                     query: zql_core::TableQuery::default(),
@@ -2497,12 +2740,17 @@ for raw in sys.stdin:
         assert_eq!(bs_rows[0][0], zql_core::CellValue::String("\\".into()));
         assert_eq!(bs_rows[0][1], zql_core::CellValue::Int(77));
 
-        hub.sql.finish_transaction(&tx.id, true, "tester").await.unwrap();
+        hub.sql
+            .finish_transaction(&tx.id, true, "tester")
+            .await
+            .unwrap();
         assert!(!hub.has_active_transaction_for_connection(conn.id).await);
 
         // Checked update & pool close now succeed
         req.description = Some("updated".into());
-        hub.update_connection_checked(conn.id, &req, "tester").await.unwrap();
+        hub.update_connection_checked(conn.id, &req, "tester")
+            .await
+            .unwrap();
 
         // 4. export_query_with_params & export_query_to_file_with_params bind `:param`
         //    (including SQLite standard-SQL trailing backslash literal before `:t`)
@@ -2578,11 +2826,19 @@ for raw in sys.stdin:
             DbType::Oracle,
             "jdbc:oracle:thin:scott/SuperSecret99@bad-tns",
         );
-        assert!(!ora_err.message.contains("SuperSecret99"), "msg={}", ora_err.message);
+        assert!(
+            !ora_err.message.contains("SuperSecret99"),
+            "msg={}",
+            ora_err.message
+        );
         let h2_err = drivers::unsupported::h2_embedded_diagnostic(
             "jdbc:h2:mem:test;USER=sa;PASSWORD=TopSecret123",
         );
-        assert!(!h2_err.message.contains("TopSecret123"), "msg={}", h2_err.message);
+        assert!(
+            !h2_err.message.contains("TopSecret123"),
+            "msg={}",
+            h2_err.message
+        );
 
         let _ = std::fs::remove_file(out_file);
         let _ = std::fs::remove_file(path);
@@ -2590,7 +2846,8 @@ for raw in sys.stdin:
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn wave2a_routine_call_result_sets_script_rollback_failure_explain_teardown_and_ssh_url_redaction() {
+    async fn wave2a_routine_call_result_sets_script_rollback_failure_explain_teardown_and_ssh_url_redaction()
+     {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!("zql-w2a-agent-{}", Uuid::new_v4()));

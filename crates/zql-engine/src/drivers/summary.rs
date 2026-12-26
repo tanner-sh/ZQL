@@ -101,7 +101,9 @@ impl DriverSummaryCache {
         })
         .await
         .map_err(|err| {
-            ZqlError::internal(crate::i18n::drivers::format_driver_summary_probe_failed(err))
+            ZqlError::internal(crate::i18n::drivers::format_driver_summary_probe_failed(
+                err,
+            ))
         })
     }
 }

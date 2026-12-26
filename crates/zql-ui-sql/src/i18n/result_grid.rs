@@ -301,7 +301,10 @@ pub fn format_ctx_copy_selected_tsv(count: usize, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("复制已选 {count} 行 (TSV)"),
         Locale::ZhTw => format!("複製已選 {count} 列 (TSV)"),
-        Locale::En => format!("Copy {count} Selected {} (TSV)", en_plural(count, "Row", "Rows")),
+        Locale::En => format!(
+            "Copy {count} Selected {} (TSV)",
+            en_plural(count, "Row", "Rows")
+        ),
     }
 }
 
@@ -367,7 +370,10 @@ pub fn format_copied_rows_tsv_status(count: usize, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("已复制已选 {count} 行 (TSV)"),
         Locale::ZhTw => format!("已複製已選 {count} 列 (TSV)"),
-        Locale::En => format!("Copied {count} selected {} (TSV)", en_plural(count, "row", "rows")),
+        Locale::En => format!(
+            "Copied {count} selected {} (TSV)",
+            en_plural(count, "row", "rows")
+        ),
     }
 }
 
@@ -473,8 +479,12 @@ pub fn format_copy_btn_label(fmt_short: &str, locale: Locale) -> String {
 
 pub fn format_copy_tip_rows(fmt_menu: &str, count: usize, locale: Locale) -> String {
     match locale {
-        Locale::ZhCn => format!("默认复制格式：{fmt_menu}（当前已勾选 {count} 行，按 ⌘C 立即复制）"),
-        Locale::ZhTw => format!("預設複製格式：{fmt_menu}（目前已勾選 {count} 列，按 ⌘C 立即複製）"),
+        Locale::ZhCn => {
+            format!("默认复制格式：{fmt_menu}（当前已勾选 {count} 行，按 ⌘C 立即复制）")
+        }
+        Locale::ZhTw => {
+            format!("預設複製格式：{fmt_menu}（目前已勾選 {count} 列，按 ⌘C 立即複製）")
+        }
         Locale::En => format!(
             "Default copy format: {fmt_menu} ({count} {} selected; press ⌘C to copy)",
             en_plural(count, "row", "rows"),
@@ -482,12 +492,7 @@ pub fn format_copy_tip_rows(fmt_menu: &str, count: usize, locale: Locale) -> Str
     }
 }
 
-pub fn format_copy_tip_range(
-    fmt_menu: &str,
-    r_cnt: usize,
-    c_cnt: usize,
-    locale: Locale,
-) -> String {
+pub fn format_copy_tip_range(fmt_menu: &str, r_cnt: usize, c_cnt: usize, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => {
             format!("默认复制格式：{fmt_menu}（当前已选 {r_cnt} 行 × {c_cnt} 列，按 ⌘C 立即复制）")
@@ -561,9 +566,7 @@ pub fn format_row_range(start: usize, end: usize, page_rows: usize, locale: Loca
     match locale {
         Locale::ZhCn => format!("第 {start}–{end} 行（本页 {page_rows} 行）"),
         Locale::ZhTw => format!("第 {start}–{end} 列（本頁 {page_rows} 列）"),
-        Locale::En => format!(
-            "Rows {start}-{end} ({page_rows} on page)",
-        ),
+        Locale::En => format!("Rows {start}-{end} ({page_rows} on page)",),
     }
 }
 
@@ -591,11 +594,7 @@ pub fn format_page_number(page_num: usize, locale: Locale) -> String {
     }
 }
 
-pub fn format_edit_bar_heading(
-    row_num: usize,
-    col_label: Option<&str>,
-    locale: Locale,
-) -> String {
+pub fn format_edit_bar_heading(row_num: usize, col_label: Option<&str>, locale: Locale) -> String {
     match (locale, col_label) {
         (Locale::ZhCn, Some(col)) => {
             format!("编辑第 {row_num} 行 · 字段「{col}」（Tab 切列 · Enter 完成 · Esc 取消）")

@@ -443,11 +443,21 @@ pub fn format_drawer_needs_conn_title(section_name: &str, locale: Locale) -> Str
     }
 }
 
-pub fn format_shortcut_conflict(binding_display: &str, conflict_label: &str, locale: Locale) -> String {
+pub fn format_shortcut_conflict(
+    binding_display: &str,
+    conflict_label: &str,
+    locale: Locale,
+) -> String {
     match locale {
-        Locale::ZhCn => format!("「{binding_display}」已与「{conflict_label}」冲突，请更换其他组合键"),
-        Locale::ZhTw => format!("「{binding_display}」已與「{conflict_label}」衝突，請更換其他組合鍵"),
-        Locale::En => format!("\"{binding_display}\" conflicts with \"{conflict_label}\". Choose another keybinding."),
+        Locale::ZhCn => {
+            format!("「{binding_display}」已与「{conflict_label}」冲突，请更换其他组合键")
+        }
+        Locale::ZhTw => {
+            format!("「{binding_display}」已與「{conflict_label}」衝突，請更換其他組合鍵")
+        }
+        Locale::En => format!(
+            "\"{binding_display}\" conflicts with \"{conflict_label}\". Choose another keybinding."
+        ),
     }
 }
 
@@ -578,15 +588,27 @@ pub fn format_archive_import_summary_text(
     let mcp_part = match locale {
         Locale::ZhCn => format!(
             "MCP：设置{}，允许来源 {mcp_origins_imported}，Agent 新增 {mcp_agents_imported}/更新 {mcp_agents_updated}/跳过 {mcp_agents_skipped}，连接授权重映射 {mcp_agent_grants_remapped}",
-            if mcp_settings_imported { "已导入" } else { "未变更" }
+            if mcp_settings_imported {
+                "已导入"
+            } else {
+                "未变更"
+            }
         ),
         Locale::ZhTw => format!(
             "MCP：設定{}，允許來源 {mcp_origins_imported}，Agent 新增 {mcp_agents_imported}/更新 {mcp_agents_updated}/略過 {mcp_agents_skipped}，連線授權重映射 {mcp_agent_grants_remapped}",
-            if mcp_settings_imported { "已匯入" } else { "未變更" }
+            if mcp_settings_imported {
+                "已匯入"
+            } else {
+                "未變更"
+            }
         ),
         Locale::En => format!(
             "MCP: settings {}, {mcp_origins_imported} allowed {}, agents +{mcp_agents_imported}/~{mcp_agents_updated}/={mcp_agents_skipped}, {mcp_agent_grants_remapped} {} remapped",
-            if mcp_settings_imported { "imported" } else { "unchanged" },
+            if mcp_settings_imported {
+                "imported"
+            } else {
+                "unchanged"
+            },
             en_plural(mcp_origins_imported, "origin", "origins"),
             en_plural(mcp_agent_grants_remapped, "grant", "grants")
         ),
@@ -665,7 +687,10 @@ pub fn assert_all_valid() {
             ));
         }
         for s in samples {
-            assert!(!s.trim().is_empty(), "empty settings formatter output for {loc:?}");
+            assert!(
+                !s.trim().is_empty(),
+                "empty settings formatter output for {loc:?}"
+            );
             if loc == Locale::En {
                 assert!(
                     !contains_cjk(&s),

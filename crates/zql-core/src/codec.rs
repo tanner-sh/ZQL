@@ -1,8 +1,8 @@
 use crate::error::{ErrorCode, ZqlError, ZqlResult};
 use crate::i18n::{CoreMsg, messages};
 use crate::models::CellValue;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -15,15 +15,21 @@ fn verify_and_decode<T: for<'de> Deserialize<'de>>(
     kind: CoreMsg,
 ) -> ZqlResult<T> {
     let Some((payload_b64, sig_b64)) = token.split_once('.') else {
-        return Err(ZqlError::bad_request(messages::format_token_invalid_format(kind)));
+        return Err(ZqlError::bad_request(
+            messages::format_token_invalid_format(kind),
+        ));
     };
     let expected_sig = URL_SAFE_NO_PAD
         .decode(sig_b64)
         .map_err(|_| ZqlError::bad_request(messages::format_token_invalid_sig_encoding(kind)))?;
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key size");
     mac.update(payload_b64.as_bytes());
-    mac.verify_slice(&expected_sig)
-        .map_err(|_| ZqlError::forbidden(ErrorCode::AccessDenied, messages::format_token_sig_verify_failed(kind)))?;
+    mac.verify_slice(&expected_sig).map_err(|_| {
+        ZqlError::forbidden(
+            ErrorCode::AccessDenied,
+            messages::format_token_sig_verify_failed(kind),
+        )
+    })?;
     let bytes = URL_SAFE_NO_PAD
         .decode(payload_b64)
         .map_err(|_| ZqlError::bad_request(messages::format_token_payload_decode_failed(kind)))?;
@@ -125,7 +131,9 @@ mod tests {
 
         // Wrong key rejected
         assert_eq!(
-            RowLocatorCodec::decode(&token, &WRONG_KEY).unwrap_err().code,
+            RowLocatorCodec::decode(&token, &WRONG_KEY)
+                .unwrap_err()
+                .code,
             ErrorCode::AccessDenied
         );
         // Tampered payload rejected

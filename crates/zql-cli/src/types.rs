@@ -89,7 +89,12 @@ impl CliExportFormat {
         match self {
             Self::Csv => &["text/csv", "application/octet-stream"],
             Self::Json => &["application/json", "application/octet-stream"],
-            Self::Sql => &["text/plain", "application/sql", "text/sql", "application/octet-stream"],
+            Self::Sql => &[
+                "text/plain",
+                "application/sql",
+                "text/sql",
+                "application/octet-stream",
+            ],
             Self::Xml => &["application/xml", "text/xml", "application/octet-stream"],
             Self::Markdown => &["text/markdown", "text/plain", "application/octet-stream"],
             Self::Xlsx => &[
@@ -472,7 +477,10 @@ impl From<RawSqlFileTaskDto> for SqlFileTaskDto {
 
 impl SqlFileTaskDto {
     pub fn is_unsuccessful(&self) -> bool {
-        matches!(self.status.to_ascii_uppercase().as_str(), "FAILED" | "CANCELLED" | "PARTIAL_SUCCESS")
+        matches!(
+            self.status.to_ascii_uppercase().as_str(),
+            "FAILED" | "CANCELLED" | "PARTIAL_SUCCESS"
+        )
     }
 
     pub fn is_terminal(&self) -> bool {

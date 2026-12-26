@@ -284,7 +284,12 @@ impl GeneralSettingsPanelView {
             last_synced_pref: pref,
             last_synced_locale: ui_locale,
             last_synced_system_locale: sys_locale,
-            _subs: vec![lang_select_sub, page_select_sub, lang_event_sub, app_state_obs],
+            _subs: vec![
+                lang_select_sub,
+                page_select_sub,
+                lang_event_sub,
+                app_state_obs,
+            ],
         }
     }
 
@@ -319,8 +324,9 @@ impl GeneralSettingsPanelView {
                 sel.set_selected_value(&cur_page_size, window, cx);
             });
         } else if self.sql_page_size_select.read(cx).selected_value() != Some(&cur_page_size) {
-            self.sql_page_size_select
-                .update(cx, |sel, cx| sel.set_selected_value(&cur_page_size, window, cx));
+            self.sql_page_size_select.update(cx, |sel, cx| {
+                sel.set_selected_value(&cur_page_size, window, cx)
+            });
         }
     }
 }
@@ -390,7 +396,8 @@ impl Render for GeneralSettingsPanelView {
                         .small()
                         .label(SettingsMsg::GeneralResetDefault.get(locale))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.app_state.update(cx, |s, cx| s.set_export_dir(None, cx));
+                            this.app_state
+                                .update(cx, |s, cx| s.set_export_dir(None, cx));
                         })),
                 )
             })
@@ -558,11 +565,7 @@ pub struct AppearanceSettingsPanelView {
 }
 
 impl AppearanceSettingsPanelView {
-    pub fn new(
-        app_state: Entity<AppState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let installed_set: HashSet<String> = cx
             .text_system()
             .all_font_names()
@@ -590,8 +593,11 @@ impl AppearanceSettingsPanelView {
                 nearest_editor_font_size(st.editor_font_size),
             )
         };
-        let font_items =
-            build_font_family_items(&installed_mono_fonts, current_font.as_deref(), initial_locale);
+        let font_items = build_font_family_items(
+            &installed_mono_fonts,
+            current_font.as_deref(),
+            initial_locale,
+        );
         let init_ix = font_items
             .iter()
             .position(|it| match (&it.value, &current_font) {
@@ -756,9 +762,24 @@ fn render_large_theme_card(
                         .flex()
                         .items_center()
                         .gap(px(3.0))
-                        .child(div().size(px(4.0)).rounded(px(99.0)).bg(ThemeTokens::color(preview.danger)))
-                        .child(div().size(px(4.0)).rounded(px(99.0)).bg(ThemeTokens::color(preview.warning)))
-                        .child(div().size(px(4.0)).rounded(px(99.0)).bg(ThemeTokens::color(preview.success))),
+                        .child(
+                            div()
+                                .size(px(4.0))
+                                .rounded(px(99.0))
+                                .bg(ThemeTokens::color(preview.danger)),
+                        )
+                        .child(
+                            div()
+                                .size(px(4.0))
+                                .rounded(px(99.0))
+                                .bg(ThemeTokens::color(preview.warning)),
+                        )
+                        .child(
+                            div()
+                                .size(px(4.0))
+                                .rounded(px(99.0))
+                                .bg(ThemeTokens::color(preview.success)),
+                        ),
                 )
                 .child(
                     div()
@@ -939,13 +960,9 @@ fn render_large_theme_card(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(
-                                Icon::new(IconName::Check)
-                                    .size(px(ICON_XS))
-                                    .text_color(ThemeTokens::color(
-                                        current_tokens.primary_foreground(),
-                                    )),
-                            ),
+                            .child(Icon::new(IconName::Check).size(px(ICON_XS)).text_color(
+                                ThemeTokens::color(current_tokens.primary_foreground()),
+                            )),
                     )
                 }),
         )
@@ -1035,7 +1052,8 @@ impl Render for AppearanceSettingsPanelView {
                     .label(SettingsMsg::AppearanceResetSidebarWidth.get(locale))
                     .disabled((explorer_width - 252.0).abs() < 1.0)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.app_state.update(cx, |s, cx| s.reset_explorer_width(cx));
+                        this.app_state
+                            .update(cx, |s, cx| s.reset_explorer_width(cx));
                     })),
             )
             .into_any_element();
@@ -1090,7 +1108,11 @@ impl Render for AppearanceSettingsPanelView {
                             ))
                             .child(setting_row(
                                 SettingsMsg::AppearanceSidebarDefaultOpen.get(locale),
-                                Some(SettingsMsg::AppearanceSidebarDefaultOpenSub.get(locale).into()),
+                                Some(
+                                    SettingsMsg::AppearanceSidebarDefaultOpenSub
+                                        .get(locale)
+                                        .into(),
+                                ),
                                 sidebar_switch,
                                 false,
                                 &tokens,
@@ -1162,11 +1184,7 @@ pub struct ShortcutsSettingsPanelView {
 }
 
 impl ShortcutsSettingsPanelView {
-    pub fn new(
-        app_state: Entity<AppState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let initial_locale = app_state.read(cx).locale();
         let filter_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1224,12 +1242,7 @@ impl ShortcutsSettingsPanelView {
         });
     }
 
-    fn begin_recording(
-        &mut self,
-        id: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn begin_recording(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         self.set_recording(Some(id), cx);
         self.feedback = None;
         self.focus_handle.focus(window, cx);
@@ -1285,7 +1298,12 @@ impl Render for ShortcutsSettingsPanelView {
             let st = self.app_state.read(cx);
             (st.tokens(), st.locale(), st.custom_shortcuts.clone())
         };
-        let keyword = self.filter_input.read(cx).value().trim().to_ascii_lowercase();
+        let keyword = self
+            .filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
         let custom_count = custom_shortcuts.len();
         let recording_id = self.recording_id;
 
@@ -1326,8 +1344,10 @@ impl Render for ShortcutsSettingsPanelView {
                                 this.set_recording(None, cx);
                                 this.app_state
                                     .update(cx, |s, cx| s.reset_all_custom_shortcuts(cx));
-                                this.feedback =
-                                    Some((true, SettingsMsg::ShortcutsResetAllDone.get(loc).to_string()));
+                                this.feedback = Some((
+                                    true,
+                                    SettingsMsg::ShortcutsResetAllDone.get(loc).to_string(),
+                                ));
                                 cx.notify();
                             })),
                     ),
@@ -1346,8 +1366,12 @@ impl Render for ShortcutsSettingsPanelView {
                     let raw = effective_shortcut_raw(d.id, &custom_shortcuts);
                     let display = format_keystroke_for_display(&raw).to_ascii_lowercase();
                     d.label_for(locale).to_ascii_lowercase().contains(&keyword)
-                        || d.category_for(locale).to_ascii_lowercase().contains(&keyword)
-                        || d.label_for(Locale::En).to_ascii_lowercase().contains(&keyword)
+                        || d.category_for(locale)
+                            .to_ascii_lowercase()
+                            .contains(&keyword)
+                        || d.label_for(Locale::En)
+                            .to_ascii_lowercase()
+                            .contains(&keyword)
                         || raw.to_ascii_lowercase().contains(&keyword)
                         || display.contains(&keyword)
                 })
@@ -1423,17 +1447,22 @@ impl Render for ShortcutsSettingsPanelView {
                                         IconName::Undo2,
                                     )
                                     .tooltip(SettingsMsg::ShortcutsResetTooltip.get(locale))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let loc = this.app_state.read(cx).locale();
-                                        this.app_state.update(cx, |s, cx| {
-                                            s.reset_custom_shortcut(desc_id, cx);
-                                        });
-                                        this.feedback = Some((
-                                            true,
-                                            format_shortcut_reset_single(desc.label_for(loc), loc),
-                                        ));
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            let loc = this.app_state.read(cx).locale();
+                                            this.app_state.update(cx, |s, cx| {
+                                                s.reset_custom_shortcut(desc_id, cx);
+                                            });
+                                            this.feedback = Some((
+                                                true,
+                                                format_shortcut_reset_single(
+                                                    desc.label_for(loc),
+                                                    loc,
+                                                ),
+                                            ));
+                                            cx.notify();
+                                        },
+                                    )),
                                 );
                             }
                         } else {
@@ -1532,11 +1561,7 @@ pub struct AboutSettingsPanelView {
 }
 
 impl AboutSettingsPanelView {
-    pub fn new(
-        app_state: Entity<AppState>,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(app_state: Entity<AppState>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
         Self {
             app_state,

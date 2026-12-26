@@ -124,11 +124,7 @@ pub async fn handle_export(
         {
             return Err(CliError::execution(
                 "UNEXPECTED_EXPORT_CONTENT",
-                i18n::format_unexpected_export_content(
-                    &media_type,
-                    export_format.as_str(),
-                    locale,
-                ),
+                i18n::format_unexpected_export_content(&media_type, export_format.as_str(), locale),
             ));
         }
     }

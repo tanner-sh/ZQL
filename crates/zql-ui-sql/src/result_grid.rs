@@ -24,6 +24,10 @@ use gpui_kit::{
     },
     div, px,
 };
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::rc::Rc;
+use std::sync::Arc;
 use zql_core::i18n::{Locale, current_locale};
 use zql_core::{
     CellRows, CellValue, DbType, ErrorCode, FilterLogic, FilterOperator, MultiSqlResult,
@@ -35,8 +39,8 @@ use zql_engine::{
     DataChangeBatch, EngineHub, ExplainResponse, RowUpdateChange, SqlStatementResult,
 };
 use zql_ui_shell::{
-    AppState, BADGE_HEIGHT, CONTROL_SM, CellViewerRequest, ConflictCellDisplay, ConflictColumnRow,
-    ConflictModalSpec, ConfirmationPrompt, DocumentTabId, DropdownOption, DropdownSelect,
+    AppState, BADGE_HEIGHT, CONTROL_SM, CellViewerRequest, ConfirmationPrompt, ConflictCellDisplay,
+    ConflictColumnRow, ConflictModalSpec, DocumentTabId, DropdownOption, DropdownSelect,
     DropdownTone, ErrorBanner, FONT_GRID, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_LG, ICON_SM,
     ICON_XS, MODAL_FORM_WIDTH, ModalShell, OverlayCloseCallback, PanelLoading, ROW_GRID, ROW_LIST,
     SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl,
@@ -44,10 +48,6 @@ use zql_ui_shell::{
     hairline_v, inline_feedback_banner, null_pill, render_conflict_modal_for, status_dot,
     sub_toolbar, tinted_badge, workspace_footer_bar, zql_icon_button,
 };
-use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
-use std::rc::Rc;
-use std::sync::Arc;
 
 pub type RetryCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
 pub type PageCallback = Arc<dyn Fn(usize, TableQuery, &mut Window, &mut App) + Send + Sync>;
@@ -168,7 +168,12 @@ pub fn resolve_copy_insert_table(
     }
     let mut candidate: Option<&str> = None;
     for col in selected_cols {
-        if let Some(src) = col.source_table.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(src) = col
+            .source_table
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             match candidate {
                 None => candidate = Some(src),
                 Some(prev) if prev.eq_ignore_ascii_case(src) => {}
@@ -261,8 +266,7 @@ pub fn estimate_result_column_width(
     show_readonly_lock: bool,
 ) -> f32 {
     let lock_px = if show_readonly_lock { 14.0 } else { 0.0 };
-    let header_px =
-        visual_text_width_px(&col.label, 64) + SPACE_MD * 2.0 + 28.0 + lock_px;
+    let header_px = visual_text_width_px(&col.label, 64) + SPACE_MD * 2.0 + 28.0 + lock_px;
     let mut sample_max = 0.0f32;
     for row in rows.iter().take(32) {
         if let Some(cell) = row.get(data_col) {
@@ -289,7 +293,12 @@ pub fn format_result_column_tooltip_for(
     locale: Locale,
 ) -> String {
     let mut meta_parts = vec![col.label.clone()];
-    if let Some(ty) = col.type_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ty) = col
+        .type_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         meta_parts.push(i18n_grid::format_col_type(ty, locale));
     } else {
         meta_parts.push(ResultGridMsg::ColTypeUndeclared.get(locale).to_string());
@@ -302,7 +311,12 @@ pub fn format_result_column_tooltip_for(
         }
         .to_string(),
     );
-    if let Some(tbl) = col.source_table.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(tbl) = col
+        .source_table
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let src_col = col
             .source_column
             .as_deref()
@@ -315,7 +329,12 @@ pub fn format_result_column_tooltip_for(
         meta_parts.push(ResultGridMsg::ColReadonlyPk.get(locale).to_string());
     }
     let header_line = meta_parts.join(" · ");
-    if let Some(rem) = col.remarks.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(rem) = col
+        .remarks
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         i18n_grid::format_col_remarks(&header_line, rem, locale)
     } else {
         header_line
@@ -349,14 +368,22 @@ pub fn format_rows_delimited(rows: &[Vec<CellValue>], sep: &str) -> String {
 
 pub const RESULT_FILTER_OPERATOR_SPECS: &[(FilterOperator, ResultGridMsg, bool)] = &[
     (FilterOperator::Contains, ResultGridMsg::OpContains, true),
-    (FilterOperator::NotContains, ResultGridMsg::OpNotContains, true),
+    (
+        FilterOperator::NotContains,
+        ResultGridMsg::OpNotContains,
+        true,
+    ),
     (FilterOperator::Eq, ResultGridMsg::OpEq, true),
     (FilterOperator::Ne, ResultGridMsg::OpNe, true),
     (FilterOperator::Gt, ResultGridMsg::OpGt, true),
     (FilterOperator::Gte, ResultGridMsg::OpGte, true),
     (FilterOperator::Lt, ResultGridMsg::OpLt, true),
     (FilterOperator::Lte, ResultGridMsg::OpLte, true),
-    (FilterOperator::StartsWith, ResultGridMsg::OpStartsWith, true),
+    (
+        FilterOperator::StartsWith,
+        ResultGridMsg::OpStartsWith,
+        true,
+    ),
     (FilterOperator::EndsWith, ResultGridMsg::OpEndsWith, true),
     (FilterOperator::IsNull, ResultGridMsg::OpIsNull, false),
     (FilterOperator::IsNotNull, ResultGridMsg::OpIsNotNull, false),
@@ -387,7 +414,9 @@ fn compact_column_type_tag(raw: &str) -> String {
         return String::new();
     }
     let up = trimmed.to_ascii_uppercase();
-    if up.starts_with("CHARACTER VARYING") || up.starts_with("NVARCHAR") || up.starts_with("VARCHAR")
+    if up.starts_with("CHARACTER VARYING")
+        || up.starts_with("NVARCHAR")
+        || up.starts_with("VARCHAR")
     {
         return "varchar".to_string();
     }
@@ -515,7 +544,12 @@ pub(crate) fn classify_string_cell_accent(
     )
 }
 
-fn render_bool_pill(val: bool, edited: bool, mono_font: SharedString, tokens: &ThemeTokens) -> gpui_kit::Div {
+fn render_bool_pill(
+    val: bool,
+    edited: bool,
+    mono_font: SharedString,
+    tokens: &ThemeTokens,
+) -> gpui_kit::Div {
     let (fg, bg) = if edited {
         let (f, b, _) = tokens.badge_tint(tokens.warning);
         (f, b)
@@ -574,12 +608,18 @@ pub fn cell_matches_filter_rule(cell: &CellValue, rule: &TableFilterRule) -> boo
                 FilterOperator::Ne => {
                     cmp_num().map_or(cell_low != target_low, |o| o != std::cmp::Ordering::Equal)
                 }
-                FilterOperator::Gt => cmp_num().unwrap_or_else(|| cell_str.as_str().cmp(raw_val)) == std::cmp::Ordering::Greater,
+                FilterOperator::Gt => {
+                    cmp_num().unwrap_or_else(|| cell_str.as_str().cmp(raw_val))
+                        == std::cmp::Ordering::Greater
+                }
                 FilterOperator::Gte => matches!(
                     cmp_num().unwrap_or_else(|| cell_str.as_str().cmp(raw_val)),
                     std::cmp::Ordering::Greater | std::cmp::Ordering::Equal
                 ),
-                FilterOperator::Lt => cmp_num().unwrap_or_else(|| cell_str.as_str().cmp(raw_val)) == std::cmp::Ordering::Less,
+                FilterOperator::Lt => {
+                    cmp_num().unwrap_or_else(|| cell_str.as_str().cmp(raw_val))
+                        == std::cmp::Ordering::Less
+                }
                 FilterOperator::Lte => matches!(
                     cmp_num().unwrap_or_else(|| cell_str.as_str().cmp(raw_val)),
                     std::cmp::Ordering::Less | std::cmp::Ordering::Equal
@@ -618,7 +658,9 @@ pub fn normalize_result_set_label(name: Option<String>) -> Option<String> {
 
 /// Flatten a `MultiSqlResult` (primary result + any `extra_result_sets`) into independent
 /// `SqlResult` tabs along with optional display names (e.g., cursor/named result set labels).
-pub fn flatten_multi_sql_result(multi: MultiSqlResult) -> (Vec<Arc<SqlResult>>, Vec<Option<String>>) {
+pub fn flatten_multi_sql_result(
+    multi: MultiSqlResult,
+) -> (Vec<Arc<SqlResult>>, Vec<Option<String>>) {
     let elapsed_ms = multi.primary.elapsed_ms;
     let mut results = Vec::with_capacity(1 + multi.extra_result_sets.len());
     let mut labels = Vec::with_capacity(1 + multi.extra_result_sets.len());
@@ -827,8 +869,7 @@ fn acknowledge_inline_rows(
     }
 }
 
-static EMPTY_CELL_ROWS: std::sync::LazyLock<CellRows> =
-    std::sync::LazyLock::new(CellRows::new);
+static EMPTY_CELL_ROWS: std::sync::LazyLock<CellRows> = std::sync::LazyLock::new(CellRows::new);
 
 impl SqlResultTableDelegate {
     pub fn empty(tokens: ThemeTokens) -> Self {
@@ -1263,9 +1304,7 @@ impl SqlResultTableDelegate {
             let mut rows = Vec::with_capacity(r1 - r0 + 1);
             for vis_r in r0..=r1 {
                 if let Some(&raw_r) = self.visible_indices.get(vis_r) {
-                    let row_slice = (c0..=c1)
-                        .map(|ci| self.effective_cell(raw_r, ci))
-                        .collect();
+                    let row_slice = (c0..=c1).map(|ci| self.effective_cell(raw_r, ci)).collect();
                     rows.push(row_slice);
                 }
             }
@@ -1413,8 +1452,7 @@ impl TableDelegate for SqlResultTableDelegate {
         } else {
             0.0
         };
-        let mut max_w =
-            visual_text_width_px(&col.label, 128) + SPACE_MD * 2.0 + 30.0 + lock_px;
+        let mut max_w = visual_text_width_px(&col.label, 128) + SPACE_MD * 2.0 + 30.0 + lock_px;
         for &raw_row in self.visible_indices.iter().take(200) {
             let cell = self.effective_cell(raw_row, data_idx);
             let w = match cell {
@@ -1472,10 +1510,18 @@ impl TableDelegate for SqlResultTableDelegate {
             .get(row_ix)
             .is_some_and(|&rr| self.editing_row == Some(rr));
         if is_editing_row {
-            let alpha = if self.tokens.mode.is_dark() { 0.16 } else { 0.08 };
+            let alpha = if self.tokens.mode.is_dark() {
+                0.16
+            } else {
+                0.08
+            };
             tr = tr.bg(ThemeTokens::color_alpha(self.tokens.primary, alpha));
         } else if self.is_visible_row_selected(row_ix) {
-            let alpha = if self.tokens.mode.is_dark() { 0.16 } else { 0.09 };
+            let alpha = if self.tokens.mode.is_dark() {
+                0.16
+            } else {
+                0.09
+            };
             tr = tr.bg(ThemeTokens::color_alpha(self.tokens.primary, alpha));
         }
         tr
@@ -1541,9 +1587,9 @@ impl TableDelegate for SqlResultTableDelegate {
                                             IconName::Minus
                                         })
                                         .size(px(ICON_XS))
-                                        .text_color(ThemeTokens::color(
-                                            tokens.primary_foreground(),
-                                        )),
+                                        .text_color(
+                                            ThemeTokens::color(tokens.primary_foreground()),
+                                        ),
                                     ),
                             ),
                     )
@@ -1683,11 +1729,9 @@ impl TableDelegate for SqlResultTableDelegate {
                                     .items_center()
                                     .justify_center()
                                     .child(
-                                        Icon::new(IconName::Check)
-                                            .size(px(ICON_XS))
-                                            .text_color(ThemeTokens::color(
-                                                tokens.primary_foreground(),
-                                            )),
+                                        Icon::new(IconName::Check).size(px(ICON_XS)).text_color(
+                                            ThemeTokens::color(tokens.primary_foreground()),
+                                        ),
                                     ),
                             ),
                     )
@@ -1948,9 +1992,8 @@ impl TableDelegate for SqlResultTableDelegate {
                 table_ent.update(cx, |st, cx| {
                     let del = st.delegate_mut();
                     del.active_cell = Some((row_ix, col_ix));
-                    let in_existing_range = del
-                        .cell_range
-                        .is_some_and(|r| r.contains(row_ix, data_col));
+                    let in_existing_range =
+                        del.cell_range.is_some_and(|r| r.contains(row_ix, data_col));
                     if del.selected_raw_rows.is_empty() && !in_existing_range {
                         del.cell_range = Some(CellRangeSelection::single(row_ix, data_col));
                     }
@@ -1995,10 +2038,8 @@ impl TableDelegate for SqlResultTableDelegate {
                 let can_edit_cell = del.can_edit_cell(raw_row, data_col);
                 let has_pending_cell = del.pending_edits.contains_key(&(raw_row, data_col));
                 let row_in_selection = del.selected_raw_rows.contains(&raw_row);
-                let edit_tbl_name = resolve_copy_insert_table(
-                    del.edit_table.as_deref(),
-                    &del.columns,
-                );
+                let edit_tbl_name =
+                    resolve_copy_insert_table(del.edit_table.as_deref(), &del.columns);
                 let cols_for_menu = del.columns.clone();
 
                 let t_row_tsv = row_vals.clone();
@@ -2032,8 +2073,7 @@ impl TableDelegate for SqlResultTableDelegate {
                 if let (Some((r_cnt, c_cnt)), Some((sel_cols, sel_rows))) =
                     (range_dims, range_selection)
                 {
-                    let sel_tbl =
-                        resolve_copy_insert_table(del.edit_table.as_deref(), &sel_cols);
+                    let sel_tbl = resolve_copy_insert_table(del.edit_table.as_deref(), &sel_cols);
                     let c1 = sel_cols.clone();
                     let r1 = sel_rows.clone();
                     let c2 = sel_cols.clone();
@@ -2275,8 +2315,11 @@ impl TableDelegate for SqlResultTableDelegate {
                                     cb(raw_row, data_col, CellValue::Null, window, cx);
                                 } else {
                                     t_null.update(cx, |st, cx| {
-                                        st.delegate_mut()
-                                            .stage_edit(raw_row, data_col, CellValue::Null);
+                                        st.delegate_mut().stage_edit(
+                                            raw_row,
+                                            data_col,
+                                            CellValue::Null,
+                                        );
                                         st.refresh(cx);
                                     });
                                 }
@@ -2301,8 +2344,11 @@ impl TableDelegate for SqlResultTableDelegate {
                                 } else {
                                     t_batch_null.update(cx, |st, cx| {
                                         for &r in &batch_rows {
-                                            st.delegate_mut()
-                                                .stage_edit(r, data_col, CellValue::Null);
+                                            st.delegate_mut().stage_edit(
+                                                r,
+                                                data_col,
+                                                CellValue::Null,
+                                            );
                                         }
                                         st.refresh(cx);
                                     });
@@ -2319,13 +2365,7 @@ impl TableDelegate for SqlResultTableDelegate {
                             .disabled(oracle_empty_blocked)
                             .on_click(move |_, window, cx| {
                                 if let Some(ref cb) = on_stage_empty {
-                                    cb(
-                                        raw_row,
-                                        data_col,
-                                        CellValue::from_string(""),
-                                        window,
-                                        cx,
-                                    );
+                                    cb(raw_row, data_col, CellValue::from_string(""), window, cx);
                                 } else {
                                     t_empty.update(cx, |st, cx| {
                                         st.delegate_mut().stage_edit(
@@ -2678,8 +2718,13 @@ impl ResultGridView {
                 .clean_on_escape()
         });
         let draft_filter_col_select = cx.new(|cx| {
-            SelectState::new(SearchableVec::<FilterColSelectItem>::new(Vec::new()), None, window, cx)
-                .searchable(true)
+            SelectState::new(
+                SearchableVec::<FilterColSelectItem>::new(Vec::new()),
+                None,
+                window,
+                cx,
+            )
+            .searchable(true)
         });
         let draft_filter_op_select = cx.new(|cx| {
             SelectState::new(
@@ -2691,75 +2736,77 @@ impl ResultGridView {
         });
         let explain_view = cx.new(|cx| ExplainInsightsView::new(app_state.clone(), cx));
 
-        let filter_sub =
-            cx.subscribe_in(&filter_input, window, |this, input, ev: &InputEvent, window, cx| {
-                match ev {
-                    InputEvent::Change => {
-                        let q = input.read(cx).value().to_string();
-                        let was_empty = q.trim().is_empty();
-                        let can_push = this.table_state.read(cx).delegate().can_pushdown();
-                        this.table_state.update(cx, |st, cx| {
-                            st.delegate_mut().filter_text = q;
-                            if !can_push {
-                                st.delegate_mut().rebuild_visible();
-                                st.refresh(cx);
-                            }
-                        });
-                        if can_push && was_empty {
-                            this.trigger_pushdown(window, cx);
+        let filter_sub = cx.subscribe_in(
+            &filter_input,
+            window,
+            |this, input, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    let q = input.read(cx).value().to_string();
+                    let was_empty = q.trim().is_empty();
+                    let can_push = this.table_state.read(cx).delegate().can_pushdown();
+                    this.table_state.update(cx, |st, cx| {
+                        st.delegate_mut().filter_text = q;
+                        if !can_push {
+                            st.delegate_mut().rebuild_visible();
+                            st.refresh(cx);
                         }
-                        cx.notify();
+                    });
+                    if can_push && was_empty {
+                        this.trigger_pushdown(window, cx);
                     }
-                    InputEvent::PressEnter { .. } => {
-                        let can_push = this.table_state.read(cx).delegate().can_pushdown();
-                        if can_push {
-                            this.trigger_pushdown(window, cx);
-                        }
-                    }
-                    _ => {}
+                    cx.notify();
                 }
-            });
+                InputEvent::PressEnter { .. } => {
+                    let can_push = this.table_state.read(cx).delegate().can_pushdown();
+                    if can_push {
+                        this.trigger_pushdown(window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
 
-        let table_sub =
-            cx.subscribe_in(&table_state, window, |this, st, ev: &TableEvent, window, cx| {
-                match *ev {
-                    TableEvent::SelectRow(row_ix) => {
-                        st.update(cx, |st, _| {
-                            let del = st.delegate_mut();
-                            if !del.columns.is_empty()
-                                && del.active_cell.is_none_or(|(r, _)| r != row_ix)
-                            {
-                                del.active_cell = Some((row_ix, 1));
-                            }
-                        });
-                        cx.notify();
-                    }
-                    TableEvent::SelectCell(row_ix, col_ix) => {
-                        st.update(cx, |st, _| {
-                            st.delegate_mut().active_cell = Some((row_ix, col_ix));
-                        });
-                        cx.notify();
-                    }
-                    TableEvent::ClearSelection => {
-                        st.update(cx, |st, _| {
-                            st.delegate_mut().active_cell = None;
-                        });
-                        cx.notify();
-                    }
-                    TableEvent::RightClickedCell(row_ix, col_ix) => {
-                        st.update(cx, |st, _| {
-                            st.delegate_mut().active_cell = Some((row_ix, col_ix));
-                        });
-                    }
-                    TableEvent::DoubleClickedCell(row_ix, col_ix) if col_ix >= 1 => {
-                        let raw_row = st.read(cx).delegate().visible_indices.get(row_ix).copied();
-                        if let Some(rr) = raw_row {
-                            this.begin_row_edit(rr, col_ix - 1, window, cx);
+        let table_sub = cx.subscribe_in(
+            &table_state,
+            window,
+            |this, st, ev: &TableEvent, window, cx| match *ev {
+                TableEvent::SelectRow(row_ix) => {
+                    st.update(cx, |st, _| {
+                        let del = st.delegate_mut();
+                        if !del.columns.is_empty()
+                            && del.active_cell.is_none_or(|(r, _)| r != row_ix)
+                        {
+                            del.active_cell = Some((row_ix, 1));
                         }
-                    }
-                    _ => {}
+                    });
+                    cx.notify();
                 }
-            });
+                TableEvent::SelectCell(row_ix, col_ix) => {
+                    st.update(cx, |st, _| {
+                        st.delegate_mut().active_cell = Some((row_ix, col_ix));
+                    });
+                    cx.notify();
+                }
+                TableEvent::ClearSelection => {
+                    st.update(cx, |st, _| {
+                        st.delegate_mut().active_cell = None;
+                    });
+                    cx.notify();
+                }
+                TableEvent::RightClickedCell(row_ix, col_ix) => {
+                    st.update(cx, |st, _| {
+                        st.delegate_mut().active_cell = Some((row_ix, col_ix));
+                    });
+                }
+                TableEvent::DoubleClickedCell(row_ix, col_ix) if col_ix >= 1 => {
+                    let raw_row = st.read(cx).delegate().visible_indices.get(row_ix).copied();
+                    if let Some(rr) = raw_row {
+                        this.begin_row_edit(rr, col_ix - 1, window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
 
         let draft_filter_sub = cx.subscribe_in(
             &draft_filter_val_input,
@@ -2811,7 +2858,11 @@ impl ResultGridView {
                 if let WorkbenchEvent::LanguageChanged(locale) = ev {
                     let loc = *locale;
                     this.filter_input.update(cx, |i, cx| {
-                        i.set_placeholder(ResultGridMsg::QuickFilterPlaceholder.get(loc), window, cx);
+                        i.set_placeholder(
+                            ResultGridMsg::QuickFilterPlaceholder.get(loc),
+                            window,
+                            cx,
+                        );
                     });
                     this.draft_filter_val_input.update(cx, |i, cx| {
                         i.set_placeholder(
@@ -2966,11 +3017,7 @@ impl ResultGridView {
         self.set_preview_modal(None, cx);
     }
 
-    fn set_conflict_modal(
-        &mut self,
-        next: Option<ResultConflictState>,
-        cx: &mut Context<Self>,
-    ) {
+    fn set_conflict_modal(&mut self, next: Option<ResultConflictState>, cx: &mut Context<Self>) {
         let active = next.is_some();
         self.conflict_modal = next;
         if !active {
@@ -3064,7 +3111,8 @@ impl ResultGridView {
         self.script_log.clear();
         self.active_result_idx = 0;
         self.sub_tab = ResultSubTab::Grid;
-        self.explain_view.update(cx, |v, cx| v.set_response(None, cx));
+        self.explain_view
+            .update(cx, |v, cx| v.set_response(None, cx));
         self.table_state.update(cx, |st, cx| {
             st.delegate_mut().clear();
             st.refresh(cx);
@@ -3076,7 +3124,12 @@ impl ResultGridView {
     pub fn has_pending_edits(&self, cx: &App) -> bool {
         self.committing
             || self.editing_row.is_some()
-            || !self.table_state.read(cx).delegate().pending_edits.is_empty()
+            || !self
+                .table_state
+                .read(cx)
+                .delegate()
+                .pending_edits
+                .is_empty()
     }
 
     /// 估算当前结果面板内存中驻留的结果集总字节数（用于跨标签 LRU 内存预算治理）。
@@ -3242,7 +3295,11 @@ impl ResultGridView {
         fmt: ResultCopyFormat,
         cx: &mut Context<Self>,
     ) -> bool {
-        let extracted = self.table_state.read(cx).delegate().extract_copy_selection();
+        let extracted = self
+            .table_state
+            .read(cx)
+            .delegate()
+            .extract_copy_selection();
         let Some((cols, rows)) = extracted else {
             return false;
         };
@@ -3431,7 +3488,8 @@ impl ResultGridView {
                 let edge_zone = px(36.0);
                 let mut dx = 0.0f32;
                 if pos.x > head_bounds.right() - edge_zone {
-                    let over = f32::from(pos.x - (head_bounds.right() - edge_zone)).clamp(2.0, 96.0);
+                    let over =
+                        f32::from(pos.x - (head_bounds.right() - edge_zone)).clamp(2.0, 96.0);
                     dx = -(over * 0.55).max(6.0);
                 } else if pos.x < head_bounds.left() + edge_zone {
                     let over = f32::from((head_bounds.left() + edge_zone) - pos.x).clamp(2.0, 96.0);
@@ -3542,17 +3600,15 @@ impl ResultGridView {
             if vis_len == 0 || col_len == 0 {
                 return;
             }
-            let base = del
-                .cell_range
-                .unwrap_or_else(|| {
-                    if let Some((r, tc)) = del.active_cell
-                        && tc >= 1
-                    {
-                        CellRangeSelection::single(r.min(vis_len - 1), (tc - 1).min(col_len - 1))
-                    } else {
-                        CellRangeSelection::single(0, 0)
-                    }
-                });
+            let base = del.cell_range.unwrap_or_else(|| {
+                if let Some((r, tc)) = del.active_cell
+                    && tc >= 1
+                {
+                    CellRangeSelection::single(r.min(vis_len - 1), (tc - 1).min(col_len - 1))
+                } else {
+                    CellRangeSelection::single(0, 0)
+                }
+            });
             let next_r = (base.focus.0 as isize + dr).clamp(0, vis_len as isize - 1) as usize;
             let next_c = (base.focus.1 as isize + dc).clamp(0, col_len as isize - 1) as usize;
             del.clear_row_selection();
@@ -3672,7 +3728,12 @@ impl ResultGridView {
     }
 
     fn commit_custom_page_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.custom_page_size_input.read(cx).value().trim().to_string();
+        let raw = self
+            .custom_page_size_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
         if let Ok(parsed) = raw.parse::<usize>()
             && parsed >= 1
         {
@@ -3801,14 +3862,21 @@ impl ResultGridView {
     pub fn add_column_filter_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let col_label = {
             let del = self.table_state.read(cx).delegate();
-            let idx = self.draft_filter_col.min(del.columns.len().saturating_sub(1));
+            let idx = self
+                .draft_filter_col
+                .min(del.columns.len().saturating_sub(1));
             del.columns.get(idx).map(|c| c.label.clone())
         };
         let Some(column) = col_label else {
             return;
         };
         let takes_val = filter_operator_takes_value(self.draft_filter_op);
-        let raw_val = self.draft_filter_val_input.read(cx).value().trim().to_string();
+        let raw_val = self
+            .draft_filter_val_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
         if takes_val && raw_val.is_empty() {
             return;
         }
@@ -3835,7 +3903,12 @@ impl ResultGridView {
         cx.notify();
     }
 
-    pub fn remove_column_filter_rule(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn remove_column_filter_rule(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let can_push = self.table_state.read(cx).delegate().can_pushdown();
         self.table_state.update(cx, |st, cx| {
             if idx < st.delegate().column_filters.len() {
@@ -4013,8 +4086,10 @@ impl ResultGridView {
                     .placeholder(placeholder)
                     .default_value(initial_text.clone())
             });
-            let sub = cx.subscribe_in(&inp, window, move |this, _, ev: &InputEvent, _, cx| {
-                match ev {
+            let sub = cx.subscribe_in(
+                &inp,
+                window,
+                move |this, _, ev: &InputEvent, _, cx| match ev {
                     InputEvent::PressEnter { .. } => {
                         this.apply_inline_row_edit(cx);
                     }
@@ -4027,8 +4102,8 @@ impl ResultGridView {
                         cx.notify();
                     }
                     _ => {}
-                }
-            });
+                },
+            );
             cols_order.push(col_ix);
             initial_map.insert(col_ix, (initial_text, cur_val));
             inputs.insert(col_ix, inp);
@@ -4154,12 +4229,7 @@ impl ResultGridView {
         cx.notify();
     }
 
-    fn focus_next_edit_col(
-        &mut self,
-        reverse: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn focus_next_edit_col(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.row_edit_cols.is_empty() {
             return;
         }
@@ -4187,18 +4257,16 @@ impl ResultGridView {
 
     fn report_stage_outcome_status(&self, outcome: StageEditOutcome, cx: &mut Context<Self>) {
         let msg = match outcome {
-            StageEditOutcome::BlockedNotNull => Some((
-                StatusKind::Error,
-                ResultGridMsg::NotNullCannotSetNull,
-            )),
+            StageEditOutcome::BlockedNotNull => {
+                Some((StatusKind::Error, ResultGridMsg::NotNullCannotSetNull))
+            }
             StageEditOutcome::BlockedOracleEmptyOnNotNull => Some((
                 StatusKind::Error,
                 ResultGridMsg::OracleEmptyStringNotNullError,
             )),
-            StageEditOutcome::StagedOracleEmptyHint => Some((
-                StatusKind::Info,
-                ResultGridMsg::OracleEmptyStringHint,
-            )),
+            StageEditOutcome::StagedOracleEmptyHint => {
+                Some((StatusKind::Info, ResultGridMsg::OracleEmptyStringHint))
+            }
             _ => None,
         };
         if let Some((kind, msg_key)) = msg {
@@ -4264,20 +4332,13 @@ impl ResultGridView {
         cx.notify();
     }
 
-    pub fn undo_cell_edit(
-        &mut self,
-        raw_row: usize,
-        data_col: usize,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn undo_cell_edit(&mut self, raw_row: usize, data_col: usize, cx: &mut Context<Self>) {
         if self.committing || self.loading {
             return;
         }
         self.clear_row_edit_state(cx);
         self.table_state.update(cx, |st, cx| {
-            st.delegate_mut()
-                .pending_edits
-                .remove(&(raw_row, data_col));
+            st.delegate_mut().pending_edits.remove(&(raw_row, data_col));
             st.refresh(cx);
         });
         cx.notify();
@@ -4321,7 +4382,8 @@ impl ResultGridView {
         self.explain_loading = false;
         self.clear_row_edit_state(cx);
         self.script_log.clear();
-        self.explain_view.update(cx, |v, cx| v.set_response(None, cx));
+        self.explain_view
+            .update(cx, |v, cx| v.set_response(None, cx));
         let (results, labels) = flatten_multi_sql_result(multi);
         let shared = results.len() > 1;
         let mut sqls = vec![None; results.len()];
@@ -4385,7 +4447,8 @@ impl ResultGridView {
         self.loading = false;
         self.explain_loading = false;
         self.clear_row_edit_state(cx);
-        self.explain_view.update(cx, |v, cx| v.set_response(None, cx));
+        self.explain_view
+            .update(cx, |v, cx| v.set_response(None, cx));
         let mut results = Vec::new();
         let mut sqls = Vec::new();
         let mut log_entries = Vec::with_capacity(stmts.len());
@@ -4412,13 +4475,12 @@ impl ResultGridView {
         self.result_shared_elapsed = vec![false; len];
         self.script_log = log_entries;
         self.active_result_idx = 0;
-        self.sub_tab = if self.results.is_empty()
-            || self.script_log.iter().any(|s| s.status != "SUCCESS")
-        {
-            ResultSubTab::ScriptLog
-        } else {
-            ResultSubTab::Grid
-        };
+        self.sub_tab =
+            if self.results.is_empty() || self.script_log.iter().any(|s| s.status != "SUCCESS") {
+                ResultSubTab::ScriptLog
+            } else {
+                ResultSubTab::Grid
+            };
         self.sync_active_result_to_views(false, cx);
         cx.notify();
     }
@@ -4427,7 +4489,8 @@ impl ResultGridView {
         self.stale_error = None;
         self.loading = false;
         self.explain_loading = false;
-        self.explain_view.update(cx, |v, cx| v.set_response(Some(resp), cx));
+        self.explain_view
+            .update(cx, |v, cx| v.set_response(Some(resp), cx));
         self.sub_tab = ResultSubTab::Explain;
         cx.notify();
     }
@@ -4778,10 +4841,7 @@ impl ResultGridView {
                     });
                     if let Ok(Some(confirmed)) = rx.await {
                         let _ = this.update(cx, |this, cx| {
-                            this.commit_inline_edits_with_confirm(
-                                Some(confirmed.typed_text),
-                                cx,
-                            );
+                            this.commit_inline_edits_with_confirm(Some(confirmed.typed_text), cx);
                         });
                     }
                 }
@@ -4841,10 +4901,9 @@ impl ResultGridView {
                                     .flatten();
                                 let differs = match latest.as_ref() {
                                     None => true,
-                                    Some(live) => cand
-                                        .original
-                                        .iter()
-                                        .any(|(k, v)| live.get(k) != Some(v)),
+                                    Some(live) => {
+                                        cand.original.iter().any(|(k, v)| live.get(k) != Some(v))
+                                    }
                                 };
                                 if differs {
                                     return Some((cand.original, cand.mine, latest));
@@ -4947,9 +5006,8 @@ impl Render for ResultGridView {
             });
             let sel_edit = sel_any.filter(|&(rr, dc)| del.can_edit_cell(rr, dc));
             let range_dims = del.cell_range.map(|r| r.dimensions());
-            let has_copy = !del.selected_raw_rows.is_empty()
-                || del.cell_range.is_some()
-                || sel_any.is_some();
+            let has_copy =
+                !del.selected_raw_rows.is_empty() || del.cell_range.is_some() || sel_any.is_some();
             (
                 del.can_pushdown(),
                 del.pending_edits.len(),
@@ -5080,11 +5138,9 @@ impl Render for ResultGridView {
                 );
             } else {
                 for idx in 0..self.results.len() {
-                    let active = self.sub_tab == ResultSubTab::Grid && self.active_result_idx == idx;
-                    let custom_name = self
-                        .result_labels
-                        .get(idx)
-                        .and_then(|opt| opt.as_deref());
+                    let active =
+                        self.sub_tab == ResultSubTab::Grid && self.active_result_idx == idx;
+                    let custom_name = self.result_labels.get(idx).and_then(|opt| opt.as_deref());
                     let row_cnt = self.results[idx].rows.len();
                     let lbl = match custom_name {
                         Some(name) => format!("{name} ({row_cnt})"),
@@ -5248,11 +5304,13 @@ impl Render for ResultGridView {
                                         locale,
                                     ))
                                     .icon(IconName::Copy)
-                                    .on_click(move |_, _, cx| {
-                                        g_now.update(cx, |this, cx| {
-                                            this.copy_current_selection(cx);
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            g_now.update(cx, |this, cx| {
+                                                this.copy_current_selection(cx);
+                                            });
+                                        },
+                                    ),
                                 )
                                 .separator();
                         }
@@ -5274,11 +5332,13 @@ impl Render for ResultGridView {
                         if selected_row_count > 0 || selected_cell_range_dims.is_some() {
                             let g_clear = grid_ent.clone();
                             menu = menu.separator().item(
-                                PopupMenuItem::new(ResultGridMsg::ClearSelectionMenuItem.get(locale))
-                                    .icon(ComponentIconName::Close)
-                                    .on_click(move |_, _, cx| {
-                                        g_clear.update(cx, |this, cx| this.clear_selected_rows(cx));
-                                    }),
+                                PopupMenuItem::new(
+                                    ResultGridMsg::ClearSelectionMenuItem.get(locale),
+                                )
+                                .icon(ComponentIconName::Close)
+                                .on_click(move |_, _, cx| {
+                                    g_clear.update(cx, |this, cx| this.clear_selected_rows(cx));
+                                }),
                             );
                         }
                         menu
@@ -5552,11 +5612,8 @@ impl Render for ResultGridView {
                 .unwrap_or((None, true));
             let is_oracle = is_oracle_empty_as_null(self.connection_db_type(cx));
             let oracle_empty_blocked = is_oracle && !focus_col_nullable;
-            let heading = i18n_grid::format_edit_bar_heading(
-                raw_row + 1,
-                col_hint.as_deref(),
-                locale,
-            );
+            let heading =
+                i18n_grid::format_edit_bar_heading(raw_row + 1, col_hint.as_deref(), locale);
             let edit_left = div()
                 .min_w_0()
                 .overflow_hidden()
@@ -5638,18 +5695,20 @@ impl Render for ResultGridView {
         // Error overlay banner above stale results
         let error_strip = self.stale_error.clone().map(|err_msg| {
             let retry_cb = self.on_retry.clone();
-            div().p(px(SPACE_SM)).child(ErrorBanner::render_with_title_for(
-                "res-stale-retry",
-                ResultGridMsg::SqlExecFailedTitle.get(locale),
-                err_msg,
-                retry_cb.map(|cb| {
-                    move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
-                        cb(window, cx);
-                    }
-                }),
-                locale,
-                &tokens,
-            ))
+            div()
+                .p(px(SPACE_SM))
+                .child(ErrorBanner::render_with_title_for(
+                    "res-stale-retry",
+                    ResultGridMsg::SqlExecFailedTitle.get(locale),
+                    err_msg,
+                    retry_cb.map(|cb| {
+                        move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
+                            cb(window, cx);
+                        }
+                    }),
+                    locale,
+                    &tokens,
+                ))
         });
 
         let content = if self.loading {
@@ -5849,13 +5908,13 @@ impl Render for ResultGridView {
                                             let col_len = st.delegate().columns.len();
                                             let mut total_w = px(0.0);
                                             for dc in 0..col_len {
-                                                total_w += st.col_width(dc + 1).unwrap_or(px(148.0));
+                                                total_w +=
+                                                    st.col_width(dc + 1).unwrap_or(px(148.0));
                                             }
-                                            let max_x = st
-                                                .horizontal_scroll_handle
-                                                .max_offset()
-                                                .x
-                                                .max((total_w - head_bounds.size.width).max(px(0.0)));
+                                            let max_x =
+                                                st.horizontal_scroll_handle.max_offset().x.max(
+                                                    (total_w - head_bounds.size.width).max(px(0.0)),
+                                                );
                                             let mut off = st.horizontal_scroll_handle.offset();
                                             let next_x = (off.x + delta.y).clamp(-max_x, px(0.0));
                                             if next_x != off.x {
@@ -5996,7 +6055,8 @@ impl Render for ResultGridView {
             }
             let preview_loading = preview.loading;
             let preview_has_error = preview.error.is_some();
-            let can_confirm = !preview_loading && !preview_has_error && !preview.statements.is_empty();
+            let can_confirm =
+                !preview_loading && !preview_has_error && !preview.statements.is_empty();
             let body = if preview_loading {
                 div()
                     .p(px(SPACE_XL))
@@ -6363,7 +6423,11 @@ impl Render for ResultGridView {
                 }
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                let text_entry_focused = this.filter_input.read(cx).focus_handle(cx).is_focused(window)
+                let text_entry_focused = this
+                    .filter_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
                     || this.editing_row.is_some()
                     || this.editing_custom_page_size
                     || this
@@ -6410,7 +6474,8 @@ impl Render for ResultGridView {
                         cx.notify();
                     });
                     cx.notify();
-                } else if modifier && key.eq_ignore_ascii_case("c") && !ev.keystroke.modifiers.shift {
+                } else if modifier && key.eq_ignore_ascii_case("c") && !ev.keystroke.modifiers.shift
+                {
                     if this.copy_current_selection(cx) {
                         cx.stop_propagation();
                         window.prevent_default();
@@ -6440,7 +6505,14 @@ impl Render for ResultGridView {
             .child(tab_row)
             .children(col_filter_strip)
             .children(error_strip)
-            .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(content))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(content),
+            )
             .children(footer_bar)
             .children(conflict_overlay)
             .children(preview_overlay)
@@ -6499,7 +6571,10 @@ mod multi_result_tests {
 
     #[test]
     fn normalizes_generic_driver_result_set_placeholder_labels() {
-        assert_eq!(normalize_result_set_label(Some("ResultSet #2".into())), None);
+        assert_eq!(
+            normalize_result_set_label(Some("ResultSet #2".into())),
+            None
+        );
         assert_eq!(normalize_result_set_label(Some("ResultSet#3".into())), None);
         assert_eq!(normalize_result_set_label(Some("resultset 4".into())), None);
         assert_eq!(normalize_result_set_label(Some("   ".into())), None);
@@ -7350,10 +7425,17 @@ mod multi_result_tests {
 
         cx.update_window(window.into(), |_, window, cx| {
             let preview = grid.read(cx).preview_modal.as_ref().unwrap();
-            assert!(preview.error.is_none(), "preview error: {:?}", preview.error);
+            assert!(
+                preview.error.is_none(),
+                "preview error: {:?}",
+                preview.error
+            );
             assert_eq!(preview.update_count, 1);
             assert!(
-                preview.statements.iter().any(|s| s.to_ascii_uppercase().contains("UPDATE")),
+                preview
+                    .statements
+                    .iter()
+                    .any(|s| s.to_ascii_uppercase().contains("UPDATE")),
                 "preview must contain generated UPDATE SQL, got {:?}",
                 preview.statements
             );
@@ -7372,8 +7454,14 @@ mod multi_result_tests {
                     inp.update(cx, |i, cx| i.set_value("55.5", window, cx));
                 }
                 g.request_commit_preview(cx);
-                assert!(g.editing_row.is_none(), "request_commit_preview must flush active inline edit");
-                assert!(g.has_open_modal(), "flushed inline edit must open preview modal");
+                assert!(
+                    g.editing_row.is_none(),
+                    "request_commit_preview must flush active inline edit"
+                );
+                assert!(
+                    g.has_open_modal(),
+                    "flushed inline edit must open preview modal"
+                );
                 assert_eq!(
                     g.table_state.read(cx).delegate().pending_edits.get(&(1, 1)),
                     Some(&CellValue::Float(55.5))
@@ -7396,8 +7484,15 @@ mod multi_result_tests {
                     inp.update(cx, |i, cx| i.set_value("", window, cx));
                 }
                 g.request_commit_preview(cx);
-                assert!(!g.has_open_modal(), "rejected inline edit must abort commit preview");
-                assert_eq!(g.editing_row, Some(1), "rejected inline edit must preserve editor state");
+                assert!(
+                    !g.has_open_modal(),
+                    "rejected inline edit must abort commit preview"
+                );
+                assert_eq!(
+                    g.editing_row,
+                    Some(1),
+                    "rejected inline edit must preserve editor state"
+                );
                 g.cancel_inline_row_edit(cx);
             });
             assert!(!state.read(cx).has_blocking_overlay());

@@ -110,7 +110,11 @@ pub async fn handle_sql_query(ctx: &CommandContext, args: &SqlQueryArgs) -> CliR
         ctx,
         &conn_ref,
         &raw_sql,
-        if params.is_empty() { None } else { Some(&params) },
+        if params.is_empty() {
+            None
+        } else {
+            Some(&params)
+        },
         args.schema.as_deref(),
         args.max_rows,
         args.page,
@@ -242,15 +246,14 @@ pub async fn handle_sql_exec(ctx: &CommandContext, args: &SqlExecArgs) -> CliRes
             body.insert("delimiterMode".into(), json!("CUSTOM"));
             body.insert("delimiter".into(), json!(delim));
         }
-        body.insert("largeScriptConfirmed".into(), json!(args.allow_large_script));
+        body.insert(
+            "largeScriptConfirmed".into(),
+            json!(args.allow_large_script),
+        );
         opts.json_body = Some(Value::Object(body));
-        let script: SqlScriptResultDto = request_json_cancellable(
-            &ctx.client,
-            "/api/sql/execute-script",
-            &opts,
-            &execution_id,
-        )
-        .await?;
+        let script: SqlScriptResultDto =
+            request_json_cancellable(&ctx.client, "/api/sql/execute-script", &opts, &execution_id)
+                .await?;
         render_sql_script_result(ctx, &script, true)?;
         return Ok(());
     }
@@ -261,8 +264,13 @@ pub async fn handle_sql_exec(ctx: &CommandContext, args: &SqlExecArgs) -> CliRes
     }
     opts.json_body = Some(Value::Object(body));
     // 带页码的单条语句使用只读分页入口，由服务端按实际页大小计算偏移。
-    let path = if args.page.is_some() { "/api/sql/query" } else { "/api/sql/execute" };
-    let result: SqlResultDto = request_json_cancellable(&ctx.client, path, &opts, &execution_id).await?;
+    let path = if args.page.is_some() {
+        "/api/sql/query"
+    } else {
+        "/api/sql/execute"
+    };
+    let result: SqlResultDto =
+        request_json_cancellable(&ctx.client, path, &opts, &execution_id).await?;
     render_sql_result(ctx, &result);
     Ok(())
 }
@@ -430,10 +438,7 @@ async fn resolve_tx_db_type(
             )
             .await;
         if let Ok(active) = resp
-            && active
-                .transaction
-                .as_ref()
-                .is_some_and(|tx| tx.id == tx_id)
+            && active.transaction.as_ref().is_some_and(|tx| tx.id == tx_id)
         {
             return Ok(Some(conn.db_type));
         }
@@ -457,7 +462,9 @@ pub async fn tx_begin(
     let mut opts = RequestOptions::post();
     opts.json_body = Some(Value::Object(body));
     opts.production_confirmation = confirm_prod.map(ToOwned::to_owned);
-    ctx.client.request_json("/api/sql/transactions", &opts).await
+    ctx.client
+        .request_json("/api/sql/transactions", &opts)
+        .await
 }
 
 pub async fn tx_status(
@@ -468,7 +475,10 @@ pub async fn tx_status(
     let resp: ActiveTransactionResponseDto = ctx
         .client
         .request_json(
-            &format!("/api/sql/transactions/active?connectionId={}", connection.id),
+            &format!(
+                "/api/sql/transactions/active?connectionId={}",
+                connection.id
+            ),
             &RequestOptions::get(),
         )
         .await?;
@@ -497,12 +507,16 @@ pub async fn tx_exec(
 
 pub async fn tx_commit(ctx: &CommandContext, id: &str) -> CliResult<SqlTransactionDto> {
     let path = format!("{}/commit", validate_tx_path(id, ctx.locale())?);
-    ctx.client.request_json(&path, &RequestOptions::post()).await
+    ctx.client
+        .request_json(&path, &RequestOptions::post())
+        .await
 }
 
 pub async fn tx_rollback(ctx: &CommandContext, id: &str) -> CliResult<SqlTransactionDto> {
     let path = format!("{}/rollback", validate_tx_path(id, ctx.locale())?);
-    ctx.client.request_json(&path, &RequestOptions::post()).await
+    ctx.client
+        .request_json(&path, &RequestOptions::post())
+        .await
 }
 
 fn validate_tx_path(id: &str, locale: Locale) -> CliResult<String> {
@@ -538,11 +552,20 @@ fn render_transaction(ctx: &CommandContext, tx: Option<&SqlTransactionDto>) {
 
     let entries = vec![
         (key(CliMsg::ColTxId, "id"), json!(t.id)),
-        (key(CliMsg::ColConnectionId, "connectionId"), json!(t.connection_id)),
+        (
+            key(CliMsg::ColConnectionId, "connectionId"),
+            json!(t.connection_id),
+        ),
         (key(CliMsg::ColSchema, "schemaName"), json!(t.schema_name)),
         (key(CliMsg::ColStartedAt, "startedAt"), json!(t.started_at)),
-        (key(CliMsg::ColLastUsedAt, "lastUsedAt"), json!(t.last_used_at)),
-        (key(CliMsg::ColStatementCount, "statementCount"), json!(t.statement_count)),
+        (
+            key(CliMsg::ColLastUsedAt, "lastUsedAt"),
+            json!(t.last_used_at),
+        ),
+        (
+            key(CliMsg::ColStatementCount, "statementCount"),
+            json!(t.statement_count),
+        ),
         (
             key(CliMsg::ColIdleTimeoutSeconds, "idleTimeoutSeconds"),
             json!(t.idle_timeout_seconds),
@@ -824,12 +847,11 @@ pub fn render_sql_result(ctx: &CommandContext, result: &SqlResultDto) {
         return;
     }
 
-    let headers: Vec<String> = result
-        .columns
-        .iter()
-        .map(|c| c.display_header())
-        .collect();
-    println!("{}", format_tabular(ctx.format, &headers, &result.rows, None));
+    let headers: Vec<String> = result.columns.iter().map(|c| c.display_header()).collect();
+    println!(
+        "{}",
+        format_tabular(ctx.format, &headers, &result.rows, None)
+    );
 
     if ctx.format == OutputFormat::Table
         && let Some(insights) = result.insights.as_ref().filter(|v| !v.is_empty())
@@ -925,7 +947,10 @@ pub fn render_sql_script_result(
                     ]
                 })
                 .collect();
-            println!("{}", format_tabular(OutputFormat::Csv, &headers, &rows, None));
+            println!(
+                "{}",
+                format_tabular(OutputFormat::Csv, &headers, &rows, None)
+            );
             if any_truncated {
                 eprintln!("{}", CliMsg::WarnQueryTruncated.get(locale));
             }

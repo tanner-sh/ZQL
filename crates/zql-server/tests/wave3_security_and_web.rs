@@ -6,9 +6,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
-use zql_core::{
-    ConnectionPermission, ConnectionRequest, DbType, Environment, McpAccessLevel,
-};
+use zql_core::{ConnectionPermission, ConnectionRequest, DbType, Environment, McpAccessLevel};
 use zql_ops::{AppServices, OperationKind};
 use zql_server::{
     AuthMode, LoginRateLimiter, ServerMode, TrustedProxies, ZqlServer, ZqlServerConfig,
@@ -28,7 +26,10 @@ fn temp_home(prefix: &str) -> (AppHome, PathBuf) {
 }
 
 fn temp_sqlite_url(dir: &std::path::Path, name: &str) -> String {
-    format!("jdbc:sqlite:{}", dir.join(format!("{name}.sqlite")).display())
+    format!(
+        "jdbc:sqlite:{}",
+        dir.join(format!("{name}.sqlite")).display()
+    )
 }
 
 fn ephemeral_loopback() -> SocketAddr {
@@ -70,7 +71,12 @@ async fn login_with_headers(
     req.send().await.unwrap()
 }
 
-async fn login_session(client: &Client, base: &str, username: &str, password: &str) -> (String, String) {
+async fn login_session(
+    client: &Client,
+    base: &str,
+    username: &str,
+    password: &str,
+) -> (String, String) {
     let resp = login_with_headers(client, base, username, password, &[]).await;
     assert_eq!(resp.status(), 200, "login failed for {username}");
     let cookie = resp
@@ -138,14 +144,24 @@ async fn mcp_security_hardening_whitelist_autogrant_downgrade_isolation_and_prot
     let c_allowed = services
         .engine
         .create_connection(
-            &sqlite_conn_req("allowed-db", temp_sqlite_url(&dir, "allowed"), Environment::Dev, false),
+            &sqlite_conn_req(
+                "allowed-db",
+                temp_sqlite_url(&dir, "allowed"),
+                Environment::Dev,
+                false,
+            ),
             "setup",
         )
         .unwrap();
     let c_unauth = services
         .engine
         .create_connection(
-            &sqlite_conn_req("unauth-db", temp_sqlite_url(&dir, "unauth"), Environment::Dev, false),
+            &sqlite_conn_req(
+                "unauth-db",
+                temp_sqlite_url(&dir, "unauth"),
+                Environment::Dev,
+                false,
+            ),
             "setup",
         )
         .unwrap();
@@ -159,7 +175,12 @@ async fn mcp_security_hardening_whitelist_autogrant_downgrade_isolation_and_prot
     let c_prod = services
         .engine
         .create_connection(
-            &sqlite_conn_req("prod-db", temp_sqlite_url(&dir, "prod"), Environment::Prod, false),
+            &sqlite_conn_req(
+                "prod-db",
+                temp_sqlite_url(&dir, "prod"),
+                Environment::Prod,
+                false,
+            ),
             "setup",
         )
         .unwrap();
@@ -169,7 +190,9 @@ async fn mcp_security_hardening_whitelist_autogrant_downgrade_isolation_and_prot
         .sql
         .execute_script(&zql_engine::SqlScriptRequest {
             connection_id: c_allowed.id,
-            script: "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT); INSERT INTO t VALUES (1, 'a');".into(),
+            script:
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT); INSERT INTO t VALUES (1, 'a');"
+                    .into(),
             ..Default::default()
         })
         .await
@@ -258,8 +281,14 @@ async fn mcp_security_hardening_whitelist_autogrant_downgrade_isolation_and_prot
     // 3. Unauthorized connection whitelist enforcement on test/update/delete
     for (tool, args) in [
         ("db_test_connection", json!({"connectionId": c_unauth.id})),
-        ("db_update_connection", json!({"connectionId": c_unauth.id, "description": "hack"})),
-        ("db_delete_connection", json!({"connectionId": c_unauth.id, "confirmName": "unauth-db"})),
+        (
+            "db_update_connection",
+            json!({"connectionId": c_unauth.id, "description": "hack"}),
+        ),
+        (
+            "db_delete_connection",
+            json!({"connectionId": c_unauth.id, "confirmName": "unauth-db"}),
+        ),
     ] {
         let resp: Value = mcp_call(
             &client,
@@ -272,7 +301,10 @@ async fn mcp_security_hardening_whitelist_autogrant_downgrade_isolation_and_prot
         .json()
         .await
         .unwrap();
-        assert_eq!(resp["result"]["isError"], true, "{tool} must reject unauth conn");
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "{tool} must reject unauth conn"
+        );
         assert!(
             resp["result"]["content"][0]["text"]
                 .as_str()
@@ -305,7 +337,12 @@ async fn mcp_security_hardening_whitelist_autogrant_downgrade_isolation_and_prot
     .await
     .unwrap();
     assert_eq!(self_meta["result"]["isError"], true);
-    assert!(self_meta["result"]["content"][0]["text"].as_str().unwrap().starts_with("[ACCESS_DENIED]"));
+    assert!(
+        self_meta["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[ACCESS_DENIED]")
+    );
 
     let created_rw: Value = mcp_call(
         &client,
@@ -359,7 +396,12 @@ async fn mcp_security_hardening_whitelist_autogrant_downgrade_isolation_and_prot
     .await
     .unwrap();
     assert_eq!(ro_downgrade["result"]["isError"], true);
-    assert!(ro_downgrade["result"]["content"][0]["text"].as_str().unwrap().starts_with("[ACCESS_DENIED]"));
+    assert!(
+        ro_downgrade["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[ACCESS_DENIED]")
+    );
 
     let prod_downgrade: Value = mcp_call(
         &client,
@@ -379,7 +421,12 @@ async fn mcp_security_hardening_whitelist_autogrant_downgrade_isolation_and_prot
     .await
     .unwrap();
     assert_eq!(prod_downgrade["result"]["isError"], true);
-    assert!(prod_downgrade["result"]["content"][0]["text"].as_str().unwrap().starts_with("[ACCESS_DENIED]"));
+    assert!(
+        prod_downgrade["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[ACCESS_DENIED]")
+    );
 
     let url_no_pw: Value = mcp_call(
         &client,
@@ -470,7 +517,12 @@ async fn mcp_security_hardening_whitelist_autogrant_downgrade_isolation_and_prot
     .await
     .unwrap();
     assert_eq!(stat2["result"]["isError"], true);
-    assert!(stat2["result"]["content"][0]["text"].as_str().unwrap().starts_with("[ACCESS_DENIED]"));
+    assert!(
+        stat2["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[ACCESS_DENIED]")
+    );
 
     let list2: Value = mcp_call(
         &client,
@@ -494,17 +546,33 @@ async fn mcp_security_hardening_whitelist_autogrant_downgrade_isolation_and_prot
         })
         .unwrap();
     assert!(!audits.is_empty());
-    assert!(audits.iter().any(|a| a.request_id.as_deref() == Some("req-mcp-audit-1")));
-    assert!(audits.iter().any(|a| a.remote_address.as_deref() == Some("127.0.0.1")));
-    assert!(audits.iter().any(|a| a.user_agent.as_deref() == Some("zql-test-mcp/1.0")));
-    assert_eq!(store.verify_audit_chain().unwrap().status, zql_store::AuditChainStatus::Valid);
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.request_id.as_deref() == Some("req-mcp-audit-1"))
+    );
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.remote_address.as_deref() == Some("127.0.0.1"))
+    );
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.user_agent.as_deref() == Some("zql-test-mcp/1.0"))
+    );
+    assert_eq!(
+        store.verify_audit_chain().unwrap().status,
+        zql_store::AuditChainStatus::Valid
+    );
 
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
-async fn web_security_middleware_login_rate_limit_session_fixation_rbac_connection_admin_and_audits() {
+async fn web_security_middleware_login_rate_limit_session_fixation_rbac_connection_admin_and_audits()
+ {
     init_tls();
     let (home, dir) = temp_home("web-sec");
     let store = Arc::new(
@@ -525,7 +593,12 @@ async fn web_security_middleware_login_rate_limit_session_fixation_rbac_connecti
     let managed_conn = services
         .engine
         .create_connection(
-            &sqlite_conn_req("managed-db", temp_sqlite_url(&dir, "managed"), Environment::Dev, false),
+            &sqlite_conn_req(
+                "managed-db",
+                temp_sqlite_url(&dir, "managed"),
+                Environment::Dev,
+                false,
+            ),
             "setup",
         )
         .unwrap();
@@ -556,7 +629,10 @@ async fn web_security_middleware_login_rate_limit_session_fixation_rbac_connecti
         },
     )
     .await;
-    assert!(bad_cors.is_err(), "wildcard CORS must be rejected in Web/Local mode");
+    assert!(
+        bad_cors.is_err(),
+        "wildcard CORS must be rejected in Web/Local mode"
+    );
 
     let handle = ZqlServer::start_with_options(
         services.clone(),
@@ -605,11 +681,25 @@ async fn web_security_middleware_login_rate_limit_session_fixation_rbac_connecti
     .await;
     assert_eq!(login1.status(), 200);
     assert_eq!(
-        login1.headers().get("x-request-id").unwrap().to_str().unwrap(),
+        login1
+            .headers()
+            .get("x-request-id")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "req-login-1"
     );
-    let set_cookie_1 = login1.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
-    assert!(set_cookie_1.contains("; Secure"), "cookie must include Secure: {set_cookie_1}");
+    let set_cookie_1 = login1
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        set_cookie_1.contains("; Secure"),
+        "cookie must include Secure: {set_cookie_1}"
+    );
     let old_cookie = set_cookie_1.split(';').next().unwrap().to_string();
 
     // Re-login carrying old cookie -> old cookie MUST be invalidated (anti-session-fixation)
@@ -647,7 +737,10 @@ async fn web_security_middleware_login_rate_limit_session_fixation_rbac_connecti
         .json()
         .await
         .unwrap();
-    assert_eq!(old_whoami["authenticated"], false, "old session must be destroyed");
+    assert_eq!(
+        old_whoami["authenticated"], false,
+        "old session must be destroyed"
+    );
 
     // 3. Login brute-force rate limit returns 429 + Retry-After
     for _ in 0..2 {
@@ -721,11 +814,19 @@ async fn web_security_middleware_login_rate_limit_session_fixation_rbac_connecti
     assert_eq!(export_resp.status(), 200);
     assert!(export_resp.headers().get("x-audit-export-rows").is_some());
     assert_eq!(
-        export_resp.headers().get("x-audit-export-capped").unwrap().to_str().unwrap(),
+        export_resp
+            .headers()
+            .get("x-audit-export-capped")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "false"
     );
     let csv_bytes = export_resp.bytes().await.unwrap();
-    assert!(csv_bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "audit CSV must include UTF-8 BOM");
+    assert!(
+        csv_bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+        "audit CSV must include UTF-8 BOM"
+    );
 
     let chain_from: Value = client
         .get(format!("{base}/api/audit/chain?fromId=2"))
@@ -768,7 +869,10 @@ async fn web_security_middleware_login_rate_limit_session_fixation_rbac_connecti
         "ACCESS_TOKEN_CREATE",
         "AUDIT_EXPORT",
     ] {
-        assert!(actions.contains(expected), "missing audit action {expected} in {actions:?}");
+        assert!(
+            actions.contains(expected),
+            "missing audit action {expected} in {actions:?}"
+        );
     }
     let login_audit = all_audits
         .iter()
@@ -777,14 +881,18 @@ async fn web_security_middleware_login_rate_limit_session_fixation_rbac_connecti
     assert_eq!(login_audit.remote_address.as_deref(), Some("198.51.100.42"));
     assert_eq!(login_audit.forwarded_for.as_deref(), Some("198.51.100.42"));
     assert_eq!(login_audit.user_agent.as_deref(), Some("ZqlBrowser/1.0"));
-    assert_eq!(store.verify_audit_chain().unwrap().status, zql_store::AuditChainStatus::Valid);
+    assert_eq!(
+        store.verify_audit_chain().unwrap().status,
+        zql_store::AuditChainStatus::Valid
+    );
 
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
-async fn new_endpoints_archive_commands_metadata_split_pool_resize_utf16_sql_and_transfer_prepare() {
+async fn new_endpoints_archive_commands_metadata_split_pool_resize_utf16_sql_and_transfer_prepare()
+{
     init_tls();
     let (home, dir) = temp_home("endpoints");
     let store = Arc::new(
@@ -795,14 +903,24 @@ async fn new_endpoints_archive_commands_metadata_split_pool_resize_utf16_sql_and
     let src = services
         .engine
         .create_connection(
-            &sqlite_conn_req("src-db", temp_sqlite_url(&dir, "src"), Environment::Dev, false),
+            &sqlite_conn_req(
+                "src-db",
+                temp_sqlite_url(&dir, "src"),
+                Environment::Dev,
+                false,
+            ),
             "setup",
         )
         .unwrap();
     let dst = services
         .engine
         .create_connection(
-            &sqlite_conn_req("dst-db", temp_sqlite_url(&dir, "dst"), Environment::Dev, false),
+            &sqlite_conn_req(
+                "dst-db",
+                temp_sqlite_url(&dir, "dst"),
+                Environment::Dev,
+                false,
+            ),
             "setup",
         )
         .unwrap();
@@ -843,7 +961,12 @@ async fn new_endpoints_archive_commands_metadata_split_pool_resize_utf16_sql_and
         .unwrap();
     assert_eq!(exp_resp.status(), 200);
     assert_eq!(
-        exp_resp.headers().get("cache-control").unwrap().to_str().unwrap(),
+        exp_resp
+            .headers()
+            .get("cache-control")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "no-store"
     );
     let archive: Value = exp_resp.json().await.unwrap();
@@ -886,7 +1009,10 @@ async fn new_endpoints_archive_commands_metadata_split_pool_resize_utf16_sql_and
 
     // 3. Lightweight split metadata endpoints: structure, columns, relations
     let structure: Value = client
-        .get(format!("{base}/api/metadata/{}/objects/structure?objectName=items", src.id))
+        .get(format!(
+            "{base}/api/metadata/{}/objects/structure?objectName=items",
+            src.id
+        ))
         .send()
         .await
         .unwrap()
@@ -899,7 +1025,10 @@ async fn new_endpoints_archive_commands_metadata_split_pool_resize_utf16_sql_and
     assert_eq!(structure["primaryKeys"][0], "id");
 
     let columns: Value = client
-        .get(format!("{base}/api/metadata/{}/objects/columns?objectName=items", src.id))
+        .get(format!(
+            "{base}/api/metadata/{}/objects/columns?objectName=items",
+            src.id
+        ))
         .send()
         .await
         .unwrap()
@@ -911,7 +1040,10 @@ async fn new_endpoints_archive_commands_metadata_split_pool_resize_utf16_sql_and
     assert_eq!(columns["columns"].as_array().unwrap().len(), 2);
 
     let relations: Value = client
-        .get(format!("{base}/api/metadata/{}/objects/relations?objectName=items", src.id))
+        .get(format!(
+            "{base}/api/metadata/{}/objects/relations?objectName=items",
+            src.id
+        ))
         .send()
         .await
         .unwrap()
@@ -946,7 +1078,10 @@ async fn new_endpoints_archive_commands_metadata_split_pool_resize_utf16_sql_and
         utf16_bytes.extend_from_slice(&u.to_le_bytes());
     }
     let uploaded: Value = client
-        .post(format!("{base}/api/sql-file-executions/uploads?connectionId={}&fileName=u16.sql", src.id))
+        .post(format!(
+            "{base}/api/sql-file-executions/uploads?connectionId={}&fileName=u16.sql",
+            src.id
+        ))
         .header("content-type", "application/octet-stream")
         .body(utf16_bytes)
         .send()
@@ -1043,7 +1178,12 @@ async fn sse_hardening_backup_restore_permission_timeout_dedup_and_shutdown() {
     let conn = services
         .engine
         .create_connection(
-            &sqlite_conn_req("sse-db", temp_sqlite_url(&dir, "sse"), Environment::Dev, false),
+            &sqlite_conn_req(
+                "sse-db",
+                temp_sqlite_url(&dir, "sse"),
+                Environment::Dev,
+                false,
+            ),
             "setup",
         )
         .unwrap();
@@ -1077,7 +1217,10 @@ async fn sse_hardening_backup_restore_permission_timeout_dedup_and_shutdown() {
     let (v_cookie, _) = login_session(&client, &base, "sse_viewer", "ViewerPass#2026!").await;
     assert_eq!(
         client
-            .get(format!("{base}/api/restores/operations/active?connectionId={}", conn.id))
+            .get(format!(
+                "{base}/api/restores/operations/active?connectionId={}",
+                conn.id
+            ))
             .header("Cookie", &v_cookie)
             .send()
             .await
@@ -1087,7 +1230,10 @@ async fn sse_hardening_backup_restore_permission_timeout_dedup_and_shutdown() {
     );
     assert_eq!(
         client
-            .get(format!("{base}/api/restores/operations/stream?connectionId={}", conn.id))
+            .get(format!(
+                "{base}/api/restores/operations/stream?connectionId={}",
+                conn.id
+            ))
             .header("Cookie", &v_cookie)
             .send()
             .await
@@ -1099,7 +1245,10 @@ async fn sse_hardening_backup_restore_permission_timeout_dedup_and_shutdown() {
     // 2. ADMIN receives initial frame, deduplicated updates, and `event: timeout` on deadline
     let (a_cookie, _) = login_session(&client, &base, "sse_admin", "AdminPass#2026!").await;
     let resp = client
-        .get(format!("{base}/api/restores/operations/stream?connectionId={}", conn.id))
+        .get(format!(
+            "{base}/api/restores/operations/stream?connectionId={}",
+            conn.id
+        ))
         .header("Cookie", &a_cookie)
         .send()
         .await
@@ -1136,11 +1285,20 @@ async fn sse_hardening_backup_restore_permission_timeout_dedup_and_shutdown() {
     let op = services
         .ops
         .coordinator
-        .register_guarded("sse-op-1", OperationKind::Backup, Some(conn.id), "backup", 10)
+        .register_guarded(
+            "sse-op-1",
+            OperationKind::Backup,
+            Some(conn.id),
+            "backup",
+            10,
+        )
         .await
         .unwrap();
     let mut long_sse = client
-        .get(format!("{base2}/api/restores/operations/stream?connectionId={}", conn.id))
+        .get(format!(
+            "{base2}/api/restores/operations/stream?connectionId={}",
+            conn.id
+        ))
         .header("Cookie", &a_cookie2)
         .send()
         .await
@@ -1162,8 +1320,11 @@ async fn zql_web_bootstrap_static_dir_and_crypto_key_adopt_cli() {
     init_tls();
     let (home, dir) = temp_home("zql-web");
     let store = Arc::new(
-        Store::open_with_crypto(home.clone(), Arc::new(CryptoService::new("adopt-test-key-123456")))
-            .unwrap(),
+        Store::open_with_crypto(
+            home.clone(),
+            Arc::new(CryptoService::new("adopt-test-key-123456")),
+        )
+        .unwrap(),
     );
 
     // 1. Bootstrap initial admin validates >= 12 chars and creates once
@@ -1205,20 +1366,37 @@ async fn zql_web_bootstrap_static_dir_and_crypto_key_adopt_cli() {
     let base = handle.base_url().to_string();
     let client = Client::new();
 
-    let spa = client.get(format!("{base}/workbench/sql")).send().await.unwrap();
+    let spa = client
+        .get(format!("{base}/workbench/sql"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(spa.status(), 200);
     assert_eq!(spa.text().await.unwrap(), "<html>CUSTOM SPA</html>");
 
-    let asset = client.get(format!("{base}/assets/app.js")).send().await.unwrap();
+    let asset = client
+        .get(format!("{base}/assets/app.js"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(asset.status(), 200);
     assert_eq!(
-        asset.headers().get("cache-control").unwrap().to_str().unwrap(),
+        asset
+            .headers()
+            .get("cache-control")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "public, max-age=31536000, immutable"
     );
     assert_eq!(asset.text().await.unwrap(), "console.log('zql');");
 
     // Missing `/api/*` still returns 404 JSON, never HTML
-    let missing_api = client.get(format!("{base}/api/does-not-exist")).send().await.unwrap();
+    let missing_api = client
+        .get(format!("{base}/api/does-not-exist"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(missing_api.status(), 404);
     assert!(missing_api.text().await.unwrap().contains("NOT_FOUND"));
 

@@ -139,9 +139,7 @@ mod tests {
         while let Some(rel) = src[idx..].find(NEEDLE) {
             let start = idx + rel + NEEDLE.len();
             let mut end = start;
-            while end < bytes.len()
-                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-            {
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
                 end += 1;
             }
             if end > start {

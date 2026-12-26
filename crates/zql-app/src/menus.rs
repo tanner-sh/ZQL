@@ -3,14 +3,14 @@ use gpui_kit::{
     Action, App, KeyBinding, Menu, MenuItem, OsAction,
     component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo},
 };
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use zql_core::ManagementSection;
 use zql_core::i18n::{Locale, current_locale};
 use zql_ui_shell::shortcuts::{
     CloseActiveTab, NewSqlTab, OpenCommandPalette, OpenManagementCenter, OpenObjectSearch,
     ToggleExplorer, ToggleTheme,
 };
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 gpui_kit::actions!(
     zql_app,
@@ -40,15 +40,7 @@ gpui_kit::actions!(
 );
 
 fn load_app_binding(keystroke: &str, action: Box<dyn Action>, cx: &App) -> Option<KeyBinding> {
-    KeyBinding::load(
-        keystroke,
-        action,
-        None,
-        cfg!(target_os = "macos"),
-        None,
-        cx,
-    )
-    .ok()
+    KeyBinding::load(keystroke, action, None, cfg!(target_os = "macos"), None, cx).ok()
 }
 
 /// Bind desktop/OS-level `zql_app::*` shortcuts (preserved across `zql_shell` shortcut reloads).
@@ -121,7 +113,11 @@ pub(crate) fn build_menus(locale: Locale) -> Vec<Menu> {
             MenuItem::os_action(AppMsg::MenuCopy.get(locale), Copy, OsAction::Copy),
             MenuItem::os_action(AppMsg::MenuPaste.get(locale), Paste, OsAction::Paste),
             MenuItem::separator(),
-            MenuItem::os_action(AppMsg::MenuSelectAll.get(locale), SelectAll, OsAction::SelectAll),
+            MenuItem::os_action(
+                AppMsg::MenuSelectAll.get(locale),
+                SelectAll,
+                OsAction::SelectAll,
+            ),
         ]),
         Menu::new(AppMsg::MenuView.get(locale)).items(vec![
             MenuItem::action(AppMsg::MenuToggleExplorer.get(locale), ToggleExplorer),
@@ -136,7 +132,10 @@ pub(crate) fn build_menus(locale: Locale) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action(AppMsg::MenuToolDataSearch.get(locale), OpenDataSearchMgmt),
             MenuItem::action(AppMsg::MenuToolCompareDrift.get(locale), OpenSchemaDiffMgmt),
-            MenuItem::action(AppMsg::MenuToolExportMigration.get(locale), OpenMigrationMgmt),
+            MenuItem::action(
+                AppMsg::MenuToolExportMigration.get(locale),
+                OpenMigrationMgmt,
+            ),
             MenuItem::action(AppMsg::MenuToolBackupRestore.get(locale), OpenBackupsMgmt),
             MenuItem::action(AppMsg::MenuToolDiagnostics.get(locale), OpenDiagnosticsMgmt),
             MenuItem::action(AppMsg::MenuToolAuditLog.get(locale), OpenAuditMgmt),
@@ -175,7 +174,10 @@ pub(crate) fn is_os_open_dir_exit_ok(exit_code: Option<i32>, is_windows: bool) -
 }
 
 /// Ensure `path` exists as a directory before handing it to the OS file manager.
-pub(crate) fn prepare_directory_for_os_open(path: &Path, locale: Locale) -> Result<PathBuf, String> {
+pub(crate) fn prepare_directory_for_os_open(
+    path: &Path,
+    locale: Locale,
+) -> Result<PathBuf, String> {
     if !path.exists() {
         std::fs::create_dir_all(path).map_err(|e| {
             i18n::format_open_dir_create_failed(&path.display().to_string(), e, locale)
@@ -243,8 +245,8 @@ pub fn open_directory_in_os(path: &Path) -> Result<(), String> {
 
 /// Locate the sibling `zql` CLI binary and symlink it into `~/.local/bin/zql` (or `/usr/local/bin/zql`).
 pub fn install_zql_cli_for(locale: Locale) -> Result<String, String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| i18n::format_cli_current_exe_failed(e, locale))?;
+    let exe =
+        std::env::current_exe().map_err(|e| i18n::format_cli_current_exe_failed(e, locale))?;
     let exe_dir = exe
         .parent()
         .ok_or_else(|| AppMsg::CliResolveDirFailed.get(locale).to_string())?;

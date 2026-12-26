@@ -158,7 +158,11 @@ mod tests {
                 "expected disconnected detection for: {sample}"
             );
         }
-        assert!(!is_connection_closed_message("syntax error at or near SELECT"));
-        assert!(!is_connection_closed_message("permission denied for relation users"));
+        assert!(!is_connection_closed_message(
+            "syntax error at or near SELECT"
+        ));
+        assert!(!is_connection_closed_message(
+            "permission denied for relation users"
+        ));
     }
 }

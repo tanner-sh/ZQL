@@ -1,3 +1,4 @@
+pub use crate::state::DockBadgeTone;
 use crate::{
     i18n::{
         ShellMsg,
@@ -20,7 +21,6 @@ use crate::{
         SPACE_SM, SPACE_XS, ThemeMode, ThemeTokens, WIDE_DOCK_BREAKPOINT,
     },
 };
-pub use crate::state::DockBadgeTone;
 use gpui_kit::{
     App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
@@ -42,11 +42,7 @@ use zql_core::{DbType, Environment, ManagementSection};
 /// Resolve the semantic accent color for `HeaderDockState::badge_text` using [`DockBadgeTone`].
 /// Falls back to checking the spinner glyph `'⟳'` when tone is [`DockBadgeTone::Default`] so
 /// callers that haven't migrated to `set_header_dock_with_tone` yet retain running-state styling.
-pub fn resolve_dock_badge_accent(
-    tone: DockBadgeTone,
-    badge: &str,
-    tokens: &ThemeTokens,
-) -> u32 {
+pub fn resolve_dock_badge_accent(tone: DockBadgeTone, badge: &str, tokens: &ThemeTokens) -> u32 {
     match tone {
         DockBadgeTone::Running => tokens.primary,
         DockBadgeTone::Warning => tokens.warning,
@@ -355,15 +351,11 @@ impl Render for HeaderDockView {
                 if let Some(pg) = current_group_id
                     && pg != group_id
                 {
-                    dock = flush_group(
-                        &mut current_group_els,
-                        current_group_is_tx,
-                        dock,
-                        &tokens,
-                    );
+                    dock = flush_group(&mut current_group_els, current_group_is_tx, dock, &tokens);
                 }
                 current_group_id = Some(group_id);
-                current_group_is_tx = group_id == 2 && has_active_tx_pair && action.id.starts_with("sql.tx.");
+                current_group_is_tx =
+                    group_id == 2 && has_active_tx_pair && action.id.starts_with("sql.tx.");
                 let action_id = action.id.clone();
 
                 let icon = icon_for_dock_action(&action_id);
@@ -656,12 +648,7 @@ impl Render for HeaderDockView {
                     current_group_els.push(btn.into_any_element());
                 }
             }
-            dock = flush_group(
-                &mut current_group_els,
-                current_group_is_tx,
-                dock,
-                &tokens,
-            );
+            dock = flush_group(&mut current_group_els, current_group_is_tx, dock, &tokens);
         }
 
         dock
@@ -849,9 +836,8 @@ pub fn populate_connection_menu_for(
         .scrollable(true)
         .check_side(Side::Right);
     if sorted_conns.is_empty() {
-        menu = menu.item(
-            PopupMenuItem::new(ShellMsg::HeaderNoConnections.get(locale)).disabled(true),
-        );
+        menu =
+            menu.item(PopupMenuItem::new(ShellMsg::HeaderNoConnections.get(locale)).disabled(true));
     } else {
         let append_group = |m: PopupMenu,
                             heading: &str,
@@ -895,19 +881,39 @@ pub fn populate_connection_menu_for(
 
         let mut wrote = false;
         if !fav_group.is_empty() {
-            menu = append_group(menu, ShellMsg::HeaderGroupFavorites.get(locale), &fav_group, wrote);
+            menu = append_group(
+                menu,
+                ShellMsg::HeaderGroupFavorites.get(locale),
+                &fav_group,
+                wrote,
+            );
             wrote = true;
         }
         if !prod_group.is_empty() {
-            menu = append_group(menu, ShellMsg::HeaderGroupProd.get(locale), &prod_group, wrote);
+            menu = append_group(
+                menu,
+                ShellMsg::HeaderGroupProd.get(locale),
+                &prod_group,
+                wrote,
+            );
             wrote = true;
         }
         if !test_group.is_empty() {
-            menu = append_group(menu, ShellMsg::HeaderGroupTest.get(locale), &test_group, wrote);
+            menu = append_group(
+                menu,
+                ShellMsg::HeaderGroupTest.get(locale),
+                &test_group,
+                wrote,
+            );
             wrote = true;
         }
         if !dev_group.is_empty() {
-            menu = append_group(menu, ShellMsg::HeaderGroupDev.get(locale), &dev_group, wrote);
+            menu = append_group(
+                menu,
+                ShellMsg::HeaderGroupDev.get(locale),
+                &dev_group,
+                wrote,
+            );
         }
     }
     if let Some(state_mgmt) = manage_state {
@@ -984,7 +990,9 @@ pub fn connection_switcher(
                 locale,
             )
         }
-        None => ShellMsg::HeaderSelectConnectionTooltip.get(locale).to_string(),
+        None => ShellMsg::HeaderSelectConnectionTooltip
+            .get(locale)
+            .to_string(),
     };
 
     let mut trigger = div()
@@ -1049,10 +1057,9 @@ pub fn connection_switcher(
                 )
             };
             let st_sel = app_state_for_conn.clone();
-            let on_select: ConnectionSelectCallback =
-                std::rc::Rc::new(move |cid, _, cx| {
-                    st_sel.update(cx, |s, cx| s.select_connection(cid, cx));
-                });
+            let on_select: ConnectionSelectCallback = std::rc::Rc::new(move |cid, _, cx| {
+                st_sel.update(cx, |s, cx| s.select_connection(cid, cx));
+            });
             populate_connection_menu_for(
                 menu,
                 &sorted_conns,
@@ -1192,10 +1199,7 @@ pub struct ConnectionSelectOptions<'a> {
 }
 
 impl<'a> ConnectionSelectOptions<'a> {
-    pub fn new(
-        selected_id: Option<i64>,
-        connections: &'a [zql_core::ConnectionProfile],
-    ) -> Self {
+    pub fn new(selected_id: Option<i64>, connections: &'a [zql_core::ConnectionProfile]) -> Self {
         Self::new_for(selected_id, connections, current_locale())
     }
 
@@ -1208,7 +1212,9 @@ impl<'a> ConnectionSelectOptions<'a> {
             selected_id,
             connections,
             favorites: None,
-            placeholder: SharedString::from(ShellMsg::HeaderSelectConnectionPlaceholder.get(locale)),
+            placeholder: SharedString::from(
+                ShellMsg::HeaderSelectConnectionPlaceholder.get(locale),
+            ),
             locale,
             compact: false,
             disabled: false,
@@ -1220,9 +1226,9 @@ impl<'a> ConnectionSelectOptions<'a> {
     }
 
     pub fn locale(mut self, locale: Locale) -> Self {
-        let is_default_placeholder = Locale::ALL
-            .iter()
-            .any(|&loc| self.placeholder.as_ref() == ShellMsg::HeaderSelectConnectionPlaceholder.get(loc));
+        let is_default_placeholder = Locale::ALL.iter().any(|&loc| {
+            self.placeholder.as_ref() == ShellMsg::HeaderSelectConnectionPlaceholder.get(loc)
+        });
         self.locale = locale;
         if is_default_placeholder {
             self.placeholder =
@@ -1284,8 +1290,8 @@ pub fn connection_select_trigger(
     let selected = opts
         .selected_id
         .and_then(|cid| opts.connections.iter().find(|c| c.id == cid));
-    let show_env = selected
-        .is_some_and(|c| c.environment != Environment::Dev || is_staging_tags(&c.tags));
+    let show_env =
+        selected.is_some_and(|c| c.environment != Environment::Dev || is_staging_tags(&c.tags));
     let avatar_size = if opts.compact { 16.0 } else { 18.0 };
     let label_size = if opts.compact { FONT_SM } else { FONT_MD };
 

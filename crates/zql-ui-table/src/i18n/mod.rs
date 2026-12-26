@@ -254,8 +254,9 @@ mod tests {
 
         for &loc in Locale::ALL {
             with_locale(loc, || {
-                let err_null = validate_cell_value(&int_col, &CellValue::Null, DbType::PostgreSql, false)
-                    .unwrap_err();
+                let err_null =
+                    validate_cell_value(&int_col, &CellValue::Null, DbType::PostgreSql, false)
+                        .unwrap_err();
                 let err_int = parse_and_validate_inline_edit(
                     "bad",
                     "10",
@@ -266,8 +267,8 @@ mod tests {
                 )
                 .unwrap_err();
                 let err_json = parse_small_json_for_staging(br#"{"not":"array"}"#).unwrap_err();
-                let err_csv = parse_small_csv_for_staging(&vec![b'a'; 10 * 1024 * 1024 + 1])
-                    .unwrap_err();
+                let err_csv =
+                    parse_small_csv_for_staging(&vec![b'a'; 10 * 1024 * 1024 + 1]).unwrap_err();
                 let status_lbl = ObjectStatusFilter::All.label_for(loc);
 
                 let detail = ObjectDetail {

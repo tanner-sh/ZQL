@@ -115,7 +115,10 @@ impl std::fmt::Debug for ExportedMcpAgentPayload {
             .field("key_hash", &"<redacted>")
             .field("enabled", &self.enabled)
             .field("allow_production", &self.allow_production)
-            .field("allow_connection_management", &self.allow_connection_management)
+            .field(
+                "allow_connection_management",
+                &self.allow_connection_management,
+            )
             .field("connections", &self.connections)
             .finish()
     }
@@ -249,9 +252,7 @@ impl Store {
                  ORDER BY id ASC",
             )
             .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map([], map_connection_row)
-            .map_err(sqlite_err)?;
+        let rows = stmt.query_map([], map_connection_row).map_err(sqlite_err)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r.map_err(sqlite_err)?);
@@ -299,7 +300,12 @@ impl Store {
     }
 
     pub fn get_connection_secrets(&self, id: i64) -> ZqlResult<ConnectionSecrets> {
-        type EncryptedSecretRow = (Option<String>, Option<String>, Option<String>, Option<String>);
+        type EncryptedSecretRow = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
         let conn = self.lock_read_conn()?;
         let mut stmt = conn
             .prepare_cached(
@@ -335,7 +341,11 @@ impl Store {
         Ok(profile)
     }
 
-    fn insert_connection(&self,conn:&rusqlite::Connection,req:&ConnectionRequest)->ZqlResult<i64>{
+    fn insert_connection(
+        &self,
+        conn: &rusqlite::Connection,
+        req: &ConnectionRequest,
+    ) -> ZqlResult<i64> {
         let name = req.name.trim();
         if name.is_empty() {
             return Err(ZqlError::bad_request("Connection name cannot be empty"));
@@ -351,7 +361,7 @@ impl Store {
         let ssh_enc_pk = encrypt_new_secret(self.crypto(), ssh.private_key.as_deref())?;
         let ssh_enc_pp = encrypt_new_secret(self.crypto(), ssh.passphrase.as_deref())?;
 
-            conn.execute(
+        conn.execute(
                 "INSERT INTO db_connection (
                     name, db_type, jdbc_url, username, encrypted_password,
                     environment, readonly, driver_mode, group_name, tags, default_schema, init_sql, description,
@@ -397,7 +407,11 @@ impl Store {
         Ok(conn.last_insert_rowid())
     }
 
-    pub fn update_connection(&self, id: i64, req: &ConnectionRequest) -> ZqlResult<ConnectionProfile> {
+    pub fn update_connection(
+        &self,
+        id: i64,
+        req: &ConnectionRequest,
+    ) -> ZqlResult<ConnectionProfile> {
         let name = req.name.trim();
         if name.is_empty() {
             return Err(ZqlError::bad_request("Connection name cannot be empty"));
@@ -513,12 +527,8 @@ impl Store {
         }
 
         let updated = query_connection_by_id(&tx, id)?;
-        let invalidated_schedules = invalidate_scheduled_queries_if_identity_changed(
-            &tx,
-            &old_profile,
-            &updated,
-            &now,
-        )?;
+        let invalidated_schedules =
+            invalidate_scheduled_queries_if_identity_changed(&tx, &old_profile, &updated, &now)?;
         tx.commit().map_err(sqlite_err)?;
         drop(conn);
         self.bump_connections_version();
@@ -528,7 +538,11 @@ impl Store {
         Ok(updated)
     }
 
-    pub fn clone_connection(&self, id: i64, new_name: Option<&str>) -> ZqlResult<ConnectionProfile> {
+    pub fn clone_connection(
+        &self,
+        id: i64,
+        new_name: Option<&str>,
+    ) -> ZqlResult<ConnectionProfile> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(sqlite_err)?;
         let orig = query_connection_by_id(&tx, id)?;
@@ -625,7 +639,10 @@ impl Store {
         .map_err(sqlite_err)
     }
 
-    pub fn update_remote_pool_settings(&self, maximum_pool_size: i32) -> ZqlResult<RemotePoolSettings> {
+    pub fn update_remote_pool_settings(
+        &self,
+        maximum_pool_size: i32,
+    ) -> ZqlResult<RemotePoolSettings> {
         if !(1..=200).contains(&maximum_pool_size) {
             return Err(ZqlError::bad_request(
                 "maximum_pool_size must be between 1 and 200",
@@ -782,10 +799,7 @@ impl Store {
         Ok((exported, exported_ids))
     }
 
-    fn archive_mcp_payload(
-        &self,
-        connection_ids: Option<&[i64]>,
-    ) -> ZqlResult<ExportedMcpPayload> {
+    fn archive_mcp_payload(&self, connection_ids: Option<&[i64]>) -> ZqlResult<ExportedMcpPayload> {
         let settings = self.get_mcp_settings()?;
         // Security boundary (R-15): never export `mcp_allowed_origin` so CORS/Origin allowlists
         // remain strictly host-local and cannot propagate across environments via config archives.
@@ -838,13 +852,13 @@ impl Store {
 
             let connections = grant_rows
                 .into_iter()
-                .filter(|(_, conn_id, _)| {
-                    connection_ids.is_none_or(|ids| ids.contains(conn_id))
-                })
-                .map(|(connection_name, _, access_level)| ExportedMcpAgentConnectionPayload {
-                    connection_name,
-                    access_level,
-                })
+                .filter(|(_, conn_id, _)| connection_ids.is_none_or(|ids| ids.contains(conn_id)))
+                .map(
+                    |(connection_name, _, access_level)| ExportedMcpAgentConnectionPayload {
+                        connection_name,
+                        access_level,
+                    },
+                )
                 .collect();
 
             agents.push(ExportedMcpAgentPayload {
@@ -976,7 +990,8 @@ impl Store {
                             let old_profile = query_connection_by_id(&tx, id)?;
                             // Archive Overwrite MUST replace credentials unconditionally (never
                             // retain stale secrets via `resolve_secret_update` when archive has `None`).
-                            let enc_pw = encrypt_new_secret(self.crypto(), item.password.as_deref())?;
+                            let enc_pw =
+                                encrypt_new_secret(self.crypto(), item.password.as_deref())?;
                             let ssh = item.ssh.clone().unwrap_or_default();
                             let ssh_enc_pw =
                                 encrypt_new_secret(self.crypto(), ssh.password.as_deref())?;
@@ -1024,12 +1039,13 @@ impl Store {
                             )
                             .map_err(|e| map_unique_conn_err(e, &orig_name))?;
                             let new_profile = query_connection_by_id(&tx, id)?;
-                            invalidated_schedules += invalidate_scheduled_queries_if_identity_changed(
-                                &tx,
-                                &old_profile,
-                                &new_profile,
-                                &now,
-                            )?;
+                            invalidated_schedules +=
+                                invalidate_scheduled_queries_if_identity_changed(
+                                    &tx,
+                                    &old_profile,
+                                    &new_profile,
+                                    &now,
+                                )?;
                             summary.updated += 1;
                             overwritten.push(id);
                             connection_name_to_id.insert(orig_name.clone(), id);
@@ -1361,7 +1377,12 @@ fn query_connection_secrets(
     crypto: &crate::crypto::CryptoService,
     id: i64,
 ) -> ZqlResult<ConnectionSecrets> {
-    type EncryptedSecretRow = (Option<String>, Option<String>, Option<String>, Option<String>);
+    type EncryptedSecretRow = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
     let row: Option<EncryptedSecretRow> = conn
         .query_row(
             "SELECT encrypted_password, ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase
@@ -1832,12 +1853,19 @@ mod regression_tests {
             })
             .unwrap();
         assert_eq!(task.retention_days, None);
-        assert!(store.set_backup_task_retention_days(task.id, Some(0)).is_err());
+        assert!(
+            store
+                .set_backup_task_retention_days(task.id, Some(0))
+                .is_err()
+        );
         let updated = store
             .set_backup_task_retention_days(task.id, Some(45))
             .unwrap();
         assert_eq!(updated.retention_days, Some(45));
-        assert_eq!(store.get_backup_task(task.id).unwrap().retention_days, Some(45));
+        assert_eq!(
+            store.get_backup_task(task.id).unwrap().retention_days,
+            Some(45)
+        );
 
         let mut ids = Vec::new();
         for i in 0..5 {
@@ -1890,9 +1918,14 @@ mod regression_tests {
                 true,
             )
             .unwrap();
-        let anchor = store.get_scheduled_query_confirmation_anchor(sq.id).unwrap();
+        let anchor = store
+            .get_scheduled_query_confirmation_anchor(sq.id)
+            .unwrap();
         assert!(anchor.enabled && anchor.production_confirmed);
-        assert_eq!(anchor.confirmed_connection_name.as_deref(), Some("prod-orders"));
+        assert_eq!(
+            anchor.confirmed_connection_name.as_deref(),
+            Some("prod-orders")
+        );
         assert_eq!(
             anchor.confirmed_config_fingerprint.as_deref(),
             Some(connection_confirmation_fingerprint(&conn).as_str())
@@ -1920,7 +1953,9 @@ mod regression_tests {
                 },
             )
             .unwrap();
-        let after_meta = store.get_scheduled_query_confirmation_anchor(sq.id).unwrap();
+        let after_meta = store
+            .get_scheduled_query_confirmation_anchor(sq.id)
+            .unwrap();
         assert!(after_meta.enabled && after_meta.production_confirmed);
 
         // Rename pauses task & clears confirmation anchor
@@ -1945,7 +1980,9 @@ mod regression_tests {
                 },
             )
             .unwrap();
-        let after_rename = store.get_scheduled_query_confirmation_anchor(sq.id).unwrap();
+        let after_rename = store
+            .get_scheduled_query_confirmation_anchor(sq.id)
+            .unwrap();
         assert!(!after_rename.enabled);
         assert!(!after_rename.production_confirmed);
         assert_eq!(after_rename.confirmed_connection_name, None);

@@ -1,3 +1,7 @@
+use super::{
+    ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult,
+    clickhouse_endpoint_uses_tls, parse_endpoint, sanitize_jdbc_url_for_display,
+};
 use crate::i18n::drivers::{
     DriverMsg, format_clickhouse_http_failed, format_clickhouse_http_status,
     format_clickhouse_missing_param, format_clickhouse_parse_json_failed,
@@ -5,20 +9,16 @@ use crate::i18n::drivers::{
     format_clickhouse_read_timeout, format_clickhouse_response_too_large,
     format_clickhouse_sql_timeout, format_init_http_client_failed,
 };
-use super::{
-    clickhouse_endpoint_uses_tls, parse_endpoint, sanitize_jdbc_url_for_display, ConnectParams,
-    DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult,
-};
 use async_trait::async_trait;
-use zql_core::{
-    CellValue, ColumnInfo, DbType, ErrorCode, ForeignKeyInfo, IndexInfo, ZqlError, ZqlResult,
-    ResultColumn,
-};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use zql_core::{
+    CellValue, ColumnInfo, DbType, ErrorCode, ForeignKeyInfo, IndexInfo, ResultColumn, ZqlError,
+    ZqlResult,
+};
 
 const MAX_CLICKHOUSE_RESPONSE_MIB: usize = 128;
 const MAX_CLICKHOUSE_RESPONSE_BYTES: usize = MAX_CLICKHOUSE_RESPONSE_MIB * 1024 * 1024;
@@ -119,7 +119,9 @@ impl<'de> Deserialize<'de> for ChCell {
             where
                 A: serde::de::SeqAccess<'de>,
             {
-                let v = serde_json::Value::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
+                let v = serde_json::Value::deserialize(
+                    serde::de::value::SeqAccessDeserializer::new(seq),
+                )?;
                 Ok(ChCell(CellValue::from(v.to_string())))
             }
 
@@ -127,7 +129,9 @@ impl<'de> Deserialize<'de> for ChCell {
             where
                 A: serde::de::MapAccess<'de>,
             {
-                let v = serde_json::Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                let v = serde_json::Value::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
                 Ok(ChCell(CellValue::from(v.to_string())))
             }
         }
@@ -143,7 +147,11 @@ struct ChMeta {
 }
 
 pub(crate) fn format_clickhouse_base_url(ep: &crate::drivers::ParsedEndpoint) -> String {
-    let proto = if clickhouse_endpoint_uses_tls(ep) { "https" } else { "http" };
+    let proto = if clickhouse_endpoint_uses_tls(ep) {
+        "https"
+    } else {
+        "http"
+    };
     let host = if ep.host.contains(':') && !ep.host.starts_with('[') {
         format!("[{}]", ep.host)
     } else {
@@ -162,7 +170,11 @@ impl ClickHouseSession {
         let base_url = format_clickhouse_base_url(&ep);
         let http = cached_clickhouse_http_client(false)?;
 
-        let db = if ep.database.is_empty() { "default".into() } else { ep.database };
+        let db = if ep.database.is_empty() {
+            "default".into()
+        } else {
+            ep.database
+        };
         let session = Self {
             http,
             base_url,
@@ -178,7 +190,10 @@ impl ClickHouseSession {
     }
 
     fn current_db(&self) -> String {
-        self.database.lock().map(|g| g.clone()).unwrap_or_else(|_| "default".into())
+        self.database
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "default".into())
     }
 
     fn build_request(
@@ -227,7 +242,10 @@ impl ClickHouseSession {
     }
 
     fn spawn_kill_query(&self, query_id: String) {
-        let kill_sql = format!("KILL QUERY WHERE query_id = '{}'", escape_clickhouse_string(&query_id));
+        let kill_sql = format!(
+            "KILL QUERY WHERE query_id = '{}'",
+            escape_clickhouse_string(&query_id)
+        );
         let req = self.build_request(None, None, kill_sql, 3);
         tokio::spawn(async move {
             let _ = req.send().await;
@@ -242,7 +260,12 @@ impl ClickHouseSession {
         cancel: CancellationToken,
     ) -> ZqlResult<Vec<u8>> {
         let query_id = format!("zql_{}", Uuid::new_v4().simple());
-        let req = self.build_request(Some(&query_id), max_result_rows, sql.to_string(), timeout_secs);
+        let req = self.build_request(
+            Some(&query_id),
+            max_result_rows,
+            sql.to_string(),
+            timeout_secs,
+        );
         let mut resp = tokio::select! {
             res = req.send() => res.map_err(|e| {
                 if e.is_timeout() {
@@ -304,12 +327,19 @@ impl ClickHouseSession {
         }
         if !status.is_success() {
             let text = String::from_utf8_lossy(&buf);
-            return Err(ZqlError::bad_request(format_clickhouse_http_status(status, &text)));
+            return Err(ZqlError::bad_request(format_clickhouse_http_status(
+                status, &text,
+            )));
         }
         Ok(buf)
     }
 
-    async fn post_sql(&self, sql: &str, timeout_secs: u64, cancel: CancellationToken) -> ZqlResult<String> {
+    async fn post_sql(
+        &self,
+        sql: &str,
+        timeout_secs: u64,
+        cancel: CancellationToken,
+    ) -> ZqlResult<String> {
         let bytes = self
             .post_sql_bytes_with_limit(sql, None, timeout_secs, cancel)
             .await?;
@@ -537,9 +567,7 @@ pub(crate) fn has_top_level_format_clause(sql: &str) -> bool {
             i += 1;
             continue;
         }
-        if paren_depth == 0
-            && (ch.is_ascii_alphabetic() || ch == b'_')
-        {
+        if paren_depth == 0 && (ch.is_ascii_alphabetic() || ch == b'_') {
             let start = i;
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
@@ -731,27 +759,32 @@ pub(crate) fn build_clickhouse_list_objects_sql(database: &str) -> String {
 
 pub(crate) fn build_clickhouse_list_object_remarks_sql(database: &str) -> String {
     let db = escape_clickhouse_string(database);
-    format!(
-        "SELECT name, comment FROM system.tables WHERE database = '{db}' AND comment <> ''"
-    )
+    format!("SELECT name, comment FROM system.tables WHERE database = '{db}' AND comment <> ''")
 }
 
 #[async_trait]
 impl DbSession for ClickHouseSession {
     async fn ping(&self) -> ZqlResult<()> {
-        self.post_sql("SELECT 1", 10, CancellationToken::new()).await?;
+        self.post_sql("SELECT 1", 10, CancellationToken::new())
+            .await?;
         Ok(())
     }
 
     async fn server_info(&self) -> ZqlResult<DatabaseServerInfo> {
-        let ver = self.post_sql("SELECT version()", 10, CancellationToken::new()).await?;
+        let ver = self
+            .post_sql("SELECT version()", 10, CancellationToken::new())
+            .await?;
         Ok(DatabaseServerInfo {
             db_type: DbType::ClickHouse,
             product_name: "ClickHouse".into(),
             product_version: ver.trim().to_string(),
             driver_name: "reqwest HTTP (JSONCompact)".into(),
             current_namespace: Some(self.current_db()),
-            current_user: if self.username.is_empty() { None } else { Some(self.username.clone()) },
+            current_user: if self.username.is_empty() {
+                None
+            } else {
+                Some(self.username.clone())
+            },
         })
     }
 
@@ -773,7 +806,11 @@ impl DbSession for ClickHouseSession {
             .map_err(|e| ZqlError::bad_request(format_clickhouse_parse_json_failed(e)))?;
         let columns = build_clickhouse_columns(parsed.meta);
         let has_more = max_rows > 0 && parsed.data.len() > max_rows;
-        let limit = if max_rows > 0 { parsed.data.len().min(max_rows) } else { parsed.data.len() };
+        let limit = if max_rows > 0 {
+            parsed.data.len().min(max_rows)
+        } else {
+            parsed.data.len()
+        };
         let mut rows = zql_core::CellRows::with_capacity(limit, columns.len());
         for r in parsed.data.into_iter().take(limit) {
             rows.push_row(r.into_iter().map(|c| c.0));
@@ -805,8 +842,12 @@ impl DbSession for ClickHouseSession {
             DriverMsg::ClickHouseManualTxUnsupported.text(),
         ))
     }
-    async fn commit_transaction(&self) -> ZqlResult<()> { Ok(()) }
-    async fn rollback_transaction(&self) -> ZqlResult<()> { Ok(()) }
+    async fn commit_transaction(&self) -> ZqlResult<()> {
+        Ok(())
+    }
+    async fn rollback_transaction(&self) -> ZqlResult<()> {
+        Ok(())
+    }
 
     async fn current_namespace(&self) -> ZqlResult<Option<String>> {
         Ok(Some(self.current_db()))
@@ -819,8 +860,20 @@ impl DbSession for ClickHouseSession {
     }
 
     async fn list_namespaces(&self) -> ZqlResult<Vec<String>> {
-        let res = self.execute_query("SELECT name FROM system.databases ORDER BY name", &[], 500, 15, CancellationToken::new()).await?;
-        Ok(res.rows.into_iter().filter_map(|r| r.into_iter().next().map(|v| v.as_display_string())).collect())
+        let res = self
+            .execute_query(
+                "SELECT name FROM system.databases ORDER BY name",
+                &[],
+                500,
+                15,
+                CancellationToken::new(),
+            )
+            .await?;
+        Ok(res
+            .rows
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().map(|v| v.as_display_string()))
+            .collect())
     }
 
     async fn list_objects(&self, namespace: Option<&str>) -> ZqlResult<Vec<RawObjectSummary>> {
@@ -861,14 +914,20 @@ impl DbSession for ClickHouseSession {
             .collect())
     }
 
-    async fn inspect_columns(&self, namespace: Option<&str>, table: &str) -> ZqlResult<Vec<ColumnInfo>> {
+    async fn inspect_columns(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> ZqlResult<Vec<ColumnInfo>> {
         let db = escape_clickhouse_string(namespace.unwrap_or(&self.current_db()));
         let tbl = escape_clickhouse_string(table);
         let sql = format!(
             "SELECT name, type, default_expression, is_in_primary_key, comment \
              FROM system.columns WHERE database = '{db}' AND table = '{tbl}' ORDER BY position"
         );
-        let res = self.execute_query(&sql, &[], 1000, 30, CancellationToken::new()).await?;
+        let res = self
+            .execute_query(&sql, &[], 1000, 30, CancellationToken::new())
+            .await?;
         Ok(res
             .rows
             .into_iter()
@@ -881,20 +940,38 @@ impl DbSession for ClickHouseSession {
                     column_size: None,
                     decimal_digits: None,
                     nullable,
-                    default_value: r.get(2).map(|v| v.as_display_string()).filter(|s| !s.is_empty()),
+                    default_value: r
+                        .get(2)
+                        .map(|v| v.as_display_string())
+                        .filter(|s| !s.is_empty()),
                     primary_key: matches!(r.get(3), Some(CellValue::Int(1))),
                     auto_increment: false,
-                    remarks: r.get(4).map(|v| v.as_display_string()).filter(|s| !s.is_empty()),
+                    remarks: r
+                        .get(4)
+                        .map(|v| v.as_display_string())
+                        .filter(|s| !s.is_empty()),
                     extra: None,
                 })
             })
             .collect())
     }
 
-    async fn inspect_indexes(&self, _ns: Option<&str>, _table: &str) -> ZqlResult<Vec<IndexInfo>> { Ok(vec![]) }
-    async fn inspect_foreign_keys(&self, _ns: Option<&str>, _table: &str) -> ZqlResult<Vec<ForeignKeyInfo>> { Ok(vec![]) }
+    async fn inspect_indexes(&self, _ns: Option<&str>, _table: &str) -> ZqlResult<Vec<IndexInfo>> {
+        Ok(vec![])
+    }
+    async fn inspect_foreign_keys(
+        &self,
+        _ns: Option<&str>,
+        _table: &str,
+    ) -> ZqlResult<Vec<ForeignKeyInfo>> {
+        Ok(vec![])
+    }
 
-    async fn inspect_ddl(&self, namespace: Option<&str>, object_name: &str) -> ZqlResult<Option<String>> {
+    async fn inspect_ddl(
+        &self,
+        namespace: Option<&str>,
+        object_name: &str,
+    ) -> ZqlResult<Option<String>> {
         let db = namespace.unwrap_or(&self.current_db()).replace('`', "``");
         let tbl = object_name.replace('`', "``");
         let body = self
@@ -935,12 +1012,16 @@ mod tests {
             &[CellValue::Int(-1), CellValue::Float(-2.5)],
         )
         .unwrap();
-        assert_eq!(neg_out, "SELECT -(-1) AS a, -(-2.5) AS b WHERE tenant_id = 42");
+        assert_eq!(
+            neg_out,
+            "SELECT -(-1) AS a, -(-2.5) AS b WHERE tenant_id = 42"
+        );
     }
 
     #[test]
     fn clickhouse_base_url_wraps_ipv6_hosts_in_brackets() {
-        let ep_v6 = parse_endpoint(DbType::ClickHouse, "jdbc:clickhouse://[::1]:8123/default").unwrap();
+        let ep_v6 =
+            parse_endpoint(DbType::ClickHouse, "jdbc:clickhouse://[::1]:8123/default").unwrap();
         assert_eq!(format_clickhouse_base_url(&ep_v6), "http://[::1]:8123");
 
         let ep_v6_tls = parse_endpoint(
@@ -948,9 +1029,16 @@ mod tests {
             "jdbc:clickhouse:https://[2001:db8::1]/analytics",
         )
         .unwrap();
-        assert_eq!(format_clickhouse_base_url(&ep_v6_tls), "https://[2001:db8::1]:8443");
+        assert_eq!(
+            format_clickhouse_base_url(&ep_v6_tls),
+            "https://[2001:db8::1]:8443"
+        );
 
-        let ep_v4 = parse_endpoint(DbType::ClickHouse, "jdbc:clickhouse://127.0.0.1:8123/default").unwrap();
+        let ep_v4 = parse_endpoint(
+            DbType::ClickHouse,
+            "jdbc:clickhouse://127.0.0.1:8123/default",
+        )
+        .unwrap();
         assert_eq!(format_clickhouse_base_url(&ep_v4), "http://127.0.0.1:8123");
     }
 
@@ -961,7 +1049,9 @@ mod tests {
         assert!(!has_top_level_format_clause("SELECT /* FORMAT TSV */ 1"));
         assert!(!has_top_level_format_clause("SELECT format('{}', 1)"));
         assert!(has_top_level_format_clause("SELECT 1 FORMAT JSONCompact"));
-        assert!(has_top_level_format_clause("SELECT 'FORMAT X' FROM t FORMAT TabSeparated"));
+        assert!(has_top_level_format_clause(
+            "SELECT 'FORMAT X' FROM t FORMAT TabSeparated"
+        ));
         assert_eq!(
             escape_clickhouse_string("a\\' OR 1=1 -- "),
             "a\\\\\\' OR 1=1 -- "
@@ -1034,10 +1124,18 @@ mod tests {
         server.abort();
 
         let reqs = captured.lock().await;
-        let slow_req = reqs.iter().find(|r| r.contains("SELECT sleep(10)")).unwrap();
-        assert!(slow_req.contains("query_id=zql_"), "missing query_id param: {slow_req}");
+        let slow_req = reqs
+            .iter()
+            .find(|r| r.contains("SELECT sleep(10)"))
+            .unwrap();
         assert!(
-            slow_req.to_ascii_lowercase().contains("x-clickhouse-query-id: zql_"),
+            slow_req.contains("query_id=zql_"),
+            "missing query_id param: {slow_req}"
+        );
+        assert!(
+            slow_req
+                .to_ascii_lowercase()
+                .contains("x-clickhouse-query-id: zql_"),
             "missing query_id header: {slow_req}"
         );
         let kill_req = reqs
@@ -1068,10 +1166,22 @@ mod tests {
         assert_eq!(already, "SELECT 1 FORMAT TabSeparated");
 
         let cols = build_clickhouse_columns(vec![
-            ChMeta { name: "id".into(), col_type: "UInt64".into() },
-            ChMeta { name: "id".into(), col_type: "UInt64".into() },
-            ChMeta { name: "name".into(), col_type: "String".into() },
-            ChMeta { name: "id".into(), col_type: "String".into() },
+            ChMeta {
+                name: "id".into(),
+                col_type: "UInt64".into(),
+            },
+            ChMeta {
+                name: "id".into(),
+                col_type: "UInt64".into(),
+            },
+            ChMeta {
+                name: "name".into(),
+                col_type: "String".into(),
+            },
+            ChMeta {
+                name: "id".into(),
+                col_type: "String".into(),
+            },
         ]);
         let keys: Vec<&str> = cols.iter().map(|c| c.key.as_str()).collect();
         assert_eq!(keys, vec!["id", "id_2", "name", "id_3"]);

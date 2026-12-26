@@ -1,15 +1,23 @@
 use axum::Json;
+use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use axum::Router;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use serde::Serialize;
+use serde_json::value::RawValue;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 use zql_core::codec::{CursorDirection, TableCursorCodec, TableCursorPayload};
 use zql_core::{
     CellRowSource, CellValue, ConnectionRequest, DbType, DriverMode, Environment, ErrorCode,
@@ -22,14 +30,6 @@ use zql_engine::{
     QueryExportRequest, SqlExecuteRequest, SqlPageRequest, TableDataRequest, TestConnectionRequest,
 };
 use zql_store::{McpAgentRecord, McpSettings, NewAuditEvent, SqlFileExecutionRecord};
-use serde::Serialize;
-use serde_json::value::RawValue;
-use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
-use std::str::FromStr;
-use std::sync::OnceLock;
-use std::time::{Duration, Instant};
-use tokio_util::sync::CancellationToken;
 
 use crate::api::{
     BackgroundScriptSpec, ensure_connection_idle_for_change, parse_export_format,
@@ -48,9 +48,8 @@ use crate::i18n::mcp::{
     format_truncation_cells_and_max_text_chars, format_truncation_max_cell_chars,
     format_truncation_max_cells, format_truncation_max_text_chars,
     format_truncation_row_exceeds_max_cells, format_truncation_row_exceeds_max_text_chars,
-    format_unknown_tool, format_unsupported_db_type,
-    format_unsupported_driver_mode, format_unsupported_object_kind,
-    format_update_prod_confirm_required,
+    format_unknown_tool, format_unsupported_db_type, format_unsupported_driver_mode,
+    format_unsupported_object_kind, format_update_prod_confirm_required,
 };
 use crate::lifecycle::SERVER_VERSION;
 use crate::security::append_audit_with_context;
@@ -268,7 +267,10 @@ fn authenticate_mcp(
     // Validate Origin header against cached mcp_allowed_origin when Origin is present
     if let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
         let origin = origin_raw.trim();
-        if !allowed_origins.iter().any(|a| a.eq_ignore_ascii_case(origin)) {
+        if !allowed_origins
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(origin))
+        {
             return Err(ZqlError::forbidden(
                 ErrorCode::AccessDenied,
                 format_origin_not_allowed(origin),
@@ -276,9 +278,8 @@ fn authenticate_mcp(
         }
     }
 
-    let api_key = extract_bearer_token(headers).ok_or_else(|| {
-        ZqlError::new(401, ErrorCode::AuthRequired, McpMsg::MissingApiKey.text())
-    })?;
+    let api_key = extract_bearer_token(headers)
+        .ok_or_else(|| ZqlError::new(401, ErrorCode::AuthRequired, McpMsg::MissingApiKey.text()))?;
 
     let agent = state
         .services
@@ -326,10 +327,7 @@ fn require_mcp_session<'a>(
     Ok(sid)
 }
 
-async fn handle_mcp_get(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-) -> Response {
+async fn handle_mcp_get(State(state): State<ServerState>, headers: HeaderMap) -> Response {
     let (agent, settings) = match authenticate_mcp(&state, &headers) {
         Ok(pair) => pair,
         Err(err) => return mcp_http_error(err),
@@ -348,10 +346,8 @@ async fn handle_mcp_get(
             })),
         )
             .into_response();
-        resp.headers_mut().insert(
-            header::ALLOW,
-            HeaderValue::from_static("GET, POST, DELETE"),
-        );
+        resp.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET, POST, DELETE"));
         return resp;
     }
 
@@ -419,10 +415,7 @@ async fn handle_mcp_get(
         .into_response()
 }
 
-async fn handle_mcp_delete(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-) -> Response {
+async fn handle_mcp_delete(State(state): State<ServerState>, headers: HeaderMap) -> Response {
     let (agent, settings) = match authenticate_mcp(&state, &headers) {
         Ok(pair) => pair,
         Err(err) => return mcp_http_error(err),
@@ -486,7 +479,12 @@ async fn handle_mcp_post(
                 .unwrap_or_default();
             for entry in entries {
                 entry.cancel.cancel();
-                let _ = state.services.engine.executions.cancel(&entry.exec_id).await;
+                let _ = state
+                    .services
+                    .engine
+                    .executions
+                    .cancel(&entry.exec_id)
+                    .await;
             }
         }
         return StatusCode::ACCEPTED.into_response();
@@ -570,22 +568,18 @@ async fn handle_mcp_post(
             let cancel = CancellationToken::new();
             {
                 let mut map = state.mcp_inflight.lock().await;
-                map.entry(req_key.clone()).or_default().push(InflightMcpCall {
-                    token: call_token,
-                    cancel: cancel.clone(),
-                    exec_id: exec_id.clone(),
-                });
+                map.entry(req_key.clone())
+                    .or_default()
+                    .push(InflightMcpCall {
+                        token: call_token,
+                        cancel: cancel.clone(),
+                        exec_id: exec_id.clone(),
+                    });
             }
 
             let started = Instant::now();
             let outcome = dispatch_mcp_tool(
-                &state,
-                &agent,
-                &settings,
-                tool_name,
-                &args,
-                &exec_id,
-                cancel,
+                &state, &agent, &settings, tool_name, &args, &exec_id, cancel,
             )
             .await;
 
@@ -602,13 +596,16 @@ async fn handle_mcp_post(
             }
 
             let elapsed_ms = started.elapsed().as_millis();
-            let audit_conn_id = args.get("connectionId").and_then(Value::as_i64).or_else(|| {
-                outcome
-                    .as_ref()
-                    .ok()
-                    .and_then(|v| v.get("connectionId"))
-                    .and_then(Value::as_i64)
-            });
+            let audit_conn_id = args
+                .get("connectionId")
+                .and_then(Value::as_i64)
+                .or_else(|| {
+                    outcome
+                        .as_ref()
+                        .ok()
+                        .and_then(|v| v.get("connectionId"))
+                        .and_then(Value::as_i64)
+                });
             let detail = match &outcome {
                 Ok(_) => format!("tool={tool_name}, status=OK, elapsedMs={elapsed_ms}"),
                 Err(err) => format!(
@@ -836,21 +833,14 @@ fn reject_self_metadata_url(state: &ServerState, db_type: DbType, jdbc_url: &str
         {
             None
         } else {
-            let stripped = [
-                "file:",
-                "nio:",
-                "niomapped:",
-                "async:",
-                "retry:",
-                "cache:",
-            ]
-            .iter()
-            .find_map(|prefix| {
-                orig_rest_lower
-                    .strip_prefix(prefix)
-                    .map(|r| &orig_rest[orig_rest.len() - r.len()..])
-            })
-            .unwrap_or(orig_rest);
+            let stripped = ["file:", "nio:", "niomapped:", "async:", "retry:", "cache:"]
+                .iter()
+                .find_map(|prefix| {
+                    orig_rest_lower
+                        .strip_prefix(prefix)
+                        .map(|r| &orig_rest[orig_rest.len() - r.len()..])
+                })
+                .unwrap_or(orig_rest);
             Some(stripped)
         }
     } else if db_type == DbType::Sqlite
@@ -945,9 +935,7 @@ fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn opt_usize(args: &Value, key: &str) -> Option<usize> {
-    args.get(key)
-        .and_then(Value::as_u64)
-        .map(|v| v as usize)
+    args.get(key).and_then(Value::as_u64).map(|v| v as usize)
 }
 
 fn opt_bool(args: &Value, key: &str) -> Option<bool> {
@@ -1155,8 +1143,14 @@ async fn dispatch_mcp_tool(
         // 2. db_list_namespaces
         "db_list_namespaces" => {
             let conn_id = arg_i64(args, "connectionId")?;
-            let profile = require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
-            let mut ns = state.services.engine.metadata.list_namespaces(conn_id).await?;
+            let profile =
+                require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
+            let mut ns = state
+                .services
+                .engine
+                .metadata
+                .list_namespaces(conn_id)
+                .await?;
             if let Some(kw) = opt_str(args, "keyword") {
                 let kwl = kw.to_lowercase();
                 ns.retain(|n| n.to_lowercase().contains(&kwl));
@@ -1319,7 +1313,8 @@ async fn dispatch_mcp_tool(
             });
             let effective_offset = in_cursor.as_ref().and_then(|c| c.offset).unwrap_or(0);
 
-            let limit = apply_mcp_result_limits(&page.rows, page.columns.len(), settings, backwards);
+            let limit =
+                apply_mcp_result_limits(&page.rows, page.columns.len(), settings, backwards);
             let mut next_cursor = page.next_cursor;
             let mut prev_cursor = page.prev_cursor;
             let mut has_more = page.has_more;
@@ -1365,7 +1360,10 @@ async fn dispatch_mcp_tool(
                                     .all(|(_, col_i)| row.get(*col_i).is_some_and(|v| !v.is_null()))
                             })
                         });
-                    let encode_cursor = |direction: CursorDirection, row_idx: usize, offset: usize| -> ZqlResult<String> {
+                    let encode_cursor = |direction: CursorDirection,
+                                         row_idx: usize,
+                                         offset: usize|
+                     -> ZqlResult<String> {
                         let boundary_values = if keyset {
                             page.rows
                                 .row_at(row_idx)
@@ -1430,13 +1428,15 @@ async fn dispatch_mcp_tool(
             let conn_id = arg_i64(args, "connectionId")?;
             let query = arg_str(args, "query")?;
             check_sql_len(query, settings)?;
-            let profile = require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
+            let profile =
+                require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
             let schema_name = opt_str(args, "schemaName").map(ToOwned::to_owned);
             let max_rows = opt_usize(args, "maxRows")
                 .unwrap_or(settings.default_query_rows.max(1) as usize)
                 .clamp(1, settings.max_query_rows.max(1) as usize);
             let offset = opt_usize(args, "offset").unwrap_or(0);
-            let prod_confirm = if profile.environment == Environment::Prod && agent.allow_production {
+            let prod_confirm = if profile.environment == Environment::Prod && agent.allow_production
+            {
                 Some(profile.name.clone())
             } else {
                 None
@@ -1530,8 +1530,10 @@ async fn dispatch_mcp_tool(
             let conn_id = arg_i64(args, "connectionId")?;
             let query = arg_str(args, "query")?;
             check_sql_len(query, settings)?;
-            let profile = require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
-            let prod_confirm = if profile.environment == Environment::Prod && agent.allow_production {
+            let profile =
+                require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
+            let prod_confirm = if profile.environment == Environment::Prod && agent.allow_production
+            {
                 Some(profile.name.clone())
             } else {
                 None
@@ -1579,19 +1581,23 @@ async fn dispatch_mcp_tool(
             let fmt_raw = arg_str(args, "format")?;
             check_sql_len(query, settings)?;
             let format = parse_export_format(fmt_raw)?;
-            let profile = require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
+            let profile =
+                require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
             let max_bytes = (settings.export_max_kilobytes.max(1) as usize) * 1024;
             // Pre-export row ceiling based on byte cap for text formats (every text row takes >=2 bytes)
             // so small export limits never buffer 100k rows unnecessarily before rejecting size.
             let pre_export_row_cap = if format == zql_core::ExportFormat::Xlsx {
                 MCP_EXPORT_MAX_ROWS
             } else {
-                (max_bytes / 2).saturating_add(1).clamp(1, MCP_EXPORT_MAX_ROWS)
+                (max_bytes / 2)
+                    .saturating_add(1)
+                    .clamp(1, MCP_EXPORT_MAX_ROWS)
             };
             let max_rows = opt_usize(args, "maxRows")
                 .unwrap_or(pre_export_row_cap)
                 .clamp(1, pre_export_row_cap);
-            let prod_confirm = if profile.environment == Environment::Prod && agent.allow_production {
+            let prod_confirm = if profile.environment == Environment::Prod && agent.allow_production
+            {
                 Some(profile.name.clone())
             } else {
                 None
@@ -1747,7 +1753,9 @@ async fn dispatch_mcp_tool(
 
             let chars: Vec<char> = detail.source.chars().collect();
             let total_chars = chars.len();
-            let offset = opt_usize(args, "sourceOffset").unwrap_or(0).min(total_chars);
+            let offset = opt_usize(args, "sourceOffset")
+                .unwrap_or(0)
+                .min(total_chars);
             let max_chars = opt_usize(args, "sourceMaxChars")
                 .unwrap_or(settings.max_result_text_chars.max(1) as usize)
                 .clamp(1, settings.max_result_text_chars.max(1) as usize);
@@ -1897,7 +1905,8 @@ async fn dispatch_mcp_tool(
                     eof_action,
                     on_error: "STOP".to_string(),
                     prod_confirm: opt_str(args, "productionConfirmation").map(ToOwned::to_owned),
-                    unscoped_confirmed: opt_bool(args, "unscopedMutationConfirmed").unwrap_or(false),
+                    unscoped_confirmed: opt_bool(args, "unscopedMutationConfirmed")
+                        .unwrap_or(false),
                     actor: format!("mcp:{}", agent.agent_id),
                     owner_agent_id: Some(agent.agent_id.clone()),
                 },
@@ -1924,7 +1933,10 @@ async fn dispatch_mcp_tool(
             // 严格归属隔离：仅返回当前 MCP 代理提交的脚本任务
             all.retain(|r| r.owner_agent_id.as_deref() == Some(agent.agent_id.as_str()));
             if active_only {
-                all.retain(|r| r.status.eq_ignore_ascii_case("RUNNING") || r.status.eq_ignore_ascii_case("QUEUED"));
+                all.retain(|r| {
+                    r.status.eq_ignore_ascii_case("RUNNING")
+                        || r.status.eq_ignore_ascii_case("QUEUED")
+                });
             }
             let total = all.len();
             let start = page.saturating_mul(page_size);
@@ -2320,44 +2332,45 @@ async fn dispatch_mcp_tool(
             // Hardened password re-entry guard (P0-02): when jdbcUrl, username, dbType, or SSH
             // target changes, reject missing, empty, whitespace-only, or PASSWORD_MASK ("******")
             // values so stored ciphertext can NEVER be silently retained and exfiltrated.
-            let next_password = if url_changed || user_changed || db_type_changed || ssh_target_changed {
-                if clear_password {
+            let next_password =
+                if url_changed || user_changed || db_type_changed || ssh_target_changed {
+                    if clear_password {
+                        Some(String::new())
+                    } else {
+                        match args.get("password").and_then(Value::as_str) {
+                            Some(raw)
+                                if !raw.trim().is_empty()
+                                    && raw != PASSWORD_MASK
+                                    && raw.trim() != PASSWORD_MASK =>
+                            {
+                                Some(raw.to_string())
+                            }
+                            _ => {
+                                return Err(ZqlError::bad_request(
+                                    McpMsg::PasswordMaskOrBlankForbiddenOnChange.text(),
+                                ));
+                            }
+                        }
+                    }
+                } else if clear_password {
                     Some(String::new())
                 } else {
-                    match args.get("password").and_then(Value::as_str) {
-                        Some(raw)
-                            if !raw.trim().is_empty()
-                                && raw != PASSWORD_MASK
-                                && raw.trim() != PASSWORD_MASK =>
+                    match args.get("password") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(raw)) if raw.is_empty() => Some(String::new()),
+                        Some(Value::String(raw))
+                            if raw == PASSWORD_MASK || raw.trim() == PASSWORD_MASK =>
                         {
-                            Some(raw.to_string())
+                            None
                         }
-                        _ => {
+                        Some(Value::String(raw)) => Some(raw.clone()),
+                        Some(_) => {
                             return Err(ZqlError::bad_request(
-                                McpMsg::PasswordMaskOrBlankForbiddenOnChange.text(),
+                                McpMsg::PasswordRequiredOnUrlOrUserChange.text(),
                             ));
                         }
                     }
-                }
-            } else if clear_password {
-                Some(String::new())
-            } else {
-                match args.get("password") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(raw)) if raw.is_empty() => Some(String::new()),
-                    Some(Value::String(raw))
-                        if raw == PASSWORD_MASK || raw.trim() == PASSWORD_MASK =>
-                    {
-                        None
-                    }
-                    Some(Value::String(raw)) => Some(raw.clone()),
-                    Some(_) => {
-                        return Err(ZqlError::bad_request(
-                            McpMsg::PasswordRequiredOnUrlOrUserChange.text(),
-                        ));
-                    }
-                }
-            };
+                };
 
             let next_name = opt_str(args, "name")
                 .map(ToOwned::to_owned)
@@ -2473,9 +2486,16 @@ async fn dispatch_mcp_tool(
 }
 
 fn serialize_mcp_script_task(r: &SqlFileExecutionRecord) -> Value {
-    let compilation_errors = match r.compilation_errors.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let compilation_errors = match r
+        .compilation_errors
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         None => Value::Null,
-        Some(raw) => serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.to_string())),
+        Some(raw) => {
+            serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
+        }
     };
     json!({
         "taskId": r.id,
@@ -2941,7 +2961,12 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         tool_def(
             "db_execute_script",
             "Submit a multi-statement background SQL script with AUTOCOMMIT, BATCH, or SCRIPT transaction mode.",
-            &["connectionId", "script", "transactionMode", "endOfFileAction"],
+            &[
+                "connectionId",
+                "script",
+                "transactionMode",
+                "endOfFileAction",
+            ],
             json!({
                 "connectionId": { "type": "integer" },
                 "script": { "type": "string" },
@@ -3160,7 +3185,12 @@ mod tests {
         assert_eq!(parsed["id"], 42);
         assert_eq!(parsed["result"]["isError"], false);
         assert_eq!(parsed["result"]["structuredContent"], structured);
-        assert!(parsed["result"]["structuredContent"].as_object().unwrap().contains_key("remarks"));
+        assert!(
+            parsed["result"]["structuredContent"]
+                .as_object()
+                .unwrap()
+                .contains_key("remarks")
+        );
         assert!(parsed["result"]["structuredContent"]["remarks"].is_null());
         let text_parsed: serde_json::Value =
             serde_json::from_str(parsed["result"]["content"][0]["text"].as_str().unwrap()).unwrap();

@@ -894,16 +894,22 @@ impl TableDefinitionEditor {
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                engine.design.preview_design(conn_id, &req).await
-            })
-            .await;
+            let res =
+                run_on_tokio_result(
+                    async move { engine.design.preview_design(conn_id, &req).await },
+                )
+                .await;
             update_weak(&weak, cx, |this, window, cx| {
                 if this.op_revision != op_rev {
                     return;
                 }
                 this.busy = false;
-                if !is_designer_op_current(this.op_revision, op_rev, this.draft_revision, req_draft_rev) {
+                if !is_designer_op_current(
+                    this.op_revision,
+                    op_rev,
+                    this.draft_revision,
+                    req_draft_rev,
+                ) {
                     cx.notify();
                     return;
                 }
@@ -1221,7 +1227,12 @@ impl Render for TableDefinitionEditor {
                             .flex()
                             .items_center()
                             .gap(px(SPACE_XS))
-                            .child(div().flex_1().min_w_0().child(Input::new(&inp.name).small()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&inp.name).small()),
+                            )
                             .when(is_fk_col, |d| d.child(key_badge("FK", &tokens))),
                     )
                     .child(
@@ -1241,23 +1252,25 @@ impl Render for TableDefinitionEditor {
                                 tokens.warning,
                                 &tokens,
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.busy {
-                                    return;
-                                }
-                                this.sync_from_inputs(cx);
-                                if let Some(c) =
-                                    this.draft.columns.iter_mut().find(|c| c.id == col_id)
-                                {
-                                    c.primary_key = !c.primary_key;
-                                    if c.primary_key {
-                                        c.nullable = false;
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if this.busy {
+                                        return;
                                     }
-                                }
-                                this.draft_revision = this.draft_revision.wrapping_add(1);
-                                this.emit_dirty(cx);
-                                cx.notify();
-                            })),
+                                    this.sync_from_inputs(cx);
+                                    if let Some(c) =
+                                        this.draft.columns.iter_mut().find(|c| c.id == col_id)
+                                    {
+                                        c.primary_key = !c.primary_key;
+                                        if c.primary_key {
+                                            c.nullable = false;
+                                        }
+                                    }
+                                    this.draft_revision = this.draft_revision.wrapping_add(1);
+                                    this.emit_dirty(cx);
+                                    cx.notify();
+                                },
+                            )),
                         ),
                     )
                     .child(
@@ -1275,20 +1288,22 @@ impl Render for TableDefinitionEditor {
                                 tokens.danger,
                                 &tokens,
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if is_pk || this.busy {
-                                    return;
-                                }
-                                this.sync_from_inputs(cx);
-                                if let Some(c) =
-                                    this.draft.columns.iter_mut().find(|c| c.id == col_id)
-                                {
-                                    c.nullable = !c.nullable;
-                                }
-                                this.draft_revision = this.draft_revision.wrapping_add(1);
-                                this.emit_dirty(cx);
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if is_pk || this.busy {
+                                        return;
+                                    }
+                                    this.sync_from_inputs(cx);
+                                    if let Some(c) =
+                                        this.draft.columns.iter_mut().find(|c| c.id == col_id)
+                                    {
+                                        c.nullable = !c.nullable;
+                                    }
+                                    this.draft_revision = this.draft_revision.wrapping_add(1);
+                                    this.emit_dirty(cx);
+                                    cx.notify();
+                                },
+                            )),
                         ),
                     )
                     .child(
@@ -1302,20 +1317,22 @@ impl Render for TableDefinitionEditor {
                                 tokens.object_matview,
                                 &tokens,
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.busy {
-                                    return;
-                                }
-                                this.sync_from_inputs(cx);
-                                if let Some(c) =
-                                    this.draft.columns.iter_mut().find(|c| c.id == col_id)
-                                {
-                                    c.auto_increment = !c.auto_increment;
-                                }
-                                this.draft_revision = this.draft_revision.wrapping_add(1);
-                                this.emit_dirty(cx);
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if this.busy {
+                                        return;
+                                    }
+                                    this.sync_from_inputs(cx);
+                                    if let Some(c) =
+                                        this.draft.columns.iter_mut().find(|c| c.id == col_id)
+                                    {
+                                        c.auto_increment = !c.auto_increment;
+                                    }
+                                    this.draft_revision = this.draft_revision.wrapping_add(1);
+                                    this.emit_dirty(cx);
+                                    cx.notify();
+                                },
+                            )),
                         ),
                     )
                     .child(
@@ -1416,19 +1433,13 @@ impl Render for TableDefinitionEditor {
                     .items_center()
                     .gap(px(SPACE_MD));
                 if is_new || is_mod {
-                    row = row.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(px(3.0))
-                            .bg(ThemeTokens::color(if is_new {
-                                tokens.success
-                            } else {
-                                tokens.warning
-                            })),
-                    );
+                    row = row.child(div().absolute().left_0().top_0().bottom_0().w(px(3.0)).bg(
+                        ThemeTokens::color(if is_new {
+                            tokens.success
+                        } else {
+                            tokens.warning
+                        }),
+                    ));
                 }
                 row.child(
                     div()
@@ -1436,64 +1447,62 @@ impl Render for TableDefinitionEditor {
                         .flex_shrink_0()
                         .child(Input::new(&inp.name).small()),
                 )
-                .child(
-                    div().w(px(148.0)).flex_shrink_0().child({
-                        let w_norm = cx.weak_entity();
-                        let w_uniq = cx.weak_entity();
-                        DropdownSelect::new(("td-idx-type-select", idx_id))
-                            .sm()
-                            .full_width()
-                            .disabled(is_busy)
-                            .locale(locale)
-                            .item(
-                                DropdownOption::new(
-                                    "td-idx-norm",
-                                    TableDesignerMsg::IdxNormal.get(locale),
-                                )
-                                .selected(!is_unique)
-                                .on_select(move |_, cx| {
-                                    let _ = w_norm.update(cx, |this, cx| {
-                                        if this.busy {
-                                            return;
-                                        }
-                                        this.sync_from_inputs(cx);
-                                        if let Some(i) =
-                                            this.draft.indexes.iter_mut().find(|i| i.id == idx_id)
-                                        {
-                                            i.unique = false;
-                                        }
-                                        this.draft_revision = this.draft_revision.wrapping_add(1);
-                                        this.emit_dirty(cx);
-                                        cx.notify();
-                                    });
-                                }),
+                .child(div().w(px(148.0)).flex_shrink_0().child({
+                    let w_norm = cx.weak_entity();
+                    let w_uniq = cx.weak_entity();
+                    DropdownSelect::new(("td-idx-type-select", idx_id))
+                        .sm()
+                        .full_width()
+                        .disabled(is_busy)
+                        .locale(locale)
+                        .item(
+                            DropdownOption::new(
+                                "td-idx-norm",
+                                TableDesignerMsg::IdxNormal.get(locale),
                             )
-                            .item(
-                                DropdownOption::new(
-                                    "td-idx-uniq",
-                                    TableDesignerMsg::IdxUnique.get(locale),
-                                )
-                                .selected(is_unique)
-                                .tone(DropdownTone::Tinted(tokens.object_routine))
-                                .on_select(move |_, cx| {
-                                    let _ = w_uniq.update(cx, |this, cx| {
-                                        if this.busy {
-                                            return;
-                                        }
-                                        this.sync_from_inputs(cx);
-                                        if let Some(i) =
-                                            this.draft.indexes.iter_mut().find(|i| i.id == idx_id)
-                                        {
-                                            i.unique = true;
-                                        }
-                                        this.draft_revision = this.draft_revision.wrapping_add(1);
-                                        this.emit_dirty(cx);
-                                        cx.notify();
-                                    });
-                                }),
+                            .selected(!is_unique)
+                            .on_select(move |_, cx| {
+                                let _ = w_norm.update(cx, |this, cx| {
+                                    if this.busy {
+                                        return;
+                                    }
+                                    this.sync_from_inputs(cx);
+                                    if let Some(i) =
+                                        this.draft.indexes.iter_mut().find(|i| i.id == idx_id)
+                                    {
+                                        i.unique = false;
+                                    }
+                                    this.draft_revision = this.draft_revision.wrapping_add(1);
+                                    this.emit_dirty(cx);
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .item(
+                            DropdownOption::new(
+                                "td-idx-uniq",
+                                TableDesignerMsg::IdxUnique.get(locale),
                             )
-                    }),
-                )
+                            .selected(is_unique)
+                            .tone(DropdownTone::Tinted(tokens.object_routine))
+                            .on_select(move |_, cx| {
+                                let _ = w_uniq.update(cx, |this, cx| {
+                                    if this.busy {
+                                        return;
+                                    }
+                                    this.sync_from_inputs(cx);
+                                    if let Some(i) =
+                                        this.draft.indexes.iter_mut().find(|i| i.id == idx_id)
+                                    {
+                                        i.unique = true;
+                                    }
+                                    this.draft_revision = this.draft_revision.wrapping_add(1);
+                                    this.emit_dirty(cx);
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                }))
                 .child(
                     div()
                         .flex_1()
@@ -1877,9 +1886,11 @@ impl Render for TableDefinitionEditor {
                                         IconName::Plus,
                                         Some(TableDesignerMsg::BtnAddColumn.get(locale).into()),
                                     )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_column(window, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.add_column(window, cx);
+                                        },
+                                    )),
                                 )
                             })
                             .when(active_sub == DesignerSubTab::Indexes, |d| {
@@ -1889,9 +1900,11 @@ impl Render for TableDefinitionEditor {
                                         IconName::Plus,
                                         Some(TableDesignerMsg::BtnAddIndex.get(locale).into()),
                                     )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_index(window, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.add_index(window, cx);
+                                        },
+                                    )),
                                 )
                             })
                             .when(!show_comments, |d| {
@@ -2103,7 +2116,10 @@ mod tests {
         let req0 = draft.to_request(None);
         assert_eq!(req0.columns[0].remarks, None);
         assert_eq!(req0.columns[1].remarks, None);
-        assert_eq!(req0.expected_structure_version.as_deref(), Some("v1-sha256"));
+        assert_eq!(
+            req0.expected_structure_version.as_deref(),
+            Some("v1-sha256")
+        );
 
         // Clearing email comment emits Some("")
         let email_id = draft.columns[1].id;
@@ -2114,7 +2130,8 @@ mod tests {
         assert_eq!(req1.columns[1].remarks, Some(String::new()));
 
         // On SQLite, comments are stripped to None
-        let mut sqlite_draft = TableDesignDraft::from_object_detail(DbType::Sqlite, &sample_detail());
+        let mut sqlite_draft =
+            TableDesignDraft::from_object_detail(DbType::Sqlite, &sample_detail());
         let eid = sqlite_draft.columns[1].id;
         sqlite_draft.set_column_comment(eid, "ignored".into());
         assert_eq!(sqlite_draft.to_request(None).columns[1].remarks, None);
@@ -2135,14 +2152,25 @@ mod tests {
         let idx_id = draft.add_index();
         assert_eq!(draft.indexes.len(), 1);
         let diff = draft.compute_structural_diff();
-        assert!(diff.iter().any(|(k, s)| *k == DiffLineKind::Add && s.contains("CREATE")));
+        assert!(
+            diff.iter()
+                .any(|(k, s)| *k == DiffLineKind::Add && s.contains("CREATE"))
+        );
 
         // Modifying existing column marks it modified and emits -/+ diff pair
         draft.columns[0].type_name = "VARCHAR(255)".into();
         assert!(draft.is_column_modified(&draft.columns[0]));
         let diff_mod = draft.compute_structural_diff();
-        assert!(diff_mod.iter().any(|(k, s)| *k == DiffLineKind::Remove && s.contains("ALTER COLUMN")));
-        assert!(diff_mod.iter().any(|(k, s)| *k == DiffLineKind::Add && s.contains("VARCHAR(255)")));
+        assert!(
+            diff_mod
+                .iter()
+                .any(|(k, s)| *k == DiffLineKind::Remove && s.contains("ALTER COLUMN"))
+        );
+        assert!(
+            diff_mod
+                .iter()
+                .any(|(k, s)| *k == DiffLineKind::Add && s.contains("VARCHAR(255)"))
+        );
 
         draft.drop_index(idx_id);
         assert!(draft.indexes.is_empty());

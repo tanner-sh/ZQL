@@ -24,7 +24,7 @@ use zql_server::{
     sweep_due_schedules,
 };
 use zql_store::{
-    AppHome, BackupTaskRequest, CryptoService, RestoreJobRecord, Store, StorageProfileRequest,
+    AppHome, BackupTaskRequest, CryptoService, RestoreJobRecord, StorageProfileRequest, Store,
 };
 
 fn init_tls() {
@@ -46,12 +46,7 @@ fn ephemeral_loopback() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
 }
 
-fn sqlite_conn_req(
-    name: &str,
-    url: String,
-    env: Environment,
-    readonly: bool,
-) -> ConnectionRequest {
+fn sqlite_conn_req(name: &str, url: String, env: Environment, readonly: bool) -> ConnectionRequest {
     ConnectionRequest {
         name: name.to_string(),
         db_type: DbType::Sqlite,
@@ -191,7 +186,8 @@ async fn p0_01_system_drivers_auth_pat_csrf_body_limit_overwrite_and_redaction()
         StatusCode::UNAUTHORIZED
     );
 
-    let (admin_cookie, admin_csrf) = login_session(&client, &base, "admin", "AdminPass123456!").await;
+    let (admin_cookie, admin_csrf) =
+        login_session(&client, &base, "admin", "AdminPass123456!").await;
     let (viewer_cookie, viewer_csrf) =
         login_session(&client, &base, "viewer", "ViewerPass123456!").await;
 
@@ -209,9 +205,7 @@ async fn p0_01_system_drivers_auth_pat_csrf_body_limit_overwrite_and_redaction()
     assert_eq!(viewer_drv["agentsDir"], "<redacted>");
     assert_eq!(viewer_drv["jdbcDriversDir"], "<redacted>");
     assert!(
-        !viewer_drv
-            .to_string()
-            .contains(&dir.display().to_string()),
+        !viewer_drv.to_string().contains(&dir.display().to_string()),
         "non-admin driver overview leaked host directory: {viewer_drv}"
     );
 
@@ -241,10 +235,12 @@ async fn p0_01_system_drivers_auth_pat_csrf_body_limit_overwrite_and_redaction()
         .json()
         .await
         .unwrap();
-    assert!(admin_drv["driversDir"]
-        .as_str()
-        .unwrap()
-        .contains(&dir.display().to_string()));
+    assert!(
+        admin_drv["driversDir"]
+            .as_str()
+            .unwrap()
+            .contains(&dir.display().to_string())
+    );
 
     // 4. Non-admin, PAT, and missing-CSRF admin POST /api/system/drivers/import -> 403
     assert_eq!(
@@ -283,7 +279,12 @@ async fn p0_01_system_drivers_auth_pat_csrf_body_limit_overwrite_and_redaction()
     );
 
     // 5. Invalid filenames rejected (400)
-    for bad_name in ["../escape.jar", "sub/a.jar", ".hidden.jar", "zql-jdbc-agent.jar"] {
+    for bad_name in [
+        "../escape.jar",
+        "sub/a.jar",
+        ".hidden.jar",
+        "zql-jdbc-agent.jar",
+    ] {
         assert_eq!(
             client
                 .post(format!("{base}/api/system/drivers/import"))
@@ -361,7 +362,10 @@ async fn p0_01_system_drivers_auth_pat_csrf_body_limit_overwrite_and_redaction()
     assert_eq!(idem_import.status(), StatusCode::OK);
     let jdbc_dir = home.drivers_dir().join("jdbc");
     let jar_count = std::fs::read_dir(&jdbc_dir).unwrap().count();
-    assert_eq!(jar_count, 1, "idempotent upload must not duplicate JAR files");
+    assert_eq!(
+        jar_count, 1,
+        "idempotent upload must not duplicate JAR files"
+    );
 
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
@@ -406,11 +410,18 @@ async fn p0_02_mcp_update_connection_password_and_ssh_reentry_guard() {
     settings.enabled = true;
     store.update_mcp_settings(&settings).unwrap();
     let agent = store
-        .create_mcp_agent("ro-mgmt", false, true, &[(conn.id, McpAccessLevel::ReadOnly)])
+        .create_mcp_agent(
+            "ro-mgmt",
+            false,
+            true,
+            &[(conn.id, McpAccessLevel::ReadOnly)],
+        )
         .unwrap();
 
     let services = AppServices::from_store(store.clone());
-    let handle = ZqlServer::start(services, ephemeral_loopback()).await.unwrap();
+    let handle = ZqlServer::start(services, ephemeral_loopback())
+        .await
+        .unwrap();
     let base = handle.base_url().to_string();
     let client = Client::new();
     let sid = mcp_init(&client, &base, &agent.api_key).await;
@@ -527,7 +538,11 @@ async fn p0_02_mcp_update_connection_password_and_ssh_reentry_guard() {
     let unchanged = store.get_connection(conn.id).unwrap();
     assert_eq!(unchanged.jdbc_url, req.jdbc_url);
     assert_eq!(
-        store.get_connection_secrets(conn.id).unwrap().password.as_deref(),
+        store
+            .get_connection_secrets(conn.id)
+            .unwrap()
+            .password
+            .as_deref(),
         Some("RealDbSecret!99")
     );
 
@@ -556,7 +571,10 @@ async fn p0_02_mcp_update_connection_password_and_ssh_reentry_guard() {
     .await
     .unwrap();
     assert_eq!(cleared["result"]["isError"], false, "{cleared}");
-    assert_eq!(store.get_connection_secrets(conn.id).unwrap().password, None);
+    assert_eq!(
+        store.get_connection_secrets(conn.id).unwrap().password,
+        None
+    );
 
     // Explicit new non-mask password succeeds and replaces stored secret
     req.jdbc_url = "jdbc:postgresql://new-db2.internal:5432/app".into();
@@ -585,7 +603,11 @@ async fn p0_02_mcp_update_connection_password_and_ssh_reentry_guard() {
     .unwrap();
     assert_eq!(rotated["result"]["isError"], false, "{rotated}");
     assert_eq!(
-        store.get_connection_secrets(conn.id).unwrap().password.as_deref(),
+        store
+            .get_connection_secrets(conn.id)
+            .unwrap()
+            .password
+            .as_deref(),
         Some("BrandNewPassword!42")
     );
 
@@ -624,11 +646,18 @@ async fn p0_03_mcp_self_metadata_url_blocks_bare_uri_symlink_relative_and_dbtype
     settings.enabled = true;
     store.update_mcp_settings(&settings).unwrap();
     let agent = store
-        .create_mcp_agent("meta-probe", false, true, &[(pg_conn.id, McpAccessLevel::Full)])
+        .create_mcp_agent(
+            "meta-probe",
+            false,
+            true,
+            &[(pg_conn.id, McpAccessLevel::Full)],
+        )
         .unwrap();
 
     let services = AppServices::from_store(store.clone());
-    let handle = ZqlServer::start(services, ephemeral_loopback()).await.unwrap();
+    let handle = ZqlServer::start(services, ephemeral_loopback())
+        .await
+        .unwrap();
     let base = handle.base_url().to_string();
     let client = Client::new();
     let sid = mcp_init(&client, &base, &agent.api_key).await;
@@ -645,10 +674,16 @@ async fn p0_03_mcp_self_metadata_url_blocks_bare_uri_symlink_relative_and_dbtype
         format!("file:{}?mode=ro", zql_db.display()),
         format!("jdbc:sqlite: file:{}", zql_db.display()),
         format!("jdbc:sqlite:file://{}?cache=shared", zql_db.display()),
-        format!("sqlite:{}?mode=ro", zql_db.display().to_string().replace("zql.db", "zql%2edb")),
+        format!(
+            "sqlite:{}?mode=ro",
+            zql_db.display().to_string().replace("zql.db", "zql%2edb")
+        ),
         format!("{}/../data/zql.db", home.root().join("data").display()),
         format!("jdbc:h2:{}", home.root().join("data").join("zql").display()),
-        format!("jdbc:h2:nio:{}", home.root().join("data").join("zql").display()),
+        format!(
+            "jdbc:h2:nio:{}",
+            home.root().join("data").join("zql").display()
+        ),
         secrets_key.display().to_string(),
     ];
 
@@ -1074,7 +1109,8 @@ async fn p1_1_native_restore_admin_only_and_binding_tamper_protection() {
     .unwrap();
     let base = handle.base_url().to_string();
     let client = Client::new();
-    let (admin_cookie, admin_csrf) = login_session(&client, &base, "admin", "AdminPass123456!").await;
+    let (admin_cookie, admin_csrf) =
+        login_session(&client, &base, "admin", "AdminPass123456!").await;
     let (op_cookie, op_csrf) = login_session(&client, &base, "oper", "OperPass123456!").await;
 
     // Upload a logical SQL file as operator and as admin
@@ -1264,10 +1300,17 @@ async fn p1_2_p1_4_p01_mcp_subtype_null_and_source_prod_confirmation_separation(
     settings.enabled = true;
     store.update_mcp_settings(&settings).unwrap();
     let agent = store
-        .create_mcp_agent("schema-agent", true, false, &[(prod_conn.id, McpAccessLevel::ReadOnly)])
+        .create_mcp_agent(
+            "schema-agent",
+            true,
+            false,
+            &[(prod_conn.id, McpAccessLevel::ReadOnly)],
+        )
         .unwrap();
 
-    let handle = ZqlServer::start(services, ephemeral_loopback()).await.unwrap();
+    let handle = ZqlServer::start(services, ephemeral_loopback())
+        .await
+        .unwrap();
     let base = handle.base_url().to_string();
     let client = Client::new();
 
@@ -1344,7 +1387,10 @@ async fn p1_2_p1_4_p01_mcp_subtype_null_and_source_prod_confirmation_separation(
     let ok_transfer = client
         .post(format!("{base}/api/data/transfer"))
         .header("X-Production-Confirmation", prod_encoded)
-        .header("X-Source-Production-Confirmation", format!(" {prod_encoded} "))
+        .header(
+            "X-Source-Production-Confirmation",
+            format!(" {prod_encoded} "),
+        )
         .json(&transfer_body)
         .send()
         .await
@@ -1544,7 +1590,12 @@ async fn p1_5_p2_1_p2_3_p2_7_auth_enumeration_web_headers_jdbc_redaction_schema_
     mcp_settings.enabled = true;
     store.update_mcp_settings(&mcp_settings).unwrap();
     let agent = store
-        .create_mcp_agent("enum-agent", false, true, &[(conn.id, McpAccessLevel::DataWrite)])
+        .create_mcp_agent(
+            "enum-agent",
+            false,
+            true,
+            &[(conn.id, McpAccessLevel::DataWrite)],
+        )
         .unwrap();
 
     let services = AppServices::from_store(store.clone());
@@ -1566,15 +1617,30 @@ async fn p1_5_p2_1_p2_3_p2_7_auth_enumeration_web_headers_jdbc_redaction_schema_
     let web_resp = client.get(format!("{base}/")).send().await.unwrap();
     assert_eq!(web_resp.status(), StatusCode::OK);
     assert_eq!(
-        web_resp.headers().get("x-frame-options").unwrap().to_str().unwrap(),
+        web_resp
+            .headers()
+            .get("x-frame-options")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "DENY"
     );
     assert_eq!(
-        web_resp.headers().get("x-content-type-options").unwrap().to_str().unwrap(),
+        web_resp
+            .headers()
+            .get("x-content-type-options")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "nosniff"
     );
     assert_eq!(
-        web_resp.headers().get("referrer-policy").unwrap().to_str().unwrap(),
+        web_resp
+            .headers()
+            .get("referrer-policy")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "no-referrer"
     );
     let csp = web_resp
@@ -1607,7 +1673,8 @@ async fn p1_5_p2_1_p2_3_p2_7_auth_enumeration_web_headers_jdbc_redaction_schema_
         );
     }
 
-    let (admin_cookie, admin_csrf) = login_session(&client, &base, "admin", "AdminPass123456!").await;
+    let (admin_cookie, admin_csrf) =
+        login_session(&client, &base, "admin", "AdminPass123456!").await;
     let (op_cookie, op_csrf) = login_session(&client, &base, "oper", "OperPass123456!").await;
 
     // P1-5: Authenticated operator without permission gets 403 on unauthorized connection (authorize_sql)
@@ -1640,7 +1707,10 @@ async fn p1_5_p2_1_p2_3_p2_7_auth_enumeration_web_headers_jdbc_redaction_schema_
     // P1-5 MCP: unauthorized/nonexistent connectionId on db_execute & db_execute_script -> CONNECTION_ACCESS_DENIED (never NOT_FOUND)
     let sid = mcp_init(&client, &base, &agent.api_key).await;
     for (tool, args) in [
-        ("db_execute", json!({"connectionId": 999999, "statement": "SELECT 1"})),
+        (
+            "db_execute",
+            json!({"connectionId": 999999, "statement": "SELECT 1"}),
+        ),
         (
             "db_execute_script",
             json!({"connectionId": 999999, "script": "SELECT 1;", "transactionMode": "AUTOCOMMIT", "endOfFileAction": "COMMIT"}),
@@ -1698,9 +1768,18 @@ async fn p1_5_p2_1_p2_3_p2_7_auth_enumeration_web_headers_jdbc_redaction_schema_
         .await
         .unwrap();
     let list_str = list.to_string();
-    assert!(!list_str.contains("TopSecret99"), "leaked authority password: {list_str}");
-    assert!(!list_str.contains("UrlSecret77"), "leaked query password: {list_str}");
-    assert!(list_str.contains("dev-sql.db"), "clean sqlite URL must be preserved");
+    assert!(
+        !list_str.contains("TopSecret99"),
+        "leaked authority password: {list_str}"
+    );
+    assert!(
+        !list_str.contains("UrlSecret77"),
+        "leaked query password: {list_str}"
+    );
+    assert!(
+        list_str.contains("dev-sql.db"),
+        "clean sqlite URL must be preserved"
+    );
 
     let detail: Value = client
         .get(format!("{base}/api/connections/{}", secret_conn.id))
@@ -1712,7 +1791,10 @@ async fn p1_5_p2_1_p2_3_p2_7_auth_enumeration_web_headers_jdbc_redaction_schema_
         .await
         .unwrap();
     let d_url = detail["jdbcUrl"].as_str().unwrap();
-    assert!(!d_url.contains("TopSecret99") && !d_url.contains("UrlSecret77"), "{d_url}");
+    assert!(
+        !d_url.contains("TopSecret99") && !d_url.contains("UrlSecret77"),
+        "{d_url}"
+    );
 
     // P2-3 MCP: db_create_connection redacts returned jdbcUrl
     let mcp_created: Value = mcp_call(
@@ -1742,7 +1824,10 @@ async fn p1_5_p2_1_p2_3_p2_7_auth_enumeration_web_headers_jdbc_redaction_schema_
     let m_url = mcp_created["result"]["structuredContent"]["jdbcUrl"]
         .as_str()
         .unwrap();
-    assert!(!m_url.contains("McpUrlPw!1") && !m_url.contains("McpQPw!2"), "{m_url}");
+    assert!(
+        !m_url.contains("McpUrlPw!1") && !m_url.contains("McpQPw!2"),
+        "{m_url}"
+    );
 
     // P2-7: Large SQL file upload preserves `schemaName` and activates namespace on start
     let up_bad_schema: Value = client
@@ -1762,7 +1847,9 @@ async fn p1_5_p2_1_p2_3_p2_7_auth_enumeration_web_headers_jdbc_redaction_schema_
     assert_eq!(up_bad_schema["schemaName"], "nonexistent_ns");
     let bad_file_id = up_bad_schema["id"].as_i64().unwrap();
     let start_bad = client
-        .post(format!("{base}/api/sql-file-executions/{bad_file_id}/start"))
+        .post(format!(
+            "{base}/api/sql-file-executions/{bad_file_id}/start"
+        ))
         .header("Cookie", &admin_cookie)
         .header("X-CSRF-Token", &admin_csrf)
         .json(&json!({}))
@@ -1788,7 +1875,10 @@ async fn p1_5_p2_1_p2_3_p2_7_auth_enumeration_web_headers_jdbc_redaction_schema_
             break;
         }
     }
-    assert_eq!(final_status, "FAILED", "invalid schemaName must fail execution");
+    assert_eq!(
+        final_status, "FAILED",
+        "invalid schemaName must fail execution"
+    );
 
     // Uploading with schemaName=main succeeds (including SQLite PRAGMA returning rows + statementTotal + command-log sync!)
     let up_ok_schema: Value = client
@@ -1841,7 +1931,9 @@ async fn p1_5_p2_1_p2_3_p2_7_auth_enumeration_web_headers_jdbc_redaction_schema_
     assert_eq!(ok_job_val["statementCurrent"], 2, "{ok_job_val}");
     assert_eq!(ok_job_val["successCount"], 2, "{ok_job_val}");
     let cmd_log: Value = client
-        .get(format!("{base}/api/sql-file-executions/{ok_file_id}/command-log"))
+        .get(format!(
+            "{base}/api/sql-file-executions/{ok_file_id}/command-log"
+        ))
         .header("Cookie", &admin_cookie)
         .send()
         .await
@@ -1875,7 +1967,9 @@ async fn p1_5_p2_1_p2_3_p2_7_auth_enumeration_web_headers_jdbc_redaction_schema_
         })
         .unwrap();
     assert!(
-        revokes.iter().any(|e| e.actor == "oper" && e.target.as_deref() == Some(op_pat.token.id.as_str())),
+        revokes
+            .iter()
+            .any(|e| e.actor == "oper" && e.target.as_deref() == Some(op_pat.token.id.as_str())),
         "DELETE /api/tokens/{{id}} must append ACCESS_TOKEN_REVOKE audit event: {revokes:?}"
     );
 
@@ -2017,10 +2111,12 @@ async fn p2_4_p2_5_r11_mcp_protocol_sse_cap_and_connection_busy_guard() {
     .await
     .unwrap();
     assert_eq!(bad_filters["result"]["isError"], true, "{bad_filters}");
-    assert!(bad_filters["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .starts_with("[BAD_REQUEST]"));
+    assert!(
+        bad_filters["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[BAD_REQUEST]")
+    );
 
     let bad_sorts: Value = mcp_call(
         &client,
@@ -2276,7 +2372,10 @@ async fn r17_r19_r20_p04_p11_mydatadev_regressions() {
 
     // R-17: /api/metadata/{id}/search returns real `truncated` flag
     let s_trunc: Value = client
-        .get(format!("{base}/api/metadata/{}/search?keyword=item&limit=2", conn.id))
+        .get(format!(
+            "{base}/api/metadata/{}/search?keyword=item&limit=2",
+            conn.id
+        ))
         .send()
         .await
         .unwrap()
@@ -2288,7 +2387,10 @@ async fn r17_r19_r20_p04_p11_mydatadev_regressions() {
     assert_eq!(s_trunc["totalMatched"], 4);
 
     let s_all: Value = client
-        .get(format!("{base}/api/metadata/{}/search?keyword=item&limit=10", conn.id))
+        .get(format!(
+            "{base}/api/metadata/{}/search?keyword=item&limit=10",
+            conn.id
+        ))
         .send()
         .await
         .unwrap()
@@ -2333,7 +2435,10 @@ async fn r17_r19_r20_p04_p11_mydatadev_regressions() {
     assert_eq!(d_cached["tables"].as_array().unwrap().len(), 4);
 
     let d_refreshed: Value = client
-        .get(format!("{base}/api/metadata/{}/diagram?refresh=true", conn.id))
+        .get(format!(
+            "{base}/api/metadata/{}/diagram?refresh=true",
+            conn.id
+        ))
         .send()
         .await
         .unwrap()
@@ -2544,11 +2649,15 @@ async fn r17_r19_r20_p04_p11_mydatadev_regressions() {
     let mut stalled = TcpStream::connect(addr).await.unwrap();
     // Send partial HTTP headers without ending CRLF so connection stays open mid-request
     stalled
-        .write_all(b"POST /api/sql/query HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9999\r\n\r\n{")
+        .write_all(
+            b"POST /api/sql/query HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9999\r\n\r\n{",
+        )
         .await
         .unwrap();
     let t0 = Instant::now();
-    handle.shutdown_with_timeout(Duration::from_millis(250)).await;
+    handle
+        .shutdown_with_timeout(Duration::from_millis(250))
+        .await;
     assert!(
         t0.elapsed() < Duration::from_secs(2),
         "shutdown must enforce hard timeout fallback instead of hanging indefinitely"

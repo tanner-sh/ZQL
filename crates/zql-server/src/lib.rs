@@ -257,7 +257,10 @@ pub type LocalHttpServer = ZqlServer;
 impl ZqlServer {
     /// Start the embedded Desktop HTTP + MCP server bound to `bind_addr` (e.g. `127.0.0.1:15173` or `127.0.0.1:0`),
     /// writing `<home>/runtime/cli-endpoint.json` atomically on startup.
-    pub async fn start(services: Arc<AppServices>, bind_addr: SocketAddr) -> ZqlResult<ServerHandle> {
+    pub async fn start(
+        services: Arc<AppServices>,
+        bind_addr: SocketAddr,
+    ) -> ZqlResult<ServerHandle> {
         Self::start_with_config(services, bind_addr, ZqlServerConfig::default()).await
     }
 

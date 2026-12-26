@@ -17,12 +17,11 @@ use crate::{
             format_filtered_count_recalc_label, format_filtered_rows_status,
             format_import_file_too_large, format_import_modal_title, format_import_preview_ok,
             format_import_staged_status, format_import_stream_done_with_skipped,
-            format_loaded_page_status,
-            format_page_size_label, format_page_summary, format_prod_commit_action,
-            format_prod_commit_detail, format_prod_count_action, format_prod_count_detail,
-            format_prod_export_action, format_prod_export_detail, format_prod_import_action,
-            format_prod_import_detail, format_read_file_err, format_short_filter_count,
-            format_table_data_error_source, format_total_rows_status,
+            format_loaded_page_status, format_page_size_label, format_page_summary,
+            format_prod_commit_action, format_prod_commit_detail, format_prod_count_action,
+            format_prod_count_detail, format_prod_export_action, format_prod_export_detail,
+            format_prod_import_action, format_prod_import_detail, format_read_file_err,
+            format_short_filter_count, format_table_data_error_source, format_total_rows_status,
             format_validation_blocked_status,
         },
     },
@@ -344,7 +343,9 @@ pub fn parse_export_max_rows(raw: &str, locale: Locale) -> Result<Option<usize>,
     }
     match trimmed.parse::<usize>() {
         Ok(n) if n >= 1 => Ok(Some(n)),
-        _ => Err(TableWorkspaceMsg::ErrExportMaxRowsInvalid.get(locale).into()),
+        _ => Err(TableWorkspaceMsg::ErrExportMaxRowsInvalid
+            .get(locale)
+            .into()),
     }
 }
 
@@ -414,45 +415,50 @@ pub fn build_filtered_count_sql(
         format!(":{name}")
     };
 
-    let parse_filter_typed = |col_opt: Option<&ColumnInfo>, col_name: &str, raw: &str| -> ZqlResult<Option<CellValue>> {
-        let Some(col) = col_opt else {
-            return Ok(None);
-        };
-        let ty = col.type_name.trim().to_ascii_uppercase();
-        let base = ty.split('(').next().unwrap_or(&ty).trim();
-        let is_typed = (base.contains("INT") && !base.contains("POINT") && !base.contains("INTERVAL"))
-            || base.contains("SERIAL")
-            || base.contains("FLOAT")
-            || base.contains("DOUBLE")
-            || base.contains("REAL")
-            || base.contains("DECIMAL")
-            || base.contains("NUMERIC")
-            || matches!(base, "DEC" | "FIXED" | "NUMBER" | "MONEY" | "SMALLMONEY" | "BIT" | "DATE")
-            || base.contains("BOOL")
-            || base.starts_with("DATETIME")
-            || base.starts_with("TIMESTAMP");
-        if is_typed {
-            if raw.trim().is_empty() {
+    let parse_filter_typed =
+        |col_opt: Option<&ColumnInfo>, col_name: &str, raw: &str| -> ZqlResult<Option<CellValue>> {
+            let Some(col) = col_opt else {
                 return Ok(None);
+            };
+            let ty = col.type_name.trim().to_ascii_uppercase();
+            let base = ty.split('(').next().unwrap_or(&ty).trim();
+            let is_typed =
+                (base.contains("INT") && !base.contains("POINT") && !base.contains("INTERVAL"))
+                    || base.contains("SERIAL")
+                    || base.contains("FLOAT")
+                    || base.contains("DOUBLE")
+                    || base.contains("REAL")
+                    || base.contains("DECIMAL")
+                    || base.contains("NUMERIC")
+                    || matches!(
+                        base,
+                        "DEC" | "FIXED" | "NUMBER" | "MONEY" | "SMALLMONEY" | "BIT" | "DATE"
+                    )
+                    || base.contains("BOOL")
+                    || base.starts_with("DATETIME")
+                    || base.starts_with("TIMESTAMP");
+            if is_typed {
+                if raw.trim().is_empty() {
+                    return Ok(None);
+                }
+                let mut nullable_col = col.clone();
+                nullable_col.nullable = true;
+                return parse_typed_cell_input(raw, &nullable_col, db_type, false)
+                    .map(Some)
+                    .map_err(|_| {
+                        ZqlError::bad_request(format_filter_invalid_val(col_name, raw, locale))
+                    });
             }
-            let mut nullable_col = col.clone();
-            nullable_col.nullable = true;
-            return parse_typed_cell_input(raw, &nullable_col, db_type, false)
-                .map(Some)
-                .map_err(|_| {
-                    ZqlError::bad_request(format_filter_invalid_val(col_name, raw, locale))
-                });
-        }
-        let is_textual = base.contains("CHAR")
-            || base.contains("TEXT")
-            || base.contains("CLOB")
-            || base.contains("STRING");
-        if is_textual {
-            return Ok(Some(CellValue::from_string(raw)));
-        }
-        // Exotic / non-text types (INTERVAL, POINT, UUID, JSONB, INET, etc.) fall back to CAST(... AS TEXT)
-        Ok(None)
-    };
+            let is_textual = base.contains("CHAR")
+                || base.contains("TEXT")
+                || base.contains("CLOB")
+                || base.contains("STRING");
+            if is_textual {
+                return Ok(Some(CellValue::from_string(raw)));
+            }
+            // Exotic / non-text types (INTERVAL, POINT, UUID, JSONB, INET, etc.) fall back to CAST(... AS TEXT)
+            Ok(None)
+        };
 
     let mut clauses = Vec::with_capacity(query.filters.len());
     for rule in &query.filters {
@@ -631,7 +637,10 @@ pub fn build_filtered_count_sql(
         FilterLogic::Or => " OR ",
     };
     Ok((
-        format!("SELECT COUNT(*) FROM {qualified} WHERE {}", clauses.join(joiner)),
+        format!(
+            "SELECT COUNT(*) FROM {qualified} WHERE {}",
+            clauses.join(joiner)
+        ),
         params,
     ))
 }
@@ -697,9 +706,9 @@ async fn load_import_source_with_limit(
         ImportSource::Inline(bytes) => {
             if bytes.len() as u64 > max_bytes {
                 let size_mb = (bytes.len() as u64).div_ceil(1024 * 1024).max(1);
-                return Err(zql_core::ZqlError::bad_request(format_import_file_too_large(
-                    "<inline>", size_mb, limit_mb, locale,
-                )));
+                return Err(zql_core::ZqlError::bad_request(
+                    format_import_file_too_large("<inline>", size_mb, limit_mb, locale),
+                ));
             }
             Ok(bytes)
         }
@@ -709,9 +718,9 @@ async fn load_import_source_with_limit(
                 && meta.len() > max_bytes
             {
                 let size_mb = meta.len().div_ceil(1024 * 1024).max(1);
-                return Err(zql_core::ZqlError::bad_request(format_import_file_too_large(
-                    &path, size_mb, limit_mb, locale,
-                )));
+                return Err(zql_core::ZqlError::bad_request(
+                    format_import_file_too_large(&path, size_mb, limit_mb, locale),
+                ));
             }
             let file = tokio::fs::File::open(&path).await.map_err(|e| {
                 zql_core::ZqlError::bad_request(format_read_file_err(&path, &e.to_string(), locale))
@@ -730,9 +739,9 @@ async fn load_import_source_with_limit(
                 })?;
             if buf.len() as u64 > max_bytes {
                 let size_mb = (buf.len() as u64).div_ceil(1024 * 1024).max(1);
-                return Err(zql_core::ZqlError::bad_request(format_import_file_too_large(
-                    &path, size_mb, limit_mb, locale,
-                )));
+                return Err(zql_core::ZqlError::bad_request(
+                    format_import_file_too_large(&path, size_mb, limit_mb, locale),
+                ));
             }
             Ok(buf)
         }
@@ -989,7 +998,8 @@ impl TableWorkspaceView {
                             this.load_page(cur, idx, window, cx);
                         }
                         "table.insert" => {
-                            this.editable_table.update(cx, |et, cx| et.insert_blank_row(cx));
+                            this.editable_table
+                                .update(cx, |et, cx| et.insert_blank_row(cx));
                         }
                         "table.import" => this.open_import_modal(window, cx),
                         "table.structure" => this.open_object_detail_tab(cx),
@@ -1194,7 +1204,8 @@ impl TableWorkspaceView {
             .read(cx)
             .with_store(cx, |s| s.has_pending_changes());
         let id = self.tab_id();
-        self.app_state.update(cx, |s, cx| s.set_tab_dirty(&id, dirty, cx));
+        self.app_state
+            .update(cx, |s, cx| s.set_tab_dirty(&id, dirty, cx));
     }
 
     fn sync_local_modals(&self, cx: &mut Context<Self>) {
@@ -1244,9 +1255,16 @@ impl TableWorkspaceView {
     }
 
     fn apply_query(&mut self, query: TableQuery, window: &mut Window, cx: &mut Context<Self>) {
-        self.request_page(PageRequest {
-            query, page_size: self.page_size, cursor: None, page_index: 1,
-        }, window, cx);
+        self.request_page(
+            PageRequest {
+                query,
+                page_size: self.page_size,
+                cursor: None,
+                page_index: 1,
+            },
+            window,
+            cx,
+        );
     }
 
     pub fn load_page(
@@ -1256,9 +1274,16 @@ impl TableWorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.request_page(PageRequest {
-            query: self.query.clone(), page_size: self.page_size, cursor, page_index,
-        }, window, cx);
+        self.request_page(
+            PageRequest {
+                query: self.query.clone(),
+                page_size: self.page_size,
+                cursor,
+                page_index,
+            },
+            window,
+            cx,
+        );
     }
 
     pub fn has_pending_edits(&self, cx: &gpui_kit::App) -> bool {
@@ -1267,7 +1292,9 @@ impl TableWorkspaceView {
     }
 
     pub fn is_committing(&self) -> bool {
-        self.commit_modal.as_ref().is_some_and(|modal| modal.committing)
+        self.commit_modal
+            .as_ref()
+            .is_some_and(|modal| modal.committing)
     }
 
     fn request_page(&mut self, request: PageRequest, window: &mut Window, cx: &mut Context<Self>) {
@@ -1275,7 +1302,8 @@ impl TableWorkspaceView {
             return;
         }
         let locale = self.app_state.read(cx).locale();
-        self.editable_table.update(cx, |et, cx| et.commit_inline_edit(cx));
+        self.editable_table
+            .update(cx, |et, cx| et.commit_inline_edit(cx));
         if self.editable_table.read(cx).editing_cell(cx) {
             self.set_status(
                 StatusKind::Info,
@@ -1288,7 +1316,10 @@ impl TableWorkspaceView {
             self.fetch_page(request, None, false, window, cx);
             return;
         }
-        let pending = self.editable_table.read(cx).with_store(cx, |s| s.snapshot());
+        let pending = self
+            .editable_table
+            .read(cx)
+            .with_store(cx, |s| s.snapshot());
         let app_state = self.app_state.clone();
         let prompt = ConfirmationPrompt::NoticeConfirm {
             title: format_discard_prompt_title(&self.table_name, locale),
@@ -1302,7 +1333,8 @@ impl TableWorkspaceView {
                     this.fetch_page(request, Some(pending), false, window, cx);
                 });
             }
-        }).detach();
+        })
+        .detach();
     }
 
     fn fetch_page(
@@ -1313,7 +1345,12 @@ impl TableWorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let PageRequest { query, page_size, cursor, page_index } = request;
+        let PageRequest {
+            query,
+            page_size,
+            cursor,
+            page_index,
+        } = request;
         self.loading = true;
         self.load_error = None;
         self.page_revision += 1;
@@ -1410,12 +1447,7 @@ impl TableWorkspaceView {
                         let source_lbl =
                             format_table_data_error_source(&this.table_name, status_locale);
                         this.app_state.update(cx, |s, cx| {
-                            s.push_error(
-                                source_lbl,
-                                Some(format!("{:?}", err.code)),
-                                message,
-                                cx,
-                            );
+                            s.push_error(source_lbl, Some(format!("{:?}", err.code)), message, cx);
                         });
                     }
                 }
@@ -1531,17 +1563,13 @@ impl TableWorkspaceView {
                     .and_then(|v| match v {
                         CellValue::Int(n) => Some(*n),
                         CellValue::Float(f) if f.is_finite() => Some(*f as i64),
-                        CellValue::String(s) => s
-                            .trim()
-                            .parse::<i64>()
-                            .ok()
-                            .or_else(|| {
-                                s.trim()
-                                    .parse::<f64>()
-                                    .ok()
-                                    .filter(|f| f.is_finite())
-                                    .map(|f| f as i64)
-                            }),
+                        CellValue::String(s) => s.trim().parse::<i64>().ok().or_else(|| {
+                            s.trim()
+                                .parse::<f64>()
+                                .ok()
+                                .filter(|f| f.is_finite())
+                                .map(|f| f as i64)
+                        }),
                         _ => None,
                     })
                     .unwrap_or(0);
@@ -1667,14 +1695,9 @@ impl TableWorkspaceView {
         let mut validation_violations = Vec::new();
         self.editable_table.update(cx, |et, cx| {
             et.update_store(cx, |s| {
-                s.materialize_missing_locators(
-                    conn_id_loc,
-                    |cid, sc, tbl, row, pks| {
-                        eng_loc
-                            .data_edit
-                            .encode_row_locator(cid, sc, tbl, row, pks)
-                    },
-                );
+                s.materialize_missing_locators(conn_id_loc, |cid, sc, tbl, row, pks| {
+                    eng_loc.data_edit.encode_row_locator(cid, sc, tbl, row, pks)
+                });
                 validation_violations = s.validate_staged();
             });
         });
@@ -1705,7 +1728,10 @@ impl TableWorkspaceView {
             }
         };
 
-        let snapshot = self.editable_table.read(cx).with_store(cx, |s| s.snapshot());
+        let snapshot = self
+            .editable_table
+            .read(cx)
+            .with_store(cx, |s| s.snapshot());
         let revision = self.page_revision;
         self.previewing_commit = true;
         self.sync_header_dock(cx);
@@ -1714,10 +1740,9 @@ impl TableWorkspaceView {
         let engine = self.engine.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                engine.data_edit.preview_changes(&batch).await
-            })
-            .await;
+            let res =
+                run_on_tokio_result(async move { engine.data_edit.preview_changes(&batch).await })
+                    .await;
             update_weak(&weak, cx, |this, window, cx| {
                 this.previewing_commit = false;
                 this.sync_header_dock(cx);
@@ -1774,11 +1799,16 @@ impl TableWorkspaceView {
     /// and automatic `DataEditConflict` -> `fetch_conflict_row` side-by-side modal.
     fn execute_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = self.app_state.read(cx).locale();
-        let Some(modal) = self.commit_modal.as_mut() else { return };
+        let Some(modal) = self.commit_modal.as_mut() else {
+            return;
+        };
         if modal.committing {
             return;
         }
-        let submitted = self.editable_table.read(cx).with_store(cx, |s| s.snapshot());
+        let submitted = self
+            .editable_table
+            .read(cx)
+            .with_store(cx, |s| s.snapshot());
         if modal.snapshot != submitted {
             modal.error = Some(
                 TableWorkspaceMsg::ErrStagedChangedReopenPreview
@@ -1892,10 +1922,11 @@ impl TableWorkspaceView {
                 .collect();
 
             let engine_commit = engine.clone();
-            let commit_res = run_on_tokio_result(async move {
-                engine_commit.data_edit.commit_changes(&batch).await
-            })
-            .await;
+            let commit_res =
+                run_on_tokio_result(
+                    async move { engine_commit.data_edit.commit_changes(&batch).await },
+                )
+                .await;
 
             match commit_res {
                 Ok(resp) => {
@@ -1921,7 +1952,11 @@ impl TableWorkspaceView {
                             ),
                             cx,
                         );
-                        if !this.editable_table.read(cx).with_store(cx, |s| s.has_pending_changes()) {
+                        if !this
+                            .editable_table
+                            .read(cx)
+                            .with_store(cx, |s| s.has_pending_changes())
+                        {
                             let request = PageRequest {
                                 query: this.query.clone(),
                                 page_size: this.page_size,
@@ -1965,8 +2000,10 @@ impl TableWorkspaceView {
                                 .flatten();
                             return Some((cand, latest));
                         }
-                        let mut fallback: Option<(ConflictCandidate, Option<HashMap<String, CellValue>>)> =
-                            None;
+                        let mut fallback: Option<(
+                            ConflictCandidate,
+                            Option<HashMap<String, CellValue>>,
+                        )> = None;
                         for cand in conflict_candidates {
                             let latest = engine
                                 .data_edit
@@ -2255,12 +2292,8 @@ impl TableWorkspaceView {
             let status_locale = app_state_notify.read_with(cx, |s, _| s.locale());
             match res {
                 Ok((rows, _, path, true, limit)) => {
-                    let msg = format_export_truncated(
-                        rows,
-                        limit.unwrap_or(rows),
-                        &path,
-                        status_locale,
-                    );
+                    let msg =
+                        format_export_truncated(rows, limit.unwrap_or(rows), &path, status_locale);
                     update_weak(&weak, cx, |this, _, cx| {
                         if let Some(ref mut m) = this.export_modal {
                             m.exporting = false;
@@ -2859,7 +2892,9 @@ impl TableWorkspaceView {
                 format_control,
                 secondary_field: Some((
                     SharedString::from(TableWorkspaceMsg::ExportLabelMaxRows.get(locale)),
-                    Input::new(&max_rows_inp).disabled(exporting).into_any_element(),
+                    Input::new(&max_rows_inp)
+                        .disabled(exporting)
+                        .into_any_element(),
                     None,
                 )),
                 show_csv_bom: format == ExportFormat::Csv,
@@ -2942,7 +2977,12 @@ impl TableWorkspaceView {
             .flex()
             .items_center()
             .gap(px(SPACE_SM))
-            .child(div().flex_1().min_w_0().child(Input::new(&file_inp).disabled(busy)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&file_inp).disabled(busy)),
+            )
             .child(
                 Button::new("imp-browse-file")
                     .outline()
@@ -2955,9 +2995,7 @@ impl TableWorkspaceView {
                             files: true,
                             directories: false,
                             multiple: false,
-                            prompt: Some(
-                                TableWorkspaceMsg::PromptChooseImportFile.get(loc).into(),
-                            ),
+                            prompt: Some(TableWorkspaceMsg::PromptChooseImportFile.get(loc).into()),
                         });
                         let weak = cx.entity().downgrade();
                         cx.spawn_in(window, async move |_, cx| {
@@ -3080,20 +3118,14 @@ impl TableWorkspaceView {
                                 .border_1()
                                 .border_color(ThemeTokens::color(tokens.border_subtle))
                                 .overflow_y_scrollbar()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(SPACE_XS))
-                                        .children(previews.into_iter().map(|s| {
-                                            div()
-                                                .text_size(px(FONT_SM))
-                                                .text_color(ThemeTokens::color(
-                                                    tokens.text_secondary,
-                                                ))
-                                                .child(s)
-                                        })),
-                                ),
+                                .child(div().flex().flex_col().gap(px(SPACE_XS)).children(
+                                    previews.into_iter().map(|s| {
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child(s)
+                                    }),
+                                )),
                         )
                     })
                     .when_some(status_msg, |d, msg| {
@@ -3238,9 +3270,11 @@ impl Render for TableWorkspaceView {
                                 ),
                             )
                             .tooltip(TableWorkspaceMsg::TooltipFilterSort.get(locale))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_query_builder(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.open_query_builder(window, cx);
+                                },
+                            )),
                         )
                         .child(
                             zql_icon_button("tw-export", IconName::Download)
@@ -3268,10 +3302,12 @@ impl Render for TableWorkspaceView {
                                         Some(TableWorkspaceMsg::ShortAddRow.get(locale).into()),
                                     )
                                     .tooltip(TableWorkspaceMsg::ActionAddRow.get(locale))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.editable_table
-                                            .update(cx, |et, cx| et.insert_blank_row(cx));
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.editable_table
+                                                .update(cx, |et, cx| et.insert_blank_row(cx));
+                                        },
+                                    )),
                                 )
                                 .child(
                                     zql_icon_button("tw-import", IconName::Upload)
@@ -3340,8 +3376,7 @@ impl Render for TableWorkspaceView {
                                     .small()
                                     .label(TableWorkspaceMsg::ActionDiscardAll.get(locale))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.editable_table
-                                            .update(cx, |et, cx| et.discard_all(cx));
+                                        this.editable_table.update(cx, |et, cx| et.discard_all(cx));
                                     })),
                             )
                             .child(
@@ -3603,9 +3638,11 @@ impl Render for TableWorkspaceView {
                                 Some(TableWorkspaceMsg::BtnSqlChangePreview.get(locale).into()),
                             )
                             .disabled(!editable)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_commit_preview(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.open_commit_preview(window, cx);
+                                },
+                            )),
                         )
                         .child(kbd_chip("⌘S", &tokens)),
                 )
@@ -3714,8 +3751,7 @@ impl Render for TableWorkspaceView {
                                     .cursor_pointer()
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .hover(move |s| {
-                                        s.bg(hover_bg)
-                                            .text_color(ThemeTokens::color(tokens.text))
+                                        s.bg(hover_bg).text_color(ThemeTokens::color(tokens.text))
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if ix < this.query.filters.len() {
@@ -3724,9 +3760,7 @@ impl Render for TableWorkspaceView {
                                             this.apply_query(query, window, cx);
                                         }
                                     }))
-                                    .child(
-                                        Icon::new(ComponentIconName::Close).size(px(ICON_XS)),
-                                    ),
+                                    .child(Icon::new(ComponentIconName::Close).size(px(ICON_XS))),
                             ),
                     );
                 }
@@ -3735,8 +3769,7 @@ impl Render for TableWorkspaceView {
                     if !self.query.filters.is_empty() {
                         pills = pills.child(hairline_v(14.0, &tokens));
                     }
-                    pills =
-                        pills.child(tinted_badge("ORDER BY", tokens.object_sequence, &tokens));
+                    pills = pills.child(tinted_badge("ORDER BY", tokens.object_sequence, &tokens));
                 }
                 for (ix, sort) in self.query.sorts.iter().enumerate() {
                     let (dir_str, dir_accent) = match sort.direction {
@@ -3792,8 +3825,7 @@ impl Render for TableWorkspaceView {
                                     .cursor_pointer()
                                     .text_color(dfg)
                                     .hover(move |s| {
-                                        s.bg(hover_bg)
-                                            .text_color(ThemeTokens::color(tokens.text))
+                                        s.bg(hover_bg).text_color(ThemeTokens::color(tokens.text))
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if ix < this.query.sorts.len() {
@@ -3802,9 +3834,7 @@ impl Render for TableWorkspaceView {
                                             this.apply_query(query, window, cx);
                                         }
                                     }))
-                                    .child(
-                                        Icon::new(ComponentIconName::Close).size(px(ICON_XS)),
-                                    ),
+                                    .child(Icon::new(ComponentIconName::Close).size(px(ICON_XS))),
                             ),
                     );
                 }
@@ -3836,23 +3866,21 @@ impl Render for TableWorkspaceView {
                     )
             });
 
-        let body = if self.loading {
-            PanelLoading::render(TableWorkspaceMsg::LoadingTableData.get(locale), &tokens)
-                .into_any_element()
-        } else {
-            div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .when_some(self.load_error.clone(), |d, err| {
-                    d.child(
-                        div()
-                            .flex_shrink_0()
-                            .p(px(SPACE_MD))
-                            .child(ErrorBanner::render_for(
+        let body =
+            if self.loading {
+                PanelLoading::render(TableWorkspaceMsg::LoadingTableData.get(locale), &tokens)
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .when_some(self.load_error.clone(), |d, err| {
+                        d.child(div().flex_shrink_0().p(px(SPACE_MD)).child(
+                            ErrorBanner::render_for(
                                 "tw-retry-load",
                                 err,
                                 Some(cx.listener(|this, _, window, cx| {
@@ -3862,12 +3890,19 @@ impl Render for TableWorkspaceView {
                                 })),
                                 locale,
                                 &tokens,
-                            )),
+                            ),
+                        ))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(self.editable_table.clone()),
                     )
-                })
-                .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(self.editable_table.clone()))
-                .into_any_element()
-        };
+                    .into_any_element()
+            };
 
         let commit_modal = self.render_commit_modal(window, &tokens, locale, cx);
         let export_modal = self.render_export_modal(window, &tokens, locale, cx);
@@ -3987,7 +4022,10 @@ mod tests {
             assert!(!can_stage_import(format, ImportConflictMode::Skip));
             assert!(!can_stage_import(format, ImportConflictMode::Upsert));
         }
-        assert!(!can_stage_import(ImportFormat::Sql, ImportConflictMode::Insert));
+        assert!(!can_stage_import(
+            ImportFormat::Sql,
+            ImportConflictMode::Insert
+        ));
     }
 
     #[test]
@@ -4015,12 +4053,30 @@ mod tests {
             assert_eq!(fmt_items[i].title().as_ref(), lbl);
         }
 
-        assert_eq!(import_format_from_extension(Some("csv")), Some(ImportFormat::Csv));
-        assert_eq!(import_format_from_extension(Some("CSV")), Some(ImportFormat::Csv));
-        assert_eq!(import_format_from_extension(Some("xlsx")), Some(ImportFormat::Xlsx));
-        assert_eq!(import_format_from_extension(Some("XLS")), Some(ImportFormat::Xlsx));
-        assert_eq!(import_format_from_extension(Some("json")), Some(ImportFormat::Json));
-        assert_eq!(import_format_from_extension(Some("sql")), Some(ImportFormat::Sql));
+        assert_eq!(
+            import_format_from_extension(Some("csv")),
+            Some(ImportFormat::Csv)
+        );
+        assert_eq!(
+            import_format_from_extension(Some("CSV")),
+            Some(ImportFormat::Csv)
+        );
+        assert_eq!(
+            import_format_from_extension(Some("xlsx")),
+            Some(ImportFormat::Xlsx)
+        );
+        assert_eq!(
+            import_format_from_extension(Some("XLS")),
+            Some(ImportFormat::Xlsx)
+        );
+        assert_eq!(
+            import_format_from_extension(Some("json")),
+            Some(ImportFormat::Json)
+        );
+        assert_eq!(
+            import_format_from_extension(Some("sql")),
+            Some(ImportFormat::Sql)
+        );
         assert_eq!(import_format_from_extension(Some("txt")), None);
         assert_eq!(import_format_from_extension(None), None);
 
@@ -4206,8 +4262,14 @@ mod tests {
         assert!(sql.contains("\"age\" >= :p_0"));
         assert!(sql.contains("LIKE :p_1 ESCAPE '\\'"));
         // INTERVAL and POINT must NOT be classified as INT; they must cast to TEXT on PostgreSQL
-        assert!(sql.contains("CAST(\"duration\" AS TEXT) = :p_2"), "sql={sql}");
-        assert!(sql.contains("CAST(\"location\" AS TEXT) = :p_3"), "sql={sql}");
+        assert!(
+            sql.contains("CAST(\"duration\" AS TEXT) = :p_2"),
+            "sql={sql}"
+        );
+        assert!(
+            sql.contains("CAST(\"location\" AS TEXT) = :p_3"),
+            "sql={sql}"
+        );
         assert_eq!(params.get("p_0"), Some(&CellValue::Int(18)));
         assert_eq!(
             params.get("p_1"),
@@ -4306,7 +4368,8 @@ mod tests {
         assert!(huge_inline.is_err(), "oversized inline payload must error");
 
         // Real temp files: within limit succeeds, exceeding limit fails
-        let tmp_dir = std::env::temp_dir().join(format!("zql-imp-test-{}", Uuid::new_v4().simple()));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("zql-imp-test-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
         let small_path = tmp_dir.join("small.csv");
         let big_path = tmp_dir.join("big.csv");

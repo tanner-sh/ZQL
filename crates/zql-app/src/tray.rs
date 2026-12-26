@@ -37,8 +37,7 @@ fn point_in_polygon(px: f64, py: f64, poly: &[(f64, f64)]) -> bool {
     for i in 0..n {
         let (xi, yi) = poly[i];
         let (xj, yj) = poly[j];
-        let intersects =
-            ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
+        let intersects = ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
         if intersects {
             inside = !inside;
         }
@@ -109,7 +108,11 @@ fn render_db_z_tray_rgba(is_macos_template: bool) -> Vec<u8> {
 
     // 数据库圆柱参数（32×32 基准坐标）
     let (cx, rx, ry) = (13.5_f64, 9.5_f64, 3.3_f64);
-    let bands = [(8.6_f64, 13.2_f64, 1.0_f64), (14.9, 19.5, 0.88), (21.2, 25.8, 0.78)];
+    let bands = [
+        (8.6_f64, 13.2_f64, 1.0_f64),
+        (14.9, 19.5, 0.88),
+        (21.2, 25.8, 0.78),
+    ];
     // 右下角 Z 徽章及隔离槽参数
     let (bx, by, bw, bh, br) = (16.2_f64, 15.8_f64, 12.6_f64, 12.6_f64, 3.2_f64);
     let gap = 1.5_f64;
@@ -345,7 +348,10 @@ mod tests {
         // 左上数据库顶盘中心应为不透明
         let db_top_x = (13.5 / 32.0 * TRAY_ICON_SIZE as f64) as usize;
         let db_top_y = (7.4 / 32.0 * TRAY_ICON_SIZE as f64) as usize;
-        assert_eq!(mac_rgba[4 * (db_top_y * TRAY_ICON_SIZE + db_top_x) + 3], 255);
+        assert_eq!(
+            mac_rgba[4 * (db_top_y * TRAY_ICON_SIZE + db_top_x) + 3],
+            255
+        );
         // 右下角 Z 徽章边框区域应为不透明，而 Z 中心斜梁在 macOS 模板模式下镂空为透明
         let badge_edge_x = (17.2 / 32.0 * TRAY_ICON_SIZE as f64) as usize;
         let badge_edge_y = (22.0 / 32.0 * TRAY_ICON_SIZE as f64) as usize;
@@ -355,7 +361,10 @@ mod tests {
         );
         let z_center_x = (22.5 / 32.0 * TRAY_ICON_SIZE as f64) as usize;
         let z_center_y = (22.1 / 32.0 * TRAY_ICON_SIZE as f64) as usize;
-        assert_eq!(mac_rgba[4 * (z_center_y * TRAY_ICON_SIZE + z_center_x) + 3], 0);
+        assert_eq!(
+            mac_rgba[4 * (z_center_y * TRAY_ICON_SIZE + z_center_x) + 3],
+            0
+        );
         // Windows 彩色模式下 Z 中心应为纯白不透明
         let win_rgba = render_db_z_tray_rgba(false);
         let idx = 4 * (z_center_y * TRAY_ICON_SIZE + z_center_x);

@@ -14,8 +14,8 @@ use crate::{
         zql_icon_button,
     },
     state::{
-        AppState, CatalogObjectItem, DocumentTab, DocumentTabId, ExplorerColumnItem,
-        SchemaCatalog, TableColumnCacheKey, WorkbenchEvent, is_system_schema,
+        AppState, CatalogObjectItem, DocumentTab, DocumentTabId, ExplorerColumnItem, SchemaCatalog,
+        TableColumnCacheKey, WorkbenchEvent, is_system_schema,
     },
     theme::{
         CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_SM, ICON_XS, ROW_LIST, ROW_TREE,
@@ -253,9 +253,7 @@ fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
         if n.len() > h.len() {
             return false;
         }
-        return h
-            .windows(n.len())
-            .any(|w| w.eq_ignore_ascii_case(n));
+        return h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
     }
     haystack.to_lowercase().contains(needle_lower)
 }
@@ -371,19 +369,17 @@ impl ResourceExplorerView {
         }
     }
 
-    pub fn new(
-        app_state: Entity<AppState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let initial_locale = app_state.read(cx).locale();
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(ExplorerMsg::FilterPlaceholder.get(initial_locale))
                 .clean_on_escape()
         });
-        let input_sub = cx.subscribe_in(&search_input, window, |this, input, ev: &InputEvent, _, cx| {
-            match ev {
+        let input_sub = cx.subscribe_in(
+            &search_input,
+            window,
+            |this, input, ev: &InputEvent, _, cx| match ev {
                 InputEvent::Change => {
                     let next_kw = input.read(cx).value().trim().to_lowercase();
                     let total_objects = {
@@ -452,8 +448,8 @@ impl ResourceExplorerView {
                     }
                 }
                 _ => {}
-            }
-        });
+            },
+        );
         let lang_sub = cx.subscribe_in(
             &app_state,
             window,
@@ -647,7 +643,6 @@ impl ResourceExplorerView {
             Some(SchemaObjectKind::Procedure | SchemaObjectKind::Function) => IconName::Code,
         }
     }
-
 }
 
 impl Render for ResourceExplorerView {
@@ -852,7 +847,11 @@ impl ResourceExplorerView {
     }
 
     /// Object-tree segment: filter + schema chip, virtualized collapsible tree.
-    fn render_explorer_body(&mut self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn render_explorer_body(
+        &mut self,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
         let (locale, active_conn_id, explorer_schema, cat_loading, cat_error, schemas) = {
             let state = self.app_state.read(cx);
             let active_cid = state.active_connection_id;
@@ -907,7 +906,11 @@ impl ResourceExplorerView {
                                 .flex_shrink_0()
                                 .text_color(ThemeTokens::color(tokens.text_muted)),
                         )
-                        .child(div().truncate().child(ExplorerMsg::ConnectDatabase.get(locale))),
+                        .child(
+                            div()
+                                .truncate()
+                                .child(ExplorerMsg::ConnectDatabase.get(locale)),
+                        ),
                 )
                 .into_any_element();
         };
@@ -977,15 +980,11 @@ impl ResourceExplorerView {
                     let sc_val = sc.clone();
                     let st = state_for_schema.clone();
                     let checked = cur_explorer_schema.as_deref() == Some(sc.as_str());
-                    menu = menu.item(
-                        PopupMenuItem::new(sc.clone())
-                            .checked(checked)
-                            .on_click(move |_, _, cx| {
-                                st.update(cx, |s, cx| {
-                                    s.set_explorer_schema(Some(sc_val.clone()), cx)
-                                });
-                            }),
-                    );
+                    menu = menu.item(PopupMenuItem::new(sc.clone()).checked(checked).on_click(
+                        move |_, _, cx| {
+                            st.update(cx, |s, cx| s.set_explorer_schema(Some(sc_val.clone()), cx));
+                        },
+                    ));
                 }
                 if !system.is_empty() {
                     menu = menu
@@ -1133,39 +1132,38 @@ impl ResourceExplorerView {
         let mut rows = Vec::new();
         let mut row_seq = 0usize;
 
-        let push_expanded_columns =
-            |rows: &mut Vec<ExplorerVirtualRow>,
-             cur_seq: usize,
-             table_name: &str,
-             col_key: &TableColumnCacheKey,
-             state: &AppState| {
-                match state.explorer_table_columns.get(col_key) {
-                    None => rows.push(ExplorerVirtualRow::ColumnsLoading { seq: cur_seq }),
-                    Some(entry) if entry.loading => {
-                        rows.push(ExplorerVirtualRow::ColumnsLoading { seq: cur_seq });
-                    }
-                    Some(entry) if entry.error.is_some() => {
-                        rows.push(ExplorerVirtualRow::ColumnsError {
-                            seq: cur_seq,
-                            message: entry.error.clone().unwrap_or_default(),
+        let push_expanded_columns = |rows: &mut Vec<ExplorerVirtualRow>,
+                                     cur_seq: usize,
+                                     table_name: &str,
+                                     col_key: &TableColumnCacheKey,
+                                     state: &AppState| {
+            match state.explorer_table_columns.get(col_key) {
+                None => rows.push(ExplorerVirtualRow::ColumnsLoading { seq: cur_seq }),
+                Some(entry) if entry.loading => {
+                    rows.push(ExplorerVirtualRow::ColumnsLoading { seq: cur_seq });
+                }
+                Some(entry) if entry.error.is_some() => {
+                    rows.push(ExplorerVirtualRow::ColumnsError {
+                        seq: cur_seq,
+                        message: entry.error.clone().unwrap_or_default(),
+                    });
+                }
+                Some(entry) if entry.columns.is_empty() => {
+                    rows.push(ExplorerVirtualRow::ColumnsEmpty { seq: cur_seq });
+                }
+                Some(entry) => {
+                    let tbl_shared = SharedString::from(table_name.to_string());
+                    for (col_ix, col) in entry.columns.iter().enumerate() {
+                        rows.push(ExplorerVirtualRow::ColumnItem {
+                            obj_seq: cur_seq,
+                            col_ix,
+                            table_name: tbl_shared.clone(),
+                            col: col.clone(),
                         });
                     }
-                    Some(entry) if entry.columns.is_empty() => {
-                        rows.push(ExplorerVirtualRow::ColumnsEmpty { seq: cur_seq });
-                    }
-                    Some(entry) => {
-                        let tbl_shared = SharedString::from(table_name.to_string());
-                        for (col_ix, col) in entry.columns.iter().enumerate() {
-                            rows.push(ExplorerVirtualRow::ColumnItem {
-                                obj_seq: cur_seq,
-                                col_ix,
-                                table_name: tbl_shared.clone(),
-                                col: col.clone(),
-                            });
-                        }
-                    }
                 }
-            };
+            }
+        };
 
         // Pre-build a local favorite lookup set for `connection_id` once (O(F)) instead of O(N×F).
         let fav_set: HashSet<(Option<&str>, String)> = state
@@ -1243,7 +1241,11 @@ impl ResourceExplorerView {
                 for item in fav_items {
                     let is_table = item.kind.is_none();
                     let col_key = (is_table && has_expanded_tables).then(|| {
-                        TableColumnCacheKey::new(item.connection_id, item.schema.clone(), &item.name)
+                        TableColumnCacheKey::new(
+                            item.connection_id,
+                            item.schema.clone(),
+                            &item.name,
+                        )
                     });
                     let is_expanded = col_key
                         .as_ref()
@@ -1256,9 +1258,7 @@ impl ResourceExplorerView {
                         item,
                         is_expanded,
                     });
-                    if is_expanded
-                        && let Some(ref k) = col_key
-                    {
+                    if is_expanded && let Some(ref k) = col_key {
                         push_expanded_columns(&mut rows, cur_seq, &tbl_name, k, state);
                     }
                 }
@@ -1324,8 +1324,10 @@ impl ResourceExplorerView {
                     for item_idx in matched_indices {
                         let item = &all_items[item_idx];
                         let is_fav = has_favs
-                            && fav_set
-                                .contains(&(item.schema.as_deref(), item.name.to_ascii_lowercase()));
+                            && fav_set.contains(&(
+                                item.schema.as_deref(),
+                                item.name.to_ascii_lowercase(),
+                            ));
                         let is_table = item.kind.is_none();
                         let col_key = (is_table && has_expanded_tables).then(|| {
                             TableColumnCacheKey::new(
@@ -1346,9 +1348,7 @@ impl ResourceExplorerView {
                             is_fav,
                             is_expanded,
                         });
-                        if is_expanded
-                            && let Some(ref k) = col_key
-                        {
+                        if is_expanded && let Some(ref k) = col_key {
                             push_expanded_columns(&mut rows, cur_seq, &item.name, k, state);
                         }
                     }
@@ -1662,15 +1662,17 @@ impl ResourceExplorerView {
                                         ExplorerMsg::RefreshTablesMenuItem.get(locale),
                                     )
                                     .icon(IconName::RefreshCw)
-                                    .on_click(move |_, _, cx| {
-                                        let sc = sc_ref.clone();
-                                        st_ref.update(cx, |_, cx| {
-                                            cx.emit(WorkbenchEvent::MetadataInvalidated {
-                                                connection_id,
-                                                schema: sc,
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let sc = sc_ref.clone();
+                                            st_ref.update(cx, |_, cx| {
+                                                cx.emit(WorkbenchEvent::MetadataInvalidated {
+                                                    connection_id,
+                                                    schema: sc,
+                                                });
                                             });
-                                        });
-                                    }),
+                                        },
+                                    ),
                                 )
                         })
                         .into_any_element()
@@ -1930,7 +1932,12 @@ impl ResourceExplorerView {
         };
         let icon_color = object_icon_color(item.kind, tokens);
         let group_name = SharedString::from(format!("exp-row-g-{ix}"));
-        let row_tooltip = match item.comment.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        let row_tooltip = match item
+            .comment
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
             Some(c) => format!("{} — {c}", item.name),
             None => item.name.clone(),
         };
@@ -1998,7 +2005,12 @@ impl ResourceExplorerView {
             ))
             .children(
                 show_comments
-                    .then(|| item.comment.as_ref().map(|c| c.trim()).filter(|c| !c.is_empty()))
+                    .then(|| {
+                        item.comment
+                            .as_ref()
+                            .map(|c| c.trim())
+                            .filter(|c| !c.is_empty())
+                    })
                     .flatten()
                     .map(|c| {
                         div()
@@ -2385,12 +2397,7 @@ impl ResourceExplorerView {
                 });
             }));
 
-        let mut col_left = div()
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .min_w_0()
-            .flex_1();
+        let mut col_left = div().flex().items_center().gap(px(5.0)).min_w_0().flex_1();
         if col.primary_key {
             col_left = col_left.child(key_badge("PK", tokens));
         } else if col.foreign_key {

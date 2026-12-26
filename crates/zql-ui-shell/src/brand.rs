@@ -22,7 +22,12 @@ pub const ZQL_BRAND_GLYPH_SVG_PATH: &str = "zql/brand/zql-tray.svg";
 fn brand_mark_image() -> Arc<Image> {
     static IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
     IMAGE
-        .get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, ZQL_BRAND_MARK_PNG.to_vec())))
+        .get_or_init(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                ZQL_BRAND_MARK_PNG.to_vec(),
+            ))
+        })
         .clone()
 }
 

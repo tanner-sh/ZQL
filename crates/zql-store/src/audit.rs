@@ -4,7 +4,6 @@ use crate::{
     i18n::{self, StoreMsg},
 };
 use chrono::{DateTime, Utc};
-use zql_core::{AuditLogEntry, ZqlError, ZqlResult};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
+use zql_core::{AuditLogEntry, ZqlError, ZqlResult};
 
 const AUDIT_VERIFY_BATCH_SIZE: usize = 500;
 
@@ -534,11 +534,15 @@ impl Store {
         let conn = self.lock_read_conn()?;
         let values = |sql: &str| -> ZqlResult<Vec<String>> {
             let mut stmt = conn.prepare_cached(sql).map_err(sqlite_err)?;
-            stmt.query_map([], |r| r.get(0)).map_err(sqlite_err)?
-                .collect::<Result<_, _>>().map_err(sqlite_err)
+            stmt.query_map([], |r| r.get(0))
+                .map_err(sqlite_err)?
+                .collect::<Result<_, _>>()
+                .map_err(sqlite_err)
         };
-        Ok((values("SELECT DISTINCT actor FROM audit_log ORDER BY actor")?,
-            values("SELECT DISTINCT action FROM audit_log ORDER BY action")?))
+        Ok((
+            values("SELECT DISTINCT actor FROM audit_log ORDER BY actor")?,
+            values("SELECT DISTINCT action FROM audit_log ORDER BY action")?,
+        ))
     }
 
     pub fn audit_detail(&self, id: i64) -> ZqlResult<String> {
@@ -547,8 +551,14 @@ impl Store {
             .prepare_cached("SELECT COALESCE(detail, '') FROM audit_log WHERE id = ?1")
             .map_err(sqlite_err)?;
         stmt.query_row([id], |r| r.get(0))
-            .optional().map_err(sqlite_err)?
-            .ok_or_else(|| zql_core::ZqlError::not_found(zql_core::ErrorCode::NotFound, StoreMsg::AuditNotFound.text()))
+            .optional()
+            .map_err(sqlite_err)?
+            .ok_or_else(|| {
+                zql_core::ZqlError::not_found(
+                    zql_core::ErrorCode::NotFound,
+                    StoreMsg::AuditNotFound.text(),
+                )
+            })
     }
 
     pub fn query_audit_logs(&self, query: &AuditLogQuery) -> ZqlResult<Vec<AuditLogEntry>> {
@@ -1004,7 +1014,9 @@ impl AuditWebhookService {
             ));
         }
         let Some(host) = parsed.host_str() else {
-            return Err(ZqlError::bad_request(StoreMsg::AuditWebhookMissingHost.text()));
+            return Err(ZqlError::bad_request(
+                StoreMsg::AuditWebhookMissingHost.text(),
+            ));
         };
         let clean_host = host.trim_start_matches('[').trim_end_matches(']');
         if let Ok(ip) = clean_host.parse::<IpAddr>() {
@@ -1060,19 +1072,22 @@ impl AuditWebhookService {
                             continue;
                         };
                         let clean_host = host.trim_start_matches('[').trim_end_matches(']');
-                        let validated_addrs =
-                            match resolve_and_validate_webhook_addrs(clean_host, port, allow_private)
-                                .await
-                            {
-                                Ok(addrs) => addrs,
-                                Err(reason) => {
-                                    tracing::warn!(
-                                        target: "zql_store::audit",
-                                        "Audit webhook delivery blocked (Fail-Closed): {reason}"
-                                    );
-                                    continue;
-                                }
-                            };
+                        let validated_addrs = match resolve_and_validate_webhook_addrs(
+                            clean_host,
+                            port,
+                            allow_private,
+                        )
+                        .await
+                        {
+                            Ok(addrs) => addrs,
+                            Err(reason) => {
+                                tracing::warn!(
+                                    target: "zql_store::audit",
+                                    "Audit webhook delivery blocked (Fail-Closed): {reason}"
+                                );
+                                continue;
+                            }
+                        };
                         // Pin the already-validated IP addresses on the client so reqwest does not
                         // perform a second DNS lookup (prevents DNS Rebinding TOCTOU).
                         let mut builder = reqwest::Client::builder()
@@ -1238,7 +1253,10 @@ impl AuditWebhookService {
 
     #[cfg(test)]
     fn cooldown_key_count(&self) -> usize {
-        self.limiter.lock().map(|g| g.last_by_key.len()).unwrap_or(0)
+        self.limiter
+            .lock()
+            .map(|g| g.last_by_key.len())
+            .unwrap_or(0)
     }
 }
 
@@ -1264,7 +1282,10 @@ mod regression_tests {
             })
             .unwrap();
 
-        assert_eq!(store.verify_audit_chain().unwrap().status, AuditChainStatus::Valid);
+        assert_eq!(
+            store.verify_audit_chain().unwrap().status,
+            AuditChainStatus::Valid
+        );
 
         // Simulate head-deletion tampering (delete first chained row)
         {
@@ -1287,7 +1308,9 @@ mod regression_tests {
                 })
                 .unwrap();
         }
-        let csv = store2.export_audit_logs_csv(&AuditLogQuery::default()).unwrap();
+        let csv = store2
+            .export_audit_logs_csv(&AuditLogQuery::default())
+            .unwrap();
         // 1 header line + 120 data lines
         assert_eq!(csv.lines().count(), 121);
     }
@@ -1300,15 +1323,41 @@ mod regression_tests {
         assert!(AuditWebhookService::validate_webhook_url("http://127.0.0.1:8080/hook").is_err());
         assert!(AuditWebhookService::validate_webhook_url("http://localhost:8080/hook").is_err());
         assert!(AuditWebhookService::validate_webhook_url("http://[::1]:8080/hook").is_err());
-        assert!(AuditWebhookService::validate_webhook_url("http://169.254.169.254/latest/meta-data/").is_err());
-        assert!(AuditWebhookService::validate_webhook_url("http://100.100.100.200/latest/meta-data/").is_err());
-        assert!(AuditWebhookService::validate_webhook_url("http://metadata.google.internal/computeMetadata/v1/").is_err());
+        assert!(
+            AuditWebhookService::validate_webhook_url("http://169.254.169.254/latest/meta-data/")
+                .is_err()
+        );
+        assert!(
+            AuditWebhookService::validate_webhook_url("http://100.100.100.200/latest/meta-data/")
+                .is_err()
+        );
+        assert!(
+            AuditWebhookService::validate_webhook_url(
+                "http://metadata.google.internal/computeMetadata/v1/"
+            )
+            .is_err()
+        );
         assert!(AuditWebhookService::validate_webhook_url("http://10.0.0.1/internal").is_err());
         // Cloud metadata remains blocked even with allow_private=true
-        assert!(AuditWebhookService::validate_webhook_url_with_options("http://169.254.169.254/latest/meta-data/", true).is_err());
-        assert!(AuditWebhookService::validate_webhook_url_with_options("http://127.0.0.1:9999/hook", true).is_ok());
+        assert!(
+            AuditWebhookService::validate_webhook_url_with_options(
+                "http://169.254.169.254/latest/meta-data/",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            AuditWebhookService::validate_webhook_url_with_options(
+                "http://127.0.0.1:9999/hook",
+                true
+            )
+            .is_ok()
+        );
         // Public HTTPS endpoint passes
-        assert!(AuditWebhookService::validate_webhook_url("https://hooks.example.com/zql-audit").is_ok());
+        assert!(
+            AuditWebhookService::validate_webhook_url("https://hooks.example.com/zql-audit")
+                .is_ok()
+        );
 
         // Queue full must NOT pollute cooldown or rate limit window
         let (svc, mut rx) = AuditWebhookService::with_channel(AuditWebhookConfig {

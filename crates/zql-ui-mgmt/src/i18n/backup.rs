@@ -874,11 +874,7 @@ pub fn format_preflight_requires_native_pill(tool: &str, locale: Locale) -> Stri
     }
 }
 
-pub fn format_preflight_target_tables_line(
-    count: usize,
-    preview: &str,
-    locale: Locale,
-) -> String {
+pub fn format_preflight_target_tables_line(count: usize, preview: &str, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("检测到的目标表 ({count})：{preview}"),
         Locale::ZhTw => format!("偵測到的目標資料表 ({count})：{preview}"),
@@ -976,9 +972,15 @@ pub fn format_history_deleted(id: i64, locale: Locale) -> String {
 
 pub fn format_confirm_delete_storage_desc(name: &str, locale: Locale) -> String {
     match locale {
-        Locale::ZhCn => format!("确定要删除文件服务配置「{name}」吗？若仍有备份任务引用将拒绝删除。"),
-        Locale::ZhTw => format!("確定要刪除檔案服務設定「{name}」嗎？若仍有備份任務參照將拒絕刪除。"),
-        Locale::En => format!("Delete file service \"{name}\"? Deletion will be blocked if any backup task still references it."),
+        Locale::ZhCn => {
+            format!("确定要删除文件服务配置「{name}」吗？若仍有备份任务引用将拒绝删除。")
+        }
+        Locale::ZhTw => {
+            format!("確定要刪除檔案服務設定「{name}」嗎？若仍有備份任務參照將拒絕刪除。")
+        }
+        Locale::En => format!(
+            "Delete file service \"{name}\"? Deletion will be blocked if any backup task still references it."
+        ),
     }
 }
 

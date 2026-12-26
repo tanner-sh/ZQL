@@ -125,7 +125,9 @@ fn localized_command(locale: Locale) -> clap::Command {
         .mut_arg("host", |a| a.help(WebMsg::ArgHostHelp.get(locale)))
         .mut_arg("port", |a| a.help(WebMsg::ArgPortHelp.get(locale)))
         .mut_arg("home", |a| a.help(WebMsg::ArgHomeHelp.get(locale)))
-        .mut_arg("static_dir", |a| a.help(WebMsg::ArgStaticDirHelp.get(locale)))
+        .mut_arg("static_dir", |a| {
+            a.help(WebMsg::ArgStaticDirHelp.get(locale))
+        })
         .mut_arg("write_cli_endpoint", |a| {
             a.help(WebMsg::ArgWriteCliEndpointHelp.get(locale))
         })
@@ -147,7 +149,9 @@ fn localized_command(locale: Locale) -> clap::Command {
                 .mut_subcommand("adopt", |s| {
                     s.about(WebMsg::CmdCryptoKeyAdoptAbout.get(locale))
                         .mut_arg("key", |a| a.help(WebMsg::AdoptArgKeyHelp.get(locale)))
-                        .mut_arg("key_env", |a| a.help(WebMsg::AdoptArgKeyEnvHelp.get(locale)))
+                        .mut_arg("key_env", |a| {
+                            a.help(WebMsg::AdoptArgKeyEnvHelp.get(locale))
+                        })
                         .mut_arg("key_file", |a| {
                             a.help(WebMsg::AdoptArgKeyFileHelp.get(locale))
                         })

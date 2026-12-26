@@ -245,7 +245,10 @@ pub fn assert_all_valid() {
             format_programmable_matrix_header(6, loc),
         ];
         for s in samples {
-            assert!(!s.trim().is_empty(), "empty ops formatter output for {loc:?}");
+            assert!(
+                !s.trim().is_empty(),
+                "empty ops formatter output for {loc:?}"
+            );
             if loc == Locale::En {
                 assert!(
                     !contains_cjk(&s),

@@ -362,7 +362,11 @@ impl TableLifecyclePanel {
                 col.name = inp.name.read(cx).value().to_string();
                 col.type_name = inp.type_name.read(cx).value().to_string();
                 let def = inp.default_value.read(cx).value().to_string();
-                col.default_value = if def.trim().is_empty() { None } else { Some(def) };
+                col.default_value = if def.trim().is_empty() {
+                    None
+                } else {
+                    Some(def)
+                };
             }
             if include_comments {
                 self.draft
@@ -384,7 +388,10 @@ impl TableLifecyclePanel {
         }
     }
 
-    fn build_action(&mut self, cx: &gpui_kit::App) -> Result<(TableLifecycleAction, String), String> {
+    fn build_action(
+        &mut self,
+        cx: &gpui_kit::App,
+    ) -> Result<(TableLifecycleAction, String), String> {
         let locale = self.app_state.read(cx).locale();
         match self.mode {
             TableLifecycleMode::Create => {
@@ -751,233 +758,243 @@ impl Render for TableLifecyclePanel {
                     .when(!show_comments, |d| d.child(div().flex_1().min_w_0()))
                     .child(div().w(px(28.0)).flex_shrink_0());
 
-                let col_rows = self
-                    .draft
-                    .columns
-                    .iter()
-                    .zip(self.col_inputs.iter())
-                    .map(|(col, inp)| {
-                        let id = col.id;
-                        let is_pk = col.primary_key;
-                        let is_null = col.nullable;
-                        let mut r = div()
-                            .w_full()
-                            .min_h(px(ROW_LIST))
-                            .px(px(SPACE_SM))
-                            .py(px(SPACE_XS))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_SM))
-                            .child(
-                                div()
-                                    .w(px(128.0))
-                                    .flex_shrink_0()
-                                    .child(Input::new(&inp.name).small()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(116.0))
-                                    .flex_shrink_0()
-                                    .child(Input::new(&inp.type_name).small()),
-                            )
-                            .child(
-                                div().w(px(64.0)).flex_shrink_0().child(
-                                    constraint_toggle_pill(
-                                        ("lc-pk", id),
-                                        Some(IconName::Key),
-                                        "PK",
-                                        is_pk,
-                                        is_busy,
-                                        tokens.warning,
-                                        &tokens,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.busy {
-                                            return;
-                                        }
-                                        this.sync_create_inputs(cx);
-                                        if let Some(c) =
-                                            this.draft.columns.iter_mut().find(|c| c.id == id)
-                                        {
-                                            c.primary_key = !c.primary_key;
-                                            if c.primary_key {
-                                                c.nullable = false;
-                                            }
-                                        }
-                                        cx.notify();
-                                    })),
-                                ),
-                            )
-                            .child(
-                                div().w(px(76.0)).flex_shrink_0().child(
-                                    constraint_toggle_pill(
-                                        ("lc-null", id),
-                                        None,
-                                        if is_null && !is_pk {
-                                            LifecycleMsg::ToggleNullable.get(locale)
-                                        } else {
-                                            LifecycleMsg::ToggleNotNull.get(locale)
-                                        },
-                                        !is_null || is_pk,
-                                        is_pk || is_busy,
-                                        tokens.danger,
-                                        &tokens,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if is_pk || this.busy {
-                                            return;
-                                        }
-                                        this.sync_create_inputs(cx);
-                                        if let Some(c) =
-                                            this.draft.columns.iter_mut().find(|c| c.id == id)
-                                        {
-                                            c.nullable = !c.nullable;
-                                        }
-                                        cx.notify();
-                                    })),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(112.0))
-                                    .flex_shrink_0()
-                                    .child(Input::new(&inp.default_value).small()),
-                            );
-                        if show_comments {
-                            r = r.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&inp.comment).small()),
-                            );
-                        } else {
-                            r = r.child(div().flex_1().min_w_0());
-                        }
-                        r.child(
-                            div().w(px(28.0)).flex_shrink_0().child(
-                                zql_icon_button(("lc-del-col", id), IconName::Trash)
-                                    .tooltip(LifecycleMsg::RemoveColumnTooltip.get(locale))
-                                    .disabled(is_busy)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.busy {
-                                            return;
-                                        }
-                                        this.sync_create_inputs(cx);
-                                        this.draft.drop_column(id);
-                                        this.col_inputs.retain(|x| x.id != id);
-                                        cx.notify();
-                                    })),
-                            ),
-                        )
-                    });
-
-                let idx_rows = self
-                    .draft
-                    .indexes
-                    .iter()
-                    .zip(self.idx_inputs.iter())
-                    .map(|(idx, inp)| {
-                        let id = idx.id;
-                        let is_u = idx.unique;
-                        let w_norm = cx.weak_entity();
-                        let w_uniq = cx.weak_entity();
-                        div()
-                            .w_full()
-                            .min_h(px(ROW_LIST))
-                            .px(px(SPACE_SM))
-                            .py(px(SPACE_XS))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_SM))
-                            .child(
-                                div()
-                                    .w(px(164.0))
-                                    .flex_shrink_0()
-                                    .child(Input::new(&inp.name).small()),
-                            )
-                            .child(
-                                div().w(px(120.0)).flex_shrink_0().child(
-                                    DropdownSelect::new(("lc-idx-type-select", id))
-                                        .sm()
-                                        .full_width()
-                                        .disabled(is_busy)
-                                        .locale(locale)
-                                        .item(
-                                            DropdownOption::new(
-                                                "lc-idx-norm",
-                                                LifecycleMsg::IdxNormal.get(locale),
-                                            )
-                                            .selected(!is_u)
-                                            .on_select(move |_, cx| {
-                                                let _ = w_norm.update(cx, |this, cx| {
-                                                    if this.busy {
-                                                        return;
-                                                    }
-                                                    this.sync_create_inputs(cx);
-                                                    if let Some(i) = this
-                                                        .draft
-                                                        .indexes
-                                                        .iter_mut()
-                                                        .find(|i| i.id == id)
-                                                    {
-                                                        i.unique = false;
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            }),
+                let col_rows =
+                    self.draft
+                        .columns
+                        .iter()
+                        .zip(self.col_inputs.iter())
+                        .map(|(col, inp)| {
+                            let id = col.id;
+                            let is_pk = col.primary_key;
+                            let is_null = col.nullable;
+                            let mut r = div()
+                                .w_full()
+                                .min_h(px(ROW_LIST))
+                                .px(px(SPACE_SM))
+                                .py(px(SPACE_XS))
+                                .border_b_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_SM))
+                                .child(
+                                    div()
+                                        .w(px(128.0))
+                                        .flex_shrink_0()
+                                        .child(Input::new(&inp.name).small()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(116.0))
+                                        .flex_shrink_0()
+                                        .child(Input::new(&inp.type_name).small()),
+                                )
+                                .child(
+                                    div().w(px(64.0)).flex_shrink_0().child(
+                                        constraint_toggle_pill(
+                                            ("lc-pk", id),
+                                            Some(IconName::Key),
+                                            "PK",
+                                            is_pk,
+                                            is_busy,
+                                            tokens.warning,
+                                            &tokens,
                                         )
-                                        .item(
-                                            DropdownOption::new(
-                                                "lc-idx-uniq",
-                                                LifecycleMsg::IdxUnique.get(locale),
-                                            )
-                                            .selected(is_u)
-                                            .tone(DropdownTone::Tinted(tokens.object_routine))
-                                            .on_select(move |_, cx| {
-                                                let _ = w_uniq.update(cx, |this, cx| {
-                                                    if this.busy {
-                                                        return;
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if this.busy {
+                                                    return;
+                                                }
+                                                this.sync_create_inputs(cx);
+                                                if let Some(c) = this
+                                                    .draft
+                                                    .columns
+                                                    .iter_mut()
+                                                    .find(|c| c.id == id)
+                                                {
+                                                    c.primary_key = !c.primary_key;
+                                                    if c.primary_key {
+                                                        c.nullable = false;
                                                     }
-                                                    this.sync_create_inputs(cx);
-                                                    if let Some(i) = this
-                                                        .draft
-                                                        .indexes
-                                                        .iter_mut()
-                                                        .find(|i| i.id == id)
-                                                    {
-                                                        i.unique = true;
-                                                    }
-                                                    cx.notify();
-                                                });
+                                                }
+                                                cx.notify();
                                             }),
                                         ),
+                                    ),
+                                )
+                                .child(
+                                    div().w(px(76.0)).flex_shrink_0().child(
+                                        constraint_toggle_pill(
+                                            ("lc-null", id),
+                                            None,
+                                            if is_null && !is_pk {
+                                                LifecycleMsg::ToggleNullable.get(locale)
+                                            } else {
+                                                LifecycleMsg::ToggleNotNull.get(locale)
+                                            },
+                                            !is_null || is_pk,
+                                            is_pk || is_busy,
+                                            tokens.danger,
+                                            &tokens,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if is_pk || this.busy {
+                                                    return;
+                                                }
+                                                this.sync_create_inputs(cx);
+                                                if let Some(c) = this
+                                                    .draft
+                                                    .columns
+                                                    .iter_mut()
+                                                    .find(|c| c.id == id)
+                                                {
+                                                    c.nullable = !c.nullable;
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(112.0))
+                                        .flex_shrink_0()
+                                        .child(Input::new(&inp.default_value).small()),
+                                );
+                            if show_comments {
+                                r = r.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&inp.comment).small()),
+                                );
+                            } else {
+                                r = r.child(div().flex_1().min_w_0());
+                            }
+                            r.child(
+                                div().w(px(28.0)).flex_shrink_0().child(
+                                    zql_icon_button(("lc-del-col", id), IconName::Trash)
+                                        .tooltip(LifecycleMsg::RemoveColumnTooltip.get(locale))
+                                        .disabled(is_busy)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.busy {
+                                                return;
+                                            }
+                                            this.sync_create_inputs(cx);
+                                            this.draft.drop_column(id);
+                                            this.col_inputs.retain(|x| x.id != id);
+                                            cx.notify();
+                                        })),
                                 ),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&inp.columns_csv).small()),
-                            )
-                            .child(
-                                zql_icon_button(("lc-del-idx", id), IconName::Trash)
-                                    .tooltip(LifecycleMsg::RemoveIndexTooltip.get(locale))
-                                    .disabled(is_busy)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.busy {
-                                            return;
-                                        }
-                                        this.sync_create_inputs(cx);
-                                        this.draft.drop_index(id);
-                                        this.idx_inputs.retain(|x| x.id != id);
-                                        cx.notify();
-                                    })),
-                            )
-                    });
+                        });
+
+                let idx_rows =
+                    self.draft
+                        .indexes
+                        .iter()
+                        .zip(self.idx_inputs.iter())
+                        .map(|(idx, inp)| {
+                            let id = idx.id;
+                            let is_u = idx.unique;
+                            let w_norm = cx.weak_entity();
+                            let w_uniq = cx.weak_entity();
+                            div()
+                                .w_full()
+                                .min_h(px(ROW_LIST))
+                                .px(px(SPACE_SM))
+                                .py(px(SPACE_XS))
+                                .border_b_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_SM))
+                                .child(
+                                    div()
+                                        .w(px(164.0))
+                                        .flex_shrink_0()
+                                        .child(Input::new(&inp.name).small()),
+                                )
+                                .child(
+                                    div().w(px(120.0)).flex_shrink_0().child(
+                                        DropdownSelect::new(("lc-idx-type-select", id))
+                                            .sm()
+                                            .full_width()
+                                            .disabled(is_busy)
+                                            .locale(locale)
+                                            .item(
+                                                DropdownOption::new(
+                                                    "lc-idx-norm",
+                                                    LifecycleMsg::IdxNormal.get(locale),
+                                                )
+                                                .selected(!is_u)
+                                                .on_select(move |_, cx| {
+                                                    let _ = w_norm.update(cx, |this, cx| {
+                                                        if this.busy {
+                                                            return;
+                                                        }
+                                                        this.sync_create_inputs(cx);
+                                                        if let Some(i) = this
+                                                            .draft
+                                                            .indexes
+                                                            .iter_mut()
+                                                            .find(|i| i.id == id)
+                                                        {
+                                                            i.unique = false;
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            )
+                                            .item(
+                                                DropdownOption::new(
+                                                    "lc-idx-uniq",
+                                                    LifecycleMsg::IdxUnique.get(locale),
+                                                )
+                                                .selected(is_u)
+                                                .tone(DropdownTone::Tinted(tokens.object_routine))
+                                                .on_select(move |_, cx| {
+                                                    let _ = w_uniq.update(cx, |this, cx| {
+                                                        if this.busy {
+                                                            return;
+                                                        }
+                                                        this.sync_create_inputs(cx);
+                                                        if let Some(i) = this
+                                                            .draft
+                                                            .indexes
+                                                            .iter_mut()
+                                                            .find(|i| i.id == id)
+                                                        {
+                                                            i.unique = true;
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            ),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&inp.columns_csv).small()),
+                                )
+                                .child(
+                                    zql_icon_button(("lc-del-idx", id), IconName::Trash)
+                                        .tooltip(LifecycleMsg::RemoveIndexTooltip.get(locale))
+                                        .disabled(is_busy)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.busy {
+                                                return;
+                                            }
+                                            this.sync_create_inputs(cx);
+                                            this.draft.drop_index(id);
+                                            this.idx_inputs.retain(|x| x.id != id);
+                                            cx.notify();
+                                        })),
+                                )
+                        });
 
                 let idx_empty = self.draft.indexes.is_empty().then(|| {
                     div()
@@ -1232,15 +1249,15 @@ impl Render for TableLifecyclePanel {
                                                     .overflow_hidden()
                                                     .flex()
                                                     .flex_col()
-                                                    .children(
-                                                        self.preview_statements.iter().map(|s| {
+                                                    .children(self.preview_statements.iter().map(
+                                                        |s| {
                                                             diff_line_row(
                                                                 diff_kind,
                                                                 format!("{s};"),
                                                                 &tokens,
                                                             )
-                                                        }),
-                                                    ),
+                                                        },
+                                                    )),
                                             )
                                         })
                                         .child(

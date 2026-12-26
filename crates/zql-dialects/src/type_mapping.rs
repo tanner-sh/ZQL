@@ -1,5 +1,5 @@
-use zql_core::DbType;
 use serde::{Deserialize, Serialize};
+use zql_core::DbType;
 
 /// Canonical database-agnostic type family for heterogeneous migration across all 11 dialects.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -153,10 +153,30 @@ pub fn normalize_type(raw: &str) -> CanonicalType {
             (CanonicalTypeKind::Double, None, None, None)
         }
         // ClickHouse Decimal32/64/128/256(S) take fixed precision and a single scale argument S
-        "decimal32" => (CanonicalTypeKind::Decimal, None, Some(9), Some(nums.first().copied().unwrap_or(0))),
-        "decimal64" => (CanonicalTypeKind::Decimal, None, Some(18), Some(nums.first().copied().unwrap_or(0))),
-        "decimal128" => (CanonicalTypeKind::Decimal, None, Some(38), Some(nums.first().copied().unwrap_or(0))),
-        "decimal256" => (CanonicalTypeKind::Decimal, None, Some(76), Some(nums.first().copied().unwrap_or(0))),
+        "decimal32" => (
+            CanonicalTypeKind::Decimal,
+            None,
+            Some(9),
+            Some(nums.first().copied().unwrap_or(0)),
+        ),
+        "decimal64" => (
+            CanonicalTypeKind::Decimal,
+            None,
+            Some(18),
+            Some(nums.first().copied().unwrap_or(0)),
+        ),
+        "decimal128" => (
+            CanonicalTypeKind::Decimal,
+            None,
+            Some(38),
+            Some(nums.first().copied().unwrap_or(0)),
+        ),
+        "decimal256" => (
+            CanonicalTypeKind::Decimal,
+            None,
+            Some(76),
+            Some(nums.first().copied().unwrap_or(0)),
+        ),
         "decimal" | "numeric" | "number" | "dec" | "money" | "smallmoney" => (
             CanonicalTypeKind::Decimal,
             None,
@@ -175,7 +195,12 @@ pub fn normalize_type(raw: &str) -> CanonicalType {
             if params_is_max || nums.is_empty() {
                 (CanonicalTypeKind::Text, None, None, None)
             } else {
-                (CanonicalTypeKind::Varchar, nums.first().copied(), None, None)
+                (
+                    CanonicalTypeKind::Varchar,
+                    nums.first().copied(),
+                    None,
+                    None,
+                )
             }
         }
         "text" | "tinytext" | "mediumtext" | "longtext" | "ntext" => {
@@ -188,7 +213,12 @@ pub fn normalize_type(raw: &str) -> CanonicalType {
             if params_is_max || nums.is_empty() {
                 (CanonicalTypeKind::Blob, None, None, None)
             } else {
-                (CanonicalTypeKind::Varbinary, nums.first().copied(), None, None)
+                (
+                    CanonicalTypeKind::Varbinary,
+                    nums.first().copied(),
+                    None,
+                    None,
+                )
             }
         }
         "blob" | "tinyblob" | "mediumblob" | "longblob" | "image" => {
@@ -198,17 +228,25 @@ pub fn normalize_type(raw: &str) -> CanonicalType {
         "time" | "time without time zone" | "time with time zone" | "timetz" => {
             (CanonicalTypeKind::Time, None, None, None)
         }
-        "datetime" | "datetime2" | "datetime64" | "smalldatetime" | "timestamp"
-        | "timestamp without time zone" => {
-            (CanonicalTypeKind::DateTime, None, None, None)
-        }
-        "timestamptz" | "timestamp with time zone" | "datetimeoffset" | "timestamp with local time zone" => {
-            (CanonicalTypeKind::TimestampTz, None, None, None)
-        }
+        "datetime"
+        | "datetime2"
+        | "datetime64"
+        | "smalldatetime"
+        | "timestamp"
+        | "timestamp without time zone" => (CanonicalTypeKind::DateTime, None, None, None),
+        "timestamptz"
+        | "timestamp with time zone"
+        | "datetimeoffset"
+        | "timestamp with local time zone" => (CanonicalTypeKind::TimestampTz, None, None, None),
         "json" | "jsonb" => (CanonicalTypeKind::Json, None, None, None),
         "uuid" | "uniqueidentifier" => (CanonicalTypeKind::Uuid, None, None, None),
         "xml" | "xmltype" => (CanonicalTypeKind::Xml, None, None, None),
-        _ => (CanonicalTypeKind::Unknown, nums.first().copied(), None, None),
+        _ => (
+            CanonicalTypeKind::Unknown,
+            nums.first().copied(),
+            None,
+            None,
+        ),
     };
 
     CanonicalType {
@@ -420,13 +458,22 @@ mod tests {
     fn normalizes_and_maps_across_dialects() {
         let dec = normalize_type("NUMBER(18, 2)");
         assert_eq!(dec.kind, CanonicalTypeKind::Decimal);
-        assert_eq!(map_type_to_dialect(&dec, DbType::PostgreSql), "NUMERIC(18,2)");
+        assert_eq!(
+            map_type_to_dialect(&dec, DbType::PostgreSql),
+            "NUMERIC(18,2)"
+        );
         assert_eq!(map_type_to_dialect(&dec, DbType::MySql), "DECIMAL(18,2)");
-        assert_eq!(map_type_to_dialect(&dec, DbType::ClickHouse), "Decimal(18,2)");
+        assert_eq!(
+            map_type_to_dialect(&dec, DbType::ClickHouse),
+            "Decimal(18,2)"
+        );
 
         let big_vc = normalize_type("VARCHAR(8000)");
         assert_eq!(map_type_to_dialect(&big_vc, DbType::Oracle), "CLOB");
-        assert_eq!(map_type_to_dialect(&big_vc, DbType::SqlServer), "NVARCHAR(MAX)");
+        assert_eq!(
+            map_type_to_dialect(&big_vc, DbType::SqlServer),
+            "NVARCHAR(MAX)"
+        );
         assert_eq!(map_type_to_dialect(&big_vc, DbType::Sqlite), "TEXT");
     }
 
@@ -461,7 +508,10 @@ mod tests {
         assert_eq!(my_big.kind, CanonicalTypeKind::Decimal);
         assert_eq!(my_big.precision, Some(20));
         assert_eq!(my_big.scale, Some(0));
-        assert_eq!(map_type_to_dialect(&my_big, DbType::PostgreSql), "NUMERIC(20,0)");
+        assert_eq!(
+            map_type_to_dialect(&my_big, DbType::PostgreSql),
+            "NUMERIC(20,0)"
+        );
 
         let my_dec = normalize_type("DECIMAL(12, 2) UNSIGNED");
         assert_eq!(my_dec.kind, CanonicalTypeKind::Decimal);
@@ -473,16 +523,32 @@ mod tests {
     fn p1_11_fixes_number_scale_unbounded_varchar_unsigned_overflow_and_timestamp_tz() {
         // NUMBER(p) without scale -> scale = 0 (never default 4 / invalid NUMERIC(3,4))
         let num3 = normalize_type("NUMBER(3)");
-        assert_eq!(map_type_to_dialect(&num3, DbType::PostgreSql), "NUMERIC(3,0)");
+        assert_eq!(
+            map_type_to_dialect(&num3, DbType::PostgreSql),
+            "NUMERIC(3,0)"
+        );
         assert_eq!(map_type_to_dialect(&num3, DbType::MySql), "DECIMAL(3,0)");
         let num10 = normalize_type("NUMBER(10)");
-        assert_eq!(map_type_to_dialect(&num10, DbType::PostgreSql), "NUMERIC(10,0)");
+        assert_eq!(
+            map_type_to_dialect(&num10, DbType::PostgreSql),
+            "NUMERIC(10,0)"
+        );
 
         // Unbounded VARCHAR(MAX) / NVARCHAR(MAX) / bare VARCHAR / ClickHouse String -> Text (no 255 truncation)
-        for raw in ["VARCHAR(MAX)", "NVARCHAR(MAX)", "VARCHAR", "CHARACTER VARYING", "String"] {
+        for raw in [
+            "VARCHAR(MAX)",
+            "NVARCHAR(MAX)",
+            "VARCHAR",
+            "CHARACTER VARYING",
+            "String",
+        ] {
             let ct = normalize_type(raw);
             assert_eq!(ct.kind, CanonicalTypeKind::Text, "{raw}");
-            assert_eq!(map_type_to_dialect(&ct, DbType::PostgreSql), "TEXT", "{raw}");
+            assert_eq!(
+                map_type_to_dialect(&ct, DbType::PostgreSql),
+                "TEXT",
+                "{raw}"
+            );
             assert_eq!(map_type_to_dialect(&ct, DbType::Oracle), "CLOB", "{raw}");
             assert_eq!(map_type_to_dialect(&ct, DbType::MySql), "LONGTEXT", "{raw}");
             assert_eq!(map_type_to_dialect(&ct, DbType::H2), "CLOB", "{raw}");
@@ -490,21 +556,42 @@ mod tests {
 
         // ClickHouse UInt64 and MySQL INT(11) UNSIGNED / TINYINT UNSIGNED / SMALLINT UNSIGNED
         let u64_t = normalize_type("UInt64");
-        assert_eq!(map_type_to_dialect(&u64_t, DbType::PostgreSql), "NUMERIC(20,0)");
+        assert_eq!(
+            map_type_to_dialect(&u64_t, DbType::PostgreSql),
+            "NUMERIC(20,0)"
+        );
         assert_eq!(map_type_to_dialect(&u64_t, DbType::Oracle), "NUMBER(20,0)");
-        assert_eq!(normalize_type("INT(11) UNSIGNED").kind, CanonicalTypeKind::BigInt);
-        assert_eq!(normalize_type("SMALLINT UNSIGNED").kind, CanonicalTypeKind::Int);
-        assert_eq!(normalize_type("TINYINT UNSIGNED").kind, CanonicalTypeKind::SmallInt);
+        assert_eq!(
+            normalize_type("INT(11) UNSIGNED").kind,
+            CanonicalTypeKind::BigInt
+        );
+        assert_eq!(
+            normalize_type("SMALLINT UNSIGNED").kind,
+            CanonicalTypeKind::Int
+        );
+        assert_eq!(
+            normalize_type("TINYINT UNSIGNED").kind,
+            CanonicalTypeKind::SmallInt
+        );
 
         // ClickHouse Decimal64(4) -> precision 18, scale 4 (not precision 4!)
         let ch_d64 = normalize_type("Decimal64(4)");
-        assert_eq!(map_type_to_dialect(&ch_d64, DbType::PostgreSql), "NUMERIC(18,4)");
+        assert_eq!(
+            map_type_to_dialect(&ch_d64, DbType::PostgreSql),
+            "NUMERIC(18,4)"
+        );
 
         // TIMESTAMP(6) WITH TIME ZONE preserves timezone (roundtrips own Oracle output!)
         let ts_tz = normalize_type("TIMESTAMP(6) WITH TIME ZONE");
         assert_eq!(ts_tz.kind, CanonicalTypeKind::TimestampTz);
-        assert_eq!(map_type_to_dialect(&ts_tz, DbType::PostgreSql), "TIMESTAMPTZ");
-        assert_eq!(map_type_to_dialect(&ts_tz, DbType::SqlServer), "DATETIMEOFFSET");
+        assert_eq!(
+            map_type_to_dialect(&ts_tz, DbType::PostgreSql),
+            "TIMESTAMPTZ"
+        );
+        assert_eq!(
+            map_type_to_dialect(&ts_tz, DbType::SqlServer),
+            "DATETIMEOFFSET"
+        );
         assert_eq!(
             map_type_to_dialect(&ts_tz, DbType::Oracle),
             "TIMESTAMP(6) WITH TIME ZONE"

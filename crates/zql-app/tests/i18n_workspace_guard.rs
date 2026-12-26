@@ -30,9 +30,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
     paths.sort();
     for path in paths {
         if path.is_dir() {
@@ -443,7 +441,10 @@ fn skip_cfg_test_item(tokens: &[Token], mut idx: usize) -> (usize, Option<String
     let mut probe = idx;
     if matches!(tokens.get(probe).map(|t| &t.kind), Some(TokenKind::Ident(id)) if id == "pub") {
         probe += 1;
-        if matches!(tokens.get(probe).map(|t| &t.kind), Some(TokenKind::Punct('('))) {
+        if matches!(
+            tokens.get(probe).map(|t| &t.kind),
+            Some(TokenKind::Punct('('))
+        ) {
             let mut p_depth = 0usize;
             while probe < tokens.len() {
                 match tokens[probe].kind {
@@ -467,7 +468,10 @@ fn skip_cfg_test_item(tokens: &[Token], mut idx: usize) -> (usize, Option<String
             kind: TokenKind::Ident(mod_name),
             ..
         }) = tokens.get(probe + 1)
-        && matches!(tokens.get(probe + 2).map(|t| &t.kind), Some(TokenKind::Punct(';')))
+        && matches!(
+            tokens.get(probe + 2).map(|t| &t.kind),
+            Some(TokenKind::Punct(';'))
+        )
     {
         return (probe + 3, Some(mod_name.clone()));
     }

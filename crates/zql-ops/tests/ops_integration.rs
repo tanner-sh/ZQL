@@ -1,29 +1,29 @@
 //! End-to-end live SQLite integration tests for all 9 operational domains in `zql-ops`.
 
-#[path = "ops_integration/runtime_regressions.rs"]
-mod runtime_regressions;
 #[path = "ops_integration/data_safety.rs"]
 mod data_safety;
+#[path = "ops_integration/runtime_regressions.rs"]
+mod runtime_regressions;
 
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 use zql_core::{
     CellValue, ConnectionRequest, DbType, Environment, ErrorCode, ExportFormat, ImportConflictMode,
     ScriptEofAction, ScriptTransactionMode,
 };
 use zql_ops::{
     AppServices, CommandWindowRequest, DataDiffRequest, DataSearchRequest, DataTransferRequest,
-    DirectMigrationRequest, ExportArtifactRequest, ImportArtifactRequest, ZqlPackageReader,
-    ZqlPackageWriter, ZqlbCell, ZqlbPartReader, ZqlbPartWriter, MigrationAssessRequest,
+    DirectMigrationRequest, ExportArtifactRequest, ImportArtifactRequest, MigrationAssessRequest,
     MigrationConflictMode, MigrationOptions, OperationKind, PackageSchema, RestoreStartRequest,
     ScheduledQueryCreateRequest, SchemaDiffRequest, SqlFileSubmitRequest, StreamingSqlFileReader,
-    VerificationLevel, accumulate_rows_digest, has_precompressed_magic, is_valid_sql_decimal,
+    VerificationLevel, ZqlPackageReader, ZqlPackageWriter, ZqlbCell, ZqlbPartReader,
+    ZqlbPartWriter, accumulate_rows_digest, has_precompressed_magic, is_valid_sql_decimal,
     preview_cron_schedule, should_compress_payload,
 };
 use zql_store::{AppHome, AuditLogQuery, BackupTaskRequest, CryptoService, Store};
-use std::collections::BTreeMap;
-use std::io::Cursor;
-use std::path::PathBuf;
-use std::sync::Arc;
-use tokio_util::sync::CancellationToken;
 
 struct TestEnv {
     root: PathBuf,
@@ -159,8 +159,15 @@ async fn backup_verify_and_restore_lifecycle() {
     let latest = env.services.store.get_backup_task(task.id).unwrap();
     assert_eq!(latest.last_status.as_deref(), Some("SUCCESS"));
     assert_eq!(latest.last_file_path, hist.file_path);
-    assert_eq!(env.services.store.get_backup_history(hist.id).unwrap(), hist);
-    assert!(hist.checksum_sha256.as_deref().is_some_and(|c| c.len() == 64));
+    assert_eq!(
+        env.services.store.get_backup_history(hist.id).unwrap(),
+        hist
+    );
+    assert!(
+        hist.checksum_sha256
+            .as_deref()
+            .is_some_and(|c| c.len() == 64)
+    );
     let backup_path = hist.file_path.clone().expect("backup file path");
     assert!(std::path::Path::new(&backup_path).exists());
 
@@ -204,7 +211,11 @@ async fn backup_verify_and_restore_lifecycle() {
         .services
         .ops
         .restore
-        .preflight(std::path::Path::new(&upload.file_path), dst_id, Some("sqlite"))
+        .preflight(
+            std::path::Path::new(&upload.file_path),
+            dst_id,
+            Some("sqlite"),
+        )
         .expect("preflight");
     assert!(preflight.valid);
     assert!(preflight.statement_count >= 2);
@@ -284,7 +295,10 @@ async fn sql_file_streaming_and_command_window_modes() {
         .expect("execute sql file");
     assert_eq!(exec_rec.status, "SUCCESS");
     assert_eq!(exec_rec.statement_done, 3);
-    assert_eq!(env.query(conn_id, "SELECT COUNT(*) FROM items").await[0][0], CellValue::Int(2));
+    assert_eq!(
+        env.query(conn_id, "SELECT COUNT(*) FROM items").await[0][0],
+        CellValue::Int(2)
+    );
 
     // SCRIPT tx + ROLLBACK on EOF must roll back inserted row
     let rb_path = env.root.join("rollback.sql");
@@ -308,7 +322,10 @@ async fn sql_file_streaming_and_command_window_modes() {
         .await
         .expect("execute rollback file");
     assert_eq!(rb_rec.status, "SUCCESS");
-    assert_eq!(env.query(conn_id, "SELECT COUNT(*) FROM items").await[0][0], CellValue::Int(2));
+    assert_eq!(
+        env.query(conn_id, "SELECT COUNT(*) FROM items").await[0][0],
+        CellValue::Int(2)
+    );
 
     // Command Window: STOP mode stops on error
     let stop_view = env
@@ -329,7 +346,11 @@ async fn sql_file_streaming_and_command_window_modes() {
     assert_eq!(stop_view.execution.status, "FAILED");
     assert_eq!(stop_view.job.failed_count, 1);
     assert_eq!(stop_view.logs.len(), 2);
-    assert_eq!(env.query(conn_id, "SELECT COUNT(*) FROM items WHERE id = 11").await[0][0], CellValue::Int(0));
+    assert_eq!(
+        env.query(conn_id, "SELECT COUNT(*) FROM items WHERE id = 11")
+            .await[0][0],
+        CellValue::Int(0)
+    );
 
     // Command Window: CONTINUE mode continues after error
     let cont_view = env
@@ -338,7 +359,9 @@ async fn sql_file_streaming_and_command_window_modes() {
         .sql_file
         .run_command_window(&CommandWindowRequest {
             connection_id: conn_id,
-            script: "INSERT INTO missing_tbl VALUES (1);\nINSERT INTO items VALUES (12, 'continued');".into(),
+            script:
+                "INSERT INTO missing_tbl VALUES (1);\nINSERT INTO items VALUES (12, 'continued');"
+                    .into(),
             delimiter: None,
             on_error: "CONTINUE".into(),
             production_confirmation: None,
@@ -348,7 +371,11 @@ async fn sql_file_streaming_and_command_window_modes() {
         .await
         .expect("command window continue");
     assert_eq!(cont_view.logs.len(), 2);
-    assert_eq!(env.query(conn_id, "SELECT COUNT(*) FROM items WHERE id = 12").await[0][0], CellValue::Int(1));
+    assert_eq!(
+        env.query(conn_id, "SELECT COUNT(*) FROM items WHERE id = 12")
+            .await[0][0],
+        CellValue::Int(1)
+    );
 }
 
 #[tokio::test]
@@ -357,10 +384,16 @@ async fn scheduled_query_guards_export_and_pruning() {
     let (dev_id, _) = env.create_sqlite_conn("dev_q", Environment::Dev, false);
     let (prod_id, _) = env.create_sqlite_conn("prod_q", Environment::Prod, false);
 
-    env.exec(dev_id, "CREATE TABLE metrics (id INTEGER PRIMARY KEY, val TEXT)")
-        .await;
-    env.exec(dev_id, "INSERT INTO metrics VALUES (1, 'alpha'), (2, 'beta')")
-        .await;
+    env.exec(
+        dev_id,
+        "CREATE TABLE metrics (id INTEGER PRIMARY KEY, val TEXT)",
+    )
+    .await;
+    env.exec(
+        dev_id,
+        "INSERT INTO metrics VALUES (1, 'alpha'), (2, 'beta')",
+    )
+    .await;
 
     // Non-SELECT rejected
     let dml_err = env
@@ -433,7 +466,11 @@ async fn scheduled_query_guards_export_and_pruning() {
         .await
         .expect("run scheduled query");
     assert_eq!(run.status, "SUCCESS");
-    assert!(run.file_path.as_deref().is_some_and(|p| std::path::Path::new(p).exists()));
+    assert!(
+        run.file_path
+            .as_deref()
+            .is_some_and(|p| std::path::Path::new(p).exists())
+    );
 
     let latest = env.services.store.get_scheduled_query(task.id).unwrap();
     assert_eq!(latest.last_status.as_deref(), Some("SUCCESS"));
@@ -448,12 +485,17 @@ async fn scheduled_query_guards_export_and_pruning() {
     );
     std::fs::remove_dir_all(&export_dir).unwrap();
     std::fs::write(&export_dir, "blocked").unwrap();
-    let failed = env.services.ops.scheduled_query.run_now(&task, "tester").await.unwrap();
+    let failed = env
+        .services
+        .ops
+        .scheduled_query
+        .run_now(&task, "tester")
+        .await
+        .unwrap();
     assert_eq!(failed.status, "FAILED");
     let latest = env.services.store.get_scheduled_query(task.id).unwrap();
     assert_eq!(latest.last_status.as_deref(), Some("FAILED"));
     assert_eq!(latest.last_file, run.file_name);
-
 }
 
 #[tokio::test]
@@ -462,13 +504,19 @@ async fn schema_diff_and_snapshots_dedup_and_drift() {
     let (src_id, _) = env.create_sqlite_conn("schema_src", Environment::Dev, false);
     let (dst_id, _) = env.create_sqlite_conn("schema_dst", Environment::Dev, false);
 
-    env.exec(src_id, "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT)")
-        .await;
+    env.exec(
+        src_id,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT)",
+    )
+    .await;
     env.exec(src_id, "CREATE TABLE only_in_src (id INTEGER PRIMARY KEY)")
         .await;
 
-    env.exec(dst_id, "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
-        .await;
+    env.exec(
+        dst_id,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)",
+    )
+    .await;
     env.exec(dst_id, "CREATE TABLE only_in_dst (id INTEGER PRIMARY KEY)")
         .await;
 
@@ -511,8 +559,13 @@ async fn schema_diff_and_snapshots_dedup_and_drift() {
     assert_eq!(snap1.snapshot.id, snap2.snapshot.id);
 
     // Mutate schema -> drift detects change, emits NO rollback DDL
-    env.exec(src_id, "ALTER TABLE users ADD COLUMN phone TEXT").await;
-    env.services.engine.metadata.invalidate_connection(src_id).await;
+    env.exec(src_id, "ALTER TABLE users ADD COLUMN phone TEXT")
+        .await;
+    env.services
+        .engine
+        .metadata
+        .invalidate_connection(src_id)
+        .await;
 
     let drift = env
         .services
@@ -535,7 +588,8 @@ async fn data_diff_pk_hash_binary_skip_and_no_delete_default() {
     let (src_id, _) = env.create_sqlite_conn("dd_src", Environment::Dev, false);
     let (dst_id, _) = env.create_sqlite_conn("dd_dst", Environment::Dev, false);
 
-    let ddl = "CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT, balance INTEGER, avatar BLOB)";
+    let ddl =
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT, balance INTEGER, avatar BLOB)";
     env.exec(src_id, ddl).await;
     env.exec(dst_id, ddl).await;
 
@@ -566,7 +620,11 @@ async fn data_diff_pk_hash_binary_skip_and_no_delete_default() {
     assert_eq!(res.modified_count, 1);
     assert_eq!(res.source_only_count, 1);
     assert_eq!(res.target_only_count, 1);
-    assert!(res.skipped_columns.iter().any(|c| c.eq_ignore_ascii_case("avatar")));
+    assert!(
+        res.skipped_columns
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("avatar"))
+    );
     assert!(!res.warnings.is_empty());
     assert!(res.sync_script.contains("INSERT INTO"));
     assert!(res.sync_script.contains("UPDATE "));
@@ -581,8 +639,11 @@ async fn schema_export_fk_topological_order_and_data_search_limits() {
     let env = TestEnv::new("export-search");
     let (conn_id, _) = env.create_sqlite_conn("topo_db", Environment::Dev, false);
 
-    env.exec(conn_id, "CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT)")
-        .await;
+    env.exec(
+        conn_id,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT)",
+    )
+    .await;
     env.exec(
         conn_id,
         "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id), memo TEXT)",
@@ -633,7 +694,12 @@ async fn schema_export_fk_topological_order_and_data_search_limits() {
         .expect("full search");
     assert!(full_search.complete);
     assert_eq!(full_search.hits.len(), 2);
-    assert!(full_search.hits.iter().all(|h| h.drill_down_sql.contains("SELECT")));
+    assert!(
+        full_search
+            .hits
+            .iter()
+            .all(|h| h.drill_down_sql.contains("SELECT"))
+    );
 
     // Hard limit enforcement: max_tables=1 must set complete=false and populate stop_reason
     let limited_search = env
@@ -657,8 +723,11 @@ async fn schema_export_fk_topological_order_and_data_search_limits() {
 
     // Default unlimited search (None / Some(0)): returns >20 rows per table without truncation
     for i in 2..=30 {
-        env.exec(conn_id, &format!("INSERT INTO users VALUES ({i}, 'needle_user_{i}')"))
-            .await;
+        env.exec(
+            conn_id,
+            &format!("INSERT INTO users VALUES ({i}, 'needle_user_{i}')"),
+        )
+        .await;
     }
     let unlimited = env
         .services
@@ -730,8 +799,11 @@ async fn data_transfer_preserves_null_vs_empty_and_audits_both_ends() {
     let ddl = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)";
     env.exec(src_id, ddl).await;
     env.exec(dst_id, ddl).await;
-    env.exec(src_id, "INSERT INTO notes VALUES (1, NULL), (2, ''), (3, 'hello')")
-        .await;
+    env.exec(
+        src_id,
+        "INSERT INTO notes VALUES (1, NULL), (2, ''), (3, 'hello')",
+    )
+    .await;
 
     let res = env
         .services
@@ -803,8 +875,8 @@ async fn zqlpkg_binary_format_and_heterogeneous_migration_full_lifecycle() {
         ZqlbCell::StreamClob("clob-data-".repeat(8_000)),
     ];
 
-    let mut part_writer = ZqlbPartWriter::new(Vec::<u8>::new(), sample_row.len() as u32)
-        .expect("create part writer");
+    let mut part_writer =
+        ZqlbPartWriter::new(Vec::<u8>::new(), sample_row.len() as u32).expect("create part writer");
     part_writer.write_row(&sample_row).expect("write row");
     let (buf, rows_written, _) = part_writer.finish().expect("finish part");
     assert_eq!(rows_written, 1);
@@ -824,8 +896,8 @@ async fn zqlpkg_binary_format_and_heterogeneous_migration_full_lifecycle() {
     assert!(!should_compress_payload(&fake_jpeg));
 
     // Cron preview helper
-    let next_5 = preview_cron_schedule("0 2 * * *", Some("Asia/Shanghai"), 5)
-        .expect("preview cron");
+    let next_5 =
+        preview_cron_schedule("0 2 * * *", Some("Asia/Shanghai"), 5).expect("preview cron");
     assert_eq!(next_5.len(), 5);
 
     // 2. Full live SQLite Direct migration + Export .zqlpkg + Import .zqlpkg + L3_FULL_HASH + Markdown
@@ -955,7 +1027,9 @@ async fn zqlpkg_binary_format_and_heterogeneous_migration_full_lifecycle() {
 
     let mut pkg_reader =
         ZqlPackageReader::open(std::path::Path::new(&artifact.file_path)).expect("open zqlpkg");
-    pkg_reader.verify_checksums().expect("verify zqlpkg checksums");
+    pkg_reader
+        .verify_checksums()
+        .expect("verify zqlpkg checksums");
 
     let imported = env
         .services
@@ -982,7 +1056,10 @@ async fn zqlpkg_binary_format_and_heterogeneous_migration_full_lifecycle() {
     assert_eq!(imported.job.verify_status.as_deref(), Some("PASSED"));
 
     let imported_parents = env
-        .query(pkg_dst_id, "SELECT id, title, note FROM parents ORDER BY id")
+        .query(
+            pkg_dst_id,
+            "SELECT id, title, note FROM parents ORDER BY id",
+        )
         .await;
     assert_eq!(imported_parents[0][2], CellValue::Null);
     assert_eq!(imported_parents[1][2], CellValue::from(""));
@@ -995,13 +1072,25 @@ async fn coordinator_raii_guard_never_leaks_on_drop() {
 
     {
         let _guard = coord
-            .register_guarded("backup:leak-test", OperationKind::Backup, Some(42), "test", 10)
+            .register_guarded(
+                "backup:leak-test",
+                OperationKind::Backup,
+                Some(42),
+                "test",
+                10,
+            )
             .await
             .expect("register guarded");
         assert!(coord.has_active_tasks().await);
         // Same connection second backup must be blocked while guard is alive
         let dup = coord
-            .register_guarded("backup:leak-test-2", OperationKind::Backup, Some(42), "dup", 10)
+            .register_guarded(
+                "backup:leak-test-2",
+                OperationKind::Backup,
+                Some(42),
+                "dup",
+                10,
+            )
             .await;
         assert!(dup.is_err());
         // Drop `_guard` without calling `finish()` (simulating early `?` error)
@@ -1010,7 +1099,13 @@ async fn coordinator_raii_guard_never_leaks_on_drop() {
     assert!(!coord.has_active_tasks().await);
     // Subsequent backup on connection 42 must succeed cleanly
     let guard2 = coord
-        .register_guarded("backup:after-drop", OperationKind::Backup, Some(42), "ok", 10)
+        .register_guarded(
+            "backup:after-drop",
+            OperationKind::Backup,
+            Some(42),
+            "ok",
+            10,
+        )
         .await
         .expect("re-register after drop");
     guard2.finish();
@@ -1022,8 +1117,11 @@ async fn sql_file_streaming_splitter_unscoped_trailing_and_utf16le() {
     let env = TestEnv::new("sql-streaming-fixes");
     let (conn_id, _) = env.create_sqlite_conn("stream_db", Environment::Dev, false);
 
-    env.exec(conn_id, "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)")
-        .await;
+    env.exec(
+        conn_id,
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)",
+    )
+    .await;
     env.exec(conn_id, "INSERT INTO docs VALUES (1, 'keep_me')")
         .await;
 
@@ -1049,7 +1147,10 @@ async fn sql_file_streaming_splitter_unscoped_trailing_and_utf16le() {
         .await
         .expect_err("unscoped trailing DELETE must return 409 preflight error");
     assert_eq!(danger_err.status, 409);
-    assert_eq!(danger_err.code, ErrorCode::UnscopedMutationConfirmationRequired);
+    assert_eq!(
+        danger_err.code,
+        ErrorCode::UnscopedMutationConfirmationRequired
+    );
     assert_eq!(
         env.query(conn_id, "SELECT COUNT(*) FROM docs").await[0][0],
         CellValue::Int(1),
@@ -1113,7 +1214,8 @@ async fn sql_file_streaming_splitter_unscoped_trailing_and_utf16le() {
     assert_eq!(u16_rec.status, "SUCCESS");
     assert_eq!(u16_rec.detected_charset, "UTF-16LE");
     assert_eq!(
-        env.query(conn_id, "SELECT body FROM docs WHERE id = 4").await[0][0],
+        env.query(conn_id, "SELECT body FROM docs WHERE id = 4")
+            .await[0][0],
         CellValue::String("utf16_ok".into())
     );
 
@@ -1178,9 +1280,15 @@ async fn restore_transactional_rollback_and_namespace_mapping() {
         .expect("execute failing restore");
     assert_eq!(job.status, "FAILED");
     let tables = env
-        .query(dst_id, "SELECT name FROM sqlite_master WHERE type='table' AND name='t_tx'")
+        .query(
+            dst_id,
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='t_tx'",
+        )
         .await;
-    assert!(tables.is_empty(), "transactional restore must roll back partial DDL/DML");
+    assert!(
+        tables.is_empty(),
+        "transactional restore must roll back partial DDL/DML"
+    );
     assert!(!env.services.ops.has_active_tasks().await);
 
     // Namespace mapping rewrites `"legacy".` -> `"main".` cleanly
@@ -1226,12 +1334,36 @@ async fn migration_exact_prod_confirm_decimal_injection_and_cross_dialect_l3_has
 
     // 2. Cross-dialect L3 canonicalization matches equivalent numeric/bool/decimal types regardless of row order
     let rows_a = vec![
-        vec![CellValue::Bool(true), CellValue::Float(12.5), CellValue::Int(100), CellValue::String("007".into()), CellValue::Null],
-        vec![CellValue::Bool(false), CellValue::Int(0), CellValue::String("".into()), CellValue::String("abc".into()), CellValue::Int(1)],
+        vec![
+            CellValue::Bool(true),
+            CellValue::Float(12.5),
+            CellValue::Int(100),
+            CellValue::String("007".into()),
+            CellValue::Null,
+        ],
+        vec![
+            CellValue::Bool(false),
+            CellValue::Int(0),
+            CellValue::String("".into()),
+            CellValue::String("abc".into()),
+            CellValue::Int(1),
+        ],
     ];
     let rows_b = vec![
-        vec![CellValue::Int(0), CellValue::String("-0.00".into()), CellValue::String("".into()), CellValue::String("abc".into()), CellValue::String("1.0".into())],
-        vec![CellValue::Int(1), CellValue::String("12.5000".into()), CellValue::String("100.00".into()), CellValue::String("007".into()), CellValue::Null],
+        vec![
+            CellValue::Int(0),
+            CellValue::String("-0.00".into()),
+            CellValue::String("".into()),
+            CellValue::String("abc".into()),
+            CellValue::String("1.0".into()),
+        ],
+        vec![
+            CellValue::Int(1),
+            CellValue::String("12.5000".into()),
+            CellValue::String("100.00".into()),
+            CellValue::String("007".into()),
+            CellValue::Null,
+        ],
     ];
     assert_eq!(
         accumulate_rows_digest(&rows_a),
@@ -1254,8 +1386,11 @@ async fn migration_exact_prod_confirm_decimal_injection_and_cross_dialect_l3_has
     let (prod_id, _) = env.create_sqlite_conn("prod-core-db", Environment::Prod, false);
     let (dev_dst_id, _) = env.create_sqlite_conn("mig_sec_dst", Environment::Dev, false);
 
-    env.exec(src_id, "CREATE TABLE t1 (id INTEGER PRIMARY KEY, amt NUMERIC)")
-        .await;
+    env.exec(
+        src_id,
+        "CREATE TABLE t1 (id INTEGER PRIMARY KEY, amt NUMERIC)",
+    )
+    .await;
     env.exec(src_id, "INSERT INTO t1 VALUES (1, 10.5)").await;
 
     // Even with production_confirmed=true, missing exact connection name MUST fail!
@@ -1315,8 +1450,9 @@ async fn migration_exact_prod_confirm_decimal_injection_and_cross_dialect_l3_has
         .object_detail(src_id, Some("main"), "t1")
         .await
         .expect("detail");
-    let mut pkg_w = ZqlPackageWriter::create(&bad_pkg_path, DbType::Sqlite, None, Some("main".into()))
-        .expect("create bad pkg");
+    let mut pkg_w =
+        ZqlPackageWriter::create(&bad_pkg_path, DbType::Sqlite, None, Some("main".into()))
+            .expect("create bad pkg");
     pkg_w
         .write_schema(&PackageSchema {
             source_db_type: DbType::Sqlite,
@@ -1347,7 +1483,9 @@ async fn migration_exact_prod_confirm_decimal_injection_and_cross_dialect_l3_has
             storage_profile_id: None,
             remote_path: None,
             file_size: std::fs::metadata(&bad_pkg_path).unwrap().len() as i64,
-            checksum: zql_ops::migration::package::hex_sha256(&std::fs::read(&bad_pkg_path).unwrap()),
+            checksum: zql_ops::migration::package::hex_sha256(
+                &std::fs::read(&bad_pkg_path).unwrap(),
+            ),
             source_db_type: "sqlite".into(),
             source_version: None,
             source_schema: Some("main".into()),
@@ -1383,9 +1521,8 @@ async fn migration_exact_prod_confirm_decimal_injection_and_cross_dialect_l3_has
     assert_eq!(imp.job.status, "FAILED");
     assert_eq!(imp.job.failed_items, 1);
     assert_eq!(imp.items[0].status, "FAILED");
-    let expected_dec_err = zql_ops::i18n::migration::format_invalid_decimal_literal(
-        "1); DROP TABLE t1;--",
-    );
+    let expected_dec_err =
+        zql_ops::i18n::migration::format_invalid_decimal_literal("1); DROP TABLE t1;--");
     assert_eq!(
         imp.items[0].error_message.as_deref(),
         Some(expected_dec_err.as_str()),
@@ -1395,18 +1532,21 @@ async fn migration_exact_prod_confirm_decimal_injection_and_cross_dialect_l3_has
     for &locale in zql_core::i18n::Locale::ALL {
         let loc_imp = zql_ops::i18n::with_locale_async(
             locale,
-            env.services.ops.migration.import_from_artifact(ImportArtifactRequest {
-                artifact_id: art.id,
-                target_connection_id: dev_dst_id,
-                target_schema: Some("main".into()),
-                tables: vec![],
-                conflict_mode: MigrationConflictMode::Recreate,
-                options: MigrationOptions {
-                    verification_level: VerificationLevel::None,
-                    ..Default::default()
-                },
-                actor: "tester".into(),
-            }),
+            env.services
+                .ops
+                .migration
+                .import_from_artifact(ImportArtifactRequest {
+                    artifact_id: art.id,
+                    target_connection_id: dev_dst_id,
+                    target_schema: Some("main".into()),
+                    tables: vec![],
+                    conflict_mode: MigrationConflictMode::Recreate,
+                    options: MigrationOptions {
+                        verification_level: VerificationLevel::None,
+                        ..Default::default()
+                    },
+                    actor: "tester".into(),
+                }),
         )
         .await
         .expect("run import");
@@ -1414,7 +1554,10 @@ async fn migration_exact_prod_confirm_decimal_injection_and_cross_dialect_l3_has
         let exp = zql_core::i18n::with_locale(locale, || {
             zql_ops::i18n::migration::format_invalid_decimal_literal("1); DROP TABLE t1;--")
         });
-        assert_eq!(loc_imp.items[0].error_message.as_deref(), Some(exp.as_str()));
+        assert_eq!(
+            loc_imp.items[0].error_message.as_deref(),
+            Some(exp.as_str())
+        );
         if locale == zql_core::i18n::Locale::En {
             assert!(!zql_core::i18n::contains_cjk(&exp));
         }
@@ -1442,15 +1585,22 @@ async fn qa_regressions_bug11_bug15_bug25_sql_file_migration_and_zqlb_limits() {
     let (prod_src_id, _) = env.create_sqlite_conn("prod-src-db", Environment::Prod, false);
     let (dev_dst_id, _) = env.create_sqlite_conn("dev-dst-db", Environment::Dev, false);
 
-    env.exec(prod_src_id, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
-        .await;
-    env.exec(prod_src_id, "INSERT INTO items VALUES (1, 'alpha'), (2, 'beta')")
-        .await;
+    env.exec(
+        prod_src_id,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)",
+    )
+    .await;
+    env.exec(
+        prod_src_id,
+        "INSERT INTO items VALUES (1, 'alpha'), (2, 'beta')",
+    )
+    .await;
 
     // BUG-11c: StreamingSqlFileReader handles Chinese comments without UTF-8 boundary panic
     let utf8_sql_path = env.root.join("cn_comment.sql");
     std::fs::write(&utf8_sql_path, "-- a中文注释测试\nSELECT 1;\n").unwrap();
-    let (mut reader, _) = StreamingSqlFileReader::open(&utf8_sql_path, DbType::MySql, None).unwrap();
+    let (mut reader, _) =
+        StreamingSqlFileReader::open(&utf8_sql_path, DbType::MySql, None).unwrap();
     let first = reader.next_statement().unwrap().unwrap();
     assert_eq!(first.sql, "SELECT 1");
 
@@ -1889,9 +2039,15 @@ async fn wave2_startup_recovery_cleanup_and_config_archive_options() {
         .expect("recover interrupted jobs");
     assert_eq!(report.backup_histories, 1);
     assert!(report.has_recovered());
-    assert!(!staging_path.exists(), "residual backup file must be removed");
+    assert!(
+        !staging_path.exists(),
+        "residual backup file must be removed"
+    );
     assert!(!part_path.exists(), "residual .part file must be removed");
-    assert!(!cached_file.exists(), "restore cache must be swept on startup");
+    assert!(
+        !cached_file.exists(),
+        "restore cache must be swept on startup"
+    );
     assert!(
         !std::path::Path::new(&expired_upload.file_path).exists(),
         "expired restore upload file must be deleted"
@@ -1943,8 +2099,11 @@ async fn wave2_restore_preflight_conflict_modes_cache_and_retention_pruning() {
     let (dst_id, _) = env.create_sqlite_conn("bk_dst", Environment::Dev, false);
     let (prod_id, _) = env.create_sqlite_conn("bk_prod", Environment::Prod, false);
 
-    env.exec(src_id, "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
-        .await;
+    env.exec(
+        src_id,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)",
+    )
+    .await;
     env.exec(src_id, "INSERT INTO items VALUES (1, 'one'), (2, 'two')")
         .await;
 
@@ -2005,14 +2164,41 @@ async fn wave2_restore_preflight_conflict_modes_cache_and_retention_pruning() {
         )
         .unwrap();
 
-    let h1 = env.services.ops.backup.run_task(task.id, "tester").await.unwrap();
-    let h2 = env.services.ops.backup.run_task(task.id, "tester").await.unwrap();
-    let h3 = env.services.ops.backup.run_task(task.id, "tester").await.unwrap();
+    let h1 = env
+        .services
+        .ops
+        .backup
+        .run_task(task.id, "tester")
+        .await
+        .unwrap();
+    let h2 = env
+        .services
+        .ops
+        .backup
+        .run_task(task.id, "tester")
+        .await
+        .unwrap();
+    let h3 = env
+        .services
+        .ops
+        .backup
+        .run_task(task.id, "tester")
+        .await
+        .unwrap();
     assert_eq!(h3.status, "SUCCESS");
     assert_eq!(h3.upload_status.as_deref(), Some("UPLOADED"));
     // Retention count=2 should have pruned h1 from BOTH remote_dir AND DB history!
-    let remaining_hist = env.services.ops.backup.list_history(Some(task.id), 20).unwrap();
-    assert_eq!(remaining_hist.len(), 2, "retention_count=2 must prune oldest DB history");
+    let remaining_hist = env
+        .services
+        .ops
+        .backup
+        .list_history(Some(task.id), 20)
+        .unwrap();
+    assert_eq!(
+        remaining_hist.len(),
+        2,
+        "retention_count=2 must prune oldest DB history"
+    );
     assert!(
         !std::path::Path::new(h1.remote_path.as_deref().unwrap()).exists(),
         "pruned remote backup file must be deleted"
@@ -2037,11 +2223,17 @@ async fn wave2_restore_preflight_conflict_modes_cache_and_retention_pruning() {
         .await
         .expect("materialize cached 2");
     assert_eq!(cached1, cached2);
-    assert_eq!(std::fs::metadata(&cached2).unwrap().modified().unwrap(), mtime1);
+    assert_eq!(
+        std::fs::metadata(&cached2).unwrap().modified().unwrap(),
+        mtime1
+    );
 
     // Pre-create conflicting table on target DB with row 100
-    env.exec(dst_id, "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
-        .await;
+    env.exec(
+        dst_id,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)",
+    )
+    .await;
     env.exec(dst_id, "INSERT INTO items VALUES (100, 'existing')")
         .await;
 
@@ -2083,7 +2275,10 @@ async fn wave2_restore_preflight_conflict_modes_cache_and_retention_pruning() {
         .await
         .expect("append restore");
     assert_eq!(append_job.status, "SUCCESS");
-    assert!(!cached1.exists(), "restore cache entry must be removed after restore completes");
+    assert!(
+        !cached1.exists(),
+        "restore cache entry must be removed after restore completes"
+    );
     assert_eq!(
         env.query(dst_id, "SELECT COUNT(*) FROM items").await[0][0],
         CellValue::Int(3)
@@ -2216,7 +2411,10 @@ async fn wave2_native_restore_pg_and_oracle_parfile_no_password_in_argv() {
 
     let dump_path = env.root.join("sample.dump");
     std::fs::write(&dump_path, b"PGDMP\x01\x0e\x00mock-custom-dump").unwrap();
-    assert_eq!(zql_ops::detect_restore_file_format(&dump_path, None), "PG_DUMP");
+    assert_eq!(
+        zql_ops::detect_restore_file_format(&dump_path, None),
+        "PG_DUMP"
+    );
 
     // P1-14: Disallowed executable basename must be rejected before spawning
     let bad_err = env
@@ -2286,7 +2484,10 @@ async fn wave2_native_restore_pg_and_oracle_parfile_no_password_in_argv() {
     assert!(recorded_pg.contains("--clean"));
     assert!(recorded_pg.contains("--if-exists"));
     assert!(recorded_pg.contains("--no-owner"));
-    assert!(!recorded_pg.contains("PgSecret!99"), "password must never appear in argv");
+    assert!(
+        !recorded_pg.contains("PgSecret!99"),
+        "password must never appear in argv"
+    );
 
     // Mock Oracle imp binary verifying parfile usage & zero password in argv
     let ora_log = env.root.join("ora_imp_args.txt");
@@ -2344,7 +2545,10 @@ async fn wave2_native_restore_pg_and_oracle_parfile_no_password_in_argv() {
         .lines()
         .find_map(|l| l.strip_prefix("parfile="))
         .unwrap();
-    assert!(!std::path::Path::new(par_line).exists(), "Oracle parfile must be deleted on exit");
+    assert!(
+        !std::path::Path::new(par_line).exists(),
+        "Oracle parfile must be deleted on exit"
+    );
 }
 
 #[tokio::test]
@@ -2352,8 +2556,11 @@ async fn wave2_snapshots_pruning_drift_direction_and_expanded_audit_actions() {
     let env = TestEnv::new("wave2-snap-drift");
     let (conn_id, _) = env.create_sqlite_conn("snap_db", Environment::Dev, false);
 
-    env.exec(conn_id, "CREATE TABLE keep_tbl (id INTEGER PRIMARY KEY, val TEXT)")
-        .await;
+    env.exec(
+        conn_id,
+        "CREATE TABLE keep_tbl (id INTEGER PRIMARY KEY, val TEXT)",
+    )
+    .await;
     env.exec(conn_id, "CREATE TABLE dropped_tbl (id INTEGER PRIMARY KEY)")
         .await;
 
@@ -2374,12 +2581,22 @@ async fn wave2_snapshots_pruning_drift_direction_and_expanded_audit_actions() {
         .unwrap();
 
     // Evolve schema: add table, drop table, alter table + log SQL_FILE_START audit event
-    env.exec(conn_id, "CREATE TABLE added_tbl (id INTEGER PRIMARY KEY, note TEXT)")
-        .await;
+    env.exec(
+        conn_id,
+        "CREATE TABLE added_tbl (id INTEGER PRIMARY KEY, note TEXT)",
+    )
+    .await;
     env.exec(conn_id, "DROP TABLE dropped_tbl").await;
-    env.exec(conn_id, "ALTER TABLE keep_tbl ADD COLUMN extra INTEGER DEFAULT 0")
+    env.exec(
+        conn_id,
+        "ALTER TABLE keep_tbl ADD COLUMN extra INTEGER DEFAULT 0",
+    )
+    .await;
+    env.services
+        .engine
+        .metadata
+        .invalidate_connection(conn_id)
         .await;
-    env.services.engine.metadata.invalidate_connection(conn_id).await;
 
     let _ = env
         .services
@@ -2418,7 +2635,10 @@ async fn wave2_snapshots_pruning_drift_direction_and_expanded_audit_actions() {
             .any(|it| it.table_name == "dropped_tbl" && it.status == "REMOVED")
     );
     assert!(
-        drift.audit_events.iter().any(|e| e.action == "SQL_FILE_START"),
+        drift
+            .audit_events
+            .iter()
+            .any(|e| e.action == "SQL_FILE_START"),
         "expanded drift audit actions must include SQL_FILE_START"
     );
 
@@ -2432,7 +2652,11 @@ async fn wave2_snapshots_pruning_drift_direction_and_expanded_audit_actions() {
         .unwrap();
     env.exec(conn_id, "CREATE TABLE third_tbl (id INTEGER PRIMARY KEY)")
         .await;
-    env.services.engine.metadata.invalidate_connection(conn_id).await;
+    env.services
+        .engine
+        .metadata
+        .invalidate_connection(conn_id)
+        .await;
     let (_, _, _) = env
         .services
         .ops
@@ -2490,7 +2714,10 @@ async fn wave2_schema_diff_options_data_diff_truncation_search_and_two_stage_tra
         .await
         .unwrap();
     assert!(
-        !diff_safe.migration_script.to_uppercase().contains("DROP TABLE"),
+        !diff_safe
+            .migration_script
+            .to_uppercase()
+            .contains("DROP TABLE"),
         "default include_drops=false must not emit DROP TABLE: {}",
         diff_safe.migration_script
     );
@@ -2538,8 +2765,16 @@ async fn wave2_schema_diff_options_data_diff_truncation_search_and_two_stage_tra
             item.index_diffs
         );
         if locale == zql_core::i18n::Locale::En {
-            assert!(item.column_diffs.iter().all(|d| !zql_core::i18n::contains_cjk(d)));
-            assert!(item.index_diffs.iter().all(|d| !zql_core::i18n::contains_cjk(d)));
+            assert!(
+                item.column_diffs
+                    .iter()
+                    .all(|d| !zql_core::i18n::contains_cjk(d))
+            );
+            assert!(
+                item.index_diffs
+                    .iter()
+                    .all(|d| !zql_core::i18n::contains_cjk(d))
+            );
         }
     }
 
@@ -2583,7 +2818,9 @@ async fn wave2_schema_diff_options_data_diff_truncation_search_and_two_stage_tra
     .await;
     let mut inserts = String::from("BEGIN;");
     for i in 1..=2050 {
-        inserts.push_str(&format!("INSERT INTO big_diff VALUES ({i}, 'row_{i}', 's');"));
+        inserts.push_str(&format!(
+            "INSERT INTO big_diff VALUES ({i}, 'row_{i}', 's');"
+        ));
     }
     inserts.push_str("COMMIT;");
     let bulk_path = env.root.join("bulk_2050.sql");
@@ -2628,9 +2865,12 @@ async fn wave2_schema_diff_options_data_diff_truncation_search_and_two_stage_tra
     assert_eq!(dd.changes.len(), zql_ops::DATA_DIFF_MAX_DIFFERENCES);
     assert!(dd.warnings.iter().any(|w| w.contains("src_only_col")));
     assert!(dd.warnings.iter().any(|w| w.contains("dst_only_col")));
-    assert!(dd.warnings.contains(&zql_ops::i18n::diff_transfer::format_data_diff_truncated(
-        zql_ops::DATA_DIFF_MAX_DIFFERENCES
-    )));
+    assert!(
+        dd.warnings
+            .contains(&zql_ops::i18n::diff_transfer::format_data_diff_truncated(
+                zql_ops::DATA_DIFF_MAX_DIFFERENCES
+            ))
+    );
     for &locale in &[zql_core::i18n::Locale::ZhTw, zql_core::i18n::Locale::En] {
         let loc_dd = zql_ops::i18n::with_locale_async(
             locale,
@@ -2696,7 +2936,11 @@ async fn wave2_schema_diff_options_data_diff_truncation_search_and_two_stage_tra
         &format!("INSERT INTO docs_search VALUES (1, '{long_body}', X'DEADBEEF')"),
     )
     .await;
-    env.services.engine.metadata.invalidate_connection(src_id).await;
+    env.services
+        .engine
+        .metadata
+        .invalidate_connection(src_id)
+        .await;
 
     let search_res = env
         .services
@@ -2736,15 +2980,26 @@ async fn wave2_schema_diff_options_data_diff_truncation_search_and_two_stage_tra
         "CREATE TABLE tx_src (id INTEGER PRIMARY KEY, note TEXT)",
     )
     .await;
-    env.exec(src_id, "INSERT INTO tx_src VALUES (1, NULL), (2, ''), (3, 'ok')")
-        .await;
+    env.exec(
+        src_id,
+        "INSERT INTO tx_src VALUES (1, NULL), (2, ''), (3, 'ok')",
+    )
+    .await;
     env.exec(
         dst_id,
         "CREATE TABLE tx_dst (id INTEGER PRIMARY KEY, note TEXT)",
     )
     .await;
-    env.services.engine.metadata.invalidate_connection(src_id).await;
-    env.services.engine.metadata.invalidate_connection(dst_id).await;
+    env.services
+        .engine
+        .metadata
+        .invalidate_connection(src_id)
+        .await;
+    env.services
+        .engine
+        .metadata
+        .invalidate_connection(dst_id)
+        .await;
 
     let prepared = env
         .services
@@ -2779,7 +3034,9 @@ async fn wave2_schema_diff_options_data_diff_truncation_search_and_two_stage_tra
     assert_eq!(executed.status, "SUCCESS");
     assert_eq!(executed.commit_count, 1);
     assert_eq!(executed.last_commit_index, Some(executed.statement_done));
-    let dst_rows = env.query(dst_id, "SELECT id, note FROM tx_dst ORDER BY id").await;
+    let dst_rows = env
+        .query(dst_id, "SELECT id, note FROM tx_dst ORDER BY id")
+        .await;
     assert_eq!(dst_rows.len(), 3);
     assert_eq!(dst_rows[0][1], CellValue::Null);
     assert_eq!(dst_rows[1][1], CellValue::from(""));
@@ -2882,7 +3139,10 @@ async fn wave2_sql_file_script_counters_command_window_failed_count_and_schedule
         .unwrap()
         .flatten()
         .any(|e| e.file_name().to_string_lossy().ends_with(".part"));
-    assert!(!has_part, "no .part temp files should remain after atomic rename");
+    assert!(
+        !has_part,
+        "no .part temp files should remain after atomic rename"
+    );
 
     // While task is registered as running in coordinator, delete must fail with 409
     let active_guard = env
@@ -2914,5 +3174,8 @@ async fn wave2_sql_file_script_counters_command_window_failed_count_and_schedule
         .scheduled_query
         .delete(task.id, "tester")
         .expect("delete idle scheduled query");
-    assert!(!export_dir.exists(), "export directory must be cleaned up on delete");
+    assert!(
+        !export_dir.exists(),
+        "export directory must be cleaned up on delete"
+    );
 }

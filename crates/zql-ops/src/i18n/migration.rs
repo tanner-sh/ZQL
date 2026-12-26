@@ -261,7 +261,9 @@ pub(crate) fn format_export_incomplete_failed(err_msg: &str) -> String {
     match current_locale() {
         Locale::ZhCn => format!("迁移包导出失败，未发布不完整文件：{err_msg}"),
         Locale::ZhTw => format!("遷移封裝套件匯出失敗，未發布不完整檔案：{err_msg}"),
-        Locale::En => format!("Migration package export failed; incomplete file was not published: {err_msg}"),
+        Locale::En => {
+            format!("Migration package export failed; incomplete file was not published: {err_msg}")
+        }
     }
 }
 
@@ -378,7 +380,9 @@ pub fn format_markdown_report(
             md.push_str(&format!("- **執行人**: {}\n\n", job.actor));
 
             md.push_str("## 資料表遷移明細\n\n");
-            md.push_str("| 來源資料表 | 目標資料表 | 狀態 | 遷移列數 | 位元組數 | 驗證狀態 | 備註 |\n");
+            md.push_str(
+                "| 來源資料表 | 目標資料表 | 狀態 | 遷移列數 | 位元組數 | 驗證狀態 | 備註 |\n",
+            );
         }
         Locale::En => {
             md.push_str(&format!("# Data Migration Report (Job #{})\n\n", job.id));
@@ -433,10 +437,15 @@ pub fn format_markdown_report(
             }
             Locale::ZhTw => {
                 md.push_str(&format!("\n## 驗證詳情 ({})\n\n", vr.level.as_str()));
-                md.push_str("| 來源資料表 | 目標資料表 | 來源列數 | 目標列數 | 摘要相符 | 說明 |\n");
+                md.push_str(
+                    "| 來源資料表 | 目標資料表 | 來源列數 | 目標列數 | 摘要相符 | 說明 |\n",
+                );
             }
             Locale::En => {
-                md.push_str(&format!("\n## Verification Details ({})\n\n", vr.level.as_str()));
+                md.push_str(&format!(
+                    "\n## Verification Details ({})\n\n",
+                    vr.level.as_str()
+                ));
                 md.push_str("| Source Table | Target Table | Source Rows | Target Rows | Digest Match | Details |\n");
             }
         }
@@ -497,8 +506,12 @@ pub(crate) fn format_unknown_type_fallback(
     mapped: &str,
 ) -> String {
     match current_locale() {
-        Locale::ZhCn => format!("列 `{table}.{col}` 源类型 `{src_type}` 未识别，回退映射为 `{mapped}`"),
-        Locale::ZhTw => format!("欄位 `{table}.{col}` 來源型別 `{src_type}` 無法辨識，回退對應為 `{mapped}`"),
+        Locale::ZhCn => {
+            format!("列 `{table}.{col}` 源类型 `{src_type}` 未识别，回退映射为 `{mapped}`")
+        }
+        Locale::ZhTw => {
+            format!("欄位 `{table}.{col}` 來源型別 `{src_type}` 無法辨識，回退對應為 `{mapped}`")
+        }
         Locale::En => format!(
             "Source type `{src_type}` for column `{table}.{col}` is unrecognized; falling back to `{mapped}`."
         ),
@@ -615,7 +628,9 @@ pub(crate) fn format_zqlb_invalid_row_marker(marker: u8) -> String {
 pub(crate) fn format_zqlb_frame_too_large(len: usize, max_bytes: usize) -> String {
     match current_locale() {
         Locale::ZhCn => format!("ZQLB 帧长度 {len} 字节超过单列安全上限 {max_bytes} 字节"),
-        Locale::ZhTw => format!("ZQLB 訊框長度 {len} 位元組超過單一欄位安全上限 {max_bytes} 位元組"),
+        Locale::ZhTw => {
+            format!("ZQLB 訊框長度 {len} 位元組超過單一欄位安全上限 {max_bytes} 位元組")
+        }
         Locale::En => format!(
             "ZQLB frame length ({len} {}) exceeds per-cell safety limit ({max_bytes} {}).",
             en_plural(len, "byte", "bytes"),
@@ -670,7 +685,9 @@ pub(crate) fn format_zqlpkg_checksum_mismatch(path: &str, expected: &str, actual
     match current_locale() {
         Locale::ZhCn => format!(".zqlpkg 校验失败 ({path}): 期望 {expected}, 实际 {actual}"),
         Locale::ZhTw => format!(".zqlpkg 驗證失敗 ({path})：預期 {expected}，實際 {actual}"),
-        Locale::En => format!(".zqlpkg checksum mismatch ({path}): expected {expected}, got {actual}"),
+        Locale::En => {
+            format!(".zqlpkg checksum mismatch ({path}): expected {expected}, got {actual}")
+        }
     }
 }
 
@@ -760,17 +777,11 @@ pub(crate) fn format_unique_index_create_failed(
     match current_locale() {
         Locale::ZhCn => format!("表「{table}」创建唯一索引失败（{ddl}）：{err}"),
         Locale::ZhTw => format!("資料表「{table}」建立唯一索引失敗（{ddl}）：{err}"),
-        Locale::En => format!(
-            "Failed to create unique index on table \"{table}\" ({ddl}): {err}"
-        ),
+        Locale::En => format!("Failed to create unique index on table \"{table}\" ({ddl}): {err}"),
     }
 }
 
-pub(crate) fn format_index_create_failed(
-    table: &str,
-    ddl: &str,
-    err: impl Display,
-) -> String {
+pub(crate) fn format_index_create_failed(table: &str, ddl: &str, err: impl Display) -> String {
     match current_locale() {
         Locale::ZhCn => format!("表「{table}」创建索引失败（{ddl}）：{err}"),
         Locale::ZhTw => format!("資料表「{table}」建立索引失敗（{ddl}）：{err}"),

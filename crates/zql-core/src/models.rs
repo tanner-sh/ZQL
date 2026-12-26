@@ -163,11 +163,8 @@ fn redact_url_credentials(url: &str) -> String {
         let mut search_from = 0;
         while let Some(rel) = lower[search_from..].find(key) {
             let pos = search_from + rel;
-            let at_boundary = pos == 0
-                || matches!(
-                    lower.as_bytes()[pos - 1],
-                    b'?' | b'&' | b';' | b' '
-                );
+            let at_boundary =
+                pos == 0 || matches!(lower.as_bytes()[pos - 1], b'?' | b'&' | b';' | b' ');
             let val_start = pos + key.len();
             if at_boundary && val_start <= out.len() {
                 let val_end = out[val_start..]
@@ -1722,7 +1719,11 @@ mod tests {
     fn cell_rows_json_roundtrip_contiguous_layout_and_mutations() {
         let mut rows = CellRows::with_capacity(3, 3);
         rows.push_row([CellValue::Int(1), CellValue::from("alpha"), CellValue::Null]);
-        rows.push_row([CellValue::Int(2), CellValue::Bool(true), CellValue::Float(3.5)]);
+        rows.push_row([
+            CellValue::Int(2),
+            CellValue::Bool(true),
+            CellValue::Float(3.5),
+        ]);
         rows.push_row_with(|out| {
             out.push(CellValue::Int(3));
             out.push(CellValue::from_string(String::new()));
@@ -1753,7 +1754,10 @@ mod tests {
         assert_eq!(rev[0][0], CellValue::Int(3));
         assert_eq!(rev[2][0], CellValue::Int(1));
         rev[0][1] = CellValue::from("updated");
-        assert_eq!(rev.get_cell(0, 1).and_then(CellValue::as_str), Some("updated"));
+        assert_eq!(
+            rev.get_cell(0, 1).and_then(CellValue::as_str),
+            Some("updated")
+        );
 
         // Truncate and pop
         rev.truncate(2);
@@ -1768,7 +1772,10 @@ mod tests {
         ragged.push_row([CellValue::Int(3)]);
         assert!(!ragged.is_contiguous_uniform());
         assert_eq!(ragged.len(), 2);
-        assert_eq!(ragged.get(0), Some(&[CellValue::Int(1), CellValue::Int(2)][..]));
+        assert_eq!(
+            ragged.get(0),
+            Some(&[CellValue::Int(1), CellValue::Int(2)][..])
+        );
         assert_eq!(ragged.get(1), Some(&[CellValue::Int(3)][..]));
         let ragged_json = serde_json::to_string(&ragged).unwrap();
         assert_eq!(ragged_json, "[[1,2],[3]]");
@@ -1827,7 +1834,8 @@ mod tests {
         let req = ConnectionRequest {
             name: "prod-pg".into(),
             db_type: DbType::PostgreSql,
-            jdbc_url: "postgresql://admin:inline-url-pw@db.example:5432/app?password=qsecret".into(),
+            jdbc_url: "postgresql://admin:inline-url-pw@db.example:5432/app?password=qsecret"
+                .into(),
             username: "admin".into(),
             password: Some("db-super-secret".into()),
             environment: Environment::Prod,

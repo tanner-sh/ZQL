@@ -118,11 +118,7 @@ pub struct TypedConfirmationModal {
 }
 
 impl TypedConfirmationModal {
-    pub fn new(
-        app_state: Entity<AppState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let initial_locale = app_state.read(cx).locale();
         let confirm_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -223,7 +219,8 @@ impl TypedConfirmationModal {
             return;
         };
         let raw_text = self.confirm_input.read(cx).value().to_string();
-        if evaluate_confirmation_input(&pending.prompt, &raw_text) != TypedConfirmInputState::Matched
+        if evaluate_confirmation_input(&pending.prompt, &raw_text)
+            != TypedConfirmInputState::Matched
         {
             self.submit_attempted = true;
             if Self::required_text(&pending.prompt).is_some() {
@@ -260,7 +257,11 @@ impl Render for TypedConfirmationModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (tokens, locale, pending) = {
             let state = self.app_state.read(cx);
-            (state.tokens(), state.locale(), state.pending_confirmation.clone())
+            (
+                state.tokens(),
+                state.locale(),
+                state.pending_confirmation.clone(),
+            )
         };
         let Some(pending) = pending else {
             self.clear_input_state(window, cx);
@@ -379,20 +380,18 @@ impl Render for TypedConfirmationModal {
             }
         };
 
-        let input_state =
-            evaluate_confirmation_input(&pending.prompt, self.confirm_input.read(cx).value().as_ref());
+        let input_state = evaluate_confirmation_input(
+            &pending.prompt,
+            self.confirm_input.read(cx).value().as_ref(),
+        );
         let can_submit = input_state == TypedConfirmInputState::Matched;
 
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(SPACE_LG))
-            .child(
-                div()
-                    .text_size(px(FONT_MD))
-                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                    .child(description),
-            );
+        let mut body = div().flex().flex_col().gap(px(SPACE_LG)).child(
+            div()
+                .text_size(px(FONT_MD))
+                .text_color(ThemeTokens::color(tokens.text_secondary))
+                .child(description),
+        );
 
         if !statements.is_empty() {
             let full_sql_copy = statements.join(";\n");
@@ -467,35 +466,27 @@ impl Render for TypedConfirmationModal {
                                     .pr(px(SPACE_LG))
                                     .py(px(SPACE_LG))
                                     .overflow_y_scrollbar()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(SPACE_SM))
-                                            .children(statements.into_iter().enumerate().map(
-                                                |(i, s)| {
+                                    .child(div().flex().flex_col().gap(px(SPACE_SM)).children(
+                                        statements.into_iter().enumerate().map(|(i, s)| {
+                                            div()
+                                                .flex()
+                                                .items_start()
+                                                .gap(px(SPACE_MD))
+                                                .child(
                                                     div()
-                                                        .flex()
-                                                        .items_start()
-                                                        .gap(px(SPACE_MD))
-                                                        .child(
-                                                            div()
-                                                                .w(px(24.0))
-                                                                .flex_shrink_0()
-                                                                .text_right()
-                                                                .font_family(active_mono_font())
-                                                                .text_size(px(FONT_SM))
-                                                                .text_color(ThemeTokens::color(
-                                                                    tokens.text_disabled,
-                                                                ))
-                                                                .child(format!("{}", i + 1)),
-                                                        )
-                                                        .child(render_high_risk_sql_line(
-                                                            &s, &tokens,
+                                                        .w(px(24.0))
+                                                        .flex_shrink_0()
+                                                        .text_right()
+                                                        .font_family(active_mono_font())
+                                                        .text_size(px(FONT_SM))
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.text_disabled,
                                                         ))
-                                                },
-                                            )),
-                                    ),
+                                                        .child(format!("{}", i + 1)),
+                                                )
+                                                .child(render_high_risk_sql_line(&s, &tokens))
+                                        }),
+                                    )),
                             ),
                     ),
             );
@@ -506,9 +497,11 @@ impl Render for TypedConfirmationModal {
                 input_state == TypedConfirmInputState::Empty && self.submit_attempted;
             let is_mismatch = input_state == TypedConfirmInputState::Mismatch;
             let status_pill = match input_state {
-                TypedConfirmInputState::Matched => {
-                    tinted_badge(ModalMsg::ConfirmMatchedBadge.get(locale), tokens.success, &tokens)
-                }
+                TypedConfirmInputState::Matched => tinted_badge(
+                    ModalMsg::ConfirmMatchedBadge.get(locale),
+                    tokens.success,
+                    &tokens,
+                ),
                 TypedConfirmInputState::Mismatch => tinted_badge(
                     ModalMsg::ConfirmMismatchBadge.get(locale),
                     tokens.danger,
@@ -760,9 +753,9 @@ impl Render for TypedConfirmationModal {
                             .child(
                                 zql_icon_button("confirm-close-x", ComponentIconName::Close)
                                     .tooltip(ModalMsg::CancelEscTooltip.get(locale))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.cancel(window, cx)
-                                    })),
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.cancel(window, cx)),
+                                    ),
                             ),
                     )
                     .child(div().p(px(SPACE_XL)).child(body))
@@ -782,9 +775,9 @@ impl Render for TypedConfirmationModal {
                                 Button::new("confirm-cancel-btn")
                                     .ghost()
                                     .label(ModalMsg::CancelButton.get(locale))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.cancel(window, cx)
-                                    })),
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.cancel(window, cx)),
+                                    ),
                             )
                             .child(ok_btn),
                     ),
@@ -1310,11 +1303,7 @@ impl TypedConfirmationModal {
         self.submit_attempted
     }
 
-    pub(crate) fn trigger_confirm_for_test(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn trigger_confirm_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.try_confirm(window, cx);
     }
 }
@@ -1351,7 +1340,9 @@ mod tests {
     fn cell_viewer_dimensions_scale_dynamically_with_content_and_viewport() {
         let (short_w, short_h) = compute_cell_viewer_dimensions("hello", true, 1440.0, 900.0);
         let long_json = (0..60)
-            .map(|i| format!("  \"field_{i}\": \"a relatively long value for testing dynamic sizing\""))
+            .map(|i| {
+                format!("  \"field_{i}\": \"a relatively long value for testing dynamic sizing\"")
+            })
             .collect::<Vec<_>>()
             .join(",\n");
         let (long_w, long_h) = compute_cell_viewer_dimensions(&long_json, true, 1440.0, 900.0);

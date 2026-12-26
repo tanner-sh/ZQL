@@ -6,11 +6,11 @@ mod i18n;
 mod log_filter;
 mod menus;
 mod runtime;
-mod workbench;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod tray;
 mod updates;
 mod visual_script;
+mod workbench;
 
 use runtime::DesktopRuntime;
 use zql_core::i18n::{LanguagePreference, Locale, current_locale, set_default_locale};
@@ -76,9 +76,9 @@ fn main() {
 mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
+    use std::sync::Mutex;
     use zql_core::ManagementSection;
     use zql_store::AppHome;
-    use std::sync::Mutex;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -89,11 +89,26 @@ mod tests {
         let now_before = Utc.with_ymd_and_hms(2026, 6, 1, 10, 4, 59).unwrap();
 
         // 5-field cron: every 5 minutes
-        assert!(runtime::is_cron_due("*/5 * * * *", Some("UTC"), None, start, now_due));
-        assert!(!runtime::is_cron_due("*/5 * * * *", Some("UTC"), None, start, now_before));
+        assert!(runtime::is_cron_due(
+            "*/5 * * * *",
+            Some("UTC"),
+            None,
+            start,
+            now_due
+        ));
+        assert!(!runtime::is_cron_due(
+            "*/5 * * * *",
+            Some("UTC"),
+            None,
+            start,
+            now_before
+        ));
 
         // Already ran at 10:05:00 -> should not fire again at 10:05:10
-        let last = Utc.with_ymd_and_hms(2026, 6, 1, 10, 5, 0).unwrap().to_rfc3339();
+        let last = Utc
+            .with_ymd_and_hms(2026, 6, 1, 10, 5, 0)
+            .unwrap()
+            .to_rfc3339();
         assert!(!runtime::is_cron_due(
             "*/5 * * * *",
             Some("UTC"),
@@ -112,7 +127,13 @@ mod tests {
         ));
 
         // Invalid cron never fires
-        assert!(!runtime::is_cron_due("not-a-cron", None, None, start, now_due));
+        assert!(!runtime::is_cron_due(
+            "not-a-cron",
+            None,
+            None,
+            start,
+            now_due
+        ));
     }
 
     #[test]

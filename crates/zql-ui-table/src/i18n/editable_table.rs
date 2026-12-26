@@ -160,7 +160,9 @@ pub fn format_insert_row_col_validation_err(
     match locale {
         Locale::ZhCn => format!("新增第 {row_1based} 行列「{col_name}」校验失败：{msg}"),
         Locale::ZhTw => format!("新增第 {row_1based} 列欄位「{col_name}」驗證失敗：{msg}"),
-        Locale::En => format!("Inserted row {row_1based}, column \"{col_name}\" validation failed: {msg}"),
+        Locale::En => {
+            format!("Inserted row {row_1based}, column \"{col_name}\" validation failed: {msg}")
+        }
     }
 }
 
@@ -173,7 +175,9 @@ pub fn format_update_row_col_validation_err(
     match locale {
         Locale::ZhCn => format!("更新第 {row_1based} 行列「{col_name}」校验失败：{msg}"),
         Locale::ZhTw => format!("更新第 {row_1based} 列欄位「{col_name}」驗證失敗：{msg}"),
-        Locale::En => format!("Updated row {row_1based}, column \"{col_name}\" validation failed: {msg}"),
+        Locale::En => {
+            format!("Updated row {row_1based}, column \"{col_name}\" validation failed: {msg}")
+        }
     }
 }
 
@@ -189,7 +193,9 @@ pub fn format_col_int_err(col_name: &str, type_name: &str, val: &str, locale: Lo
     match locale {
         Locale::ZhCn => format!("列「{col_name}」({type_name}) 需要整数，当前值 \"{val}\" 无效"),
         Locale::ZhTw => format!("欄位「{col_name}」({type_name}) 需要整數，目前值 \"{val}\" 無效"),
-        Locale::En => format!("Column \"{col_name}\" ({type_name}) expects an integer; \"{val}\" is invalid"),
+        Locale::En => {
+            format!("Column \"{col_name}\" ({type_name}) expects an integer; \"{val}\" is invalid")
+        }
     }
 }
 
@@ -197,7 +203,9 @@ pub fn format_col_num_err(col_name: &str, type_name: &str, val: &str, locale: Lo
     match locale {
         Locale::ZhCn => format!("列「{col_name}」({type_name}) 需要数值，当前值 \"{val}\" 无效"),
         Locale::ZhTw => format!("欄位「{col_name}」({type_name}) 需要數值，目前值 \"{val}\" 無效"),
-        Locale::En => format!("Column \"{col_name}\" ({type_name}) expects a number; \"{val}\" is invalid"),
+        Locale::En => {
+            format!("Column \"{col_name}\" ({type_name}) expects a number; \"{val}\" is invalid")
+        }
     }
 }
 
@@ -227,7 +235,9 @@ pub fn format_col_date_err(col_name: &str, type_name: &str, locale: Locale) -> S
     match locale {
         Locale::ZhCn => format!("列「{col_name}」({type_name}) 日期格式无效（期望 YYYY-MM-DD）"),
         Locale::ZhTw => format!("欄位「{col_name}」({type_name}) 日期格式無效（預期 YYYY-MM-DD）"),
-        Locale::En => format!("Column \"{col_name}\" ({type_name}) has an invalid date (expected YYYY-MM-DD)"),
+        Locale::En => {
+            format!("Column \"{col_name}\" ({type_name}) has an invalid date (expected YYYY-MM-DD)")
+        }
     }
 }
 
@@ -254,7 +264,9 @@ pub fn format_col_int_parse_err(
     match locale {
         Locale::ZhCn => format!("列「{col_name}」({type_name}) 需要整数，无法解析 \"{raw}\""),
         Locale::ZhTw => format!("欄位「{col_name}」({type_name}) 需要整數，無法解析 \"{raw}\""),
-        Locale::En => format!("Column \"{col_name}\" ({type_name}) expects an integer; cannot parse \"{raw}\""),
+        Locale::En => format!(
+            "Column \"{col_name}\" ({type_name}) expects an integer; cannot parse \"{raw}\""
+        ),
     }
 }
 
@@ -267,7 +279,9 @@ pub fn format_col_num_parse_err(
     match locale {
         Locale::ZhCn => format!("列「{col_name}」({type_name}) 需要数值，无法解析 \"{raw}\""),
         Locale::ZhTw => format!("欄位「{col_name}」({type_name}) 需要數值，無法解析 \"{raw}\""),
-        Locale::En => format!("Column \"{col_name}\" ({type_name}) expects a number; cannot parse \"{raw}\""),
+        Locale::En => {
+            format!("Column \"{col_name}\" ({type_name}) expects a number; cannot parse \"{raw}\"")
+        }
     }
 }
 
@@ -282,7 +296,9 @@ pub fn format_col_bool_parse_err(
             format!("列「{col_name}」({type_name}) 需要布尔值 (true/false/1/0)，无法解析 \"{raw}\"")
         }
         Locale::ZhTw => {
-            format!("欄位「{col_name}」({type_name}) 需要布林值 (true/false/1/0)，無法解析 \"{raw}\"")
+            format!(
+                "欄位「{col_name}」({type_name}) 需要布林值 (true/false/1/0)，無法解析 \"{raw}\""
+            )
         }
         Locale::En => format!(
             "Column \"{col_name}\" ({type_name}) expects a boolean (true/false/1/0); cannot parse \"{raw}\""
@@ -368,8 +384,12 @@ pub fn format_validation_banner(
 
 pub fn format_col_uint_err(col_name: &str, type_name: &str, val: &str, locale: Locale) -> String {
     match locale {
-        Locale::ZhCn => format!("列「{col_name}」({type_name}) 需要非负整数，当前值 \"{val}\" 无效"),
-        Locale::ZhTw => format!("欄位「{col_name}」({type_name}) 需要非負整數，目前值 \"{val}\" 無效"),
+        Locale::ZhCn => {
+            format!("列「{col_name}」({type_name}) 需要非负整数，当前值 \"{val}\" 无效")
+        }
+        Locale::ZhTw => {
+            format!("欄位「{col_name}」({type_name}) 需要非負整數，目前值 \"{val}\" 無效")
+        }
         Locale::En => format!(
             "Column \"{col_name}\" ({type_name}) expects a non-negative integer; \"{val}\" is invalid"
         ),
@@ -383,8 +403,12 @@ pub fn format_col_uint_parse_err(
     locale: Locale,
 ) -> String {
     match locale {
-        Locale::ZhCn => format!("列「{col_name}」({type_name}) 需要非负 64 位整数，无法解析 \"{raw}\""),
-        Locale::ZhTw => format!("欄位「{col_name}」({type_name}) 需要非負 64 位元整數，無法解析 \"{raw}\""),
+        Locale::ZhCn => {
+            format!("列「{col_name}」({type_name}) 需要非负 64 位整数，无法解析 \"{raw}\"")
+        }
+        Locale::ZhTw => {
+            format!("欄位「{col_name}」({type_name}) 需要非負 64 位元整數，無法解析 \"{raw}\"")
+        }
         Locale::En => format!(
             "Column \"{col_name}\" ({type_name}) expects an unsigned 64-bit integer; cannot parse \"{raw}\""
         ),
@@ -393,8 +417,12 @@ pub fn format_col_uint_parse_err(
 
 pub fn format_col_non_char_empty_err(col_name: &str, type_name: &str, locale: Locale) -> String {
     match locale {
-        Locale::ZhCn => format!("列「{col_name}」({type_name}) 为非字符类型，不允许设为空字符串 \"\""),
-        Locale::ZhTw => format!("欄位「{col_name}」({type_name}) 為非字元類型，不允許設為空字串 \"\""),
+        Locale::ZhCn => {
+            format!("列「{col_name}」({type_name}) 为非字符类型，不允许设为空字符串 \"\"")
+        }
+        Locale::ZhTw => {
+            format!("欄位「{col_name}」({type_name}) 為非字元類型，不允許設為空字串 \"\"")
+        }
         Locale::En => format!(
             "Column \"{col_name}\" ({type_name}) is not a character type and cannot be set to empty string \"\""
         ),

@@ -1,23 +1,19 @@
-use crate::drivers::{
-    AgentRoutineInvokeParams, AgentRoutineParam, uses_postgres_wire_protocol,
-};
-use crate::i18n::ops::{
-    format_invalid_mssql_param_name, format_invalid_routine_identifier,
-};
+use crate::drivers::{AgentRoutineInvokeParams, AgentRoutineParam, uses_postgres_wire_protocol};
+use crate::i18n::ops::{format_invalid_mssql_param_name, format_invalid_routine_identifier};
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
 use crate::schema_objects::introspect_routine_params_on_session;
 use crate::sql::SqlExecutionRegistry;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Instant;
+use uuid::Uuid;
 use zql_core::{
     CellValue, DbType, ExecutionGuard, ExtraResultSet, RoutineParameterMeta, RoutineParameterMode,
     SchemaObjectKind, SqlResult, StatementKind, ZqlError, ZqlResult,
 };
 use zql_dialects::{DatabaseDialect, DialectRegistry};
 use zql_store::{NewAuditEvent, Store};
-use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use std::time::Instant;
-use uuid::Uuid;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
@@ -102,7 +98,9 @@ impl RoutineInvocationService {
             &[],
             true,
         )?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         // Validate routine & schema identifier segments upfront for both Agent RPC and Native paths (P0-09)
         let (validated_schema, validated_name, qualified) = validate_and_qualify_routine_name(
             dialect.as_ref(),
@@ -578,11 +576,7 @@ impl RoutineInvocationService {
     }
 }
 
-fn extra_rs_to_sql_result(
-    rs: ExtraResultSet,
-    elapsed_ms: u64,
-    warnings: &[String],
-) -> SqlResult {
+fn extra_rs_to_sql_result(rs: ExtraResultSet, elapsed_ms: u64, warnings: &[String]) -> SqlResult {
     let row_len = rs.rows.len();
     SqlResult {
         columns: rs.columns,
@@ -835,12 +829,16 @@ pub(crate) fn validate_mssql_param_name(raw: &str) -> ZqlResult<Option<String>> 
     let ident = trimmed.strip_prefix('@').unwrap_or(trimmed);
     let mut chars = ident.chars();
     let Some(first) = chars.next() else {
-        return Err(ZqlError::bad_request(format_invalid_mssql_param_name(trimmed)));
+        return Err(ZqlError::bad_request(format_invalid_mssql_param_name(
+            trimmed,
+        )));
     };
     if !(first.is_ascii_alphabetic() || first == '_')
         || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
-        return Err(ZqlError::bad_request(format_invalid_mssql_param_name(trimmed)));
+        return Err(ZqlError::bad_request(format_invalid_mssql_param_name(
+            trimmed,
+        )));
     }
     Ok(Some(format!("@{ident}")))
 }
@@ -866,7 +864,10 @@ fn sanitize_mssql_declare_type(raw: Option<&str>) -> String {
             {
                 let args: Vec<&str> = inner.split(',').map(str::trim).collect();
                 let args_ok = match args.as_slice() {
-                    [a] => a.eq_ignore_ascii_case("max") || (!a.is_empty() && a.bytes().all(|b| b.is_ascii_digit())),
+                    [a] => {
+                        a.eq_ignore_ascii_case("max")
+                            || (!a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()))
+                    }
                     [a, b] => {
                         !a.is_empty()
                             && a.bytes().all(|ch| ch.is_ascii_digit())
@@ -926,7 +927,8 @@ pub(crate) fn build_mssql_proc_output_batch(
             }
             RoutineParamMode::InOut => {
                 let var = format!("@_zql_out_{idx}");
-                let decl_ty = sanitize_mssql_declare_type(matched_meta.map(|m| m.data_type.as_str()));
+                let decl_ty =
+                    sanitize_mssql_declare_type(matched_meta.map(|m| m.data_type.as_str()));
                 binds.push(p.value.clone());
                 decls.push(format!("DECLARE {var} {decl_ty} = ?;"));
                 if let Some(pname) = param_ident {
@@ -940,7 +942,8 @@ pub(crate) fn build_mssql_proc_output_batch(
             }
             RoutineParamMode::Out => {
                 let var = format!("@_zql_out_{idx}");
-                let decl_ty = sanitize_mssql_declare_type(matched_meta.map(|m| m.data_type.as_str()));
+                let decl_ty =
+                    sanitize_mssql_declare_type(matched_meta.map(|m| m.data_type.as_str()));
                 decls.push(format!("DECLARE {var} {decl_ty};"));
                 if let Some(pname) = param_ident {
                     exec_args.push(format!("{pname} = {var} OUTPUT"));
@@ -1027,7 +1030,10 @@ mod tests {
         let (sql, binds, out_names) =
             build_mssql_proc_output_batch("[dbo].[sp_calc]", &params, &metas).unwrap();
         assert!(sql.contains("DECLARE @_zql_out_1 int = ?;"), "sql={sql}");
-        assert!(sql.contains("DECLARE @_zql_out_2 nvarchar(MAX);"), "sql={sql}");
+        assert!(
+            sql.contains("DECLARE @_zql_out_2 nvarchar(MAX);"),
+            "sql={sql}"
+        );
         assert!(
             sql.contains("EXEC [dbo].[sp_calc] @p_id = ?, @p_total = @_zql_out_1 OUTPUT, @p_msg = @_zql_out_2 OUTPUT;"),
             "sql={sql}"
@@ -1065,25 +1071,52 @@ mod tests {
                 },
             ];
             let err = build_mssql_proc_output_batch("[dbo].[sp_calc]", &params, &[]).unwrap_err();
-            assert_eq!(err.code, zql_core::ErrorCode::BadRequest, "bad_name={bad_name}");
+            assert_eq!(
+                err.code,
+                zql_core::ErrorCode::BadRequest,
+                "bad_name={bad_name}"
+            );
         }
 
         // Second-order metadata declare type injection falls back safely
-        assert_eq!(sanitize_mssql_declare_type(Some("nvarchar(128)")), "nvarchar(128)");
-        assert_eq!(sanitize_mssql_declare_type(Some("decimal(18, 4)")), "decimal(18,4)");
-        assert_eq!(sanitize_mssql_declare_type(Some("int EXEC sp_evil")), "NVARCHAR(MAX)");
-        assert_eq!(sanitize_mssql_declare_type(Some("int) SELECT 1; --")), "NVARCHAR(MAX)");
+        assert_eq!(
+            sanitize_mssql_declare_type(Some("nvarchar(128)")),
+            "nvarchar(128)"
+        );
+        assert_eq!(
+            sanitize_mssql_declare_type(Some("decimal(18, 4)")),
+            "decimal(18,4)"
+        );
+        assert_eq!(
+            sanitize_mssql_declare_type(Some("int EXEC sp_evil")),
+            "NVARCHAR(MAX)"
+        );
+        assert_eq!(
+            sanitize_mssql_declare_type(Some("int) SELECT 1; --")),
+            "NVARCHAR(MAX)"
+        );
 
         // Defense-in-depth routine & schema identifier segment validation (P0-09)
         let reg = DialectRegistry::new();
         let ora = reg.dialect_for(DbType::Oracle, "");
-        let (sc, nm, qual) = validate_and_qualify_routine_name(ora.as_ref(), Some("HR"), "PKG.SP_CALC").unwrap();
+        let (sc, nm, qual) =
+            validate_and_qualify_routine_name(ora.as_ref(), Some("HR"), "PKG.SP_CALC").unwrap();
         assert_eq!(sc.as_deref(), Some("HR"));
         assert_eq!(nm, "PKG.SP_CALC");
         assert_eq!(qual, "\"HR\".\"PKG\".\"SP_CALC\"");
 
-        assert!(validate_and_qualify_routine_name(ora.as_ref(), Some("HR"), "SP_DEMO()); DELETE FROM t; --").is_err());
-        assert!(validate_and_qualify_routine_name(ora.as_ref(), Some("HR; DROP TABLE x"), "SP_DEMO").is_err());
+        assert!(
+            validate_and_qualify_routine_name(
+                ora.as_ref(),
+                Some("HR"),
+                "SP_DEMO()); DELETE FROM t; --"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_and_qualify_routine_name(ora.as_ref(), Some("HR; DROP TABLE x"), "SP_DEMO")
+                .is_err()
+        );
         assert!(validate_and_qualify_routine_name(ora.as_ref(), None, "a.b.c.d").is_err());
         assert!(validate_and_qualify_routine_name(ora.as_ref(), None, "\"unclosed").is_err());
     }

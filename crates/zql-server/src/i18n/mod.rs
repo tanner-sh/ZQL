@@ -126,7 +126,12 @@ pub fn resolve_request_locale_from_state(headers: &HeaderMap, state: &ServerStat
     } else {
         None
     };
-    resolve_request_locale(headers, state.mode, state.default_locale, env_lang.as_deref())
+    resolve_request_locale(
+        headers,
+        state.mode,
+        state.default_locale,
+        env_lang.as_deref(),
+    )
 }
 
 /// Axum middleware binding the resolved per-request [`Locale`] to every `Future::poll`
@@ -152,8 +157,14 @@ mod tests {
         let zh_cn = with_locale(Locale::ZhCn, &f);
         let zh_tw = with_locale(Locale::ZhTw, &f);
         let en = with_locale(Locale::En, &f);
-        assert!(!zh_cn.trim().is_empty(), "{name}: zh-CN output must not be empty");
-        assert!(!zh_tw.trim().is_empty(), "{name}: zh-TW output must not be empty");
+        assert!(
+            !zh_cn.trim().is_empty(),
+            "{name}: zh-CN output must not be empty"
+        );
+        assert!(
+            !zh_tw.trim().is_empty(),
+            "{name}: zh-TW output must not be empty"
+        );
         assert!(!en.trim().is_empty(), "{name}: en output must not be empty");
         assert!(
             !contains_cjk(&en),
@@ -175,9 +186,7 @@ mod tests {
         assert_trilingual_formatter("auth_conn_admin", || {
             auth::format_connection_admin_denied(7)
         });
-        assert_trilingual_formatter("auth_pat_conn", || {
-            auth::format_pat_connection_denied(7)
-        });
+        assert_trilingual_formatter("auth_pat_conn", || auth::format_pat_connection_denied(7));
         assert_trilingual_formatter("auth_conn_op", || {
             auth::format_connection_operation_denied(7)
         });
@@ -218,20 +227,14 @@ mod tests {
         assert_trilingual_formatter("mcp_prod", || {
             mcp::format_agent_prod_denied("agent-1", "prod-db")
         });
-        assert_trilingual_formatter("mcp_mgmt", || {
-            mcp::format_agent_conn_mgmt_denied("agent-1")
-        });
+        assert_trilingual_formatter("mcp_mgmt", || mcp::format_agent_conn_mgmt_denied("agent-1"));
         assert_trilingual_formatter("mcp_sql_len_1", || mcp::format_sql_too_long(1));
         assert_trilingual_formatter("mcp_sql_len_n", || mcp::format_sql_too_long(1000));
         assert_trilingual_formatter("mcp_req_int", || {
             mcp::format_missing_required_int("connectionId")
         });
-        assert_trilingual_formatter("mcp_req_str", || {
-            mcp::format_missing_required_str("query")
-        });
-        assert_trilingual_formatter("mcp_trunc_cells_1", || {
-            mcp::format_truncation_max_cells(1)
-        });
+        assert_trilingual_formatter("mcp_req_str", || mcp::format_missing_required_str("query"));
+        assert_trilingual_formatter("mcp_trunc_cells_1", || mcp::format_truncation_max_cells(1));
         assert_trilingual_formatter("mcp_trunc_cells_n", || {
             mcp::format_truncation_max_cells(500)
         });
@@ -247,9 +250,7 @@ mod tests {
         assert_trilingual_formatter("mcp_trunc_text_n", || {
             mcp::format_truncation_max_text_chars(1024)
         });
-        assert_trilingual_formatter("mcp_export_1", || {
-            mcp::format_export_size_exceeded(1, 64)
-        });
+        assert_trilingual_formatter("mcp_export_1", || mcp::format_export_size_exceeded(1, 64));
         assert_trilingual_formatter("mcp_export_n", || {
             mcp::format_export_size_exceeded(99_999, 64)
         });
@@ -263,12 +264,8 @@ mod tests {
         assert_trilingual_formatter("mcp_script_c", || {
             mcp::format_agent_script_cancel_denied("agent-1", 9)
         });
-        assert_trilingual_formatter("mcp_dbtype", || {
-            mcp::format_unsupported_db_type("foo")
-        });
-        assert_trilingual_formatter("mcp_dmode", || {
-            mcp::format_unsupported_driver_mode("foo")
-        });
+        assert_trilingual_formatter("mcp_dbtype", || mcp::format_unsupported_db_type("foo"));
+        assert_trilingual_formatter("mcp_dmode", || mcp::format_unsupported_driver_mode("foo"));
         assert_trilingual_formatter("mcp_cprod", || {
             mcp::format_create_prod_confirm_required("prod-db")
         });
@@ -278,15 +275,11 @@ mod tests {
         assert_trilingual_formatter("mcp_del_conf", || {
             mcp::format_delete_confirm_mismatch("dev-db")
         });
-        assert_trilingual_formatter("mcp_unknown_tool", || {
-            mcp::format_unknown_tool("db_magic")
-        });
+        assert_trilingual_formatter("mcp_unknown_tool", || mcp::format_unknown_tool("db_magic"));
         assert_trilingual_formatter("mcp_obj_kind", || {
             mcp::format_unsupported_object_kind("SYNONYM")
         });
-        assert_trilingual_formatter("mcp_obj_key", || {
-            mcp::format_invalid_object_key("bad")
-        });
+        assert_trilingual_formatter("mcp_obj_key", || mcp::format_invalid_object_key("bad"));
         assert_trilingual_formatter("mcp_env", || mcp::format_invalid_environment("qa"));
         assert_trilingual_formatter("mcp_filters", || {
             mcp::format_invalid_browse_filters("missing field `column`")
@@ -328,15 +321,9 @@ mod tests {
         assert_trilingual_formatter("api_up_read", || {
             api::format_read_upload_stream_failed("eof")
         });
-        assert_trilingual_formatter("api_up_write", || {
-            api::format_write_sql_file_failed("io")
-        });
-        assert_trilingual_formatter("api_up_flush", || {
-            api::format_flush_sql_file_failed("io")
-        });
-        assert_trilingual_formatter("api_up_pub", || {
-            api::format_publish_sql_file_failed("io")
-        });
+        assert_trilingual_formatter("api_up_write", || api::format_write_sql_file_failed("io"));
+        assert_trilingual_formatter("api_up_flush", || api::format_flush_sql_file_failed("io"));
+        assert_trilingual_formatter("api_up_pub", || api::format_publish_sql_file_failed("io"));
         assert_trilingual_formatter("api_up_mode", || {
             api::format_update_sql_file_mode_failed("busy")
         });
@@ -366,9 +353,7 @@ mod tests {
         assert_trilingual_formatter("web_adopt_ser", || {
             web::format_serialize_adopt_report_failed("json")
         });
-        assert_trilingual_formatter("web_host", || {
-            web::format_invalid_listen_host("not-an-ip")
-        });
+        assert_trilingual_formatter("web_host", || web::format_invalid_listen_host("not-an-ip"));
     }
 
     #[test]
@@ -496,23 +481,37 @@ mod tests {
         assert!(html.contains("'zh-TW': {"), "missing zh-TW dictionary");
         assert!(html.contains("'en': {"), "missing en dictionary");
         // Native language selectors in header and login view
-        assert!(html.contains("id=\"langSelect\""), "missing header langSelect");
-        assert!(html.contains("id=\"loginLangSelect\""), "missing login langSelect");
+        assert!(
+            html.contains("id=\"langSelect\""),
+            "missing header langSelect"
+        );
+        assert!(
+            html.contains("id=\"loginLangSelect\""),
+            "missing login langSelect"
+        );
         // localStorage persistence & X-Zql-Lang propagation
-        assert!(html.contains("localStorage"), "missing localStorage persistence");
-        assert!(html.contains("X-Zql-Lang"), "missing X-Zql-Lang header in api()");
+        assert!(
+            html.contains("localStorage"),
+            "missing localStorage persistence"
+        );
+        assert!(
+            html.contains("X-Zql-Lang"),
+            "missing X-Zql-Lang header in api()"
+        );
         assert!(
             html.contains("document.documentElement.lang"),
             "missing document.documentElement.lang update"
         );
 
         // Extract the I18N dictionary bounds and verify zero bare CJK outside I18N + selector endonyms
-        let dict_start = html.find("/* I18N_DICT_START */").expect("missing I18N_DICT_START marker");
-        let dict_end = html.find("/* I18N_DICT_END */").expect("missing I18N_DICT_END marker");
+        let dict_start = html
+            .find("/* I18N_DICT_START */")
+            .expect("missing I18N_DICT_START marker");
+        let dict_end = html
+            .find("/* I18N_DICT_END */")
+            .expect("missing I18N_DICT_END marker");
         let outside = format!("{}{}", &html[..dict_start], &html[dict_end..]);
-        let outside_without_endonyms = outside
-            .replace("简体中文", "")
-            .replace("繁體中文", "");
+        let outside_without_endonyms = outside.replace("简体中文", "").replace("繁體中文", "");
         assert!(
             !contains_cjk(&outside_without_endonyms),
             "web_ui/index.html contains untranslated CJK outside I18N dictionary"

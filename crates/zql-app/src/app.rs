@@ -8,6 +8,9 @@ use gpui_kit::{
     App, AppContext as _, Bounds, Focusable as _, TaskExt as _, TitlebarOptions, WeakEntity,
     WindowBounds, WindowOptions, component::TitleBar, point, px, size,
 };
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
 use zql_store::{PreferencesStore, UserPreferences};
 use zql_ui_shell::{
     AppState, TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y, ThemeMode, register_keybindings_with_overrides,
@@ -18,9 +21,6 @@ use zql_ui_shell::{
     },
     sync_gpui_theme_with_typography,
 };
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::time::Duration;
 
 pub const WINDOW_DEFAULT_WIDTH: f32 = 1440.0;
 pub const WINDOW_DEFAULT_HEIGHT: f32 = 920.0;
@@ -336,8 +336,8 @@ pub fn run_desktop_app(runtime: DesktopRuntime, preloaded_prefs: Option<UserPref
                 });
             }
 
-            let (win_w, win_h) = window_size_override
-                .unwrap_or((WINDOW_DEFAULT_WIDTH, WINDOW_DEFAULT_HEIGHT));
+            let (win_w, win_h) =
+                window_size_override.unwrap_or((WINDOW_DEFAULT_WIDTH, WINDOW_DEFAULT_HEIGHT));
             let min_w = WINDOW_MIN_WIDTH.min(win_w);
             let min_h = WINDOW_MIN_HEIGHT.min(win_h);
             let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
@@ -456,9 +456,18 @@ mod tests {
 
     #[test]
     fn parse_window_size_override_accepts_valid_wxh() {
-        assert_eq!(parse_window_size_override("1080x760"), Some((1080.0, 760.0)));
-        assert_eq!(parse_window_size_override(" 1180X740 "), Some((1180.0, 740.0)));
-        assert_eq!(parse_window_size_override("1440x920"), Some((1440.0, 920.0)));
+        assert_eq!(
+            parse_window_size_override("1080x760"),
+            Some((1080.0, 760.0))
+        );
+        assert_eq!(
+            parse_window_size_override(" 1180X740 "),
+            Some((1180.0, 740.0))
+        );
+        assert_eq!(
+            parse_window_size_override("1440x920"),
+            Some((1440.0, 920.0))
+        );
     }
 
     #[test]
@@ -474,8 +483,16 @@ mod tests {
     fn startup_update_check_respects_auto_check_updates_preference() {
         assert!(!should_auto_check_updates_on_startup(false, None, false));
         assert!(should_auto_check_updates_on_startup(true, None, false));
-        assert!(!should_auto_check_updates_on_startup(true, Some(500), false));
+        assert!(!should_auto_check_updates_on_startup(
+            true,
+            Some(500),
+            false
+        ));
         assert!(!should_auto_check_updates_on_startup(true, None, true));
-        assert!(!should_auto_check_updates_on_startup(false, Some(500), true));
+        assert!(!should_auto_check_updates_on_startup(
+            false,
+            Some(500),
+            true
+        ));
     }
 }

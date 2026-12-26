@@ -223,16 +223,13 @@ impl<T: Clone + PartialEq + 'static> ToneSelectItem<T> {
             );
         }
         if let Some(ic) = self.icon {
-            row = row.child(
-                Icon::new(ic)
-                    .size(px(ICON_SM))
-                    .flex_shrink_0()
-                    .text_color(if self.tone == SelectTone::Normal && !self.disabled {
-                        ThemeTokens::color(tokens.text_secondary)
-                    } else {
-                        fg
-                    }),
-            );
+            row = row.child(Icon::new(ic).size(px(ICON_SM)).flex_shrink_0().text_color(
+                if self.tone == SelectTone::Normal && !self.disabled {
+                    ThemeTokens::color(tokens.text_secondary)
+                } else {
+                    fg
+                },
+            ));
         }
         row = row.child(label_el);
         if let Some(ref sub) = self.subtitle
@@ -307,16 +304,13 @@ impl RenderOnce for ToneSelectDisplayTitle {
             );
         }
         if let Some(ic) = self.icon {
-            row = row.child(
-                Icon::new(ic)
-                    .size(px(ICON_SM))
-                    .flex_shrink_0()
-                    .text_color(if self.tone == SelectTone::Normal && !self.disabled {
-                        ThemeTokens::color(tokens.text_secondary)
-                    } else {
-                        fg
-                    }),
-            );
+            row = row.child(Icon::new(ic).size(px(ICON_SM)).flex_shrink_0().text_color(
+                if self.tone == SelectTone::Normal && !self.disabled {
+                    ThemeTokens::color(tokens.text_secondary)
+                } else {
+                    fg
+                },
+            ));
         }
         row.child(
             div()
@@ -357,7 +351,12 @@ impl<T: Clone + PartialEq + 'static> SearchableListItem for ToneSelectItem<T> {
         self.render_row(None, cx)
     }
 
-    fn render_highlighted(&self, query: &str, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render_highlighted(
+        &self,
+        query: &str,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> impl IntoElement {
         self.render_row(Some(query), cx)
     }
 
@@ -659,7 +658,8 @@ impl RenderOnce for DropdownSelect {
             DropdownSize::Md => (CONTROL_MD, FONT_MD),
         };
 
-        let (dot_hex, trigger_fg, trigger_bg, trigger_border, trigger_semibold) = if is_placeholder {
+        let (dot_hex, trigger_fg, trigger_bg, trigger_border, trigger_semibold) = if is_placeholder
+        {
             (
                 None,
                 ThemeTokens::color(tokens.text_muted),
@@ -693,7 +693,13 @@ impl RenderOnce for DropdownSelect {
                     } else {
                         bg
                     };
-                    (Some(tokens.danger), fg, Some(resolved_bg), Some(border), true)
+                    (
+                        Some(tokens.danger),
+                        fg,
+                        Some(resolved_bg),
+                        Some(border),
+                        true,
+                    )
                 }
                 DropdownTone::SemanticDot(hex) => {
                     let (fg, bg, border) = tokens.badge_tint(hex);
@@ -742,16 +748,14 @@ impl RenderOnce for DropdownSelect {
             );
         }
         if let Some(ic) = selected_icon {
-            trigger_inner = trigger_inner.child(
-                Icon::new(ic)
-                    .size(px(ICON_SM))
-                    .flex_shrink_0()
-                    .text_color(if selected_tone == DropdownTone::Normal {
+            trigger_inner =
+                trigger_inner.child(Icon::new(ic).size(px(ICON_SM)).flex_shrink_0().text_color(
+                    if selected_tone == DropdownTone::Normal {
                         ThemeTokens::color(tokens.text_secondary)
                     } else {
                         trigger_fg
-                    }),
-            );
+                    },
+                ));
         }
         trigger_inner = trigger_inner.child(
             div()
@@ -785,129 +789,134 @@ impl RenderOnce for DropdownSelect {
         }
 
         let items = Rc::new(self.items);
-        let popover = btn.dropdown_menu_with_anchor(self.anchor, move |mut menu: PopupMenu, _, _| {
-            menu = menu.min_w(px(menu_min_w));
-            if should_scroll {
-                menu = menu.max_h(px(menu_max_h)).scrollable(true);
-            }
-            if items.is_empty() {
-                return menu.item(PopupMenuItem::new(empty_label.clone()).disabled(true));
-            }
-            for opt in items.iter() {
-                let on_select = opt.on_select.clone();
-                let disabled = opt.disabled;
-                let selected = opt.selected;
-                let has_custom_visual = opt.subtitle.is_some()
-                    || matches!(
-                        opt.tone,
-                        DropdownTone::Accent | DropdownTone::SemanticDot(_) | DropdownTone::Tinted(_)
-                    );
-
-                let mut menu_item = if !has_custom_visual {
-                    let mut mi = PopupMenuItem::new(opt.label.clone())
-                        .checked(selected)
-                        .disabled(disabled);
-                    if let Some(ic) = opt.icon {
-                        mi = mi.icon(ic);
-                    }
-                    if opt.tone == DropdownTone::Danger {
-                        mi = mi.danger();
-                    }
-                    mi
-                } else {
-                    let lbl = opt.label.clone();
-                    let sub = opt.subtitle.clone();
-                    let ic = opt.icon;
-                    let tone = opt.tone;
-                    let a11y = opt.label.clone();
-                    PopupMenuItem::element(move |_window, cx| {
-                        let t = tokens_from_app(cx);
-                        let (item_dot, item_fg, semibold) = match tone {
-                            DropdownTone::Normal => (None, ThemeTokens::color(t.text), false),
-                            DropdownTone::Accent => (None, t.badge_tint(t.primary).0, true),
-                            DropdownTone::Danger => (Some(t.danger), t.badge_tint(t.danger).0, true),
-                            DropdownTone::SemanticDot(hex) => {
-                                (Some(hex), t.badge_tint(hex).0, hex == t.danger)
-                            }
-                            DropdownTone::Tinted(hex) => (None, t.badge_tint(hex).0, true),
-                        };
-                        let resolved_fg = if disabled {
-                            ThemeTokens::color(t.text_disabled)
-                        } else {
-                            item_fg
-                        };
-                        let mut content = div()
-                            .flex_1()
-                            .min_w_0()
-                            .py(px(SPACE_2XS))
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_SM));
-                        if let Some(dot) = item_dot {
-                            content = content.child(
-                                div()
-                                    .size(px(6.0))
-                                    .rounded(px(99.0))
-                                    .bg(if disabled {
-                                        ThemeTokens::color(t.text_disabled)
-                                    } else {
-                                        ThemeTokens::color(dot)
-                                    })
-                                    .flex_shrink_0(),
-                            );
-                        }
-                        if let Some(icon_name) = ic {
-                            content = content.child(
-                                Icon::new(icon_name)
-                                    .size(px(ICON_SM))
-                                    .flex_shrink_0()
-                                    .text_color(if tone == DropdownTone::Normal && !disabled {
-                                        ThemeTokens::color(t.text_secondary)
-                                    } else {
-                                        resolved_fg
-                                    }),
-                            );
-                        }
-                        content = content.child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .overflow_hidden()
-                                .truncate()
-                                .text_size(px(FONT_SM))
-                                .when(semibold, |d| d.font_weight(gpui_kit::FontWeight::SEMIBOLD))
-                                .text_color(resolved_fg)
-                                .child(lbl.clone()),
-                        );
-                        if let Some(ref sub_text) = sub
-                            && !sub_text.is_empty()
-                        {
-                            content = content.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(FONT_XS))
-                                    .text_color(ThemeTokens::color(t.text_muted))
-                                    .child(sub_text.clone()),
-                            );
-                        }
-                        content
-                    })
-                    .accessibility_label(a11y)
-                    .checked(selected)
-                    .disabled(disabled)
-                };
-
-                if !disabled
-                    && let Some(cb) = on_select
-                {
-                    menu_item = menu_item.on_click(move |_, window, cx| {
-                        cb(window, cx);
-                    });
+        let popover =
+            btn.dropdown_menu_with_anchor(self.anchor, move |mut menu: PopupMenu, _, _| {
+                menu = menu.min_w(px(menu_min_w));
+                if should_scroll {
+                    menu = menu.max_h(px(menu_max_h)).scrollable(true);
                 }
-                menu = menu.item(menu_item);
-            }
-            menu
-        });
+                if items.is_empty() {
+                    return menu.item(PopupMenuItem::new(empty_label.clone()).disabled(true));
+                }
+                for opt in items.iter() {
+                    let on_select = opt.on_select.clone();
+                    let disabled = opt.disabled;
+                    let selected = opt.selected;
+                    let has_custom_visual = opt.subtitle.is_some()
+                        || matches!(
+                            opt.tone,
+                            DropdownTone::Accent
+                                | DropdownTone::SemanticDot(_)
+                                | DropdownTone::Tinted(_)
+                        );
+
+                    let mut menu_item = if !has_custom_visual {
+                        let mut mi = PopupMenuItem::new(opt.label.clone())
+                            .checked(selected)
+                            .disabled(disabled);
+                        if let Some(ic) = opt.icon {
+                            mi = mi.icon(ic);
+                        }
+                        if opt.tone == DropdownTone::Danger {
+                            mi = mi.danger();
+                        }
+                        mi
+                    } else {
+                        let lbl = opt.label.clone();
+                        let sub = opt.subtitle.clone();
+                        let ic = opt.icon;
+                        let tone = opt.tone;
+                        let a11y = opt.label.clone();
+                        PopupMenuItem::element(move |_window, cx| {
+                            let t = tokens_from_app(cx);
+                            let (item_dot, item_fg, semibold) = match tone {
+                                DropdownTone::Normal => (None, ThemeTokens::color(t.text), false),
+                                DropdownTone::Accent => (None, t.badge_tint(t.primary).0, true),
+                                DropdownTone::Danger => {
+                                    (Some(t.danger), t.badge_tint(t.danger).0, true)
+                                }
+                                DropdownTone::SemanticDot(hex) => {
+                                    (Some(hex), t.badge_tint(hex).0, hex == t.danger)
+                                }
+                                DropdownTone::Tinted(hex) => (None, t.badge_tint(hex).0, true),
+                            };
+                            let resolved_fg = if disabled {
+                                ThemeTokens::color(t.text_disabled)
+                            } else {
+                                item_fg
+                            };
+                            let mut content = div()
+                                .flex_1()
+                                .min_w_0()
+                                .py(px(SPACE_2XS))
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_SM));
+                            if let Some(dot) = item_dot {
+                                content = content.child(
+                                    div()
+                                        .size(px(6.0))
+                                        .rounded(px(99.0))
+                                        .bg(if disabled {
+                                            ThemeTokens::color(t.text_disabled)
+                                        } else {
+                                            ThemeTokens::color(dot)
+                                        })
+                                        .flex_shrink_0(),
+                                );
+                            }
+                            if let Some(icon_name) = ic {
+                                content = content.child(
+                                    Icon::new(icon_name)
+                                        .size(px(ICON_SM))
+                                        .flex_shrink_0()
+                                        .text_color(if tone == DropdownTone::Normal && !disabled {
+                                            ThemeTokens::color(t.text_secondary)
+                                        } else {
+                                            resolved_fg
+                                        }),
+                                );
+                            }
+                            content = content.child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .truncate()
+                                    .text_size(px(FONT_SM))
+                                    .when(semibold, |d| {
+                                        d.font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    })
+                                    .text_color(resolved_fg)
+                                    .child(lbl.clone()),
+                            );
+                            if let Some(ref sub_text) = sub
+                                && !sub_text.is_empty()
+                            {
+                                content = content.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(FONT_XS))
+                                        .text_color(ThemeTokens::color(t.text_muted))
+                                        .child(sub_text.clone()),
+                                );
+                            }
+                            content
+                        })
+                        .accessibility_label(a11y)
+                        .checked(selected)
+                        .disabled(disabled)
+                    };
+
+                    if !disabled && let Some(cb) = on_select {
+                        menu_item = menu_item.on_click(move |_, window, cx| {
+                            cb(window, cx);
+                        });
+                    }
+                    menu = menu.item(menu_item);
+                }
+                menu
+            });
 
         div()
             .min_w_0()

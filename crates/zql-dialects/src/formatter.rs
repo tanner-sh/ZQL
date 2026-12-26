@@ -33,13 +33,78 @@ const MAJOR_CLAUSES: &[&str] = &[
 ];
 
 const UPPERCASE_KEYWORDS: &[&str] = &[
-    "SELECT", "DISTINCT", "FROM", "WHERE", "AND", "OR", "NOT", "IN", "IS", "NULL", "AS",
-    "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "FULL", "CROSS", "ON", "GROUP", "BY", "HAVING",
-    "ORDER", "ASC", "DESC", "LIMIT", "OFFSET", "FETCH", "NEXT", "ROWS", "ONLY", "UNION", "ALL",
-    "INTERSECT", "EXCEPT", "CASE", "WHEN", "THEN", "ELSE", "END", "INSERT", "INTO", "VALUES",
-    "UPDATE", "SET", "DELETE", "CREATE", "ALTER", "DROP", "TABLE", "VIEW", "INDEX", "PRIMARY",
-    "KEY", "FOREIGN", "REFERENCES", "DEFAULT", "CONSTRAINT", "UNIQUE", "WITH", "RECURSIVE",
-    "BETWEEN", "LIKE", "ILIKE", "EXISTS", "CAST", "COALESCE", "COUNT", "SUM", "AVG", "MIN", "MAX",
+    "SELECT",
+    "DISTINCT",
+    "FROM",
+    "WHERE",
+    "AND",
+    "OR",
+    "NOT",
+    "IN",
+    "IS",
+    "NULL",
+    "AS",
+    "JOIN",
+    "LEFT",
+    "RIGHT",
+    "INNER",
+    "OUTER",
+    "FULL",
+    "CROSS",
+    "ON",
+    "GROUP",
+    "BY",
+    "HAVING",
+    "ORDER",
+    "ASC",
+    "DESC",
+    "LIMIT",
+    "OFFSET",
+    "FETCH",
+    "NEXT",
+    "ROWS",
+    "ONLY",
+    "UNION",
+    "ALL",
+    "INTERSECT",
+    "EXCEPT",
+    "CASE",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "END",
+    "INSERT",
+    "INTO",
+    "VALUES",
+    "UPDATE",
+    "SET",
+    "DELETE",
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "TABLE",
+    "VIEW",
+    "INDEX",
+    "PRIMARY",
+    "KEY",
+    "FOREIGN",
+    "REFERENCES",
+    "DEFAULT",
+    "CONSTRAINT",
+    "UNIQUE",
+    "WITH",
+    "RECURSIVE",
+    "BETWEEN",
+    "LIKE",
+    "ILIKE",
+    "EXISTS",
+    "CAST",
+    "COALESCE",
+    "COUNT",
+    "SUM",
+    "AVG",
+    "MIN",
+    "MAX",
 ];
 
 #[derive(Clone, Debug)]
@@ -342,17 +407,13 @@ fn lex(sql: &str, db_type: DbType) -> Vec<FmtTok> {
             continue;
         }
         // PostgreSQL C-style escape string `E'...'` / `e'...'`
-        if is_pg
-            && let Some((end, _)) = lex::scan_pg_escape_string(sql, i)
-        {
+        if is_pg && let Some((end, _)) = lex::scan_pg_escape_string(sql, i) {
             out.push(FmtTok::Raw(sql[i..end].to_string()));
             i = end;
             continue;
         }
         // Oracle / OB-Oracle / Dameng alternative quoting `q'[...]'` / `Q'{...}'` / `nq'...'`
-        if is_oracle_family
-            && let Some((end, _)) = lex::scan_oracle_q_string(sql, i)
-        {
+        if is_oracle_family && let Some((end, _)) = lex::scan_oracle_q_string(sql, i) {
             out.push(FmtTok::Raw(sql[i..end].to_string()));
             i = end;
             continue;
@@ -499,14 +560,19 @@ mod tests {
             DbType::PostgreSql,
         );
         assert!(formatted.contains("id::text"), "got:\n{formatted}");
-        assert!(formatted.contains("payload ->> 'name'"), "got:\n{formatted}");
+        assert!(
+            formatted.contains("payload ->> 'name'"),
+            "got:\n{formatted}"
+        );
         assert!(formatted.contains("payload -> 'meta'"), "got:\n{formatted}");
         assert!(formatted.contains("a || b"), "got:\n{formatted}");
         assert!(formatted.contains("total >= 100"), "got:\n{formatted}");
         assert!(formatted.contains("qty <= 5"), "got:\n{formatted}");
         assert!(formatted.contains("status <> 'X'"), "got:\n{formatted}");
         assert!(formatted.contains("flag != 0"), "got:\n{formatted}");
-        assert!(!formatted.contains("> =") && !formatted.contains("< =") && !formatted.contains("< >"));
+        assert!(
+            !formatted.contains("> =") && !formatted.contains("< =") && !formatted.contains("< >")
+        );
 
         // MySQL backslash escape inside string literal
         let mysql_fmt = SqlFormatter::format(
@@ -521,7 +587,10 @@ mod tests {
             "select $$a>=b; select from where$$ as body where id = $1",
             DbType::PostgreSql,
         );
-        assert!(pg_fmt.contains("$$a>=b; select from where$$"), "got:\n{pg_fmt}");
+        assert!(
+            pg_fmt.contains("$$a>=b; select from where$$"),
+            "got:\n{pg_fmt}"
+        );
         assert!(pg_fmt.contains("id = $1"), "got:\n{pg_fmt}");
 
         // SQL Server bracketed identifiers preserved verbatim
@@ -531,7 +600,10 @@ mod tests {
         );
         assert!(mssql_fmt.contains("[select from]"), "got:\n{mssql_fmt}");
         assert!(mssql_fmt.contains("[a>=b]"), "got:\n{mssql_fmt}");
-        assert!(mssql_fmt.contains("[dbo].[order items]"), "got:\n{mssql_fmt}");
+        assert!(
+            mssql_fmt.contains("[dbo].[order items]"),
+            "got:\n{mssql_fmt}"
+        );
         assert!(mssql_fmt.contains("[qty] >= 10"), "got:\n{mssql_fmt}");
     }
 
@@ -543,10 +615,7 @@ mod tests {
                 DbType::Oracle,
                 "DECLARE\n  v_cnt NUMBER := 0;\nBEGIN\n  IF v_cnt = 0 THEN\n    NULL;\n  END IF;\nEND;",
             ),
-            (
-                DbType::Oracle,
-                "BEGIN\n  DBMS_OUTPUT.PUT_LINE('hi');\nEND;",
-            ),
+            (DbType::Oracle, "BEGIN\n  DBMS_OUTPUT.PUT_LINE('hi');\nEND;"),
             (
                 DbType::MySql,
                 "CREATE PROCEDURE p_test(IN x INT)\nBEGIN\n  IF x > 0 THEN\n    SELECT x;\n  END IF;\nEND;",
@@ -563,10 +632,7 @@ mod tests {
                 DbType::Sqlite,
                 "CREATE TRIGGER trg_a AFTER INSERT ON t\nBEGIN\n  UPDATE t SET x = 1 WHERE id = NEW.id;\nEND;",
             ),
-            (
-                DbType::PostgreSql,
-                "DO $$\nBEGIN\n  PERFORM 1;\nEND\n$$;",
-            ),
+            (DbType::PostgreSql, "DO $$\nBEGIN\n  PERFORM 1;\nEND\n$$;"),
         ] {
             assert_eq!(
                 SqlFormatter::format(proc_sql, db),
@@ -580,7 +646,10 @@ mod tests {
             "select q'[select from where '' >= 1]' from dual where id = 1",
             DbType::Oracle,
         );
-        assert!(ora_fmt.contains("q'[select from where '' >= 1]'"), "got:\n{ora_fmt}");
+        assert!(
+            ora_fmt.contains("q'[select from where '' >= 1]'"),
+            "got:\n{ora_fmt}"
+        );
 
         // PostgreSQL E'...' and nested block comments preserved verbatim
         let pg_fmt = SqlFormatter::format(
@@ -591,17 +660,21 @@ mod tests {
         assert!(pg_fmt.contains("/* outer /* inner */ */"), "got:\n{pg_fmt}");
 
         // MySQL double-quoted `\"` preserved verbatim
-        let my_fmt = SqlFormatter::format(
-            r#"select "hello \"from where\"" from users"#,
-            DbType::MySql,
+        let my_fmt =
+            SqlFormatter::format(r#"select "hello \"from where\"" from users"#, DbType::MySql);
+        assert!(
+            my_fmt.contains(r#""hello \"from where\"""#),
+            "got:\n{my_fmt}"
         );
-        assert!(my_fmt.contains(r#""hello \"from where\"""#), "got:\n{my_fmt}");
 
         // Short transaction `BEGIN;` + `SELECT CASE ... END;` + `COMMIT;` must be formatted normally
         let tx_input = "begin; select case when 1=1 then 1 end from dual; commit;";
         let tx_case = SqlFormatter::format(tx_input, DbType::PostgreSql);
         assert_ne!(tx_case, tx_input);
-        assert!(tx_case.contains("SELECT CASE WHEN 1 = 1 THEN 1 END\nFROM dual;"), "got:\n{tx_case}");
+        assert!(
+            tx_case.contains("SELECT CASE WHEN 1 = 1 THEN 1 END\nFROM dual;"),
+            "got:\n{tx_case}"
+        );
 
         // MySQL `--1` is arithmetic `-(-1)`, NOT a line comment that swallows `from t`
         let mysql_arith = SqlFormatter::format("select 1--1 from t", DbType::MySql);

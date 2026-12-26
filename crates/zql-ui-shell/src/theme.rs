@@ -549,7 +549,11 @@ impl ThemeTokens {
             "SEQUENCE" => return self.object_sequence,
             _ => {}
         }
-        if up.contains("JSON") || up.contains("XML") || up.ends_with("[]") || up.starts_with("ARRAY") {
+        if up.contains("JSON")
+            || up.contains("XML")
+            || up.ends_with("[]")
+            || up.starts_with("ARRAY")
+        {
             self.data_json
         } else if up.contains("UUID")
             || up.contains("BYTEA")
@@ -1105,8 +1109,8 @@ pub fn apply_gpui_theme_state(
     // explicitly on the workbench root via `FONT_MD`.
     theme.font_size = px(REM_BASE);
     theme.mono_font_size = px(clamped_mono_size);
-    let resolved_mono = custom_mono_family
-        .unwrap_or_else(|| gpui_kit::SharedString::from(default_mono));
+    let resolved_mono =
+        custom_mono_family.unwrap_or_else(|| gpui_kit::SharedString::from(default_mono));
     theme.mono_font_family = resolved_mono.clone();
     if let Ok(mut guard) = ACTIVE_MONO_FONT_FAMILY
         .get_or_init(|| RwLock::new(gpui_kit::SharedString::from(platform_default_mono_font())))

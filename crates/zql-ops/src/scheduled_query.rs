@@ -1,12 +1,12 @@
 use crate::coordinator::{BackgroundTaskCoordinator, OperationKind};
 use crate::i18n::coordinator as i18n;
 use crate::i18n::coordinator::CoordMsg;
+use crate::timezone::parse_timezone;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
-use crate::timezone::parse_timezone;
 use zql_core::cron_eval::CronSchedule;
 use zql_core::{ErrorCode, ExecutionGuard, ExportFormat, ZqlError, ZqlResult};
 use zql_dialects::SqlClassifier;
@@ -93,8 +93,8 @@ impl ScheduledQueryService {
         let tz = parse_timezone(req.schedule_zone.as_deref())?;
         let prod_confirmed = profile.environment == zql_core::Environment::Prod;
         let confirmed_name = prod_confirmed.then(|| profile.name.clone());
-        let confirmed_fp = prod_confirmed
-            .then(|| zql_store::connection_confirmation_fingerprint(&profile));
+        let confirmed_fp =
+            prod_confirmed.then(|| zql_store::connection_confirmation_fingerprint(&profile));
 
         let saved = if let Some(id) = id {
             let mut task = self.store.get_scheduled_query(id)?;
@@ -157,7 +157,9 @@ impl ScheduledQueryService {
         actor: &str,
     ) -> ZqlResult<ScheduledQueryRunRecord> {
         let profile = self.store.get_connection(task.connection_id)?;
-        let anchor = self.store.get_scheduled_query_confirmation_anchor(task.id)?;
+        let anchor = self
+            .store
+            .get_scheduled_query_confirmation_anchor(task.id)?;
         let prod_confirm = if profile.environment == zql_core::Environment::Prod {
             let current_fp = zql_store::connection_confirmation_fingerprint(&profile);
             let anchor_matches = task.production_confirmed
@@ -341,7 +343,10 @@ impl ScheduledQueryService {
     /// Delete a scheduled query task safely: rejects deletion while a run is active, removes the DB
     /// record, cleans up `<home>/exports/task_<id>/`, and records a `SCHEDULED_QUERY_DELETE` audit event.
     pub fn delete(&self, task_id: i64, actor: &str) -> ZqlResult<()> {
-        if self.coordinator.is_active(&format!("sched_query:{task_id}")) {
+        if self
+            .coordinator
+            .is_active(&format!("sched_query:{task_id}"))
+        {
             return Err(ZqlError::conflict(
                 ErrorCode::ExportAlreadyRunning,
                 CoordMsg::ScheduledQueryRunningCannotDelete.text(),
@@ -352,12 +357,7 @@ impl ScheduledQueryService {
             .store
             .list_scheduled_query_runs(task_id, 20)?
             .into_iter()
-            .any(|r| {
-                matches!(
-                    r.status.to_ascii_uppercase().as_str(),
-                    "RUNNING" | "QUEUED"
-                )
-            });
+            .any(|r| matches!(r.status.to_ascii_uppercase().as_str(), "RUNNING" | "QUEUED"));
         if active_db_run {
             return Err(ZqlError::conflict(
                 ErrorCode::ExportAlreadyRunning,

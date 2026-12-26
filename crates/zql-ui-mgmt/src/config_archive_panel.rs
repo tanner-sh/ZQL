@@ -150,11 +150,7 @@ impl ConfigArchivePanelView {
                         );
                     });
                     this.path_input.update(cx, |i, cx| {
-                        i.set_placeholder(
-                            SettingsMsg::ArchivePathPlaceholder.get(loc),
-                            window,
-                            cx,
-                        );
+                        i.set_placeholder(SettingsMsg::ArchivePathPlaceholder.get(loc), window, cx);
                     });
                     let cur_strategy = this.conflict_strategy;
                     this.conflict_strategy_select.update(cx, |sel, cx| {
@@ -194,7 +190,8 @@ impl ConfigArchivePanelView {
 
     fn refresh_connections_in_state(&self, cx: &mut Context<Self>) {
         if let Ok(list) = self.services.engine.list_connections() {
-            self.app_state.update(cx, |s, cx| s.set_connections(list, cx));
+            self.app_state
+                .update(cx, |s, cx| s.set_connections(list, cx));
         }
     }
 
@@ -565,14 +562,12 @@ impl Render for ConfigArchivePanelView {
                                                     .label(c.name)
                                                     .when(sel, |b| b.secondary())
                                                     .when(!sel, |b| b.outline())
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            if !this.selected_ids.remove(&cid) {
-                                                                this.selected_ids.insert(cid);
-                                                            }
-                                                            cx.notify();
-                                                        },
-                                                    ))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if !this.selected_ids.remove(&cid) {
+                                                            this.selected_ids.insert(cid);
+                                                        }
+                                                        cx.notify();
+                                                    }))
                                             }))
                                             .into_any_element(),
                                         None,

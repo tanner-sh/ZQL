@@ -82,7 +82,9 @@ pub fn spawn_from_env<V: 'static>(app_state: Entity<AppState>, cx: &mut Context<
                 VisualStep::Wait(ms) => ms,
                 _ => step_ms,
             };
-            cx.background_executor().timer(Duration::from_millis(delay)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(delay))
+                .await;
             app_state.update(cx, |s, cx| apply_step(s, &step, cx));
         }
     })
@@ -97,7 +99,11 @@ fn apply_step(s: &mut AppState, step: &VisualStep, cx: &mut Context<AppState>) {
         VisualStep::Table(name) => {
             if let Some(cid) = cid {
                 let tab = DocumentTab {
-                    id: DocumentTabId::TableData { connection_id: cid, schema: schema.clone(), table: name.clone() },
+                    id: DocumentTabId::TableData {
+                        connection_id: cid,
+                        schema: schema.clone(),
+                        table: name.clone(),
+                    },
                     title: name.clone(),
                     connection_id: cid,
                     execution_schema: schema,

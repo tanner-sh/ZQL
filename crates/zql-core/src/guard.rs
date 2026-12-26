@@ -98,34 +98,54 @@ mod tests {
     #[test]
     fn readonly_blocks_mutations_and_ddl_but_allows_queries() {
         let conn = sample_conn(Environment::Dev, true);
-        assert!(ExecutionGuard::check_execution(&conn, StatementKind::Query, None, &[], false).is_ok());
-        let err = ExecutionGuard::check_execution(&conn, StatementKind::Mutation, None, &[], false).unwrap_err();
+        assert!(
+            ExecutionGuard::check_execution(&conn, StatementKind::Query, None, &[], false).is_ok()
+        );
+        let err = ExecutionGuard::check_execution(&conn, StatementKind::Mutation, None, &[], false)
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::ReadonlyConnection);
         assert_eq!(err.status, 403);
-        let err = ExecutionGuard::check_execution(&conn, StatementKind::Ddl, None, &[], false).unwrap_err();
+        let err = ExecutionGuard::check_execution(&conn, StatementKind::Ddl, None, &[], false)
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::ReadonlyConnection);
     }
 
     #[test]
     fn production_requires_exact_connection_name() {
         let conn = sample_conn(Environment::Prod, false);
-        let err = ExecutionGuard::check_execution(&conn, StatementKind::Query, Some("wrong"), &[], false).unwrap_err();
+        let err =
+            ExecutionGuard::check_execution(&conn, StatementKind::Query, Some("wrong"), &[], false)
+                .unwrap_err();
         assert_eq!(err.code, ErrorCode::ProductionConfirmationRequired);
         assert_eq!(err.status, 409);
         assert_eq!(err.confirmation_text.as_deref(), Some("prod-orders"));
 
-        assert!(ExecutionGuard::check_execution(&conn, StatementKind::Query, Some("prod-orders"), &[], false).is_ok());
+        assert!(
+            ExecutionGuard::check_execution(
+                &conn,
+                StatementKind::Query,
+                Some("prod-orders"),
+                &[],
+                false
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn unscoped_mutation_requires_secondary_confirmation() {
         let conn = sample_conn(Environment::Dev, false);
         let stmts = vec!["DELETE FROM orders".to_string()];
-        let err = ExecutionGuard::check_execution(&conn, StatementKind::Mutation, None, &stmts, false).unwrap_err();
+        let err =
+            ExecutionGuard::check_execution(&conn, StatementKind::Mutation, None, &stmts, false)
+                .unwrap_err();
         assert_eq!(err.code, ErrorCode::UnscopedMutationConfirmationRequired);
         assert_eq!(err.statements, stmts);
 
-        assert!(ExecutionGuard::check_execution(&conn, StatementKind::Mutation, None, &stmts, true).is_ok());
+        assert!(
+            ExecutionGuard::check_execution(&conn, StatementKind::Mutation, None, &stmts, true)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -138,7 +158,8 @@ mod tests {
 
         for &locale in Locale::ALL {
             with_locale(locale, || {
-                let err = ExecutionGuard::check_readonly(&ro_conn, StatementKind::Mutation).unwrap_err();
+                let err =
+                    ExecutionGuard::check_readonly(&ro_conn, StatementKind::Mutation).unwrap_err();
                 assert_eq!(err.code, ErrorCode::ReadonlyConnection);
                 assert_eq!(err.status, 403);
                 assert!(err.message.contains("prod-orders"));
@@ -165,14 +186,26 @@ mod tests {
                     assert!(!contains_cjk(&err1.message));
                 }
 
-                let two = vec!["DELETE FROM orders".to_string(), "UPDATE orders SET x=1".to_string()];
+                let two = vec![
+                    "DELETE FROM orders".to_string(),
+                    "UPDATE orders SET x=1".to_string(),
+                ];
                 let err2 = ExecutionGuard::check_unscoped_mutations(&two, false).unwrap_err();
                 assert_eq!(err2.code, ErrorCode::UnscopedMutationConfirmationRequired);
                 if locale == Locale::En {
                     assert!(err2.message.contains("2 UPDATE/DELETE statements without"));
                     assert!(!contains_cjk(&err2.message));
                 }
-                assert!(ExecutionGuard::check_execution(&dev_conn, StatementKind::Mutation, None, &two, true).is_ok());
+                assert!(
+                    ExecutionGuard::check_execution(
+                        &dev_conn,
+                        StatementKind::Mutation,
+                        None,
+                        &two,
+                        true
+                    )
+                    .is_ok()
+                );
             });
         }
     }

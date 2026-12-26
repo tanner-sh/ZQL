@@ -10,12 +10,6 @@ use crate::native_tools::{
 use crate::sql_file::{StreamingSqlFileReader, compute_file_checksum_and_charset};
 use crate::storage::BackupStorageRegistry;
 use chrono::{Duration, Utc};
-use zql_core::{
-    DbType, ErrorCode, ExecutionGuard, RestoreConflictMode, StatementKind, ZqlError, ZqlResult,
-};
-use zql_dialects::DialectRegistry;
-use zql_engine::{EngineHub, sanitize_jdbc_url_for_display};
-use zql_store::{BackupHistoryRecord, NewAuditEvent, RestoreJobRecord, RestoreUploadRecord, Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -24,6 +18,12 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use uuid::Uuid;
+use zql_core::{
+    DbType, ErrorCode, ExecutionGuard, RestoreConflictMode, StatementKind, ZqlError, ZqlResult,
+};
+use zql_dialects::DialectRegistry;
+use zql_engine::{EngineHub, sanitize_jdbc_url_for_display};
+use zql_store::{BackupHistoryRecord, NewAuditEvent, RestoreJobRecord, RestoreUploadRecord, Store};
 
 pub const RESTORE_CACHE_DIR_NAME: &str = ".restore-cache";
 pub const RESTORE_CACHE_TTL_SECS: u64 = 1800;
@@ -126,7 +126,9 @@ impl RestoreService {
                     BackupRestoreMsg::BackupFileMissing.text(),
                 )
             })?;
-            if !path.is_file() || !path.starts_with(backups_root.canonicalize().unwrap_or(backups_root)) {
+            if !path.is_file()
+                || !path.starts_with(backups_root.canonicalize().unwrap_or(backups_root))
+            {
                 return Err(ZqlError::forbidden(
                     ErrorCode::AccessDenied,
                     BackupRestoreMsg::BackupFileOutOfScope.text(),
@@ -150,7 +152,12 @@ impl RestoreService {
         let ext = Path::new(rp)
             .extension()
             .and_then(|e| e.to_str())
-            .filter(|e| matches!(e.to_ascii_lowercase().as_str(), "sql" | "dump" | "dmp" | "tar"))
+            .filter(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "sql" | "dump" | "dmp" | "tar"
+                )
+            })
             .unwrap_or("sql");
         let digest_tag: String = history
             .checksum_sha256
@@ -250,7 +257,11 @@ impl RestoreService {
         let dir = self.store.home().backups_dir().join("restore-uploads");
         std::fs::create_dir_all(&dir)
             .map_err(|e| ZqlError::internal(i18n::format_restore_create_upload_dir_failed(e)))?;
-        let dest = dir.join(format!("{}_{}", Uuid::new_v4(), sanitize_name(original_name)));
+        let dest = dir.join(format!(
+            "{}_{}",
+            Uuid::new_v4(),
+            sanitize_name(original_name)
+        ));
         std::fs::write(&dest, bytes)
             .map_err(|e| ZqlError::internal(i18n::format_restore_save_upload_failed(e)))?;
         let file_format = detect_restore_file_format(&dest, None);
@@ -280,8 +291,15 @@ impl RestoreService {
         target_connection_id: i64,
         source_db_type: Option<&str>,
     ) -> ZqlResult<RestorePreflightResponse> {
-        self.preflight_static(source_file_path, target_connection_id, source_db_type, None, None, false)
-            .map(|(response, _)| response)
+        self.preflight_static(
+            source_file_path,
+            target_connection_id,
+            source_db_type,
+            None,
+            None,
+            false,
+        )
+        .map(|(response, _)| response)
     }
 
     /// Full async preflight check: parses target tables (applying optional namespace mapping),
@@ -309,17 +327,21 @@ impl RestoreService {
         if !tables.is_empty() {
             let profile = self.store.get_connection(target_connection_id)?;
             let pooled = self.engine.pools.borrow(target_connection_id).await?;
-            let conflicts: Vec<_> = conflicting_tables(pooled.session().as_ref(), profile.db_type, tables)
-                .await?.into_iter().map(|table| table.display).collect();
+            let conflicts: Vec<_> =
+                conflicting_tables(pooled.session().as_ref(), profile.db_type, tables)
+                    .await?
+                    .into_iter()
+                    .map(|table| table.display)
+                    .collect();
             if !conflicts.is_empty() {
                 let mode = conflict_mode.unwrap_or(RestoreConflictMode::Safe);
                 match mode {
-                    RestoreConflictMode::Safe => resp
-                        .warnings
-                        .push(i18n::format_restore_conflict_safe(conflicts.len(), &conflicts)),
-                    RestoreConflictMode::Append => resp
-                        .warnings
-                        .push(i18n::format_restore_conflict_append(conflicts.len(), &conflicts)),
+                    RestoreConflictMode::Safe => resp.warnings.push(
+                        i18n::format_restore_conflict_safe(conflicts.len(), &conflicts),
+                    ),
+                    RestoreConflictMode::Append => resp.warnings.push(
+                        i18n::format_restore_conflict_append(conflicts.len(), &conflicts),
+                    ),
                     RestoreConflictMode::Overwrite => resp.warnings.push(
                         i18n::format_restore_conflict_overwrite(conflicts.len(), &conflicts),
                     ),
@@ -340,7 +362,9 @@ impl RestoreService {
         overwrite: bool,
     ) -> ZqlResult<(RestorePreflightResponse, Vec<RestoreTable>)> {
         let profile = self.store.get_connection(target_connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let format = detect_restore_file_format(source_file_path, explicit_format);
         let mut warnings = Vec::new();
         let implicit_ddl = dialect.ddl_commits_implicitly();
@@ -375,25 +399,32 @@ impl RestoreService {
             if format == "PG_DUMP" && !file_starts_with(source_file_path, b"PGDMP") {
                 warnings.push(BackupRestoreMsg::RestorePgDumpHeaderMissing.text().into());
             }
-            return Ok((RestorePreflightResponse {
-                valid: meta.len() > 0 && expected_db_ok,
-                plan_token: Uuid::new_v4().to_string(),
-                file_format: format,
-                source_db_type: source_db_type.map(Into::into),
-                target_db_type: profile.db_type.code().into(),
-                statement_count: 0,
-                ddl_commits_implicitly: implicit_ddl,
-                warnings,
-                target_tables: Vec::new(),
-                conflicting_tables: Vec::new(),
-                requires_native_tool: true,
-                native_tool: Some(native_tool.into()),
-            }, Vec::new()));
+            return Ok((
+                RestorePreflightResponse {
+                    valid: meta.len() > 0 && expected_db_ok,
+                    plan_token: Uuid::new_v4().to_string(),
+                    file_format: format,
+                    source_db_type: source_db_type.map(Into::into),
+                    target_db_type: profile.db_type.code().into(),
+                    statement_count: 0,
+                    ddl_commits_implicitly: implicit_ddl,
+                    warnings,
+                    target_tables: Vec::new(),
+                    conflicting_tables: Vec::new(),
+                    requires_native_tool: true,
+                    native_tool: Some(native_tool.into()),
+                },
+                Vec::new(),
+            ));
         }
 
         let ns_map = parse_namespace_mapping(namespace_mapping);
         let (statement_count, tables) = extract_sql_target_tables(
-            source_file_path, profile.db_type, dialect.as_ref(), &ns_map, overwrite,
+            source_file_path,
+            profile.db_type,
+            dialect.as_ref(),
+            &ns_map,
+            overwrite,
         )?;
         let target_tables = tables.iter().map(|table| table.display.clone()).collect();
 
@@ -407,20 +438,23 @@ impl RestoreService {
             ));
         }
 
-        Ok((RestorePreflightResponse {
-            valid: statement_count > 0,
-            plan_token: Uuid::new_v4().to_string(),
-            file_format: format.clone(),
-            source_db_type: source_db_type.map(Into::into),
-            target_db_type: profile.db_type.code().into(),
-            statement_count,
-            ddl_commits_implicitly: implicit_ddl,
-            warnings,
-            target_tables,
-            conflicting_tables: Vec::new(),
-            requires_native_tool: format == "MYSQL",
-            native_tool: (format == "MYSQL").then(|| "mysql".to_owned()),
-        }, tables))
+        Ok((
+            RestorePreflightResponse {
+                valid: statement_count > 0,
+                plan_token: Uuid::new_v4().to_string(),
+                file_format: format.clone(),
+                source_db_type: source_db_type.map(Into::into),
+                target_db_type: profile.db_type.code().into(),
+                statement_count,
+                ddl_commits_implicitly: implicit_ddl,
+                warnings,
+                target_tables,
+                conflicting_tables: Vec::new(),
+                requires_native_tool: format == "MYSQL",
+                native_tool: (format == "MYSQL").then(|| "mysql".to_owned()),
+            },
+            tables,
+        ))
     }
 
     /// Stream-execute a SQL (or auto-detected native `.dump`/`.dmp`) restore job with safety gates,
@@ -523,7 +557,8 @@ impl RestoreService {
         let conflict_mode = parse_restore_conflict_mode(&req.conflict_mode);
         let ns_map = parse_namespace_mapping(req.namespace_mapping.as_deref());
 
-        if use_native && profile.db_type.is_mysql_compatible()
+        if use_native
+            && profile.db_type.is_mysql_compatible()
             && conflict_mode == RestoreConflictMode::Append
         {
             return Err(mysql_append_error());
@@ -531,7 +566,8 @@ impl RestoreService {
         let scan_db_type = profile.db_type;
         let scan_jdbc_url = profile.jdbc_url.clone();
         let scan_ns_map = ns_map.clone();
-        let collect_overwrite_tables = !use_native && conflict_mode == RestoreConflictMode::Overwrite;
+        let collect_overwrite_tables =
+            !use_native && conflict_mode == RestoreConflictMode::Overwrite;
         let dialects = self.dialects.clone();
         let locale = zql_core::i18n::current_locale();
         let (checksum, overwrite_tables) = tokio::task::spawn_blocking(
@@ -574,7 +610,10 @@ impl RestoreService {
             actor: actor.into(),
             action: "RESTORE_START".into(),
             connection_id: Some(profile.id),
-            target: Some(format!("connection:{} restore:{}", profile.id, req.source_name)),
+            target: Some(format!(
+                "connection:{} restore:{}",
+                profile.id, req.source_name
+            )),
             detail: Some(format!(
                 "format={file_format}, mode={}, bytes={file_size}, namespace_mappings={}",
                 req.conflict_mode,
@@ -643,9 +682,11 @@ impl RestoreService {
         let use_native = matches!(job.file_format.as_str(), "PG_DUMP" | "ORACLE_DMP" | "MYSQL")
             || native.use_native_tool;
         let result = if use_native {
-            self.run_native_restore(&mut job, &guard, &native, &profile).await
+            self.run_native_restore(&mut job, &guard, &native, &profile)
+                .await
         } else {
-            self.run_sql(&mut job, &guard, &profile, preflight_tables).await
+            self.run_sql(&mut job, &guard, &profile, preflight_tables)
+                .await
         };
         let source_path_for_cache = job.source_file_path.clone();
         drop(file);
@@ -681,10 +722,7 @@ impl RestoreService {
             format!("RESTORE_{}", job.status)
         };
         let audit_detail = if job.status == "UNKNOWN" {
-            format!(
-                "statements={}, reason=commit_unknown",
-                job.progress_current
-            )
+            format!("statements={}, reason=commit_unknown", job.progress_current)
         } else {
             format!("statements={}", job.progress_current)
         };
@@ -722,10 +760,11 @@ impl RestoreService {
             .native_tools
             .resolve_or_err(kind, native.tool_path.as_deref())
             .await?;
-        let ep = zql_engine::parse_endpoint(profile.db_type, &profile.jdbc_url).ok_or_else(|| {
-            let safe_url = sanitize_jdbc_url_for_display(&profile.jdbc_url);
-            ZqlError::bad_request(i18n::format_restore_parse_endpoint_failed(&safe_url))
-        })?;
+        let ep =
+            zql_engine::parse_endpoint(profile.db_type, &profile.jdbc_url).ok_or_else(|| {
+                let safe_url = sanitize_jdbc_url_for_display(&profile.jdbc_url);
+                ZqlError::bad_request(i18n::format_restore_parse_endpoint_failed(&safe_url))
+            })?;
         let secrets = self.store.get_connection_secrets(profile.id)?;
         let password = secrets.password.clone().unwrap_or_default();
         let (eff_host, eff_port, _ssh_tunnel) =
@@ -943,7 +982,9 @@ impl RestoreService {
         preflight_tables: Option<Vec<RestoreTable>>,
     ) -> ZqlResult<()> {
         let cancel = op_guard.cancel_token();
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let file_size = req.progress_total as u64;
         let path = Path::new(&req.source_file_path);
         let ns_map = parse_namespace_mapping(req.namespace_mapping.as_deref());
@@ -980,11 +1021,14 @@ impl RestoreService {
                 }
             };
             for table in conflicting_tables(session.as_ref(), profile.db_type, tables)
-                .await?.into_iter().rev()
+                .await?
+                .into_iter()
+                .rev()
             {
                 // 只有确实会重建的表才可预删。仅含 INSERT 的脚本不能触发删表。
                 if table.create {
-                    overwrite_drops.push(dialect.drop_table_sql(table.schema.as_deref(), &table.name));
+                    overwrite_drops
+                        .push(dialect.drop_table_sql(table.schema.as_deref(), &table.name));
                 }
             }
         }
@@ -1097,8 +1141,11 @@ impl RestoreService {
             }
             done += 1;
             if done == 1 || done.is_multiple_of(100) {
-                self.store
-                    .update_restore_progress(req.id, stmt.processed_bytes, file_size as i64)?;
+                self.store.update_restore_progress(
+                    req.id,
+                    stmt.processed_bytes,
+                    file_size as i64,
+                )?;
             }
             op_guard
                 .update_progress(
@@ -1110,9 +1157,7 @@ impl RestoreService {
         }
 
         if total_seen == 0 && failure_msg.is_none() {
-            if use_tx
-                && let Err(rb_err) = session.rollback_transaction().await
-            {
+            if use_tx && let Err(rb_err) = session.rollback_transaction().await {
                 tracing::warn!(
                     job_id = req.id,
                     "Failed to roll back empty restore transaction: {}",
@@ -1267,7 +1312,9 @@ pub(crate) async fn finalize_restore_transaction(
     req.phase = Some("COMMITTING".into());
     if let Some(guard) = op_guard {
         let total = req.progress_total.max(1) as u64;
-        guard.update_progress(Some("COMMITTING"), total, Some(total)).await;
+        guard
+            .update_progress(Some("COMMITTING"), total, Some(total))
+            .await;
     }
 
     match session.commit_transaction().await {
@@ -1409,9 +1456,13 @@ async fn conflicting_tables(
     let mut conflicts = Vec::new();
     for table in tables {
         if !objects.contains_key(&table.schema) {
-            let existing = session.list_objects(table.schema.as_deref()).await?
-                .into_iter().filter(|o| o.object_type.eq_ignore_ascii_case("TABLE"))
-                .map(|o| table_key(db_type, &o.name)).collect();
+            let existing = session
+                .list_objects(table.schema.as_deref())
+                .await?
+                .into_iter()
+                .filter(|o| o.object_type.eq_ignore_ascii_case("TABLE"))
+                .map(|o| table_key(db_type, &o.name))
+                .collect();
             objects.insert(table.schema.clone(), existing);
         }
         if objects[&table.schema].contains(&table_key(db_type, &table.name)) {
@@ -1534,7 +1585,15 @@ fn scan_sql_restore_single_pass(
 
         if collect_overwrite_tables {
             if let Some((schema, bare, display)) = insert_target {
-                push_restore_table(db_type, schema, bare, display, false, &mut seen, &mut tables);
+                push_restore_table(
+                    db_type,
+                    schema,
+                    bare,
+                    display,
+                    false,
+                    &mut seen,
+                    &mut tables,
+                );
             } else {
                 record_statement_target_table(
                     &effective,
@@ -1619,7 +1678,11 @@ fn record_statement_target_table(
         _ if overwrite => return Err(invalid()),
         _ => return Ok(()),
     };
-    if schema.as_ref().is_some_and(|s| s.trim() != s || s.is_empty()) || bare.is_empty() {
+    if schema
+        .as_ref()
+        .is_some_and(|s| s.trim() != s || s.is_empty())
+        || bare.is_empty()
+    {
         return Err(invalid());
     }
     let display = if name.0.len() == 1 && !bare.contains('.') {
@@ -1784,11 +1847,7 @@ fn read_sql_ident(
             }
         }
         let raw = &sql[start..end];
-        Some((
-            dialect.fold_unquoted_identifier(raw),
-            raw.to_string(),
-            end,
-        ))
+        Some((dialect.fold_unquoted_identifier(raw), raw.to_string(), end))
     }
 }
 
@@ -1866,7 +1925,11 @@ fn try_extract_insert_target_lexically(
         }
         (Some(id1), id2, format!("{raw1}.{raw2}"))
     } else {
-        let disp = if !id1.contains('.') { id1.clone() } else { raw1 };
+        let disp = if !id1.contains('.') {
+            id1.clone()
+        } else {
+            raw1
+        };
         (default_schema.map(str::to_string), id1, disp)
     };
 
@@ -1953,7 +2016,12 @@ pub(crate) fn apply_namespace_mapping(sql: &str, ns_map: &BTreeMap<String, Strin
         return sql.to_string();
     }
     // Longest-source-first so prefixes never shadow longer schema names in single-pass matching.
-    rules.sort_by(|a, b| b.src.len().cmp(&a.src.len()).then_with(|| a.src.cmp(&b.src)));
+    rules.sort_by(|a, b| {
+        b.src
+            .len()
+            .cmp(&a.src.len())
+            .then_with(|| a.src.cmp(&b.src))
+    });
 
     let mut out = String::with_capacity(sql.len());
     let bytes = sql.as_bytes();
@@ -2183,26 +2251,9 @@ fn is_unquoted_ident_char(c: char) -> bool {
 
 fn is_bare_schema_context_keyword(prev_upper: &str, after_join: bool) -> bool {
     match prev_upper {
-        "FROM"
-        | "JOIN"
-        | "INTO"
-        | "UPDATE"
-        | "TABLE"
-        | "VIEW"
-        | "INDEX"
-        | "SEQUENCE"
-        | "TRIGGER"
-        | "PROCEDURE"
-        | "FUNCTION"
-        | "PACKAGE"
-        | "TYPE"
-        | "REFERENCES"
-        | "TRUNCATE"
-        | "EXISTS"
-        | "ONLY"
-        | "SCHEMA"
-        | "SYNONYM"
-        | "BODY" => true,
+        "FROM" | "JOIN" | "INTO" | "UPDATE" | "TABLE" | "VIEW" | "INDEX" | "SEQUENCE"
+        | "TRIGGER" | "PROCEDURE" | "FUNCTION" | "PACKAGE" | "TYPE" | "REFERENCES" | "TRUNCATE"
+        | "EXISTS" | "ONLY" | "SCHEMA" | "SYNONYM" | "BODY" => true,
         "ON" => !after_join,
         _ => false,
     }
@@ -2255,7 +2306,13 @@ fn has_second_dot_in_chain(sql: &str, after_first_dot: usize) -> bool {
 
 fn sanitize_name(name: &str) -> String {
     name.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .take(64)
         .collect()
 }
@@ -2325,34 +2382,42 @@ mod tests {
             Some((None, "items".into(), "items".into()))
         );
         // SQL Server chunks containing `;` and dialect-illegal quotes defer to full AST parser
-        assert!(try_extract_insert_target_lexically(
-            "INSERT INTO dbo.a VALUES (1); INSERT INTO dbo.b VALUES (2)",
-            DbType::SqlServer,
-            mssql.as_ref(),
-            None
-        )
-        .is_none());
-        assert!(try_extract_insert_target_lexically(
-            "INSERT INTO [bad] VALUES (1)",
-            DbType::PostgreSql,
-            pg.as_ref(),
-            None
-        )
-        .is_none());
-        assert!(try_extract_insert_target_lexically(
-            "CREATE TABLE items (id INT)",
-            DbType::Sqlite,
-            sqlite.as_ref(),
-            None
-        )
-        .is_none());
-        assert!(try_extract_insert_target_lexically(
-            "DELETE FROM items",
-            DbType::Sqlite,
-            sqlite.as_ref(),
-            None
-        )
-        .is_none());
+        assert!(
+            try_extract_insert_target_lexically(
+                "INSERT INTO dbo.a VALUES (1); INSERT INTO dbo.b VALUES (2)",
+                DbType::SqlServer,
+                mssql.as_ref(),
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            try_extract_insert_target_lexically(
+                "INSERT INTO [bad] VALUES (1)",
+                DbType::PostgreSql,
+                pg.as_ref(),
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            try_extract_insert_target_lexically(
+                "CREATE TABLE items (id INT)",
+                DbType::Sqlite,
+                sqlite.as_ref(),
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            try_extract_insert_target_lexically(
+                "DELETE FROM items",
+                DbType::Sqlite,
+                sqlite.as_ref(),
+                None
+            )
+            .is_none()
+        );
 
         // Single-pass checksum parity across UTF-8, UTF-8-BOM, and UTF-16LE
         let dump = "CREATE TABLE items (id INT);\nINSERT INTO items VALUES (1);\nINSERT INTO items VALUES (2);\n";
@@ -2446,7 +2511,11 @@ mod tests {
     fn restore_transaction_policy_enables_tx_for_pure_dml_and_append_on_implicit_ddl_dialects() {
         let dir = tempfile::tempdir().unwrap();
         let dml_file = dir.path().join("dml.sql");
-        std::fs::write(&dml_file, "INSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2);\n").unwrap();
+        std::fs::write(
+            &dml_file,
+            "INSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2);\n",
+        )
+        .unwrap();
         let ddl_and_dml_file = dir.path().join("ddl_dml.sql");
         std::fs::write(
             &ddl_and_dml_file,
@@ -2458,7 +2527,12 @@ mod tests {
         let ns = BTreeMap::new();
 
         // P-06: MySQL / Oracle / Dameng wrap pure DML and APPEND (skips CREATE TABLE) in a transaction
-        for db in [DbType::MySql, DbType::MariaDb, DbType::Oracle, DbType::Dameng] {
+        for db in [
+            DbType::MySql,
+            DbType::MariaDb,
+            DbType::Oracle,
+            DbType::Dameng,
+        ] {
             let dialect = reg.dialect_for(db, "");
             assert!(
                 should_use_restore_transaction(
@@ -2574,7 +2648,9 @@ mod tests {
             self.rolled_back
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             if self.fail_rollback {
-                Err(ZqlError::internal("cannot rollback - no transaction is active"))
+                Err(ZqlError::internal(
+                    "cannot rollback - no transaction is active",
+                ))
             } else {
                 Ok(())
             }

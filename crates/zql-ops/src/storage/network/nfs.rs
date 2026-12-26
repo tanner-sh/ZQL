@@ -365,10 +365,12 @@ impl Nfs {
                         }
                     }
                     Nfs3Option::None => match self.lookup(name).await {
-                        Ok((_, attr)) if attr.type_ == ftype3::NF3REG => files.push(RemoteFileMeta {
-                            name: name.into(),
-                            size: attr.size,
-                        }),
+                        Ok((_, attr)) if attr.type_ == ftype3::NF3REG => {
+                            files.push(RemoteFileMeta {
+                                name: name.into(),
+                                size: attr.size,
+                            })
+                        }
                         Err(e) if e.status != 404 => return Err(e),
                         _ => {}
                     },

@@ -3,12 +3,10 @@ use crate::i18n::storage::StorageMsg;
 use async_trait::async_trait;
 #[cfg(feature = "storage-ftp")]
 use base64::Engine as _;
-use zql_core::{ErrorCode, ZqlError, ZqlResult};
-use zql_store::{StorageProfileRecord, StorageProfileSecrets};
 #[cfg(feature = "storage-sftp")]
 use russh::client::{self, AuthResult, Config};
 #[cfg(feature = "storage-sftp")]
-use russh::keys::{decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key};
 #[cfg(feature = "storage-sftp")]
 use russh_sftp::client::SftpSession;
 #[cfg(feature = "storage-ftp")]
@@ -27,6 +25,8 @@ use std::sync::Arc;
 use std::time::Duration;
 #[cfg(any(feature = "storage-sftp", feature = "storage-ftp"))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use zql_core::{ErrorCode, ZqlError, ZqlResult};
+use zql_store::{StorageProfileRecord, StorageProfileSecrets};
 
 mod network;
 
@@ -36,10 +36,7 @@ mod network;
     feature = "storage-smb",
     feature = "storage-nfs"
 )))]
-pub(crate) fn storage_feature_disabled(
-    protocol: &str,
-    feature_name: &'static str,
-) -> ZqlError {
+pub(crate) fn storage_feature_disabled(protocol: &str, feature_name: &'static str) -> ZqlError {
     ZqlError::new(
         501,
         ErrorCode::StorageConnectionFailed,
@@ -55,7 +52,11 @@ pub(crate) fn storage_feature_disabled(
 
 /// Returns `true` when a storage adapter error explicitly indicates the target file no longer exists.
 pub(crate) fn is_storage_not_found(err: &ZqlError) -> bool {
-    err.status == 404 || matches!(err.code, ErrorCode::NotFound | ErrorCode::ArtifactFileMissing)
+    err.status == 404
+        || matches!(
+            err.code,
+            ErrorCode::NotFound | ErrorCode::ArtifactFileMissing
+        )
 }
 
 #[derive(Clone, Debug)]
@@ -147,9 +148,9 @@ impl LocalBackupStorage {
         if name.trim().is_empty()
             || path.is_absolute()
             || path.components().count() != 1
-            || path.components().any(|component| {
-                !matches!(component, std::path::Component::Normal(_))
-            })
+            || path
+                .components()
+                .any(|component| !matches!(component, std::path::Component::Normal(_)))
         {
             return Err(ZqlError::bad_request(
                 StorageMsg::LocalInvalidFileName.text(),
@@ -511,7 +512,12 @@ impl client::Handler for SftpHandler {
         if self.skip_verify {
             return Ok(true);
         }
-        let Some(expected) = self.expected_fp.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(expected) = self
+            .expected_fp
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             return Ok(false);
         };
         let actual = server_public_key
@@ -621,68 +627,65 @@ impl SftpBackupStorage {
         })?;
 
         let user = self.profile.username.as_deref().unwrap_or("");
-        let auth_mode = self
-            .profile
-            .sftp_auth_mode
-            .as_deref()
-            .unwrap_or("PASSWORD");
+        let auth_mode = self.profile.sftp_auth_mode.as_deref().unwrap_or("PASSWORD");
 
-        let auth = if auth_mode.eq_ignore_ascii_case("PRIVATE_KEY") {
-            let pem = self.secrets.private_key.as_deref().ok_or_else(|| {
-                ZqlError::new(
-                    400,
-                    ErrorCode::StorageConnectionFailed,
-                    StorageMsg::SftpPrivateKeyEmpty.text(),
+        let auth =
+            if auth_mode.eq_ignore_ascii_case("PRIVATE_KEY") {
+                let pem = self.secrets.private_key.as_deref().ok_or_else(|| {
+                    ZqlError::new(
+                        400,
+                        ErrorCode::StorageConnectionFailed,
+                        StorageMsg::SftpPrivateKeyEmpty.text(),
+                    )
+                })?;
+                let key = decode_secret_key(
+                    pem,
+                    self.secrets
+                        .private_key_passphrase
+                        .as_deref()
+                        .filter(|s| !s.is_empty()),
                 )
-            })?;
-            let key = decode_secret_key(
-                pem,
-                self.secrets
-                    .private_key_passphrase
-                    .as_deref()
-                    .filter(|s| !s.is_empty()),
-            )
-            .map_err(|e| {
-                ZqlError::new(
-                    400,
-                    ErrorCode::StorageConnectionFailed,
-                    i18n::format_sftp_parse_key_failed(e),
-                )
-            })?;
-            let hash_alg = Self::with_connect_timeout(handle.best_supported_rsa_hash())
-                .await?
                 .map_err(|e| {
                     ZqlError::new(
-                        502,
+                        400,
                         ErrorCode::StorageConnectionFailed,
-                        i18n::format_sftp_negotiate_failed(e),
+                        i18n::format_sftp_parse_key_failed(e),
                     )
-                })?
-                .flatten();
-            Self::with_connect_timeout(handle.authenticate_publickey(
-                user,
-                PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
-            ))
-            .await?
-            .map_err(|e| {
-                ZqlError::new(
-                    401,
-                    ErrorCode::StorageConnectionFailed,
-                    i18n::format_sftp_key_auth_failed(e),
-                )
-            })?
-        } else {
-            let pwd = self.secrets.password.as_deref().unwrap_or("");
-            Self::with_connect_timeout(handle.authenticate_password(user, pwd))
+                })?;
+                let hash_alg = Self::with_connect_timeout(handle.best_supported_rsa_hash())
+                    .await?
+                    .map_err(|e| {
+                        ZqlError::new(
+                            502,
+                            ErrorCode::StorageConnectionFailed,
+                            i18n::format_sftp_negotiate_failed(e),
+                        )
+                    })?
+                    .flatten();
+                Self::with_connect_timeout(handle.authenticate_publickey(
+                    user,
+                    PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
+                ))
                 .await?
                 .map_err(|e| {
                     ZqlError::new(
                         401,
                         ErrorCode::StorageConnectionFailed,
-                        i18n::format_sftp_pwd_auth_failed(e),
+                        i18n::format_sftp_key_auth_failed(e),
                     )
                 })?
-        };
+            } else {
+                let pwd = self.secrets.password.as_deref().unwrap_or("");
+                Self::with_connect_timeout(handle.authenticate_password(user, pwd))
+                    .await?
+                    .map_err(|e| {
+                        ZqlError::new(
+                            401,
+                            ErrorCode::StorageConnectionFailed,
+                            i18n::format_sftp_pwd_auth_failed(e),
+                        )
+                    })?
+            };
         if !matches!(auth, AuthResult::Success) {
             return Err(ZqlError::new(
                 401,
@@ -716,15 +719,18 @@ impl SftpBackupStorage {
             max_write_packet_len: 32_768,
             request_timeout_secs: 30,
         };
-        Self::with_connect_timeout(SftpSession::new_with_config(channel.into_stream(), sftp_cfg))
-            .await?
-            .map_err(|e| {
-                ZqlError::new(
-                    502,
-                    ErrorCode::StorageConnectionFailed,
-                    i18n::format_sftp_init_session_failed(e),
-                )
-            })
+        Self::with_connect_timeout(SftpSession::new_with_config(
+            channel.into_stream(),
+            sftp_cfg,
+        ))
+        .await?
+        .map_err(|e| {
+            ZqlError::new(
+                502,
+                ErrorCode::StorageConnectionFailed,
+                i18n::format_sftp_init_session_failed(e),
+            )
+        })
     }
 
     /// Recursively create missing `base_path` directories on the SFTP server before uploading (P-09).
@@ -748,9 +754,7 @@ impl SftpBackupStorage {
             let exists = Self::with_io_timeout(sftp.try_exists(&current))
                 .await?
                 .unwrap_or(false);
-            if !exists
-                && let Err(err) = Self::with_io_timeout(sftp.create_dir(&current)).await?
-            {
+            if !exists && let Err(err) = Self::with_io_timeout(sftp.create_dir(&current)).await? {
                 // Handle benign concurrent creation race before failing
                 let now_exists = Self::with_io_timeout(sftp.try_exists(&current))
                     .await?
@@ -825,15 +829,13 @@ impl BackupStorage for SftpBackupStorage {
                         i18n::format_sftp_write_failed(e),
                     )
                 })?;
-            Self::with_io_timeout(dst.shutdown())
-                .await?
-                .map_err(|e| {
-                    ZqlError::new(
-                        502,
-                        ErrorCode::StorageConnectionFailed,
-                        i18n::format_sftp_flush_failed(e),
-                    )
-                })?;
+            Self::with_io_timeout(dst.shutdown()).await?.map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_sftp_flush_failed(e),
+                )
+            })?;
             drop(dst);
             Self::with_io_timeout(sftp.rename(&tmp_remote, &final_remote))
                 .await?
@@ -902,7 +904,9 @@ impl BackupStorage for SftpBackupStorage {
     }
 
     async fn upload_atomic(&self, local_path: &Path, remote_name: &str) -> ZqlResult<String> {
-        let (remote, _) = self.upload_atomic_with_size(local_path, remote_name).await?;
+        let (remote, _) = self
+            .upload_atomic_with_size(local_path, remote_name)
+            .await?;
         Ok(remote)
     }
 
@@ -953,15 +957,13 @@ impl BackupStorage for SftpBackupStorage {
                     })?;
                 total_written += n as u64;
             }
-            Self::with_io_timeout(dst.shutdown())
-                .await?
-                .map_err(|e| {
-                    ZqlError::new(
-                        502,
-                        ErrorCode::StorageConnectionFailed,
-                        i18n::format_sftp_flush_failed(e),
-                    )
-                })?;
+            Self::with_io_timeout(dst.shutdown()).await?.map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_sftp_flush_failed(e),
+                )
+            })?;
             drop(dst);
             // SFTP v3 `SSH_FXP_RENAME` rejects overwriting an existing target; remove old target
             // and retry once if the first rename fails because the target already exists (P-09).
@@ -1123,9 +1125,8 @@ pub(crate) struct FtpsCertVerifier {
 }
 
 #[cfg(feature = "storage-ftp")]
-static FTPS_WEBPKI_VERIFIER: std::sync::OnceLock<
-    Result<Arc<dyn ServerCertVerifier>, String>,
-> = std::sync::OnceLock::new();
+static FTPS_WEBPKI_VERIFIER: std::sync::OnceLock<Result<Arc<dyn ServerCertVerifier>, String>> =
+    std::sync::OnceLock::new();
 
 #[cfg(feature = "storage-ftp")]
 fn cached_ftps_webpki_verifier(
@@ -1622,19 +1623,23 @@ impl FtpBackupStorage {
         Ok(())
     }
 
-    async fn connect(&self, create_missing_base: bool) -> ZqlResult<suppaftp::tokio::AsyncRustlsFtpStream> {
+    async fn connect(
+        &self,
+        create_missing_base: bool,
+    ) -> ZqlResult<suppaftp::tokio::AsyncRustlsFtpStream> {
         let base = validate_remote_base_path(self.profile.base_path.as_deref())?;
         let port = self.profile.port.unwrap_or(21).clamp(1, 65535) as u16;
         let addr = format!("{}:{port}", self.profile.host);
-        let mut ftp = Self::with_connect_timeout(suppaftp::tokio::AsyncRustlsFtpStream::connect(&addr))
-            .await?
-            .map_err(|e| {
-                ZqlError::new(
-                    502,
-                    ErrorCode::StorageConnectionFailed,
-                    i18n::format_ftp_connect_failed(e),
-                )
-            })?;
+        let mut ftp =
+            Self::with_connect_timeout(suppaftp::tokio::AsyncRustlsFtpStream::connect(&addr))
+                .await?
+                .map_err(|e| {
+                    ZqlError::new(
+                        502,
+                        ErrorCode::StorageConnectionFailed,
+                        i18n::format_ftp_connect_failed(e),
+                    )
+                })?;
 
         // Enable Extended Passive Mode (EPSV) by default with NAT workaround for PASV fallback (P-09)
         ftp.set_mode(suppaftp::Mode::ExtendedPassive);
@@ -1796,15 +1801,13 @@ impl BackupStorage for FtpBackupStorage {
                         i18n::format_ftp_stream_cache_failed(e),
                     )
                 })?;
-            Self::with_io_timeout(stream.finish())
-                .await?
-                .map_err(|e| {
-                    ZqlError::new(
-                        502,
-                        ErrorCode::StorageConnectionFailed,
-                        i18n::format_ftp_finish_stream_failed(e),
-                    )
-                })?;
+            Self::with_io_timeout(stream.finish()).await?.map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_ftp_finish_stream_failed(e),
+                )
+            })?;
             if read_back != payload {
                 return Err(ZqlError::new(
                     502,
@@ -1885,15 +1888,13 @@ impl BackupStorage for FtpBackupStorage {
                         )
                     })?;
             }
-            Self::with_io_timeout(stream.finish())
-                .await?
-                .map_err(|e| {
-                    ZqlError::new(
-                        502,
-                        ErrorCode::StorageConnectionFailed,
-                        i18n::format_ftp_upload_failed(e),
-                    )
-                })?;
+            Self::with_io_timeout(stream.finish()).await?.map_err(|e| {
+                ZqlError::new(
+                    502,
+                    ErrorCode::StorageConnectionFailed,
+                    i18n::format_ftp_upload_failed(e),
+                )
+            })?;
 
             if let Err(first_err) =
                 Self::with_io_timeout(ftp.rename(tmp_name.as_str(), remote_name)).await?
@@ -1975,15 +1976,13 @@ impl BackupStorage for FtpBackupStorage {
                 .map_err(|e| ZqlError::internal(i18n::format_ftp_stream_cache_failed(e)))?;
             len += n as u64;
         }
-        Self::with_io_timeout(stream.finish())
-            .await?
-            .map_err(|e| {
-                ZqlError::new(
-                    502,
-                    ErrorCode::StorageConnectionFailed,
-                    i18n::format_ftp_finish_stream_failed(e),
-                )
-            })?;
+        Self::with_io_timeout(stream.finish()).await?.map_err(|e| {
+            ZqlError::new(
+                502,
+                ErrorCode::StorageConnectionFailed,
+                i18n::format_ftp_finish_stream_failed(e),
+            )
+        })?;
         Self::best_effort_quit(&mut ftp).await;
         Ok(len)
     }
@@ -2001,15 +2000,13 @@ impl BackupStorage for FtpBackupStorage {
     async fn size(&self, remote_path: &str) -> ZqlResult<u64> {
         let name = self.resolve_remote_name(remote_path)?;
         let mut ftp = self.connect(false).await?;
-        let sz = Self::with_io_timeout(ftp.size(&name))
-            .await?
-            .map_err(|e| {
-                ZqlError::new(
-                    502,
-                    ErrorCode::StorageConnectionFailed,
-                    i18n::format_ftp_size_failed(e),
-                )
-            })?;
+        let sz = Self::with_io_timeout(ftp.size(&name)).await?.map_err(|e| {
+            ZqlError::new(
+                502,
+                ErrorCode::StorageConnectionFailed,
+                i18n::format_ftp_size_failed(e),
+            )
+        })?;
         Self::best_effort_quit(&mut ftp).await;
         Ok(sz as u64)
     }
@@ -2020,15 +2017,13 @@ impl BackupStorage for FtpBackupStorage {
             Ok(n) => n,
             Err(err) if is_epsv_unsupported_err(&err) => {
                 ftp.set_mode(suppaftp::Mode::Passive);
-                Self::with_io_timeout(ftp.nlst(None))
-                    .await?
-                    .map_err(|e| {
-                        ZqlError::new(
-                            502,
-                            ErrorCode::StorageConnectionFailed,
-                            i18n::format_ftp_list_failed(e),
-                        )
-                    })?
+                Self::with_io_timeout(ftp.nlst(None)).await?.map_err(|e| {
+                    ZqlError::new(
+                        502,
+                        ErrorCode::StorageConnectionFailed,
+                        i18n::format_ftp_list_failed(e),
+                    )
+                })?
             }
             Err(err) => {
                 return Err(ZqlError::new(
@@ -2155,12 +2150,8 @@ impl BackupStorageRegistry {
                     Err(storage_feature_disabled("FTP/FTPS", "storage-ftp"))
                 }
             }
-            "SMB" if network::configured(&profile.smb_share) => {
-                network::smb(profile, secrets)
-            }
-            "NFS" if network::configured(&profile.nfs_export_path) => {
-                network::nfs(profile)
-            }
+            "SMB" if network::configured(&profile.smb_share) => network::smb(profile, secrets),
+            "NFS" if network::configured(&profile.nfs_export_path) => network::nfs(profile),
             "SMB" | "NFS" => {
                 let mount_path = profile
                     .base_path
@@ -2205,7 +2196,8 @@ mod tests {
             let msg = crate::i18n::with_locale_async(locale, storage.test_connection())
                 .await
                 .unwrap();
-            let expected = with_locale(locale, || i18n::format_local_probe_ok(dir.path().display()));
+            let expected =
+                with_locale(locale, || i18n::format_local_probe_ok(dir.path().display()));
             assert_eq!(msg, expected);
             if locale == Locale::En {
                 assert!(!contains_cjk(&msg), "en probe message leaked CJK: {msg}");
@@ -2248,7 +2240,11 @@ mod tests {
         let validity = der_tlv(0x30, &[]);
         let cn_atv = der_tlv(
             0x30,
-            &[der_tlv(0x06, &[0x55, 0x04, 0x03]), der_tlv(0x0C, cn.as_bytes())].concat(),
+            &[
+                der_tlv(0x06, &[0x55, 0x04, 0x03]),
+                der_tlv(0x0C, cn.as_bytes()),
+            ]
+            .concat(),
         );
         let subject = der_tlv(0x30, &der_tlv(0x31, &cn_atv));
         let spki = der_tlv(0x30, &[]);
@@ -2257,11 +2253,7 @@ mod tests {
             let gnames = der_tlv(0x30, &der_tlv(0x82, dns.as_bytes()));
             let ext = der_tlv(
                 0x30,
-                &[
-                    der_tlv(0x06, &[0x55, 0x1D, 0x11]),
-                    der_tlv(0x04, &gnames),
-                ]
-                .concat(),
+                &[der_tlv(0x06, &[0x55, 0x1D, 0x11]), der_tlv(0x04, &gnames)].concat(),
             );
             let exts = der_tlv(0xA3, &der_tlv(0x30, &ext));
             tbs_body.extend_from_slice(&exts);
@@ -2286,15 +2278,19 @@ mod tests {
 
         // 1. skip_server_verification accepts any cert & host
         let skip_v = FtpsCertVerifier::new(true, None).unwrap();
-        assert!(skip_v
-            .verify_server_cert(&cert, &[], &wrong_host, &[], now)
-            .is_ok());
+        assert!(
+            skip_v
+                .verify_server_cert(&cert, &[], &wrong_host, &[], now)
+                .is_ok()
+        );
 
         // 2. Pinned fingerprint + matching wildcard SAN succeeds
         let pin_v = FtpsCertVerifier::new(false, Some(format!("SHA256:{fp_hex}"))).unwrap();
-        assert!(pin_v
-            .verify_server_cert(&cert, &[], &matching_host, &[], now)
-            .is_ok());
+        assert!(
+            pin_v
+                .verify_server_cert(&cert, &[], &matching_host, &[], now)
+                .is_ok()
+        );
 
         // 3. Pinned fingerprint + wrong hostname fails with NotValidForName
         let host_err = pin_v
@@ -2307,9 +2303,11 @@ mod tests {
 
         // 4. Wrong fingerprint fails
         let bad_pin = FtpsCertVerifier::new(false, Some("00".repeat(32))).unwrap();
-        assert!(bad_pin
-            .verify_server_cert(&cert, &[], &matching_host, &[], now)
-            .is_err());
+        assert!(
+            bad_pin
+                .verify_server_cert(&cert, &[], &matching_host, &[], now)
+                .is_err()
+        );
     }
 
     #[cfg(not(all(
@@ -2345,8 +2343,8 @@ mod tests {
         let local_p = sample_record(&store, "LOCAL", |r| {
             r.base_path = Some(dir.path().display().to_string());
         });
-        let local = BackupStorageRegistry::for_profile(local_p, StorageProfileSecrets::default())
-            .unwrap();
+        let local =
+            BackupStorageRegistry::for_profile(local_p, StorageProfileSecrets::default()).unwrap();
         assert!(local.test_connection().await.is_ok());
 
         let mount_smb = sample_record(&store, "SMB", |r| {
@@ -2380,13 +2378,12 @@ mod tests {
             if enabled {
                 continue;
             }
-            let err = match BackupStorageRegistry::for_profile(
-                profile,
-                StorageProfileSecrets::default(),
-            ) {
-                Ok(_) => panic!("expected 501 for disabled {expected_feature}"),
-                Err(err) => err,
-            };
+            let err =
+                match BackupStorageRegistry::for_profile(profile, StorageProfileSecrets::default())
+                {
+                    Ok(_) => panic!("expected 501 for disabled {expected_feature}"),
+                    Err(err) => err,
+                };
             assert_eq!(err.status, 501, "{expected_feature}");
             assert!(
                 err.message.contains(expected_feature),
@@ -2407,13 +2404,25 @@ mod tests {
     fn sftp_fingerprint_matching_is_case_sensitive_and_accepts_lowercase_prefix() {
         let actual = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AbCdE";
         assert!(sftp_host_key_fingerprint_matches(actual, actual));
-        assert!(sftp_host_key_fingerprint_matches(actual, &format!("SHA256:{actual}")));
-        assert!(sftp_host_key_fingerprint_matches(actual, &format!("sha256:{actual}")));
-        assert!(sftp_host_key_fingerprint_matches(actual, &format!("sha256:{actual}=")));
+        assert!(sftp_host_key_fingerprint_matches(
+            actual,
+            &format!("SHA256:{actual}")
+        ));
+        assert!(sftp_host_key_fingerprint_matches(
+            actual,
+            &format!("sha256:{actual}")
+        ));
+        assert!(sftp_host_key_fingerprint_matches(
+            actual,
+            &format!("sha256:{actual}=")
+        ));
         // Base64 is case-sensitive: flipping a single letter's case MUST fail (P1-4)
         let flipped = "abCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AbCdE";
         assert!(!sftp_host_key_fingerprint_matches(actual, flipped));
-        assert!(!sftp_host_key_fingerprint_matches(actual, &format!("SHA256:{flipped}")));
+        assert!(!sftp_host_key_fingerprint_matches(
+            actual,
+            &format!("SHA256:{flipped}")
+        ));
         assert!(!sftp_host_key_fingerprint_matches(actual, ""));
         // Non-ASCII multi-byte UTF-8 input whose byte index 7 is mid-character must NOT panic
         assert!(!sftp_host_key_fingerprint_matches(actual, "指纹测试123"));
@@ -2443,8 +2452,14 @@ mod tests {
         }
 
         // Base path validation
-        assert_eq!(validate_remote_base_path(Some("/backups/prod/")).unwrap(), "/backups/prod");
-        assert_eq!(validate_remote_base_path(Some("backups/prod")).unwrap(), "backups/prod");
+        assert_eq!(
+            validate_remote_base_path(Some("/backups/prod/")).unwrap(),
+            "/backups/prod"
+        );
+        assert_eq!(
+            validate_remote_base_path(Some("backups/prod")).unwrap(),
+            "backups/prod"
+        );
         assert_eq!(validate_remote_base_path(Some("")).unwrap(), "");
         assert!(validate_remote_base_path(Some("/backups/../etc")).is_err());
         assert!(validate_remote_base_path(Some("..\\etc")).is_err());
@@ -2512,8 +2527,14 @@ mod tests {
             suppaftp::FtpError::UnexpectedResponse(suppaftp::types::Response::new(status, vec![]))
         };
         assert!(is_epsv_unsupported_err(&make(suppaftp::Status::BadCommand)));
-        assert!(is_epsv_unsupported_err(&make(suppaftp::Status::NotImplemented)));
-        assert!(is_epsv_unsupported_err(&make(suppaftp::Status::NotImplementedParameter)));
-        assert!(!is_epsv_unsupported_err(&make(suppaftp::Status::FileUnavailable)));
+        assert!(is_epsv_unsupported_err(&make(
+            suppaftp::Status::NotImplemented
+        )));
+        assert!(is_epsv_unsupported_err(&make(
+            suppaftp::Status::NotImplementedParameter
+        )));
+        assert!(!is_epsv_unsupported_err(&make(
+            suppaftp::Status::FileUnavailable
+        )));
     }
 }

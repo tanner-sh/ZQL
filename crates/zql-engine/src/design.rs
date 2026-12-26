@@ -1,16 +1,12 @@
-use crate::i18n::ops::{
-    OpsMsg, format_invalid_mysql_ident_value, format_table_design_unsupported,
-};
+use crate::i18n::ops::{OpsMsg, format_invalid_mysql_ident_value, format_table_design_unsupported};
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
-use zql_core::{
-    ErrorCode, ExecutionGuard, ZqlError, ZqlResult, StatementKind, TableDesignRequest,
-};
-use zql_dialects::DialectRegistry;
-use zql_store::{NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+use zql_core::{ErrorCode, ExecutionGuard, StatementKind, TableDesignRequest, ZqlError, ZqlResult};
+use zql_dialects::DialectRegistry;
+use zql_store::{NewAuditEvent, Store};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -22,9 +18,18 @@ pub struct TableDesignResponse {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub enum TableLifecycleAction {
-    Create { design: TableDesignRequest },
-    Rename { schema_name: Option<String>, table_name: String, new_table_name: String },
-    Drop { schema_name: Option<String>, table_name: String },
+    Create {
+        design: TableDesignRequest,
+    },
+    Rename {
+        schema_name: Option<String>,
+        table_name: String,
+        new_table_name: String,
+    },
+    Drop {
+        schema_name: Option<String>,
+        table_name: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -68,7 +73,9 @@ impl TableDesignService {
         req: &TableDesignRequest,
     ) -> ZqlResult<TableDesignResponse> {
         let profile = self.store.get_connection(connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         if !dialect.capabilities().table_design {
             return Err(ZqlError::bad_request(format_table_design_unsupported(
                 profile.db_type,
@@ -80,18 +87,16 @@ impl TableDesignService {
             .object_detail(connection_id, req.schema_name.as_deref(), &req.table_name)
             .await?;
         if let Some(expected) = req.expected_structure_version.as_deref()
-            && !expected.is_empty() && expected != original.structure_version {
-                return Err(ZqlError::conflict(
-                    ErrorCode::StaleTableDesign,
-                    OpsMsg::StaleTableDesign.text(),
-                ));
-            }
-        let statements = dialect.alter_table_sql(
-            req.schema_name.as_deref(),
-            &req.table_name,
-            &original,
-            req,
-        )?;
+            && !expected.is_empty()
+            && expected != original.structure_version
+        {
+            return Err(ZqlError::conflict(
+                ErrorCode::StaleTableDesign,
+                OpsMsg::StaleTableDesign.text(),
+            ));
+        }
+        let statements =
+            dialect.alter_table_sql(req.schema_name.as_deref(), &req.table_name, &original, req)?;
         Ok(TableDesignResponse {
             statements,
             executed: false,
@@ -150,7 +155,10 @@ impl TableDesignService {
             actor: actor.into(),
             action: "TABLE_DESIGN_EXECUTE".into(),
             connection_id: Some(connection_id),
-            target: Some(format!("connection:{connection_id} table:{}", req.table_name)),
+            target: Some(format!(
+                "connection:{connection_id} table:{}",
+                req.table_name
+            )),
             detail: Some(preview.statements.join("; ")),
             ..Default::default()
         });
@@ -166,7 +174,9 @@ impl TableDesignService {
         action: &TableLifecycleAction,
     ) -> ZqlResult<TableDesignResponse> {
         let profile = self.store.get_connection(connection_id)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         if matches!(action, TableLifecycleAction::Create { .. })
             && !dialect.capabilities().table_design
         {
@@ -175,9 +185,11 @@ impl TableDesignService {
             )));
         }
         let statements = match action {
-            TableLifecycleAction::Create { design } => {
-                dialect.create_table_sql(design.schema_name.as_deref(), &design.table_name, design)?
-            }
+            TableLifecycleAction::Create { design } => dialect.create_table_sql(
+                design.schema_name.as_deref(),
+                &design.table_name,
+                design,
+            )?,
             TableLifecycleAction::Rename {
                 schema_name,
                 table_name,
@@ -250,7 +262,9 @@ impl TableDesignService {
 
         let (audit_action, table_name) = match action {
             TableLifecycleAction::Create { design } => ("TABLE_CREATE", design.table_name.as_str()),
-            TableLifecycleAction::Rename { table_name, .. } => ("TABLE_RENAME", table_name.as_str()),
+            TableLifecycleAction::Rename { table_name, .. } => {
+                ("TABLE_RENAME", table_name.as_str())
+            }
             TableLifecycleAction::Drop { table_name, .. } => ("TABLE_DROP", table_name.as_str()),
         };
         let _ = self.store.append_audit_log(&NewAuditEvent {
@@ -278,32 +292,59 @@ impl TableDesignService {
                 OpsMsg::TablePropertiesMysqlOnly.text(),
             ));
         }
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let qualified = dialect.qualified_name(change.schema_name.as_deref(), &change.table_name);
-        for token in [&change.engine, &change.charset, &change.collation].into_iter().flatten() {
-            if !token.trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        for token in [&change.engine, &change.charset, &change.collation]
+            .into_iter()
+            .flatten()
+        {
+            if !token
+                .trim()
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
                 return Err(ZqlError::bad_request(
                     OpsMsg::InvalidMysqlTableOptions.text(),
                 ));
             }
         }
         if change.auto_increment.is_some_and(|v| v < 1)
-            || change.table_comment.as_deref().is_some_and(|v| v.contains(['\\', '\0']))
+            || change
+                .table_comment
+                .as_deref()
+                .is_some_and(|v| v.contains(['\\', '\0']))
         {
             return Err(ZqlError::bad_request(
                 OpsMsg::InvalidAutoIncrementOrComment.text(),
             ));
         }
         let mut clauses = Vec::new();
-        if let Some(eng) = change.engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(eng) = change
+            .engine
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             validate_mysql_ident_token(OpsMsg::MysqlIdentEngine, eng)?;
             clauses.push(format!("ENGINE = {eng}"));
         }
-        if let Some(cs) = change.charset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(cs) = change
+            .charset
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             validate_mysql_ident_token(OpsMsg::MysqlIdentCharset, cs)?;
             clauses.push(format!("DEFAULT CHARSET = {cs}"));
         }
-        if let Some(col) = change.collation.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(col) = change
+            .collation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             validate_mysql_ident_token(OpsMsg::MysqlIdentCollate, col)?;
             clauses.push(format!("COLLATE = {col}"));
         }
@@ -352,7 +393,10 @@ impl TableDesignService {
             actor: actor.into(),
             action: "TABLE_PROPERTIES_UPDATE".into(),
             connection_id: Some(connection_id),
-            target: Some(format!("connection:{connection_id} table:{}", change.table_name)),
+            target: Some(format!(
+                "connection:{connection_id} table:{}",
+                change.table_name
+            )),
             detail: Some(preview.statements.join("; ")),
             ..Default::default()
         });
@@ -384,7 +428,9 @@ mod tests {
     fn rejects_mysql_property_sql_injection_tokens() {
         assert!(validate_mysql_ident_token(OpsMsg::MysqlIdentEngine, "InnoDB").is_ok());
         assert!(validate_mysql_ident_token(OpsMsg::MysqlIdentCharset, "utf8mb4").is_ok());
-        assert!(validate_mysql_ident_token(OpsMsg::MysqlIdentCollate, "utf8mb4_0900_ai_ci").is_ok());
+        assert!(
+            validate_mysql_ident_token(OpsMsg::MysqlIdentCollate, "utf8mb4_0900_ai_ci").is_ok()
+        );
         assert!(
             validate_mysql_ident_token(
                 OpsMsg::MysqlIdentEngine,
@@ -439,7 +485,10 @@ mod tests {
             production_confirmation: None,
         };
         assert_eq!(
-            svc.preview_design(ch.id, &design_req).await.unwrap_err().code,
+            svc.preview_design(ch.id, &design_req)
+                .await
+                .unwrap_err()
+                .code,
             ErrorCode::BadRequest
         );
         assert_eq!(
@@ -453,9 +502,12 @@ mod tests {
 
     #[tokio::test]
     async fn execute_design_invalidates_metadata_cache_even_on_partial_failure() {
-        use zql_core::{ColumnDesign, ConnectionRequest, DbType, DriverMode, Environment, IndexDesign};
+        use zql_core::{
+            ColumnDesign, ConnectionRequest, DbType, DriverMode, Environment, IndexDesign,
+        };
 
-        let path = std::env::temp_dir().join(format!("zql-design-partial-{}.db", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("zql-design-partial-{}.db", uuid::Uuid::new_v4()));
         let store = Arc::new(Store::open_in_memory("design-partial-key").unwrap());
         let dialects = Arc::new(DialectRegistry::new());
         let pools = Arc::new(PoolRegistry::new(store.clone()));
@@ -518,7 +570,10 @@ mod tests {
                 .unwrap();
         }
         // Prime metadata cache before alter
-        let detail_before = metadata.object_detail(conn.id, Some("main"), "items").await.unwrap();
+        let detail_before = metadata
+            .object_detail(conn.id, Some("main"), "items")
+            .await
+            .unwrap();
         assert_eq!(detail_before.columns.len(), 2);
 
         // Statement #1 adds `note TEXT` (succeeds), Statement #2 attempts to create a duplicate schema-wide index `idx_bad` (fails)
@@ -569,7 +624,10 @@ mod tests {
         assert!(svc.execute_design(conn.id, &req, "tester").await.is_err());
 
         // Metadata cache must have been invalidated so `note` is visible immediately (P2-15)
-        let detail_after = metadata.object_detail(conn.id, Some("main"), "items").await.unwrap();
+        let detail_after = metadata
+            .object_detail(conn.id, Some("main"), "items")
+            .await
+            .unwrap();
         assert!(
             detail_after.columns.iter().any(|c| c.name == "note"),
             "partial DDL failure must invalidate metadata cache: {:?}",

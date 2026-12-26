@@ -156,19 +156,16 @@ pub fn extract_routine_params(ddl: &str) -> Vec<ParsedRoutineParam> {
         {
             // Oracle style: `p_id IN NUMBER` or `p_out IN OUT VARCHAR2`
             let upper1 = tokens[1].to_ascii_uppercase();
-            let (m, ty_start) = if upper1 == "IN"
-                && tokens
-                    .get(2)
-                    .is_some_and(|t| t.eq_ignore_ascii_case("OUT"))
-            {
-                (RoutineParamMode::InOut, 3)
-            } else if upper1 == "OUT" {
-                (RoutineParamMode::Out, 2)
-            } else if upper1 == "INOUT" {
-                (RoutineParamMode::InOut, 2)
-            } else {
-                (RoutineParamMode::In, 2)
-            };
+            let (m, ty_start) =
+                if upper1 == "IN" && tokens.get(2).is_some_and(|t| t.eq_ignore_ascii_case("OUT")) {
+                    (RoutineParamMode::InOut, 3)
+                } else if upper1 == "OUT" {
+                    (RoutineParamMode::Out, 2)
+                } else if upper1 == "INOUT" {
+                    (RoutineParamMode::InOut, 2)
+                } else {
+                    (RoutineParamMode::In, 2)
+                };
             let name = tokens[0].to_string();
             let ty = tokens.get(ty_start..).unwrap_or(&[]).join(" ");
             (m, name, ty)
@@ -179,7 +176,9 @@ pub fn extract_routine_params(ddl: &str) -> Vec<ParsedRoutineParam> {
         };
 
         out.push(ParsedRoutineParam {
-            name: name.trim_matches(|c| matches!(c, '`' | '"' | '[' | ']')).to_string(),
+            name: name
+                .trim_matches(|c| matches!(c, '`' | '"' | '[' | ']'))
+                .to_string(),
             mode,
             type_hint: type_tokens,
             default_value: None,
@@ -247,7 +246,9 @@ pub fn parse_routine_param_cell_value(
             | "INT16"
             | "INT32"
             | "INT64"
-    ) || (base_ty.contains("INT") && !base_ty.contains("POINT") && !base_ty.contains("INTERVAL"));
+    ) || (base_ty.contains("INT")
+        && !base_ty.contains("POINT")
+        && !base_ty.contains("INTERVAL"));
     let is_decimal = base_ty.contains("DECIMAL")
         || base_ty.contains("NUMERIC")
         || matches!(base_ty, "DEC" | "FIXED" | "NUMBER" | "MONEY" | "SMALLMONEY");
@@ -403,11 +404,7 @@ pub struct RoutineInvokeModal {
 }
 
 impl RoutineInvokeModal {
-    pub fn new(
-        engine: Arc<EngineHub>,
-        app_state: Entity<AppState>,
-        connection_id: i64,
-    ) -> Self {
+    pub fn new(engine: Arc<EngineHub>, app_state: Entity<AppState>, connection_id: i64) -> Self {
         Self {
             engine,
             app_state,
@@ -494,7 +491,11 @@ impl RoutineInvokeModal {
     ) {
         for p in &self.params {
             p.name_input.update(cx, |inp, cx| {
-                inp.set_placeholder(RoutineInvokeMsg::ParamNamePlaceholder.get(locale), window, cx);
+                inp.set_placeholder(
+                    RoutineInvokeMsg::ParamNamePlaceholder.get(locale),
+                    window,
+                    cx,
+                );
             });
             p.value_input.update(cx, |inp, cx| {
                 inp.set_placeholder(
@@ -1250,63 +1251,61 @@ impl Render for RoutineInvokeModal {
                         .flex_shrink_0()
                         .child(Input::new(&p.name_input).small().disabled(self.running)),
                 )
-                .child(
-                    div().w(px(120.0)).flex_shrink_0().child({
-                        let w_in = cx.weak_entity();
-                        let w_out = cx.weak_entity();
-                        let w_inout = cx.weak_entity();
-                        DropdownSelect::new(("ri-mode-select", pid))
-                            .sm()
-                            .full_width()
-                            .disabled(self.running)
-                            .locale(locale)
-                            .item(
-                                DropdownOption::new("ri-m-in", "→ IN")
-                                    .selected(mode == RoutineParamMode::In)
-                                    .tone(DropdownTone::Tinted(tokens.primary))
-                                    .on_select(move |_, cx| {
-                                        let _ = w_in.update(cx, |this, cx| {
-                                            if let Some(row) =
-                                                this.params.iter_mut().find(|r| r.id == pid)
-                                            {
-                                                row.mode = RoutineParamMode::In;
-                                                cx.notify();
-                                            }
-                                        });
-                                    }),
-                            )
-                            .item(
-                                DropdownOption::new("ri-m-out", "← OUT")
-                                    .selected(mode == RoutineParamMode::Out)
-                                    .tone(DropdownTone::Tinted(tokens.object_sequence))
-                                    .on_select(move |_, cx| {
-                                        let _ = w_out.update(cx, |this, cx| {
-                                            if let Some(row) =
-                                                this.params.iter_mut().find(|r| r.id == pid)
-                                            {
-                                                row.mode = RoutineParamMode::Out;
-                                                cx.notify();
-                                            }
-                                        });
-                                    }),
-                            )
-                            .item(
-                                DropdownOption::new("ri-m-inout", "⇄ INOUT")
-                                    .selected(mode == RoutineParamMode::InOut)
-                                    .tone(DropdownTone::Tinted(tokens.object_routine))
-                                    .on_select(move |_, cx| {
-                                        let _ = w_inout.update(cx, |this, cx| {
-                                            if let Some(row) =
-                                                this.params.iter_mut().find(|r| r.id == pid)
-                                            {
-                                                row.mode = RoutineParamMode::InOut;
-                                                cx.notify();
-                                            }
-                                        });
-                                    }),
-                            )
-                    }),
-                )
+                .child(div().w(px(120.0)).flex_shrink_0().child({
+                    let w_in = cx.weak_entity();
+                    let w_out = cx.weak_entity();
+                    let w_inout = cx.weak_entity();
+                    DropdownSelect::new(("ri-mode-select", pid))
+                        .sm()
+                        .full_width()
+                        .disabled(self.running)
+                        .locale(locale)
+                        .item(
+                            DropdownOption::new("ri-m-in", "→ IN")
+                                .selected(mode == RoutineParamMode::In)
+                                .tone(DropdownTone::Tinted(tokens.primary))
+                                .on_select(move |_, cx| {
+                                    let _ = w_in.update(cx, |this, cx| {
+                                        if let Some(row) =
+                                            this.params.iter_mut().find(|r| r.id == pid)
+                                        {
+                                            row.mode = RoutineParamMode::In;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        )
+                        .item(
+                            DropdownOption::new("ri-m-out", "← OUT")
+                                .selected(mode == RoutineParamMode::Out)
+                                .tone(DropdownTone::Tinted(tokens.object_sequence))
+                                .on_select(move |_, cx| {
+                                    let _ = w_out.update(cx, |this, cx| {
+                                        if let Some(row) =
+                                            this.params.iter_mut().find(|r| r.id == pid)
+                                        {
+                                            row.mode = RoutineParamMode::Out;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        )
+                        .item(
+                            DropdownOption::new("ri-m-inout", "⇄ INOUT")
+                                .selected(mode == RoutineParamMode::InOut)
+                                .tone(DropdownTone::Tinted(tokens.object_routine))
+                                .on_select(move |_, cx| {
+                                    let _ = w_inout.update(cx, |this, cx| {
+                                        if let Some(row) =
+                                            this.params.iter_mut().find(|r| r.id == pid)
+                                        {
+                                            row.mode = RoutineParamMode::InOut;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        )
+                }))
                 .child(
                     div()
                         .w(px(110.0))
@@ -1572,31 +1571,31 @@ impl Render for RoutineInvokeModal {
                     )
                 })
                 .when(rs_count > 0, |d| {
-                    let tab_bar = div()
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_XS))
-                        .children((0..rs_count).map(|i| {
-                            let active = self.active_result_tab == i;
-                            let row_cnt = resp
-                                .result_sets
-                                .get(i)
-                                .map(|r| r.rows.len());
-                            accent_sub_tab_pill(
-                                ("routine-rs-tab", i),
-                                Some(IconName::Table2),
-                                format_result_set_tab(i + 1, locale),
-                                row_cnt,
-                                false,
-                                active,
-                                tokens.object_table,
-                                &tokens,
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.active_result_tab = i;
-                                cx.notify();
-                            }))
-                        }));
+                    let tab_bar =
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_XS))
+                            .children((0..rs_count).map(|i| {
+                                let active = self.active_result_tab == i;
+                                let row_cnt = resp.result_sets.get(i).map(|r| r.rows.len());
+                                accent_sub_tab_pill(
+                                    ("routine-rs-tab", i),
+                                    Some(IconName::Table2),
+                                    format_result_set_tab(i + 1, locale),
+                                    row_cnt,
+                                    false,
+                                    active,
+                                    tokens.object_table,
+                                    &tokens,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.active_result_tab = i;
+                                        cx.notify();
+                                    },
+                                ))
+                            }));
 
                     let mut box_el = div().flex().flex_col().gap(px(SPACE_SM));
                     if rs_count > 1 {
@@ -1633,13 +1632,17 @@ impl Render for RoutineInvokeModal {
                                         zql_tool_button(
                                             "ri-copy-out",
                                             IconName::Copy,
-                                            Some(RoutineInvokeMsg::BtnCopyOutput.get(locale).into()),
+                                            Some(
+                                                RoutineInvokeMsg::BtnCopyOutput.get(locale).into(),
+                                            ),
                                         )
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                txt.clone(),
-                                            ));
-                                        }),
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    txt.clone(),
+                                                ));
+                                            },
+                                        ),
                                     )
                                 }),
                         )
@@ -1671,99 +1674,104 @@ impl Render for RoutineInvokeModal {
         });
 
         let dismissible = !self.running && self.app_state.read(cx).pending_confirmation.is_none();
-        let body = div()
-            .id("ri-body-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scrollbar()
-            .p(px(SPACE_XL))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SPACE_XL))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(group_header(
-                                format_param_list_heading(self.params.len(), locale),
-                                None,
-                                Some(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(SPACE_SM))
-                                        .child(object_type_badge(
-                                            Some(self.kind),
-                                            self.kind.label_for(locale),
-                                            &tokens,
-                                        ))
-                                        .child(tinted_badge(
-                                            if self.params_from_introspection {
-                                                RoutineInvokeMsg::SourceIntrospected.get(locale)
-                                            } else {
-                                                RoutineInvokeMsg::SourceDdlFallback.get(locale)
-                                            },
-                                            if self.params_from_introspection {
-                                                tokens.success
-                                            } else {
-                                                tokens.text_secondary
-                                            },
-                                            &tokens,
-                                        ))
-                                        .child(
-                                            zql_tool_button(
-                                                "ri-add-param",
-                                                IconName::Plus,
-                                                Some(RoutineInvokeMsg::BtnAddParam.get(locale).into()),
-                                            )
-                                            .disabled(self.running)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.add_param(window, cx);
-                                            })),
-                                        )
-                                        .into_any_element(),
-                                ),
-                                &tokens,
-                            ))
-                            .children(param_head)
-                            .children(param_empty)
-                            .children(param_rows),
-                    )
-                    .child(call_sql_preview_bar)
-                    .when_some(self.notice.clone(), |d, msg| {
-                        d.child(inline_feedback_banner(true, msg, &tokens))
-                    })
-                    .when_some(self.error.clone(), |d, err| {
-                        let suggest_bg = self.suggest_background;
-                        d.child(
+        let body =
+            div()
+                .id("ri-body-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .p(px(SPACE_XL))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(SPACE_XL))
+                        .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(SPACE_SM))
-                                .child(inline_feedback_banner(false, err, &tokens))
-                                .when(suggest_bg && !self.running, |d2| {
-                                    d2.child(
-                                        div().flex().justify_end().child(
-                                            Button::new("ri-timeout-bg-switch")
-                                                .outline()
-                                                .small()
-                                                .icon(IconName::Terminal)
-                                                .label(
-                                                    RoutineInvokeMsg::BtnSwitchBgAfterTimeout
-                                                        .get(locale),
+                                .child(group_header(
+                                    format_param_list_heading(self.params.len(), locale),
+                                    None,
+                                    Some(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_SM))
+                                            .child(object_type_badge(
+                                                Some(self.kind),
+                                                self.kind.label_for(locale),
+                                                &tokens,
+                                            ))
+                                            .child(tinted_badge(
+                                                if self.params_from_introspection {
+                                                    RoutineInvokeMsg::SourceIntrospected.get(locale)
+                                                } else {
+                                                    RoutineInvokeMsg::SourceDdlFallback.get(locale)
+                                                },
+                                                if self.params_from_introspection {
+                                                    tokens.success
+                                                } else {
+                                                    tokens.text_secondary
+                                                },
+                                                &tokens,
+                                            ))
+                                            .child(
+                                                zql_tool_button(
+                                                    "ri-add-param",
+                                                    IconName::Plus,
+                                                    Some(
+                                                        RoutineInvokeMsg::BtnAddParam
+                                                            .get(locale)
+                                                            .into(),
+                                                    ),
                                                 )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.invoke_background(cx);
+                                                .disabled(self.running)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.add_param(window, cx);
                                                 })),
-                                        ),
-                                    )
-                                }),
+                                            )
+                                            .into_any_element(),
+                                    ),
+                                    &tokens,
+                                ))
+                                .children(param_head)
+                                .children(param_empty)
+                                .children(param_rows),
                         )
-                    })
-                    .when_some(response_section, |d, sec| d.child(sec)),
-            );
+                        .child(call_sql_preview_bar)
+                        .when_some(self.notice.clone(), |d, msg| {
+                            d.child(inline_feedback_banner(true, msg, &tokens))
+                        })
+                        .when_some(self.error.clone(), |d, err| {
+                            let suggest_bg = self.suggest_background;
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(SPACE_SM))
+                                    .child(inline_feedback_banner(false, err, &tokens))
+                                    .when(suggest_bg && !self.running, |d2| {
+                                        d2.child(
+                                            div().flex().justify_end().child(
+                                                Button::new("ri-timeout-bg-switch")
+                                                    .outline()
+                                                    .small()
+                                                    .icon(IconName::Terminal)
+                                                    .label(
+                                                        RoutineInvokeMsg::BtnSwitchBgAfterTimeout
+                                                            .get(locale),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.invoke_background(cx);
+                                                    })),
+                                            ),
+                                        )
+                                    }),
+                            )
+                        })
+                        .when_some(response_section, |d, sec| d.child(sec)),
+                );
 
         let footer_left = Button::new("ri-bg-invoke")
             .outline()
@@ -2021,9 +2029,7 @@ mod tests {
             parse_routine_param_cell_value("p_flag", "0", "BOOL", Locale::En).unwrap(),
             CellValue::Bool(false)
         );
-        assert!(
-            parse_routine_param_cell_value("p_flag", "maybe", "BOOLEAN", Locale::En).is_err()
-        );
+        assert!(parse_routine_param_cell_value("p_flag", "maybe", "BOOLEAN", Locale::En).is_err());
 
         assert_eq!(
             parse_routine_param_cell_value("p_code", "00123", "VARCHAR(16)", Locale::En).unwrap(),

@@ -140,8 +140,7 @@ pub(crate) fn parse_and_validate_mcp_settings(
     s.max_cell_text_chars = parse_pos(&raw.max_cell_text_chars, McpMsg::FieldMaxCellTextChars)?;
     s.max_sql_chars = parse_pos(&raw.max_sql_chars, McpMsg::FieldMaxSqlChars)?;
     s.query_timeout_seconds = parse_pos(&raw.query_timeout_seconds, McpMsg::FieldQueryTimeout)?;
-    s.execute_timeout_seconds =
-        parse_pos(&raw.execute_timeout_seconds, McpMsg::FieldExecTimeout)?;
+    s.execute_timeout_seconds = parse_pos(&raw.execute_timeout_seconds, McpMsg::FieldExecTimeout)?;
     s.export_max_kilobytes = parse_pos(&raw.export_max_kilobytes, McpMsg::FieldExportMaxKb)?;
     s.script_max_concurrent_per_connection = parse_pos(
         &raw.script_max_concurrent_per_connection,
@@ -299,27 +298,33 @@ impl McpPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let settings = services.store.get_mcp_settings().unwrap_or_else(|_| McpSettings {
-            enabled: true,
-            default_query_rows: 100,
-            max_query_rows: 500,
-            max_result_cells: 20_000,
-            max_result_text_chars: 1_000_000,
-            max_cell_text_chars: 20_000,
-            max_sql_chars: 200_000,
-            query_timeout_seconds: 30,
-            execute_timeout_seconds: 60,
-            export_max_kilobytes: 1024,
-            script_max_concurrent_per_connection: 1,
-            metadata_page_size: 50,
-            max_metadata_page_size: 200,
-            table_page_size: 50,
-            max_table_page_size: 100,
-            session_ttl_minutes: 120,
-            created_at: String::new(),
-            updated_at: String::new(),
-        });
-        let origins = services.store.list_mcp_allowed_origins().unwrap_or_default();
+        let settings = services
+            .store
+            .get_mcp_settings()
+            .unwrap_or_else(|_| McpSettings {
+                enabled: true,
+                default_query_rows: 100,
+                max_query_rows: 500,
+                max_result_cells: 20_000,
+                max_result_text_chars: 1_000_000,
+                max_cell_text_chars: 20_000,
+                max_sql_chars: 200_000,
+                query_timeout_seconds: 30,
+                execute_timeout_seconds: 60,
+                export_max_kilobytes: 1024,
+                script_max_concurrent_per_connection: 1,
+                metadata_page_size: 50,
+                max_metadata_page_size: 200,
+                table_page_size: 50,
+                max_table_page_size: 100,
+                session_ttl_minutes: 120,
+                created_at: String::new(),
+                updated_at: String::new(),
+            });
+        let origins = services
+            .store
+            .list_mcp_allowed_origins()
+            .unwrap_or_default();
         let agents = services.store.list_mcp_agents().unwrap_or_default();
 
         let num_input = |val: i32, window: &mut Window, cx: &mut Context<Self>| {
@@ -331,7 +336,12 @@ impl McpPanelView {
             .read(cx)
             .trailing_status
             .as_deref()
-            .map(|t| format!("{}/mcp", t.trim_start_matches("MCP/CLI: ").trim_end_matches('/')))
+            .map(|t| {
+                format!(
+                    "{}/mcp",
+                    t.trim_start_matches("MCP/CLI: ").trim_end_matches('/')
+                )
+            })
             .unwrap_or_else(|| "http://127.0.0.1:15173/mcp".to_string());
         let initial_guide_kind = McpClientGuideKind::CodexCli;
         let guide_items = build_guide_kind_items(initial_locale);
@@ -350,7 +360,11 @@ impl McpPanelView {
         let guide_sub = cx.subscribe_in(
             &guide_kind_select,
             window,
-            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<McpClientGuideKind>>>, window, cx| {
+            |this,
+             _,
+             ev: &SelectEvent<SearchableVec<PlainSelectItem<McpClientGuideKind>>>,
+             window,
+             cx| {
                 if let SelectEvent::Confirm(Some(gk)) = ev {
                     this.guide_kind = *gk;
                     this.guide_kind_user_selected = true;
@@ -491,7 +505,11 @@ impl McpPanelView {
         if let Ok(s) = self.services.store.get_mcp_settings() {
             self.settings = s;
         }
-        self.origins = self.services.store.list_mcp_allowed_origins().unwrap_or_default();
+        self.origins = self
+            .services
+            .store
+            .list_mcp_allowed_origins()
+            .unwrap_or_default();
         self.agents = self.services.store.list_mcp_agents().unwrap_or_default();
         cx.notify();
     }
@@ -704,7 +722,12 @@ impl McpPanelView {
             .read(cx)
             .trailing_status
             .as_deref()
-            .map(|t| format!("{}/mcp", t.trim_start_matches("MCP/CLI: ").trim_end_matches('/')))
+            .map(|t| {
+                format!(
+                    "{}/mcp",
+                    t.trim_start_matches("MCP/CLI: ").trim_end_matches('/')
+                )
+            })
             .unwrap_or_else(|| "http://127.0.0.1:15173/mcp".to_string())
     }
 
@@ -802,10 +825,7 @@ impl McpPanelView {
                 this.client_io_busy = false;
                 match io_res {
                     Ok(Ok(report)) => {
-                        let bak_str = report
-                            .backup_path
-                            .as_ref()
-                            .map(|p| p.display().to_string());
+                        let bak_str = report.backup_path.as_ref().map(|p| p.display().to_string());
                         let cfg_str = report.config_path.display().to_string();
                         this.guide_kind = kind;
                         this.guide_kind_user_selected = true;
@@ -1051,8 +1071,7 @@ impl McpPanelView {
                 let cur_locale = this.app_state.read(cx).locale();
                 match this.services.store.remove_mcp_allowed_origin(&origin) {
                     Ok(()) => {
-                        this.status_msg =
-                            Some((true, format_origin_removed(&origin, cur_locale)));
+                        this.status_msg = Some((true, format_origin_removed(&origin, cur_locale)));
                         this.reload_all(cx);
                     }
                     Err(e) => {
@@ -1516,39 +1535,37 @@ impl McpPanelView {
                                 ),
                         )
                         .when(!self.origins.is_empty(), |d| {
-                            d.child(
-                                div().flex().flex_col().children(
-                                    self.origins.iter().enumerate().map(|(i, origin)| {
-                                        let orig_del = origin.clone();
-                                        flat_row(tokens)
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .truncate()
-                                                    .text_size(px(FONT_MD))
-                                                    .text_color(ThemeTokens::color(tokens.text))
-                                                    .child(origin.clone()),
-                                            )
-                                            .child(
-                                                Button::new(("mcp-del-orig", i))
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::Trash)
-                                                    .label(McpMsg::RemoveButton.get(locale))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.remove_origin_confirmed(
-                                                                orig_del.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                    }),
-                                ),
-                            )
+                            d.child(div().flex().flex_col().children(
+                                self.origins.iter().enumerate().map(|(i, origin)| {
+                                    let orig_del = origin.clone();
+                                    flat_row(tokens)
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .truncate()
+                                                .text_size(px(FONT_MD))
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(origin.clone()),
+                                        )
+                                        .child(
+                                            Button::new(("mcp-del-orig", i))
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::Trash)
+                                                .label(McpMsg::RemoveButton.get(locale))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.remove_origin_confirmed(
+                                                            orig_del.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                }),
+                            ))
                         }),
                     ),
             )
@@ -2367,19 +2384,21 @@ impl McpPanelView {
                                     .text_color(ThemeTokens::color(tokens.text_secondary))
                                     .child(auto_config_hint),
                             )
-                            .child(if self.detecting_clients && self.detected_clients.is_empty() {
-                                PanelLoading::render(
-                                    McpMsg::DetectingClientsLoading.get(locale),
-                                    tokens,
-                                )
-                                .into_any_element()
-                            } else {
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .children(detected_rows)
+                            .child(
+                                if self.detecting_clients && self.detected_clients.is_empty() {
+                                    PanelLoading::render(
+                                        McpMsg::DetectingClientsLoading.get(locale),
+                                        tokens,
+                                    )
                                     .into_any_element()
-                            }),
+                                } else {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .children(detected_rows)
+                                        .into_any_element()
+                                },
+                            ),
                     )
                     .child(
                         settings_card(tokens)
@@ -2653,7 +2672,14 @@ impl Render for McpPanelView {
                         .child(inline_feedback_banner(ok, msg, &tokens)),
                 )
             })
-            .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(content))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(content),
+            )
     }
 }
 
@@ -2689,7 +2715,10 @@ mod tests {
 
     #[test]
     fn direct_agent_connection_grant_revokes_readonly_without_passing_through_write_or_full() {
-        let initial = vec![(10, McpAccessLevel::ReadOnly), (20, McpAccessLevel::DataWrite)];
+        let initial = vec![
+            (10, McpAccessLevel::ReadOnly),
+            (20, McpAccessLevel::DataWrite),
+        ];
 
         // Direct revoke from ReadOnly -> None removes grant in one step (never escalates).
         let revoked = apply_agent_connection_grant(&initial, 10, None);
@@ -2699,10 +2728,7 @@ mod tests {
         let granted_full = apply_agent_connection_grant(&revoked, 30, Some(McpAccessLevel::Full));
         assert_eq!(
             granted_full,
-            vec![
-                (20, McpAccessLevel::DataWrite),
-                (30, McpAccessLevel::Full),
-            ]
+            vec![(20, McpAccessLevel::DataWrite), (30, McpAccessLevel::Full),]
         );
 
         // Direct downgrade from Full -> ReadOnly updates in-place.
@@ -2719,11 +2745,23 @@ mod tests {
 
     #[test]
     fn one_click_reusable_key_strictly_matches_target_client_agent_id() {
-        let privileged = ("ops-prod-admin".to_string(), "zql_mcp_super_secret".to_string());
+        let privileged = (
+            "ops-prod-admin".to_string(),
+            "zql_mcp_super_secret".to_string(),
+        );
         // Privileged agent key must NEVER be reused when configuring Cursor / Codex / VS Code (P1-10).
-        assert!(reusable_revealed_key_for_client(Some(&privileged), McpClientGuideKind::Cursor).is_none());
-        assert!(reusable_revealed_key_for_client(Some(&privileged), McpClientGuideKind::CodexCli).is_none());
-        assert!(reusable_revealed_key_for_client(Some(&privileged), McpClientGuideKind::VsCode).is_none());
+        assert!(
+            reusable_revealed_key_for_client(Some(&privileged), McpClientGuideKind::Cursor)
+                .is_none()
+        );
+        assert!(
+            reusable_revealed_key_for_client(Some(&privileged), McpClientGuideKind::CodexCli)
+                .is_none()
+        );
+        assert!(
+            reusable_revealed_key_for_client(Some(&privileged), McpClientGuideKind::VsCode)
+                .is_none()
+        );
 
         // Matching client agent key IS safely reused (case-insensitive).
         let cursor_key = ("Cursor".to_string(), "zql_mcp_cursor_key".to_string());
@@ -2768,8 +2806,14 @@ mod tests {
         // Readonly connection rejects DataWrite and Full, allows ReadOnly / None (UI-17).
         let ro_conn = make_conn(true, Environment::Dev);
         let ag = make_agent(true);
-        assert!(validate_mcp_grant_change(&ro_conn, &ag, Some(McpAccessLevel::DataWrite), Locale::En).is_err());
-        assert!(validate_mcp_grant_change(&ro_conn, &ag, Some(McpAccessLevel::Full), Locale::En).is_err());
+        assert!(
+            validate_mcp_grant_change(&ro_conn, &ag, Some(McpAccessLevel::DataWrite), Locale::En)
+                .is_err()
+        );
+        assert!(
+            validate_mcp_grant_change(&ro_conn, &ag, Some(McpAccessLevel::Full), Locale::En)
+                .is_err()
+        );
         assert!(
             !validate_mcp_grant_change(&ro_conn, &ag, Some(McpAccessLevel::ReadOnly), Locale::En)
                 .unwrap()
@@ -2778,8 +2822,24 @@ mod tests {
         // Production connection write/full requires allow_production AND typed confirmation (UI-17).
         let prod_conn = make_conn(false, Environment::Prod);
         let ag_no_prod = make_agent(false);
-        assert!(validate_mcp_grant_change(&prod_conn, &ag_no_prod, Some(McpAccessLevel::DataWrite), Locale::En).is_err());
-        assert!(validate_mcp_grant_change(&prod_conn, &ag_no_prod, Some(McpAccessLevel::Full), Locale::En).is_err());
+        assert!(
+            validate_mcp_grant_change(
+                &prod_conn,
+                &ag_no_prod,
+                Some(McpAccessLevel::DataWrite),
+                Locale::En
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mcp_grant_change(
+                &prod_conn,
+                &ag_no_prod,
+                Some(McpAccessLevel::Full),
+                Locale::En
+            )
+            .is_err()
+        );
         assert!(
             !validate_mcp_grant_change(
                 &prod_conn,

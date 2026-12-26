@@ -40,8 +40,7 @@ use zql_core::{
     sql_export::format_sql_inserts_quoted,
 };
 use zql_engine::{
-    DataChangeBatch, RowDeleteChange, RowUpdateChange,
-    data_edit::is_generated_column,
+    DataChangeBatch, RowDeleteChange, RowUpdateChange, data_edit::is_generated_column,
     import::json_raw_value_to_cell,
 };
 use zql_ui_shell::{
@@ -452,9 +451,11 @@ impl StagedEditStore {
 
     pub(crate) fn can_replace_page(&self, discarded: Option<&StagedSnapshot>) -> bool {
         match discarded {
-            Some(before) => self.inserts == before.inserts
-                && self.updates == before.updates
-                && self.deletes == before.deletes,
+            Some(before) => {
+                self.inserts == before.inserts
+                    && self.updates == before.updates
+                    && self.deletes == before.deletes
+            }
             None => !self.has_pending_changes(),
         }
     }
@@ -581,7 +582,13 @@ impl StagedEditStore {
     pub fn materialize_missing_locators(
         &mut self,
         connection_id: i64,
-        mut encode: impl FnMut(i64, Option<&str>, &str, &[CellValue], &[(String, usize)]) -> Option<String>,
+        mut encode: impl FnMut(
+            i64,
+            Option<&str>,
+            &str,
+            &[CellValue],
+            &[(String, usize)],
+        ) -> Option<String>,
     ) {
         if !self.editable || self.primary_keys.is_empty() {
             return;
@@ -611,7 +618,11 @@ impl StagedEditStore {
         target_indices.sort_unstable();
         target_indices.dedup();
         for idx in target_indices {
-            if self.row_locators.get(idx).and_then(|l| l.as_ref()).is_none()
+            if self
+                .row_locators
+                .get(idx)
+                .and_then(|l| l.as_ref())
+                .is_none()
                 && let Some(row) = self.rows.get(idx)
                 && let Some(loc) = encode(
                     connection_id,
@@ -672,11 +683,7 @@ impl StagedEditStore {
     }
 
     fn prune_selection(&mut self) {
-        let insert_ids: HashSet<&str> = self
-            .inserts
-            .iter()
-            .map(|r| r.client_id.as_str())
-            .collect();
+        let insert_ids: HashSet<&str> = self.inserts.iter().map(|r| r.client_id.as_str()).collect();
         let row_len = self.rows.len();
         self.selected_rows.retain(|k| match k {
             RowKey::Inserted(id) => insert_ids.contains(id.as_str()),
@@ -734,7 +741,8 @@ impl StagedEditStore {
         if visual_row < self.inserts.len() {
             return false;
         }
-        self.updates.contains_key(&(visual_row - self.inserts.len()))
+        self.updates
+            .contains_key(&(visual_row - self.inserts.len()))
     }
 
     pub fn row_values(&self, visual_row: usize) -> Vec<CellValue> {
@@ -1014,10 +1022,14 @@ impl StagedEditStore {
         };
         let col = self.columns[col_idx].clone();
         if self.is_primary_key_column(&col.name) {
-            return Err(EditableTableMsg::BatchErrPrimaryKeyForbidden.get(locale).into());
+            return Err(EditableTableMsg::BatchErrPrimaryKeyForbidden
+                .get(locale)
+                .into());
         }
         if is_generated_column(&col) {
-            return Err(EditableTableMsg::BatchErrGeneratedColumnForbidden.get(locale).into());
+            return Err(EditableTableMsg::BatchErrGeneratedColumnForbidden
+                .get(locale)
+                .into());
         }
         let (existing_targets, insert_targets) = self.eligible_batch_targets();
         let total = existing_targets.len() + insert_targets.len();
@@ -1062,10 +1074,14 @@ impl StagedEditStore {
         };
         let col = self.columns[col_idx].clone();
         if self.is_primary_key_column(&col.name) {
-            return Err(EditableTableMsg::BatchErrPrimaryKeyForbidden.get(locale).into());
+            return Err(EditableTableMsg::BatchErrPrimaryKeyForbidden
+                .get(locale)
+                .into());
         }
         if is_generated_column(&col) {
-            return Err(EditableTableMsg::BatchErrGeneratedColumnForbidden.get(locale).into());
+            return Err(EditableTableMsg::BatchErrGeneratedColumnForbidden
+                .get(locale)
+                .into());
         }
         let (existing_targets, insert_targets) = self.eligible_batch_targets();
         let total = existing_targets.len() + insert_targets.len();
@@ -1082,7 +1098,9 @@ impl StagedEditStore {
         if matches!(&value, CellValue::String(s) if s.is_empty())
             && !supports_empty_string_value(&col.type_name)
         {
-            return Err(EditableTableMsg::BatchErrEmptyStringForbidden.get(locale).into());
+            return Err(EditableTableMsg::BatchErrEmptyStringForbidden
+                .get(locale)
+                .into());
         }
         let is_insert_only = existing_targets.is_empty();
         validate_cell_value(&col, &value, self.db_type, is_insert_only)?;
@@ -1478,7 +1496,9 @@ pub fn validate_cell_value(
         if treated_as_null && is_insert {
             return Ok(());
         }
-        return Err(EditableTableMsg::BatchErrGeneratedColumnForbidden.get(locale).into());
+        return Err(EditableTableMsg::BatchErrGeneratedColumnForbidden
+            .get(locale)
+            .into());
     }
     if treated_as_null {
         let has_fallback = is_insert && (col.auto_increment || col.default_value.is_some());
@@ -1931,16 +1951,18 @@ pub fn parse_inline_edit_value(
         }
         return Some(CellValue::from_string(raw));
     }
-    let is_int_type = matches!(original_val, CellValue::Int(_))
-        || is_integer_column_type(base_ty);
-    let is_float_type = matches!(original_val, CellValue::Float(_))
-        || is_float_column_type(base_ty);
+    let is_int_type = matches!(original_val, CellValue::Int(_)) || is_integer_column_type(base_ty);
+    let is_float_type =
+        matches!(original_val, CellValue::Float(_)) || is_float_column_type(base_ty);
     let is_bool_type = matches!(original_val, CellValue::Bool(_)) || is_bool_column_type(base_ty);
 
     if is_int_type && let Ok(n) = trimmed.parse::<i64>() {
         return Some(CellValue::Int(n));
     }
-    if is_float_type && let Ok(f) = trimmed.parse::<f64>() && f.is_finite() {
+    if is_float_type
+        && let Ok(f) = trimmed.parse::<f64>()
+        && f.is_finite()
+    {
         return Some(CellValue::Float(f));
     }
     if is_bool_type {
@@ -2023,7 +2045,8 @@ pub fn find_foreign_key_for_column<'a>(
     fks: &'a [ForeignKeyInfo],
     col_name: &str,
 ) -> Option<&'a ForeignKeyInfo> {
-    fks.iter().find(|fk| fk.column.eq_ignore_ascii_case(col_name))
+    fks.iter()
+        .find(|fk| fk.column.eq_ignore_ascii_case(col_name))
 }
 
 /// Build a `TableQuery` filtering a referenced FK target table to the clicked cell value.
@@ -2116,8 +2139,9 @@ pub fn parse_small_json_for_staging(bytes: &[u8]) -> ZqlResult<Vec<HashMap<Strin
             continue;
         }
         let obj: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
-            serde_json::from_str(item.get())
-                .map_err(|e| ZqlError::bad_request(format_json_parse_err(&e.to_string(), locale)))?;
+            serde_json::from_str(item.get()).map_err(|e| {
+                ZqlError::bad_request(format_json_parse_err(&e.to_string(), locale))
+            })?;
         let mut map = HashMap::with_capacity(obj.len());
         for (k, raw) in obj {
             let cell = json_raw_value_to_cell(&raw)?;
@@ -2359,10 +2383,20 @@ pub(crate) fn format_column_header_tooltip(
     if col.auto_increment {
         parts.push("AUTO_INCREMENT".to_string());
     }
-    if let Some(def) = col.default_value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(def) = col
+        .default_value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         parts.push(format!("DEFAULT {def}"));
     }
-    if let Some(rem) = col.remarks.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(rem) = col
+        .remarks
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         parts.push(rem.to_string());
     }
     parts.join(" · ")
@@ -2456,7 +2490,11 @@ impl TableDelegate for EditableTableDelegate {
         } else if self.store.is_row_modified(row_ix) {
             tr = tr.bg(ThemeTokens::color_alpha(
                 self.tokens.row_update_bg,
-                if self.tokens.mode.is_dark() { 0.34 } else { 0.40 },
+                if self.tokens.mode.is_dark() {
+                    0.34
+                } else {
+                    0.40
+                },
             ));
         }
         tr
@@ -2519,9 +2557,9 @@ impl TableDelegate for EditableTableDelegate {
                                             IconName::Minus
                                         })
                                         .size(px(ICON_XS))
-                                        .text_color(ThemeTokens::color(
-                                            tokens.primary_foreground(),
-                                        )),
+                                        .text_color(
+                                            ThemeTokens::color(tokens.primary_foreground()),
+                                        ),
                                     ),
                             ),
                     )
@@ -2736,11 +2774,9 @@ impl TableDelegate for EditableTableDelegate {
                                     .items_center()
                                     .justify_center()
                                     .child(
-                                        Icon::new(IconName::Check)
-                                            .size(px(ICON_XS))
-                                            .text_color(ThemeTokens::color(
-                                                tokens.primary_foreground(),
-                                            )),
+                                        Icon::new(IconName::Check).size(px(ICON_XS)).text_color(
+                                            ThemeTokens::color(tokens.primary_foreground()),
+                                        ),
                                     ),
                             ),
                     )
@@ -2823,7 +2859,10 @@ impl TableDelegate for EditableTableDelegate {
             .cell_value_ref(row_ix, data_idx)
             .unwrap_or(&CellValue::Null);
         let dirty = self.store.is_cell_dirty(row_ix, data_idx);
-        let invalid_err = self.store.validation_error_at(row_ix, data_idx).map(ToString::to_string);
+        let invalid_err = self
+            .store
+            .validation_error_at(row_ix, data_idx)
+            .map(ToString::to_string);
         let oracle_hint = self.store.is_oracle_empty_string_hint();
         let col_info = self.store.columns.get(data_idx);
         let col_generated = col_info.is_some_and(is_generated_column);
@@ -3182,12 +3221,7 @@ impl TableDelegate for EditableTableDelegate {
                     .on_click(move |_, _, cx| {
                         let _ = p_empty.update(cx, |view, cx| {
                             if let Some(row) = view.with_store(cx, |s| target_empty.resolve(s)) {
-                                view.set_cell_value(
-                                    row,
-                                    data_idx,
-                                    CellValue::from_string(""),
-                                    cx,
-                                );
+                                view.set_cell_value(row, data_idx, CellValue::from_string(""), cx);
                             }
                         });
                     }),
@@ -3219,19 +3253,17 @@ impl TableDelegate for EditableTableDelegate {
                 );
 
             let fk_for_menu = col_meta.fk_index.and_then(|idx| {
-                parent_menu
-                    .upgrade()
-                    .and_then(|view| view.read(cx).with_store(cx, |s| s.foreign_keys.get(idx).cloned()))
+                parent_menu.upgrade().and_then(|view| {
+                    view.read(cx)
+                        .with_store(cx, |s| s.foreign_keys.get(idx).cloned())
+                })
             });
             if let Some(ref fk) = fk_for_menu {
                 let fk_c = fk.clone();
                 let val_fk = val_for_menu.clone();
                 let p_fk = parent_menu.clone();
-                let fk_label = format_fk_jump_menu(
-                    &fk.referenced_table,
-                    &fk.referenced_column,
-                    locale,
-                );
+                let fk_label =
+                    format_fk_jump_menu(&fk.referenced_table, &fk.referenced_column, locale);
                 menu = menu.separator().item(
                     PopupMenuItem::new(fk_label)
                         .icon(IconName::Link)
@@ -3319,11 +3351,7 @@ pub struct EditableTableView {
 impl EventEmitter<EditableTableEvent> for EditableTableView {}
 
 impl EditableTableView {
-    pub fn new(
-        app_state: Entity<AppState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (tokens, locale) = {
             let state = app_state.read(cx);
             (state.tokens(), state.locale())
@@ -3353,24 +3381,28 @@ impl EditableTableView {
                 .row_header(false)
         });
 
-        let sub_table =
-            cx.subscribe_in(&table_state, window, |this, _, ev: &TableEvent, window, cx| {
+        let sub_table = cx.subscribe_in(
+            &table_state,
+            window,
+            |this, _, ev: &TableEvent, window, cx| {
                 if let TableEvent::DoubleClickedCell(row_ix, col_ix) = *ev
                     && let Some(data_idx) = EditableTableDelegate::data_col_idx(col_ix)
                 {
                     this.begin_inline_edit(row_ix, data_idx, window, cx);
                 }
-            });
+            },
+        );
 
-        let sub_input =
-            cx.subscribe_in(&inline_input, window, |this, _, ev: &InputEvent, _, cx| {
-                match ev {
-                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
-                        this.commit_inline_edit(cx);
-                    }
-                    _ => {}
+        let sub_input = cx.subscribe_in(
+            &inline_input,
+            window,
+            |this, _, ev: &InputEvent, _, cx| match ev {
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    this.commit_inline_edit(cx);
                 }
-            });
+                _ => {}
+            },
+        );
 
         let mut last_observed = {
             let state = app_state.read(cx);
@@ -3487,11 +3519,7 @@ impl EditableTableView {
         f(&state.delegate().store)
     }
 
-    pub fn update_store(
-        &mut self,
-        cx: &mut Context<Self>,
-        f: impl FnOnce(&mut StagedEditStore),
-    ) {
+    pub fn update_store(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut StagedEditStore)) {
         self.table_state.update(cx, |state, cx| {
             f(&mut state.delegate_mut().store);
             state.refresh(cx);
@@ -3507,16 +3535,17 @@ impl EditableTableView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (editable, is_deleted, is_generated, current_val, col_type) = self.with_store(cx, |s| {
-            let col = s.columns.get(data_idx);
-            (
-                s.editable,
-                s.is_row_deleted(row_ix),
-                col.is_some_and(is_generated_column),
-                s.cell_value(row_ix, data_idx),
-                col.map(|c| c.type_name.clone()),
-            )
-        });
+        let (editable, is_deleted, is_generated, current_val, col_type) =
+            self.with_store(cx, |s| {
+                let col = s.columns.get(data_idx);
+                (
+                    s.editable,
+                    s.is_row_deleted(row_ix),
+                    col.is_some_and(is_generated_column),
+                    s.cell_value(row_ix, data_idx),
+                    col.map(|c| c.type_name.clone()),
+                )
+            });
         if !editable || is_deleted || is_generated {
             return;
         }
@@ -3559,12 +3588,7 @@ impl EditableTableView {
                 && let Some((ref init_text, ref orig_val, _)) = initial
             {
                 match parse_and_validate_inline_edit(
-                    &raw,
-                    init_text,
-                    orig_val,
-                    col,
-                    db_type,
-                    is_insert,
+                    &raw, init_text, orig_val, col, db_type, is_insert,
                 ) {
                     Ok(Some(new_val)) => {
                         state
@@ -3775,8 +3799,16 @@ impl EditableTableView {
         let target_col_meta = self
             .batch_col
             .as_deref()
-            .and_then(|wanted| columns.iter().find(|(n, ..)| n.eq_ignore_ascii_case(wanted)))
-            .or_else(|| columns.iter().find(|(_, is_pk, is_gen, ..)| !*is_pk && !*is_gen))
+            .and_then(|wanted| {
+                columns
+                    .iter()
+                    .find(|(n, ..)| n.eq_ignore_ascii_case(wanted))
+            })
+            .or_else(|| {
+                columns
+                    .iter()
+                    .find(|(_, is_pk, is_gen, ..)| !*is_pk && !*is_gen)
+            })
             .or_else(|| columns.first())
             .cloned();
         let (target_col, target_is_pk, target_is_gen, target_nullable, target_supports_empty) =
@@ -3968,10 +4000,8 @@ impl EditableTableView {
                                     move |this, _, _, cx| {
                                         let mut outcome = Ok(0);
                                         this.table_state.update(cx, |state, cx| {
-                                            outcome = state
-                                                .delegate_mut()
-                                                .store
-                                                .batch_set_column_value(
+                                            outcome =
+                                                state.delegate_mut().store.batch_set_column_value(
                                                     &col,
                                                     CellValue::from_string(""),
                                                 );
@@ -4054,7 +4084,10 @@ impl EditableTableView {
         let col_idx = modal.col_idx;
         let (editable, oracle_hint) = self.with_store(cx, |s| {
             let col_generated = s.columns.get(col_idx).is_some_and(is_generated_column);
-            (s.editable && !col_generated, s.is_oracle_empty_string_hint())
+            (
+                s.editable && !col_generated,
+                s.is_oracle_empty_string_hint(),
+            )
         });
         let col_name = modal.column_name.clone();
         let row_ix = modal.visual_row;
@@ -4236,12 +4269,7 @@ impl EditableTableView {
                         } else {
                             this.cell_modal = None;
                             this.sync_cell_modal_guard(cx);
-                            this.set_cell_value(
-                                row_ix,
-                                col_idx,
-                                CellValue::from_string(text),
-                                cx,
-                            );
+                            this.set_cell_value(row_ix, col_idx, CellValue::from_string(text), cx);
                         }
                     })),
             )
@@ -4650,7 +4678,11 @@ mod tests {
                 },
             ],
             rows: CellRows::from(vec![
-                vec![CellValue::Int(1), CellValue::Int(10), CellValue::String("a".into())],
+                vec![
+                    CellValue::Int(1),
+                    CellValue::Int(10),
+                    CellValue::String("a".into()),
+                ],
                 vec![CellValue::Int(2), CellValue::Int(20), CellValue::Null],
             ]),
             row_locators: vec![Some("loc1".into()), Some("loc2".into())],
@@ -4671,7 +4703,9 @@ mod tests {
             store.load_page(DbType::Sqlite, sample_page(), vec![]);
             assert!(store.can_replace_page(None));
             match operation {
-                "insert" => { store.insert_blank_row(); }
+                "insert" => {
+                    store.insert_blank_row();
+                }
                 "update" => assert!(store.set_cell(0, 1, CellValue::Int(11))),
                 "delete" => assert!(store.toggle_delete_row(1)),
                 _ => unreachable!(),
@@ -4816,7 +4850,10 @@ mod tests {
 
         store.toggle_select_row(0);
         store.toggle_select_row(1);
-        assert_eq!(store.batch_update_column("note", CellValue::String("bulk".into())), 2);
+        assert_eq!(
+            store.batch_update_column("note", CellValue::String("bulk".into())),
+            2
+        );
         assert_eq!(store.cell_value(0, 2), CellValue::String("bulk".into()));
         assert_eq!(store.cell_value(1, 2), CellValue::String("bulk".into()));
 
@@ -4922,10 +4959,7 @@ mod tests {
             parse_small_json_for_staging(br#"[{"id":1,"name":"Alice"},{"id":2,"name":""}]"#)
                 .unwrap();
         assert_eq!(json_rows.len(), 2);
-        assert_eq!(
-            json_rows[1].get("name"),
-            Some(&CellValue::from_string(""))
-        );
+        assert_eq!(json_rows[1].get("name"), Some(&CellValue::from_string("")));
     }
 
     #[test]
@@ -5221,11 +5255,10 @@ mod tests {
         assert!(display.ends_with('…'));
 
         // 暂存修改后 cell_value_ref 优先返回修改值
-        store
-            .updates
-            .entry(0)
-            .or_default()
-            .insert("payload".into(), CellValue::String("{\"updated\":true}".into()));
+        store.updates.entry(0).or_default().insert(
+            "payload".into(),
+            CellValue::String("{\"updated\":true}".into()),
+        );
         assert_eq!(
             store.cell_value_ref(0, 2),
             Some(&CellValue::String("{\"updated\":true}".into()))
@@ -5378,7 +5411,9 @@ mod tests {
         assert!(store.set_cell(0, 1, CellValue::Int(99)));
         assert!(store.validate_staged().is_empty());
 
-        let batch = store.to_change_batch(1, None).expect("change batch succeeds");
+        let batch = store
+            .to_change_batch(1, None)
+            .expect("change batch succeeds");
         assert_eq!(batch.inserts.len(), 1);
         assert_eq!(batch.inserts[0].get("user_id"), Some(&CellValue::Int(99)));
         // Default / auto-increment columns left NULL are omitted so DB evaluates DEFAULT
@@ -5421,13 +5456,21 @@ mod tests {
 
         assert!(store.batch_update_column_from_input("id", "999").is_err());
         assert_eq!(store.batch_update_column("id", CellValue::Int(999)), 0);
-        assert!(store.batch_update_column_from_input("user_id", "not_int").is_err());
+        assert!(
+            store
+                .batch_update_column_from_input("user_id", "not_int")
+                .is_err()
+        );
         assert!(
             store
                 .batch_set_column_value("user_id", CellValue::from_string(""))
                 .is_err()
         );
-        assert!(store.batch_set_column_value("user_id", CellValue::Null).is_err());
+        assert!(
+            store
+                .batch_set_column_value("user_id", CellValue::Null)
+                .is_err()
+        );
 
         // Valid batch int update applies ONLY to non-deleted row 0 with typed CellValue::Int
         assert_eq!(
@@ -5442,7 +5485,10 @@ mod tests {
         store.toggle_select_row(0);
         assert_eq!(store.batch_duplicate_selected(), 1);
         assert_eq!(store.inserts[0].values.get("id"), Some(&CellValue::Null));
-        assert_eq!(store.inserts[0].values.get("user_id"), Some(&CellValue::Int(777)));
+        assert_eq!(
+            store.inserts[0].values.get("user_id"),
+            Some(&CellValue::Int(777))
+        );
 
         // Case-insensitive import column matching
         let mut ci_row = HashMap::new();
@@ -5513,7 +5559,10 @@ mod tests {
             &cols,
             &vals,
         );
-        assert!(mysql_sql.starts_with("INSERT INTO `shop`.`order items` (`order id`, `path`) VALUES (7, "));
+        assert!(
+            mysql_sql
+                .starts_with("INSERT INTO `shop`.`order items` (`order id`, `path`) VALUES (7, ")
+        );
         assert!(mysql_sql.contains("_utf8mb4 X'"));
 
         let mssql_sql = format_row_insert_sql_for_db(
@@ -5523,11 +5572,16 @@ mod tests {
             &cols,
             &[CellValue::Int(7), CellValue::String("中文".into())],
         );
-        assert!(mssql_sql.starts_with("INSERT INTO [dbo].[select] ([order id], [path]) VALUES (7, N'中文');"));
+        assert!(
+            mssql_sql.starts_with(
+                "INSERT INTO [dbo].[select] ([order id], [path]) VALUES (7, N'中文');"
+            )
+        );
     }
 
     #[test]
-    fn p2_02_and_p2_03_acknowledge_commit_removes_deleted_rows_invalidates_pk_locator_and_delete_conflict_never_reinserts() {
+    fn p2_02_and_p2_03_acknowledge_commit_removes_deleted_rows_invalidates_pk_locator_and_delete_conflict_never_reinserts()
+     {
         let mut store = StagedEditStore::default();
         store.load_page(DbType::PostgreSql, sample_page(), vec![]);
 
@@ -5655,13 +5709,20 @@ mod tests {
         assert!(!store.set_cell(0, 2, CellValue::Int(999)));
         store.toggle_select_row(0);
         assert_eq!(store.batch_update_column("calc_v", CellValue::Int(999)), 0);
-        assert!(store.batch_update_column_from_input("calc_s", "999").is_err());
+        assert!(
+            store
+                .batch_update_column_from_input("calc_s", "999")
+                .is_err()
+        );
 
         // Duplicating row omits generated columns
         assert_eq!(store.batch_duplicate_selected(), 1);
         assert!(!store.inserts[0].values.contains_key("calc_v"));
         assert!(!store.inserts[0].values.contains_key("calc_s"));
-        assert_eq!(store.inserts[0].values.get("val"), Some(&CellValue::Int(92)));
+        assert_eq!(
+            store.inserts[0].values.get("val"),
+            Some(&CellValue::Int(92))
+        );
         store.discard_all();
 
         // Editing `val` and materializing lazy RowLocator encodes PK `id=1` (index 1), not `calc_v=93`

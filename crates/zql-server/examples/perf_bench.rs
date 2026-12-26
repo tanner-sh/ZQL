@@ -237,10 +237,15 @@ async fn main() {
         std::hint::black_box(r.readonly_safe);
     });
 
-    bench_sync("SqlClassifier::classify (unscoped DELETE)", 50, 2000, || {
-        let r = SqlClassifier::classify("DELETE FROM orders", DbType::MySql);
-        std::hint::black_box(r.is_unscoped_mutation);
-    });
+    bench_sync(
+        "SqlClassifier::classify (unscoped DELETE)",
+        50,
+        2000,
+        || {
+            let r = SqlClassifier::classify("DELETE FROM orders", DbType::MySql);
+            std::hint::black_box(r.is_unscoped_mutation);
+        },
+    );
 
     bench_sync("SqlFormatter::format (complex CTE+JOIN)", 50, 2000, || {
         let s = SqlFormatter::format(complex_sql, DbType::PostgreSql);
@@ -257,7 +262,8 @@ async fn main() {
     });
 
     let registry = DialectRegistry::default();
-    let pg_dialect = registry.dialect_for(DbType::PostgreSql, "jdbc:postgresql://localhost:5432/db");
+    let pg_dialect =
+        registry.dialect_for(DbType::PostgreSql, "jdbc:postgresql://localhost:5432/db");
     let tq = TableQuery::default();
     bench_sync("SqlResultPushdown::wrap (PG page)", 50, 5000, || {
         let w = SqlResultPushdown::wrap(
@@ -380,7 +386,12 @@ async fn main() {
         summarize_latencies(
             &format!("export_result {fmt_name} (10k rows)"),
             samples,
-            &format!("| out={:6.2} MiB | {:7.1} MiB/s | {:9.0} rows/s", out_len as f64 / 1048576.0, mb_s, rows_s),
+            &format!(
+                "| out={:6.2} MiB | {:7.1} MiB/s | {:9.0} rows/s",
+                out_len as f64 / 1048576.0,
+                mb_s,
+                rows_s
+            ),
         );
     }
 
@@ -400,7 +411,11 @@ async fn main() {
         .unwrap();
         store_init_samples.push(t0.elapsed());
     }
-    summarize_latencies("Store::open (SQLite WAL + 34 tbl migrate)", store_init_samples, "");
+    summarize_latencies(
+        "Store::open (SQLite WAL + 34 tbl migrate)",
+        store_init_samples,
+        "",
+    );
 
     let crypto = CryptoService::new("bench-master-key-material");
     let plaintext = "x".repeat(128);
@@ -421,22 +436,29 @@ async fn main() {
     let mut dec_samples = Vec::new();
     for _ in 0..5 {
         let t0 = Instant::now();
-        let arch = ConfigArchiveCrypto::encrypt(&archive_payload, "Str0ngPassphrase!2026", None).unwrap();
+        let arch =
+            ConfigArchiveCrypto::encrypt(&archive_payload, "Str0ngPassphrase!2026", None).unwrap();
         enc_samples.push(t0.elapsed());
         let t1 = Instant::now();
         let pt = ConfigArchiveCrypto::decrypt(&arch, "Str0ngPassphrase!2026").unwrap();
         dec_samples.push(t1.elapsed());
         assert_eq!(pt.len(), archive_payload.len());
     }
-    summarize_latencies("ConfigArchiveCrypto::encrypt (PBKDF2 210k)", enc_samples, "");
-    summarize_latencies("ConfigArchiveCrypto::decrypt (PBKDF2 210k)", dec_samples, "");
+    summarize_latencies(
+        "ConfigArchiveCrypto::encrypt (PBKDF2 210k)",
+        enc_samples,
+        "",
+    );
+    summarize_latencies(
+        "ConfigArchiveCrypto::decrypt (PBKDF2 210k)",
+        dec_samples,
+        "",
+    );
 
     let audit_home = AppHome::new(tmp_root.join("audit-store"));
-    let audit_store = Store::open_with_crypto(
-        audit_home,
-        Arc::new(CryptoService::new("bench-audit-key")),
-    )
-    .unwrap();
+    let audit_store =
+        Store::open_with_crypto(audit_home, Arc::new(CryptoService::new("bench-audit-key")))
+            .unwrap();
     let t_audit = Instant::now();
     let mut audit_samples = Vec::with_capacity(1000);
     for i in 0..1000 {
@@ -622,7 +644,10 @@ async fn main() {
             .execute(
                 &SqlExecuteRequest {
                     connection_id: conn_id,
-                    sql: format!("SELECT * FROM bench_orders WHERE id = {}", (i * 173) % 50_000 + 1),
+                    sql: format!(
+                        "SELECT * FROM bench_orders WHERE id = {}",
+                        (i * 173) % 50_000 + 1
+                    ),
                     max_rows: Some(10),
                     ..Default::default()
                 },
@@ -679,7 +704,8 @@ async fn main() {
         assert_eq!(r.rows.len(), 10_000);
         large_samples.push(t0.elapsed());
     }
-    let lmean = large_samples.iter().map(|d| d.as_secs_f64()).sum::<f64>() / large_samples.len() as f64;
+    let lmean =
+        large_samples.iter().map(|d| d.as_secs_f64()).sum::<f64>() / large_samples.len() as f64;
     summarize_latencies(
         "SqlService::execute (10,000 rows max)",
         large_samples,
@@ -689,7 +715,11 @@ async fn main() {
     // Metadata cold vs moka cache hit
     let mut meta_cold = Vec::with_capacity(10);
     for _ in 0..10 {
-        services.engine.metadata.invalidate_connection(conn_id).await;
+        services
+            .engine
+            .metadata
+            .invalidate_connection(conn_id)
+            .await;
         let t0 = Instant::now();
         let objs = services
             .engine
@@ -746,7 +776,11 @@ async fn main() {
             first_page = Some(page);
         }
     }
-    summarize_latencies("DataEdit::browse_table (Keyset 200 rows)", browse_samples, "");
+    summarize_latencies(
+        "DataEdit::browse_table (Keyset 200 rows)",
+        browse_samples,
+        "",
+    );
 
     // Batch inline edit with HMAC locator + optimistic concurrency (100 rows)
     let page0 = first_page.unwrap();
@@ -869,7 +903,13 @@ async fn main() {
             })
             .unwrap();
         writer
-            .write_table_rows("t001", Some("main".into()), "bench_orders", &pkg_cols, &pkg_rows)
+            .write_table_rows(
+                "t001",
+                Some("main".into()),
+                "bench_orders",
+                &pkg_cols,
+                &pkg_rows,
+            )
             .unwrap();
         writer.finish().unwrap();
     }
@@ -915,7 +955,12 @@ async fn main() {
     services.store.update_mcp_settings(&mcp_settings).unwrap();
     let created_agent = services
         .store
-        .create_mcp_agent("bench-agent", false, false, &[(conn_id, McpAccessLevel::ReadOnly)])
+        .create_mcp_agent(
+            "bench-agent",
+            false,
+            false,
+            &[(conn_id, McpAccessLevel::ReadOnly)],
+        )
         .unwrap();
     let mcp_key = created_agent.api_key;
 
@@ -939,7 +984,11 @@ async fn main() {
     let mut info_serial = Vec::with_capacity(200);
     for _ in 0..200 {
         let t0 = Instant::now();
-        let resp = client.get(format!("{base}/api/system/info")).send().await.unwrap();
+        let resp = client
+            .get(format!("{base}/api/system/info"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), 200);
         let _ = resp.bytes().await.unwrap();
         info_serial.push(t0.elapsed());

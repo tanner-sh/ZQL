@@ -789,17 +789,17 @@ pub fn format_schema_export_selection_summary(
     }
 }
 
-pub fn format_schema_export_search_truncated(
-    shown: usize,
-    total: usize,
-    locale: Locale,
-) -> String {
+pub fn format_schema_export_search_truncated(shown: usize, total: usize, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => {
-            format!("后端对象检索已截断：显示前 {shown} / 共匹配 {total} 个对象，请输入更精确关键字")
+            format!(
+                "后端对象检索已截断：显示前 {shown} / 共匹配 {total} 个对象，请输入更精确关键字"
+            )
         }
         Locale::ZhTw => {
-            format!("後端物件檢索已截斷：顯示前 {shown} / 共符合 {total} 個物件，請輸入更精確關鍵字")
+            format!(
+                "後端物件檢索已截斷：顯示前 {shown} / 共符合 {total} 個物件，請輸入更精確關鍵字"
+            )
         }
         Locale::En => format!(
             "Backend object search truncated: showing top {shown} of {total} matched {}; narrow the keyword to refine",
@@ -826,11 +826,7 @@ pub fn format_scheduled_editing_status(name: &str, locale: Locale) -> String {
     }
 }
 
-pub fn format_scheduled_export_toggle_action(
-    enable: bool,
-    name: &str,
-    locale: Locale,
-) -> String {
+pub fn format_scheduled_export_toggle_action(enable: bool, name: &str, locale: Locale) -> String {
     match (locale, enable) {
         (Locale::ZhCn, true) => format!("启用定时导出任务 ({name})"),
         (Locale::ZhCn, false) => format!("停用定时导出任务 ({name})"),
@@ -957,7 +953,9 @@ pub fn format_transfer_prepared_status(exec_id: i64, rows: usize, locale: Locale
             format!("传输脚本已准备就绪（任务 #{exec_id}，暂存 {rows} 行），可确认后启动后台执行")
         }
         Locale::ZhTw => {
-            format!("傳輸指令碼已準備就緒（任務 #{exec_id}，暫存 {rows} 筆），確認後即可啟動背景執行")
+            format!(
+                "傳輸指令碼已準備就緒（任務 #{exec_id}，暫存 {rows} 筆），確認後即可啟動背景執行"
+            )
         }
         Locale::En => format!(
             "Transfer script ready (Task #{exec_id}, staged {rows} {}); confirm to start background execution",
@@ -982,12 +980,7 @@ pub fn format_transfer_exec_prod_detail(file_name: &str, locale: Locale) -> Stri
     }
 }
 
-pub fn format_transfer_two_stage_done(
-    id: i64,
-    status: &str,
-    done: i64,
-    locale: Locale,
-) -> String {
+pub fn format_transfer_two_stage_done(id: i64, status: &str, done: i64, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("两阶段传输任务 #{id} 完成（{status}）：已执行 {done} 条语句"),
         Locale::ZhTw => format!("兩階段傳輸任務 #{id} 完成（{status}）：已執行 {done} 筆陳述式"),
@@ -1057,10 +1050,14 @@ pub fn format_transfer_bg_finished(
     let suffix = message.map(|m| format!(" · {m}")).unwrap_or_default();
     match locale {
         Locale::ZhCn => {
-            format!("后台传输任务 #{id} 结束（{status}）：已执行 {done} 条语句（{file_name}）{suffix}")
+            format!(
+                "后台传输任务 #{id} 结束（{status}）：已执行 {done} 条语句（{file_name}）{suffix}"
+            )
         }
         Locale::ZhTw => {
-            format!("背景傳輸任務 #{id} 結束（{status}）：已執行 {done} 筆陳述式（{file_name}）{suffix}")
+            format!(
+                "背景傳輸任務 #{id} 結束（{status}）：已執行 {done} 筆陳述式（{file_name}）{suffix}"
+            )
         }
         Locale::En => format!(
             "Background transfer task #{id} finished ({status}): executed {done} {} ({file_name}){suffix}",
@@ -1139,10 +1136,14 @@ pub fn format_search_done_status(
 ) -> String {
     match locale {
         Locale::ZhCn => {
-            format!("数据检索完成：扫描 {scanned}/{total} 张表，命中 {hits} 张表（{elapsed_ms} ms）")
+            format!(
+                "数据检索完成：扫描 {scanned}/{total} 张表，命中 {hits} 张表（{elapsed_ms} ms）"
+            )
         }
         Locale::ZhTw => {
-            format!("資料檢索完成：掃描 {scanned}/{total} 張資料表，命中 {hits} 張資料表（{elapsed_ms} ms）")
+            format!(
+                "資料檢索完成：掃描 {scanned}/{total} 張資料表，命中 {hits} 張資料表（{elapsed_ms} ms）"
+            )
         }
         Locale::En => format!(
             "Search complete: scanned {scanned}/{total} {}, matched {hits} ({elapsed_ms} ms)",

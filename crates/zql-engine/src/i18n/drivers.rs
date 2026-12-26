@@ -461,7 +461,9 @@ pub(crate) fn format_agent_spawn_failed(
     match current_locale() {
         Locale::ZhCn => format!("启动外部驱动代理 {driver_label} 失败（{program}）：{err}"),
         Locale::ZhTw => format!("啟動外部驅動程式代理 {driver_label} 失敗（{program}）：{err}"),
-        Locale::En => format!("Failed to start external driver agent {driver_label} ({program}): {err}"),
+        Locale::En => {
+            format!("Failed to start external driver agent {driver_label} ({program}): {err}")
+        }
     }
 }
 
@@ -494,7 +496,9 @@ pub(crate) fn format_agent_exited_retry(driver_label: &str) -> String {
         Locale::ZhCn => format!("外部驱动代理 {driver_label} 已退出，请重试以自动拉起。"),
         Locale::ZhTw => format!("外部驅動程式代理 {driver_label} 已結束，請重試以自動重新啟動。"),
         Locale::En => {
-            format!("External driver agent {driver_label} has exited; retry to restart it automatically.")
+            format!(
+                "External driver agent {driver_label} has exited; retry to restart it automatically."
+            )
         }
     }
 }
@@ -511,14 +515,18 @@ pub(crate) fn format_agent_send_failed(driver_label: &str, err: impl Display) ->
     match current_locale() {
         Locale::ZhCn => format!("向外部驱动代理 {driver_label} 发送请求失败：{err}"),
         Locale::ZhTw => format!("向外部驅動程式代理 {driver_label} 傳送請求失敗：{err}"),
-        Locale::En => format!("Failed to send request to external driver agent {driver_label}: {err}"),
+        Locale::En => {
+            format!("Failed to send request to external driver agent {driver_label}: {err}")
+        }
     }
 }
 
 pub(crate) fn format_agent_response_timeout(driver_label: &str, timeout_secs: u64) -> String {
     match current_locale() {
         Locale::ZhCn => format!("外部驱动代理 {driver_label} 响应超时（超过 {timeout_secs} 秒）。"),
-        Locale::ZhTw => format!("外部驅動程式代理 {driver_label} 回應逾時（超過 {timeout_secs} 秒）。"),
+        Locale::ZhTw => {
+            format!("外部驅動程式代理 {driver_label} 回應逾時（超過 {timeout_secs} 秒）。")
+        }
         Locale::En => format!(
             "External driver agent {driver_label} response timed out (exceeded {timeout_secs} {}).",
             en_plural(timeout_secs, "second", "seconds")
@@ -538,7 +546,9 @@ pub(crate) fn format_agent_parse_ping_failed(err: impl Display) -> String {
     match current_locale() {
         Locale::ZhCn => format!("解析外部驱动代理 session.ping 能力探测响应失败：{err}"),
         Locale::ZhTw => format!("解析外部驅動程式代理 session.ping 能力探測回應失敗：{err}"),
-        Locale::En => format!("Failed to parse external driver agent session.ping probe response: {err}"),
+        Locale::En => {
+            format!("Failed to parse external driver agent session.ping probe response: {err}")
+        }
     }
 }
 
@@ -594,7 +604,9 @@ pub(crate) fn format_maven_charset_ext_installed(db_type: DbType, artifact_id: &
     match loc {
         Locale::ZhCn => format!("已从 Maven Central 安装 {db} 字符集扩展（{artifact_id}）"),
         Locale::ZhTw => format!("已從 Maven Central 安裝 {db} 字元集擴充（{artifact_id}）"),
-        Locale::En => format!("Installed {db} charset extension ({artifact_id}) from Maven Central"),
+        Locale::En => {
+            format!("Installed {db} charset extension ({artifact_id}) from Maven Central")
+        }
     }
 }
 
@@ -768,7 +780,10 @@ pub(crate) fn format_component_checksum_mismatch(expected: &str, actual: &str) -
     }
 }
 
-pub(crate) fn format_create_component_dir_failed(parent: impl Display, err: impl Display) -> String {
+pub(crate) fn format_create_component_dir_failed(
+    parent: impl Display,
+    err: impl Display,
+) -> String {
     match current_locale() {
         Locale::ZhCn => format!("创建组件目录 {parent} 失败：{err}"),
         Locale::ZhTw => format!("建立元件目錄 {parent} 失敗：{err}"),
@@ -972,7 +987,9 @@ pub(crate) fn format_labeled_sha256_mismatch(label: &str, expected: &str, actual
     match current_locale() {
         Locale::ZhCn => format!("{label} SHA-256 校验失败：期望 {expected}，实际为 {actual}"),
         Locale::ZhTw => format!("{label} SHA-256 驗證失敗：預期 {expected}，實際為 {actual}"),
-        Locale::En => format!("{label} SHA-256 checksum mismatch: expected {expected}, got {actual}"),
+        Locale::En => {
+            format!("{label} SHA-256 checksum mismatch: expected {expected}, got {actual}")
+        }
     }
 }
 
@@ -1004,7 +1021,9 @@ pub(crate) fn format_component_prepare_failed(
     match loc {
         Locale::ZhCn => format!("{db}{endpoint} 连接组件准备失败：{err_msg}"),
         Locale::ZhTw => format!("{db}{endpoint} 連線元件準備失敗：{err_msg}"),
-        Locale::En => format!("Failed to prepare connection components for {db}{endpoint}: {err_msg}"),
+        Locale::En => {
+            format!("Failed to prepare connection components for {db}{endpoint}: {err_msg}")
+        }
     }
 }
 
@@ -1115,12 +1134,12 @@ pub(crate) fn format_summary_jdbc_missing_companions(loaded: &str, missing: &str
 
 pub(crate) fn format_action_hint_missing_companions(missing: &str) -> String {
     match current_locale() {
-        Locale::ZhCn => format!(
-            "建议补全 {missing} 以支持 ZHS16GBK 等非 UTF-8 字符集，也可以通过导入 JAR 安装"
-        ),
-        Locale::ZhTw => format!(
-            "建議補齊 {missing} 以支援 ZHS16GBK 等非 UTF-8 字元集，亦可透過匯入 JAR 安裝"
-        ),
+        Locale::ZhCn => {
+            format!("建议补全 {missing} 以支持 ZHS16GBK 等非 UTF-8 字符集，也可以通过导入 JAR 安装")
+        }
+        Locale::ZhTw => {
+            format!("建議補齊 {missing} 以支援 ZHS16GBK 等非 UTF-8 字元集，亦可透過匯入 JAR 安裝")
+        }
         Locale::En => format!(
             "Install {missing} to support non-UTF-8 charsets such as ZHS16GBK, or install via Import JAR"
         ),
@@ -1147,7 +1166,9 @@ pub(crate) fn format_endpoint_parsed(host: &str, port: u16, database: &str) -> S
     match current_locale() {
         Locale::ZhCn => format!("目标端点 {host}:{port}（库/服务：{database}）已解析。"),
         Locale::ZhTw => format!("目標端點 {host}:{port}（資料庫/服務：{database}）已解析。"),
-        Locale::En => format!("Parsed target endpoint {host}:{port} (database/service: {database})."),
+        Locale::En => {
+            format!("Parsed target endpoint {host}:{port} (database/service: {database}).")
+        }
     }
 }
 
@@ -1159,11 +1180,7 @@ pub(crate) fn format_endpoint_unrecognized(jdbc_url: &str) -> String {
     }
 }
 
-pub(crate) fn format_driver_not_ready(
-    db_type: DbType,
-    endpoint_note: &str,
-    hint: &str,
-) -> String {
+pub(crate) fn format_driver_not_ready(db_type: DbType, endpoint_note: &str, hint: &str) -> String {
     let loc = current_locale();
     let db = db_type.label_for(loc);
     match loc {
@@ -1254,10 +1271,14 @@ pub(crate) fn format_clickhouse_http_status(status: impl Display, body: &str) ->
 pub(crate) fn format_clickhouse_missing_param(needed_1based: usize, provided: usize) -> String {
     match current_locale() {
         Locale::ZhCn => {
-            format!("ClickHouse 参数数量不足：需要第 {needed_1based} 个参数，仅提供 {provided} 个。")
+            format!(
+                "ClickHouse 参数数量不足：需要第 {needed_1based} 个参数，仅提供 {provided} 个。"
+            )
         }
         Locale::ZhTw => {
-            format!("ClickHouse 參數數量不足：需要第 {needed_1based} 個參數，僅提供 {provided} 個。")
+            format!(
+                "ClickHouse 參數數量不足：需要第 {needed_1based} 個參數，僅提供 {provided} 個。"
+            )
         }
         Locale::En => format!(
             "Insufficient ClickHouse parameters: parameter #{needed_1based} required, only {provided} provided."
@@ -1431,11 +1452,7 @@ pub(crate) fn format_pg_int_out_of_range(n: i64, pg_type: &str) -> String {
     }
 }
 
-pub(crate) fn format_pg_parse_type_with_err(
-    raw: &str,
-    pg_type: &str,
-    err: impl Display,
-) -> String {
+pub(crate) fn format_pg_parse_type_with_err(raw: &str, pg_type: &str, err: impl Display) -> String {
     match current_locale() {
         Locale::ZhCn => format!("无法将 '{raw}' 解析为 {pg_type}：{err}"),
         Locale::ZhTw => format!("無法將 '{raw}' 解析為 {pg_type}：{err}"),
@@ -1608,12 +1625,12 @@ pub(crate) fn format_oceanbase_mode_mismatch(expected: DbType, detected_mode: &s
 
 pub(crate) fn format_pg_timestamptz_missing_tz(raw: &str) -> String {
     match current_locale() {
-        Locale::ZhCn => format!(
-            "无法将 '{raw}' 解析为 TIMESTAMPTZ：缺少显式时区偏移（例如 Z 或 +08:00）。"
-        ),
-        Locale::ZhTw => format!(
-            "無法將 '{raw}' 解析為 TIMESTAMPTZ：缺少明確時區位移（例如 Z 或 +08:00）。"
-        ),
+        Locale::ZhCn => {
+            format!("无法将 '{raw}' 解析为 TIMESTAMPTZ：缺少显式时区偏移（例如 Z 或 +08:00）。")
+        }
+        Locale::ZhTw => {
+            format!("無法將 '{raw}' 解析為 TIMESTAMPTZ：缺少明確時區位移（例如 Z 或 +08:00）。")
+        }
         Locale::En => format!(
             "Cannot parse '{raw}' as TIMESTAMPTZ: explicit timezone offset (e.g., Z or +08:00) is required."
         ),

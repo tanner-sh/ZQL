@@ -10,14 +10,6 @@ use crate::storage::BackupStorageRegistry;
 use crate::timezone::parse_timezone;
 use base64::Engine as _;
 use chrono::{Duration, Utc};
-use zql_core::cron_eval::CronSchedule;
-use zql_core::schema_export_order::{ExportOrderEdge, ExportOrderNode, order_schema_export};
-use zql_core::{
-    BackupTask, CellValue, DbType, ErrorCode, ObjectDetail, ResultColumn, ZqlError, ZqlResult,
-};
-use zql_dialects::DialectRegistry;
-use zql_engine::{QueryBatch, sanitize_jdbc_url_for_display, uses_postgres_wire_protocol, EngineHub};
-use zql_store::{BackupHistoryRecord, BackupTaskRequest, NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -25,6 +17,16 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+use zql_core::cron_eval::CronSchedule;
+use zql_core::schema_export_order::{ExportOrderEdge, ExportOrderNode, order_schema_export};
+use zql_core::{
+    BackupTask, CellValue, DbType, ErrorCode, ObjectDetail, ResultColumn, ZqlError, ZqlResult,
+};
+use zql_dialects::DialectRegistry;
+use zql_engine::{
+    EngineHub, QueryBatch, sanitize_jdbc_url_for_display, uses_postgres_wire_protocol,
+};
+use zql_store::{BackupHistoryRecord, BackupTaskRequest, NewAuditEvent, Store};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -94,7 +96,12 @@ impl BackupService {
         }
     }
 
-    pub fn preview_cron(&self, cron: &str, zone: Option<&str>, count: usize) -> ZqlResult<CronPreviewResponse> {
+    pub fn preview_cron(
+        &self,
+        cron: &str,
+        zone: Option<&str>,
+        count: usize,
+    ) -> ZqlResult<CronPreviewResponse> {
         let sched = CronSchedule::parse(cron)?;
         let tz = parse_timezone(zone)?;
         let runs = sched.preview_runs(Utc::now(), &tz, count.clamp(1, 20));
@@ -109,14 +116,23 @@ impl BackupService {
         self.save_task(None, req, actor)
     }
 
-    pub fn save_task(&self, existing: Option<i64>, req: &BackupTaskRequest, actor: &str) -> ZqlResult<BackupTask> {
+    pub fn save_task(
+        &self,
+        existing: Option<i64>,
+        req: &BackupTaskRequest,
+        actor: &str,
+    ) -> ZqlResult<BackupTask> {
         if req.name.trim().is_empty() {
             return Err(ZqlError::bad_request(
                 BackupRestoreMsg::BackupNameEmpty.text(),
             ));
         }
         if matches!(req.scope.to_ascii_uppercase().as_str(), "TABLE" | "TABLES")
-            && req.table_names.is_empty() && req.table_name.as_deref().is_none_or(|n| n.trim().is_empty())
+            && req.table_names.is_empty()
+            && req
+                .table_name
+                .as_deref()
+                .is_none_or(|n| n.trim().is_empty())
         {
             return Err(ZqlError::bad_request(
                 BackupRestoreMsg::BackupTableRequired.text(),
@@ -129,10 +145,21 @@ impl BackupService {
         let task = self.store.save_backup_task(existing, req)?;
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
-            action: if existing.is_some() { "BACKUP_TASK_UPDATE" } else { "BACKUP_TASK_CREATE" }.into(),
+            action: if existing.is_some() {
+                "BACKUP_TASK_UPDATE"
+            } else {
+                "BACKUP_TASK_CREATE"
+            }
+            .into(),
             connection_id: Some(task.connection_id),
-            target: Some(format!("connection:{} backup:{}", task.connection_id, task.name)),
-            detail: Some(format!("method={}, scope={}", task.backup_method, task.scope)),
+            target: Some(format!(
+                "connection:{} backup:{}",
+                task.connection_id, task.name
+            )),
+            detail: Some(format!(
+                "method={}, scope={}",
+                task.backup_method, task.scope
+            )),
             ..Default::default()
         });
         Ok(task)
@@ -150,7 +177,10 @@ impl BackupService {
             actor: actor.into(),
             action: "BACKUP_TASK_DELETE".into(),
             connection_id: Some(task.connection_id),
-            target: Some(format!("connection:{} backup:{}", task.connection_id, task.name)),
+            target: Some(format!(
+                "connection:{} backup:{}",
+                task.connection_id, task.name
+            )),
             detail: None,
             ..Default::default()
         });
@@ -203,10 +233,16 @@ impl BackupService {
         if keep_count.is_none() && retention_days.is_none() {
             return Ok(0);
         }
-        Ok(self.prune_retention(task.id, keep_count, retention_days).await)
+        Ok(self
+            .prune_retention(task.id, keep_count, retention_days)
+            .await)
     }
 
-    pub fn list_history(&self, task_id: Option<i64>, limit: usize) -> ZqlResult<Vec<BackupHistoryRecord>> {
+    pub fn list_history(
+        &self,
+        task_id: Option<i64>,
+        limit: usize,
+    ) -> ZqlResult<Vec<BackupHistoryRecord>> {
         self.store.list_backup_history(task_id, limit)
     }
 
@@ -224,10 +260,15 @@ impl BackupService {
         task_id: i64,
         actor: &str,
     ) -> ZqlResult<(BackupHistoryRecord, usize)> {
-        self.execute_run(self.prepare_run(task_id).await?, actor).await
+        self.execute_run(self.prepare_run(task_id).await?, actor)
+            .await
     }
 
-    pub async fn submit(self: &Arc<Self>, task_id: i64, actor: String) -> ZqlResult<BackupHistoryRecord> {
+    pub async fn submit(
+        self: &Arc<Self>,
+        task_id: i64,
+        actor: String,
+    ) -> ZqlResult<BackupHistoryRecord> {
         let run = self.prepare_run(task_id).await?;
         let service = self.clone();
         let history = run.history.clone();
@@ -281,7 +322,13 @@ impl BackupService {
         let op_id = format!("backup:{task_id}:{started_at}");
         let op_guard = self
             .coordinator
-            .register_guarded(&op_id, OperationKind::Backup, Some(task.connection_id), &task.name, 100)
+            .register_guarded(
+                &op_id,
+                OperationKind::Backup,
+                Some(task.connection_id),
+                &task.name,
+                100,
+            )
             .await?;
 
         let pending = BackupHistoryRecord {
@@ -303,7 +350,13 @@ impl BackupService {
         };
 
         let history = self.store.insert_backup_history(&pending)?;
-        Ok(BackupRun {task, profile, op_id, guard:op_guard, history})
+        Ok(BackupRun {
+            task,
+            profile,
+            op_id,
+            guard: op_guard,
+            history,
+        })
     }
 
     async fn execute_run(
@@ -311,7 +364,13 @@ impl BackupService {
         run: BackupRun,
         actor: &str,
     ) -> ZqlResult<(BackupHistoryRecord, usize)> {
-        let BackupRun {task, profile, op_id, guard:op_guard, mut history} = run;
+        let BackupRun {
+            task,
+            profile,
+            op_id,
+            guard: op_guard,
+            mut history,
+        } = run;
         let cancel = op_guard.cancel_token();
         let backup_dir = self.store.home().backups_dir();
         let ext = backup_file_extension(&task.backup_method, task.extra_args.as_deref());
@@ -349,13 +408,16 @@ impl BackupService {
 
                 // Optional remote storage upload (local-first atomic rename + remote size verify; retain staging on failure)
                 if let Some(sp_id) = task.storage_profile_id {
-                    self.coordinator.update_progress(&op_id, Some("UPLOADING"), 90, Some(100)).await;
+                    self.coordinator
+                        .update_progress(&op_id, Some("UPLOADING"), 90, Some(100))
+                        .await;
                     let upload = async {
                         let sp = self.store.get_storage_profile(sp_id)?;
                         let secrets = self.store.get_storage_profile_secrets(sp_id)?;
                         let storage = BackupStorageRegistry::for_profile(sp, secrets)?;
-                        let (remote_path, remote_size) =
-                            storage.upload_atomic_with_size(&local_path, &file_name).await?;
+                        let (remote_path, remote_size) = storage
+                            .upload_atomic_with_size(&local_path, &file_name)
+                            .await?;
                         let reused = storage.reuses_staging(&local_path, &remote_path);
                         if remote_size != size {
                             if !reused {
@@ -368,7 +430,8 @@ impl BackupService {
                             ));
                         }
                         Ok((remote_path, reused))
-                    }.await;
+                    }
+                    .await;
                     match upload {
                         Ok((remote_path, reused)) => {
                             history.remote_path = Some(remote_path);
@@ -381,9 +444,8 @@ impl BackupService {
                         Err(up_err) => {
                             history.upload_status = Some("FAILED".into());
                             history.staging_file_path = Some(local_path.display().to_string());
-                            history.message = Some(i18n::format_backup_local_ok_upload_failed(
-                                &up_err.message,
-                            ));
+                            history.message =
+                                Some(i18n::format_backup_local_ok_upload_failed(&up_err.message));
                             let _ = self.store.append_audit_log(&NewAuditEvent {
                                 actor: actor.into(),
                                 action: "BACKUP_UPLOAD_FAILED".into(),
@@ -401,7 +463,11 @@ impl BackupService {
             }
             Err(err) => {
                 let _ = std::fs::remove_file(&local_path);
-                history.status = if cancel.is_cancelled() { "CANCELLED".into() } else { "FAILED".into() };
+                history.status = if cancel.is_cancelled() {
+                    "CANCELLED".into()
+                } else {
+                    "FAILED".into()
+                };
                 history.message = Some(err.message);
                 history.file_path = None;
             }
@@ -416,8 +482,14 @@ impl BackupService {
             actor: actor.into(),
             action: "BACKUP_TASK_RUN".into(),
             connection_id: Some(task.connection_id),
-            target: Some(format!("connection:{} backup:{}", task.connection_id, task.name)),
-            detail: Some(format!("status={}, size={:?}", saved.status, saved.file_size)),
+            target: Some(format!(
+                "connection:{} backup:{}",
+                task.connection_id, task.name
+            )),
+            detail: Some(format!(
+                "status={}, size={:?}",
+                saved.status, saved.file_size
+            )),
             ..Default::default()
         });
 
@@ -426,7 +498,8 @@ impl BackupService {
         let keep_count = task.retention_count.filter(|&k| k > 0).map(|k| k as usize);
         let retention_days = self.effective_retention_days(&task);
         let pruned = if keep_count.is_some() || retention_days.is_some() {
-            self.prune_retention(task.id, keep_count, retention_days).await
+            self.prune_retention(task.id, keep_count, retention_days)
+                .await
         } else {
             0
         };
@@ -443,7 +516,9 @@ impl BackupService {
         cancel: CancellationToken,
     ) -> ZqlResult<(u64, String)> {
         self.engine.pools.ensure_current(profile)?;
-        let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
+        let dialect = self
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
         let schema = task.schema_name.as_deref();
         let mut tables: Vec<String> = if !task.table_names.is_empty() {
             task.table_names.clone()
@@ -516,9 +591,9 @@ impl BackupService {
                 let mut total_bytes = 0u64;
                 while let Some(chunk) = chunk_rx.blocking_recv() {
                     let bytes = chunk.as_bytes();
-                    writer
-                        .write_all(bytes)
-                        .map_err(|e| ZqlError::internal(i18n::format_backup_write_file_failed(e)))?;
+                    writer.write_all(bytes).map_err(|e| {
+                        ZqlError::internal(i18n::format_backup_write_file_failed(e))
+                    })?;
                     hasher.update(bytes);
                     total_bytes += bytes.len() as u64;
                 }
@@ -723,10 +798,11 @@ impl BackupService {
             .native_tools
             .resolve_or_err(kind, task.tool_path.as_deref())
             .await?;
-        let ep = zql_engine::parse_endpoint(profile.db_type, &profile.jdbc_url).ok_or_else(|| {
-            let safe_url = sanitize_jdbc_url_for_display(&profile.jdbc_url);
-            ZqlError::bad_request(i18n::format_backup_parse_endpoint_failed(&safe_url))
-        })?;
+        let ep =
+            zql_engine::parse_endpoint(profile.db_type, &profile.jdbc_url).ok_or_else(|| {
+                let safe_url = sanitize_jdbc_url_for_display(&profile.jdbc_url);
+                ZqlError::bad_request(i18n::format_backup_parse_endpoint_failed(&safe_url))
+            })?;
         let secrets = self.store.get_connection_secrets(profile.id)?;
         let password = secrets.password.clone().unwrap_or_default();
         let (eff_host, eff_port, _ssh_tunnel) =
@@ -783,8 +859,9 @@ impl BackupService {
                         cmd.arg(pos);
                     }
                 }
-                let out_file = std::fs::File::create(dest)
-                    .map_err(|e| ZqlError::internal(i18n::format_backup_create_native_file_failed(e)))?;
+                let out_file = std::fs::File::create(dest).map_err(|e| {
+                    ZqlError::internal(i18n::format_backup_create_native_file_failed(e))
+                })?;
                 cmd.stdout(std::process::Stdio::from(out_file));
             }
             NativeToolKind::PgDump => {
@@ -939,7 +1016,11 @@ impl BackupService {
     /// File-level backup integrity verification (streams full file in 64 KiB chunks, compares byte size & SHA-256, checks format/tail hint).
     pub async fn materialize(&self, history: &BackupHistoryRecord) -> ZqlResult<BackupFile> {
         let root = self.store.home().backups_dir();
-        if let Some(lp) = history.file_path.as_deref().or(history.staging_file_path.as_deref()) {
+        if let Some(lp) = history
+            .file_path
+            .as_deref()
+            .or(history.staging_file_path.as_deref())
+        {
             let path = std::fs::canonicalize(lp).map_err(|_| {
                 ZqlError::not_found(
                     ErrorCode::ArtifactFileMissing,
@@ -952,15 +1033,20 @@ impl BackupService {
                     BackupRestoreMsg::BackupFileOutOfScope.text(),
                 ));
             }
-            return Ok(BackupFile {path, temporary:false});
+            return Ok(BackupFile {
+                path,
+                temporary: false,
+            });
         }
-        let (Some(sp_id), Some(rp)) = (history.storage_profile_id, history.remote_path.as_deref()) else {
+        let (Some(sp_id), Some(rp)) = (history.storage_profile_id, history.remote_path.as_deref())
+        else {
             return Err(ZqlError::bad_request(
                 BackupRestoreMsg::BackupHistoryNoFile.text(),
             ));
         };
         let storage = BackupStorageRegistry::for_profile(
-            self.store.get_storage_profile(sp_id)?, self.store.get_storage_profile_secrets(sp_id)?,
+            self.store.get_storage_profile(sp_id)?,
+            self.store.get_storage_profile_secrets(sp_id)?,
         )?;
         std::fs::create_dir_all(&root).map_err(|_| {
             ZqlError::internal(BackupRestoreMsg::BackupCreateStagingDirFailed.text())
@@ -968,7 +1054,12 @@ impl BackupService {
         let ext = Path::new(rp)
             .extension()
             .and_then(|e| e.to_str())
-            .filter(|e| matches!(e.to_ascii_lowercase().as_str(), "sql" | "dump" | "dmp" | "tar"))
+            .filter(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "sql" | "dump" | "dmp" | "tar"
+                )
+            })
             .unwrap_or("sql");
         let file = BackupFile {
             path: root.join(format!(".download-{}.{ext}", uuid::Uuid::new_v4())),
@@ -978,9 +1069,15 @@ impl BackupService {
         Ok(file)
     }
 
-    pub async fn retry_upload(&self, history: &BackupHistoryRecord, actor: &str) -> ZqlResult<BackupHistoryRecord> {
-        let profile = history.storage_profile_id.filter(|_|history.upload_status.as_deref()==Some("FAILED"))
-            .ok_or_else(||ZqlError::bad_request(BackupRestoreMsg::BackupRetryOnlyFailed.text()))?;
+    pub async fn retry_upload(
+        &self,
+        history: &BackupHistoryRecord,
+        actor: &str,
+    ) -> ZqlResult<BackupHistoryRecord> {
+        let profile = history
+            .storage_profile_id
+            .filter(|_| history.upload_status.as_deref() == Some("FAILED"))
+            .ok_or_else(|| ZqlError::bad_request(BackupRestoreMsg::BackupRetryOnlyFailed.text()))?;
         let file = self.materialize(history).await?;
         let verified = self.verify_history(history, actor).await?;
         if !verified.valid {
@@ -989,11 +1086,14 @@ impl BackupService {
             ));
         }
         let storage = BackupStorageRegistry::for_profile(
-            self.store.get_storage_profile(profile)?, self.store.get_storage_profile_secrets(profile)?,
+            self.store.get_storage_profile(profile)?,
+            self.store.get_storage_profile_secrets(profile)?,
         )?;
-        let name = file.path.file_name().and_then(|s|s.to_str()).ok_or_else(|| {
-            ZqlError::bad_request(BackupRestoreMsg::BackupInvalidFileName.text())
-        })?;
+        let name = file
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| ZqlError::bad_request(BackupRestoreMsg::BackupInvalidFileName.text()))?;
         let (remote, remote_size) = storage.upload_atomic_with_size(&file.path, name).await?;
         let reused = storage.reuses_staging(&file.path, &remote);
         if remote_size != verified.actual_size {
@@ -1032,7 +1132,11 @@ impl BackupService {
             .map(|exp| exp.eq_ignore_ascii_case(&actual_checksum))
             .unwrap_or(true);
 
-        let tail_hint = Some(detect_backup_tail_hint(&file.path, &head_bytes, &tail_bytes));
+        let tail_hint = Some(detect_backup_tail_hint(
+            &file.path,
+            &head_bytes,
+            &tail_bytes,
+        ));
 
         let valid = size_ok && hash_ok;
         let message = if valid {
@@ -1045,7 +1149,10 @@ impl BackupService {
             actor: actor.into(),
             action: "BACKUP_VERIFY".into(),
             connection_id: Some(history.connection_id),
-            target: Some(format!("connection:{} backup_history:{}", history.connection_id, history.id)),
+            target: Some(format!(
+                "connection:{} backup_history:{}",
+                history.connection_id, history.id
+            )),
             detail: Some(format!("valid={valid}, size={actual_size}")),
             ..Default::default()
         });
@@ -1082,11 +1189,10 @@ impl BackupService {
         let mut before_id: Option<i64> = None;
 
         loop {
-            let Ok(batch) = self.store.list_backup_history_before_id(
-                task_id,
-                before_id,
-                PRUNE_SCAN_BATCH_SIZE,
-            ) else {
+            let Ok(batch) =
+                self.store
+                    .list_backup_history_before_id(task_id, before_id, PRUNE_SCAN_BATCH_SIZE)
+            else {
                 break;
             };
             if batch.is_empty() {
@@ -1106,7 +1212,10 @@ impl BackupService {
                     && !old.cancel_requested
                     && match old.upload_status.as_deref() {
                         Some("UPLOADED") => old.remote_path.is_some(),
-                        None => old.file_path.as_deref().is_some_and(|p| Path::new(p).is_file()),
+                        None => old
+                            .file_path
+                            .as_deref()
+                            .is_some_and(|p| Path::new(p).is_file()),
                         _ => false,
                     };
                 if recoverable {
@@ -1171,7 +1280,9 @@ impl BackupService {
                         }
                     }
                 }
-                if let (Some(sp_id), Some(rp)) = (old.storage_profile_id, old.remote_path.as_deref()) {
+                if let (Some(sp_id), Some(rp)) =
+                    (old.storage_profile_id, old.remote_path.as_deref())
+                {
                     let storage_res = self
                         .store
                         .get_storage_profile(sp_id)
@@ -1238,7 +1349,9 @@ enum LocalRemoveOutcome {
 fn remove_file_if_within_root(raw_path: &str, root_canon: Option<&Path>) -> LocalRemoveOutcome {
     let Some(root) = root_canon else {
         return match std::fs::symlink_metadata(raw_path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => LocalRemoveOutcome::AlreadyMissing,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                LocalRemoveOutcome::AlreadyMissing
+            }
             _ => LocalRemoveOutcome::Failed("backups_dir could not be resolved".into()),
         };
     };
@@ -1629,7 +1742,9 @@ fn backup_literal(
             let bytes = decode_driver_binary_value(s).ok_or_else(|| {
                 ZqlError::bad_request(BackupRestoreMsg::BackupBinaryLiteralFailed.text())
             })?;
-            Ok(crate::format_script_binary_literal(dialect, db_type, &bytes))
+            Ok(crate::format_script_binary_literal(
+                dialect, db_type, &bytes,
+            ))
         }
         (_, _) if type_name.is_some_and(is_binary_column_type) => Err(ZqlError::bad_request(
             BackupRestoreMsg::BackupBinaryLiteralFailed.text(),
@@ -1642,12 +1757,8 @@ fn backup_literal(
 }
 
 fn pg_dump_has_explicit_format(args: &[String]) -> bool {
-    args.iter().any(|a| {
-        a == "-F"
-            || a == "--format"
-            || a.starts_with("-F")
-            || a.starts_with("--format=")
-    })
+    args.iter()
+        .any(|a| a == "-F" || a == "--format" || a.starts_with("-F") || a.starts_with("--format="))
 }
 
 fn backup_file_extension(method: &str, extra_args: Option<&str>) -> &'static str {
@@ -1716,15 +1827,27 @@ fn detect_backup_tail_hint(path: &Path, head: &[u8], tail: &[u8]) -> String {
 fn sanitize_filename(name: &str) -> String {
     let cleaned: String = name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .take(40)
         .collect();
-    if cleaned.is_empty() { "task".into() } else { cleaned }
+    if cleaned.is_empty() {
+        "task".into()
+    } else {
+        cleaned
+    }
 }
 
 /// Stream a potentially multi-GB backup file in 64 KiB chunks to compute byte length, SHA-256,
 /// the first 64 bytes (binary magic header), and the last 512 bytes (SQL tail marker) without loading the full file into RAM.
-async fn stream_file_sha256_head_and_tail(path: &Path) -> ZqlResult<(u64, String, Vec<u8>, Vec<u8>)> {
+async fn stream_file_sha256_head_and_tail(
+    path: &Path,
+) -> ZqlResult<(u64, String, Vec<u8>, Vec<u8>)> {
     use tokio::io::AsyncReadExt;
     let file = tokio::fs::File::open(path)
         .await
@@ -1932,7 +2055,10 @@ mod tests {
             oracle.as_ref(),
         )
         .unwrap();
-        assert!(big_lit.contains(" || "), "Oracle >2000B blob must chunk with ||");
+        assert!(
+            big_lit.contains(" || "),
+            "Oracle >2000B blob must chunk with ||"
+        );
         assert_eq!(
             backup_literal(
                 DbType::Oracle,
@@ -1980,13 +2106,19 @@ mod tests {
             remove_file_if_within_root(outside_file.to_str().unwrap(), Some(&root_canon)),
             LocalRemoveOutcome::OutOfScope
         ));
-        assert!(outside_file.exists(), "P2-15: must never delete file outside backups_dir");
+        assert!(
+            outside_file.exists(),
+            "P2-15: must never delete file outside backups_dir"
+        );
 
         assert!(matches!(
             remove_file_if_within_root(inside_file.to_str().unwrap(), Some(&root_canon)),
             LocalRemoveOutcome::Removed
         ));
-        assert!(!inside_file.exists(), "file inside backups_dir should be removed");
+        assert!(
+            !inside_file.exists(),
+            "file inside backups_dir should be removed"
+        );
 
         assert!(matches!(
             remove_file_if_within_root(inside_file.to_str().unwrap(), Some(&root_canon)),
@@ -2002,7 +2134,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl zql_engine::DbSession for MockBackupSession {
-        async fn ping(&self) -> ZqlResult<()> { Ok(()) }
+        async fn ping(&self) -> ZqlResult<()> {
+            Ok(())
+        }
         async fn server_info(&self) -> ZqlResult<zql_engine::DatabaseServerInfo> {
             Ok(zql_engine::DatabaseServerInfo {
                 db_type: DbType::ClickHouse,
@@ -2046,9 +2180,17 @@ mod tests {
                     break;
                 }
                 let end = (sent + batch_size.max(1)).min(self.total_rows);
-                let rows: Vec<Vec<CellValue>> =
-                    (sent..end).map(|i| vec![CellValue::Int((i + 1) as i64)]).collect();
-                if tx.send(QueryBatch { columns: cols.clone(), rows }).await.is_err() {
+                let rows: Vec<Vec<CellValue>> = (sent..end)
+                    .map(|i| vec![CellValue::Int((i + 1) as i64)])
+                    .collect();
+                if tx
+                    .send(QueryBatch {
+                        columns: cols.clone(),
+                        rows,
+                    })
+                    .await
+                    .is_err()
+                {
                     break;
                 }
                 sent = end;
@@ -2100,22 +2242,72 @@ mod tests {
                 extra_result_sets: vec![],
             })
         }
-        async fn execute_update(&self, _sql: &str, _params: &[CellValue], _timeout_secs: u64, _cancel: CancellationToken) -> ZqlResult<i64> { Ok(0) }
-        async fn begin_transaction(&self) -> ZqlResult<()> { Ok(()) }
-        async fn commit_transaction(&self) -> ZqlResult<()> { Ok(()) }
-        async fn rollback_transaction(&self) -> ZqlResult<()> { Ok(()) }
-        async fn current_namespace(&self) -> ZqlResult<Option<String>> { Ok(None) }
-        async fn activate_namespace(&self, _namespace: &str) -> ZqlResult<()> { Ok(()) }
-        async fn list_namespaces(&self) -> ZqlResult<Vec<String>> { Ok(vec![]) }
-        async fn list_objects(&self, _namespace: Option<&str>) -> ZqlResult<Vec<zql_engine::RawObjectSummary>> { Ok(vec![]) }
-        async fn inspect_columns(&self, _namespace: Option<&str>, _table: &str) -> ZqlResult<Vec<zql_core::ColumnInfo>> { Ok(vec![]) }
-        async fn inspect_indexes(&self, _namespace: Option<&str>, _table: &str) -> ZqlResult<Vec<zql_core::IndexInfo>> { Ok(vec![]) }
-        async fn inspect_foreign_keys(&self, _namespace: Option<&str>, _table: &str) -> ZqlResult<Vec<zql_core::ForeignKeyInfo>> { Ok(vec![]) }
-        async fn inspect_ddl(&self, _namespace: Option<&str>, _object_name: &str) -> ZqlResult<Option<String>> { Ok(None) }
+        async fn execute_update(
+            &self,
+            _sql: &str,
+            _params: &[CellValue],
+            _timeout_secs: u64,
+            _cancel: CancellationToken,
+        ) -> ZqlResult<i64> {
+            Ok(0)
+        }
+        async fn begin_transaction(&self) -> ZqlResult<()> {
+            Ok(())
+        }
+        async fn commit_transaction(&self) -> ZqlResult<()> {
+            Ok(())
+        }
+        async fn rollback_transaction(&self) -> ZqlResult<()> {
+            Ok(())
+        }
+        async fn current_namespace(&self) -> ZqlResult<Option<String>> {
+            Ok(None)
+        }
+        async fn activate_namespace(&self, _namespace: &str) -> ZqlResult<()> {
+            Ok(())
+        }
+        async fn list_namespaces(&self) -> ZqlResult<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn list_objects(
+            &self,
+            _namespace: Option<&str>,
+        ) -> ZqlResult<Vec<zql_engine::RawObjectSummary>> {
+            Ok(vec![])
+        }
+        async fn inspect_columns(
+            &self,
+            _namespace: Option<&str>,
+            _table: &str,
+        ) -> ZqlResult<Vec<zql_core::ColumnInfo>> {
+            Ok(vec![])
+        }
+        async fn inspect_indexes(
+            &self,
+            _namespace: Option<&str>,
+            _table: &str,
+        ) -> ZqlResult<Vec<zql_core::IndexInfo>> {
+            Ok(vec![])
+        }
+        async fn inspect_foreign_keys(
+            &self,
+            _namespace: Option<&str>,
+            _table: &str,
+        ) -> ZqlResult<Vec<zql_core::ForeignKeyInfo>> {
+            Ok(vec![])
+        }
+        async fn inspect_ddl(
+            &self,
+            _namespace: Option<&str>,
+            _object_name: &str,
+        ) -> ZqlResult<Option<String>> {
+            Ok(None)
+        }
     }
 
     #[tokio::test]
-    async fn backup_non_streaming_driver_paginates_and_streaming_consumer_error_does_not_deadlock() {
+    async fn backup_non_streaming_driver_paginates_and_streaming_consumer_error_does_not_deadlock()
+    {
         let reg = DialectRegistry::default();
         let ch = reg.dialect_for(DbType::ClickHouse, "");
 
@@ -2147,12 +2339,19 @@ mod tests {
             combined.push_str(&chunk);
         }
         let queries = non_stream.executed_sqls.lock().unwrap().clone();
-        assert_eq!(queries.len(), 3, "7 rows at page_size=3 needs 3 pages: {queries:?}");
+        assert_eq!(
+            queries.len(),
+            3,
+            "7 rows at page_size=3 needs 3 pages: {queries:?}"
+        );
         assert!(queries[0].contains("LIMIT 3 OFFSET 0"));
         assert!(queries[1].contains("LIMIT 3 OFFSET 3"));
         assert!(queries[2].contains("LIMIT 3 OFFSET 6"));
         for i in 1..=7 {
-            assert!(combined.contains(&format!("({i})")), "missing row {i}: {combined}");
+            assert!(
+                combined.contains(&format!("({i})")),
+                "missing row {i}: {combined}"
+            );
         }
 
         // #16: When writer channel closes mid-stream (e.g. disk full), consumer drops `batch_rx`

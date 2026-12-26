@@ -109,7 +109,14 @@ pub async fn handle_meta_namespaces(ctx: &CommandContext, conn_ref: &str) -> Cli
         .map(|ns| {
             vec![
                 Value::String(ns.clone()),
-                Value::String(if current == Some(ns.as_str()) { "*" } else { "" }.into()),
+                Value::String(
+                    if current == Some(ns.as_str()) {
+                        "*"
+                    } else {
+                        ""
+                    }
+                    .into(),
+                ),
             ]
         })
         .collect();
@@ -118,7 +125,10 @@ pub async fn handle_meta_namespaces(ctx: &CommandContext, conn_ref: &str) -> Cli
         "currentSchema": meta.current_schema,
         "namespaces": namespaces,
     });
-    println!("{}", format_tabular(ctx.format, &headers, &rows, Some(&raw)));
+    println!(
+        "{}",
+        format_tabular(ctx.format, &headers, &rows, Some(&raw))
+    );
     Ok(())
 }
 
@@ -224,7 +234,10 @@ pub async fn handle_meta_objects(
         .collect();
 
     let raw = serde_json::to_value(&objects).ok();
-    println!("{}", format_tabular(ctx.format, &headers, &rows, raw.as_ref()));
+    println!(
+        "{}",
+        format_tabular(ctx.format, &headers, &rows, raw.as_ref())
+    );
     Ok(())
 }
 
@@ -243,7 +256,11 @@ pub async fn handle_meta_describe(
     let detail: ObjectDetailDto = ctx
         .client
         .request_json(
-            &format!("/api/metadata/{}/objects/detail?{}", connection.id, qs.join("&")),
+            &format!(
+                "/api/metadata/{}/objects/detail?{}",
+                connection.id,
+                qs.join("&")
+            ),
             &RequestOptions::get(),
         )
         .await?;
@@ -290,7 +307,14 @@ pub async fn handle_meta_describe(
                         .or_else(|| col.col_type.clone())
                         .unwrap_or_default(),
                 ),
-                Value::String(if col.nullable == Some(false) { "NO" } else { "YES" }.into()),
+                Value::String(
+                    if col.nullable == Some(false) {
+                        "NO"
+                    } else {
+                        "YES"
+                    }
+                    .into(),
+                ),
                 Value::String(if is_pk { "PK" } else { "" }.into()),
                 Value::String(col.default_value.clone().unwrap_or_default()),
                 Value::String(col.remarks.clone().unwrap_or_default()),
@@ -324,7 +348,11 @@ pub async fn handle_meta_ddl(
     let ddl: ObjectDdlResponseDto = ctx
         .client
         .request_json(
-            &format!("/api/metadata/{}/objects/ddl?{}", connection.id, qs.join("&")),
+            &format!(
+                "/api/metadata/{}/objects/ddl?{}",
+                connection.id,
+                qs.join("&")
+            ),
             &RequestOptions::get(),
         )
         .await?;
@@ -401,7 +429,10 @@ pub async fn handle_meta_search(
         .collect();
 
     let raw = serde_json::to_value(&items).ok();
-    println!("{}", format_tabular(ctx.format, &headers, &rows, raw.as_ref()));
+    println!(
+        "{}",
+        format_tabular(ctx.format, &headers, &rows, raw.as_ref())
+    );
     Ok(())
 }
 

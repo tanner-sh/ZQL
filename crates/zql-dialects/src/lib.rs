@@ -15,7 +15,6 @@ pub use classifier::{
     ClassifiedStatement, DetailedStatementKind, ParsedSqlBatch, ParsedStatement, RoutineHeader,
     SqlClassifier, parse_dialect_ast,
 };
-pub use sqlparser::ast::Statement as SqlAstStatement;
 pub use dialects::{
     ClickHouseDialect, DamengDialect, DefaultDialect, DialectRegistry, H2Dialect, MariaDbDialect,
     MySqlDialect, OceanBaseMySqlDialect, OceanBaseOracleDialect, OracleDialect, PostgreSqlDialect,
@@ -26,6 +25,7 @@ pub use join_miner::SqlJoinMiner;
 pub use parameters::{BoundSql, SqlParameters};
 pub use pushdown::{PushdownDecision, PushdownSql, SqlResultPushdown};
 pub use splitter::{SqlSplitter, SqlStatementSpan};
+pub use sqlparser::ast::Statement as SqlAstStatement;
 pub use traits::{
     DatabaseCapabilities, DatabaseDialect, DialectCapabilities, ImportConflictStyle,
     SchemaObjectCapabilities, SchemaObjectCapability, SchemaObjectSql,

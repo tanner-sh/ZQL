@@ -1,3 +1,7 @@
+use super::{
+    ConnectParams, DatabaseServerInfo, DbSession, RawObjectSummary, RawQueryResult, parse_endpoint,
+    sanitize_jdbc_url_for_display,
+};
 use crate::i18n::drivers::{
     DriverMsg, format_init_tls_config_failed, format_pg_cancelled_or_timeout,
     format_pg_connect_failed, format_pg_db_error, format_pg_exec_failed,
@@ -5,10 +9,6 @@ use crate::i18n::drivers::{
     format_pg_param_adapt_failed, format_pg_parse_type_failed, format_pg_parse_type_with_err,
     format_pg_parse_url_failed, format_pg_timestamptz_missing_tz, format_pg_tls_connect_failed,
     format_sql_timeout,
-};
-use super::{
-    parse_endpoint, sanitize_jdbc_url_for_display, ConnectParams, DatabaseServerInfo, DbSession,
-    RawObjectSummary, RawQueryResult,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Utc};
@@ -106,7 +106,9 @@ async fn connect_pg_tls(
     cfg: &Config,
     notices: Arc<Mutex<Vec<String>>>,
 ) -> Result<(Client, rustls::ClientConfig), PgTlsConnectError> {
-    let tls_cfg = cached_pg_tls_config().await.map_err(PgTlsConnectError::TlsInit)?;
+    let tls_cfg = cached_pg_tls_config()
+        .await
+        .map_err(PgTlsConnectError::TlsInit)?;
     let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg.clone());
     match cfg.connect(tls).await {
         Ok((client, mut conn)) => {
@@ -155,9 +157,9 @@ async fn connect_pg_plain(
 impl PostgresSession {
     pub async fn connect(params: &ConnectParams) -> ZqlResult<Self> {
         let ep = parse_endpoint(params.db_type, &params.jdbc_url).ok_or_else(|| {
-            ZqlError::bad_request(format_pg_parse_url_failed(
-                &sanitize_jdbc_url_for_display(&params.jdbc_url),
-            ))
+            ZqlError::bad_request(format_pg_parse_url_failed(&sanitize_jdbc_url_for_display(
+                &params.jdbc_url,
+            )))
         })?;
         let mut cfg = Config::new();
         cfg.host(&ep.host);
@@ -186,14 +188,17 @@ impl PostgresSession {
 
         let (client, tls_config) = match ssl_mode {
             PgSslMode::Require | PgSslMode::VerifyCa | PgSslMode::VerifyFull => {
-                let (client, tls_cfg) = connect_pg_tls(&cfg, notices.clone()).await.map_err(|e| match e {
-                    PgTlsConnectError::TlsInit(zerr) => zerr,
-                    PgTlsConnectError::Connect(err, _) => ZqlError::new(
-                        502,
-                        ErrorCode::ConnectionTestFailed,
-                        format_pg_tls_connect_failed(err),
-                    ),
-                })?;
+                let (client, tls_cfg) =
+                    connect_pg_tls(&cfg, notices.clone())
+                        .await
+                        .map_err(|e| match e {
+                            PgTlsConnectError::TlsInit(zerr) => zerr,
+                            PgTlsConnectError::Connect(err, _) => ZqlError::new(
+                                502,
+                                ErrorCode::ConnectionTestFailed,
+                                format_pg_tls_connect_failed(err),
+                            ),
+                        })?;
                 (client, Some(tls_cfg))
             }
             PgSslMode::Prefer => match connect_pg_tls(&cfg, notices.clone()).await {
@@ -209,13 +214,16 @@ impl PostgresSession {
                 }
                 Err(PgTlsConnectError::Connect(tls_err, false)) => {
                     tracing::debug!(error = %tls_err, "PostgreSQL sslmode=prefer TLS handshake failed; falling back to plaintext");
-                    let client = connect_pg_plain(&cfg, notices.clone()).await.map_err(|(e, _)| {
-                        ZqlError::new(
-                            502,
-                            ErrorCode::ConnectionTestFailed,
-                            format_pg_connect_failed(e),
-                        )
-                    })?;
+                    let client =
+                        connect_pg_plain(&cfg, notices.clone())
+                            .await
+                            .map_err(|(e, _)| {
+                                ZqlError::new(
+                                    502,
+                                    ErrorCode::ConnectionTestFailed,
+                                    format_pg_connect_failed(e),
+                                )
+                            })?;
                     (client, None)
                 }
             },
@@ -229,25 +237,30 @@ impl PostgresSession {
                     ));
                 }
                 Err((_, false)) => {
-                    let (client, tls_cfg) = connect_pg_tls(&cfg, notices.clone()).await.map_err(|e| match e {
-                        PgTlsConnectError::TlsInit(zerr) => zerr,
-                        PgTlsConnectError::Connect(err, _) => ZqlError::new(
-                            502,
-                            ErrorCode::ConnectionTestFailed,
-                            format_pg_tls_connect_failed(err),
-                        ),
-                    })?;
+                    let (client, tls_cfg) =
+                        connect_pg_tls(&cfg, notices.clone())
+                            .await
+                            .map_err(|e| match e {
+                                PgTlsConnectError::TlsInit(zerr) => zerr,
+                                PgTlsConnectError::Connect(err, _) => ZqlError::new(
+                                    502,
+                                    ErrorCode::ConnectionTestFailed,
+                                    format_pg_tls_connect_failed(err),
+                                ),
+                            })?;
                     (client, Some(tls_cfg))
                 }
             },
             PgSslMode::Disable => {
-                let client = connect_pg_plain(&cfg, notices.clone()).await.map_err(|(e, _)| {
-                    ZqlError::new(
-                        502,
-                        ErrorCode::ConnectionTestFailed,
-                        format_pg_connect_failed(e),
-                    )
-                })?;
+                let client = connect_pg_plain(&cfg, notices.clone())
+                    .await
+                    .map_err(|(e, _)| {
+                        ZqlError::new(
+                            502,
+                            ErrorCode::ConnectionTestFailed,
+                            format_pg_connect_failed(e),
+                        )
+                    })?;
                 (client, None)
             }
         };
@@ -281,9 +294,12 @@ impl PostgresSession {
     fn handle_pg_err(&self, err: tokio_postgres::Error) -> ZqlError {
         let should_mark_broken = err.is_closed()
             || err.as_db_error().is_none()
-            || err
-                .as_db_error()
-                .is_some_and(|d| matches!(d.code().code(), "25P02" | "57014" | "57P01" | "57P02" | "57P03"));
+            || err.as_db_error().is_some_and(|d| {
+                matches!(
+                    d.code().code(),
+                    "25P02" | "57014" | "57P01" | "57P02" | "57P03"
+                )
+            });
         if should_mark_broken {
             self.broken.store(true, Ordering::Release);
         }
@@ -447,15 +463,14 @@ impl PgNumeric {
         const MAX_PG_NUMERIC_SCALE: usize = 16_383;
         const MAX_PG_NUMERIC_INT_DIGITS: usize = 40_000;
 
-        let (mantissa, exp10): (&str, i64) =
-            if let Some(pos) = body.find(['e', 'E']) {
-                let exp: i64 = body[pos + 1..]
-                    .parse()
-                    .map_err(|_| format_pg_numeric_invalid_exp(trimmed))?;
-                (&body[..pos], exp)
-            } else {
-                (body, 0)
-            };
+        let (mantissa, exp10): (&str, i64) = if let Some(pos) = body.find(['e', 'E']) {
+            let exp: i64 = body[pos + 1..]
+                .parse()
+                .map_err(|_| format_pg_numeric_invalid_exp(trimmed))?;
+            (&body[..pos], exp)
+        } else {
+            (body, 0)
+        };
 
         let (int_raw, frac_raw) = match mantissa.split_once('.') {
             Some((a, b)) => (a, b),
@@ -763,19 +778,31 @@ impl PgInterval {
         if years != 0 {
             parts.push(format!(
                 "{years} {}",
-                if years.unsigned_abs() == 1 { "year" } else { "years" }
+                if years.unsigned_abs() == 1 {
+                    "year"
+                } else {
+                    "years"
+                }
             ));
         }
         if rem_months != 0 {
             parts.push(format!(
                 "{rem_months} {}",
-                if rem_months.unsigned_abs() == 1 { "mon" } else { "mons" }
+                if rem_months.unsigned_abs() == 1 {
+                    "mon"
+                } else {
+                    "mons"
+                }
             ));
         }
         if days != 0 {
             parts.push(format!(
                 "{days} {}",
-                if days.unsigned_abs() == 1 { "day" } else { "days" }
+                if days.unsigned_abs() == 1 {
+                    "day"
+                } else {
+                    "days"
+                }
             ));
         }
         if micros != 0 || parts.is_empty() {
@@ -877,9 +904,9 @@ impl<'a> FromSql<'a> for PgMoney {
 fn format_pg_array_element(val: &str) -> String {
     let needs_quotes = val.is_empty()
         || val.eq_ignore_ascii_case("null")
-        || val.chars().any(|c| {
-            matches!(c, ',' | '{' | '}' | '"' | '\\') || c.is_ascii_whitespace()
-        });
+        || val
+            .chars()
+            .any(|c| matches!(c, ',' | '{' | '}' | '"' | '\\') || c.is_ascii_whitespace());
     if !needs_quotes {
         return val.to_string();
     }
@@ -1093,13 +1120,19 @@ fn decode_single_wire_value(ty: &Type, raw: &[u8]) -> String {
         Type::INTERVAL => PgInterval::decode_wire(raw).unwrap_or_else(|_| format_pg_hex(raw)),
         Type::JSONB => {
             // JSONB binary format starts with 1-byte version (0x01) followed by UTF-8 JSON
-            let json_bytes = if raw.first() == Some(&1) { &raw[1..] } else { raw };
+            let json_bytes = if raw.first() == Some(&1) {
+                &raw[1..]
+            } else {
+                raw
+            };
             String::from_utf8(json_bytes.to_vec()).unwrap_or_else(|_| format_pg_hex(raw))
         }
         Type::BYTEA => format_pg_hex(raw),
         _ => {
             if let Ok(s) = std::str::from_utf8(raw)
-                && !s.bytes().any(|b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+                && !s
+                    .bytes()
+                    .any(|b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
             {
                 s.to_string()
             } else {
@@ -1150,22 +1183,16 @@ fn adapt_pg_param(val: &CellValue, target_ty: Option<&Type>, idx: usize) -> ZqlR
             _ => Ok(PgBind::Bool(*b)),
         },
         CellValue::Int(n) => match target_ty {
-            Some(ty) if *ty == Type::INT2 => {
-                i16::try_from(*n)
-                    .map(PgBind::Int2)
-                    .map_err(|_| bad(format_pg_int_out_of_range(*n, "INT2")))
-            }
-            Some(ty) if *ty == Type::INT4 => {
-                i32::try_from(*n)
-                    .map(PgBind::Int4)
-                    .map_err(|_| bad(format_pg_int_out_of_range(*n, "INT4")))
-            }
+            Some(ty) if *ty == Type::INT2 => i16::try_from(*n)
+                .map(PgBind::Int2)
+                .map_err(|_| bad(format_pg_int_out_of_range(*n, "INT2"))),
+            Some(ty) if *ty == Type::INT4 => i32::try_from(*n)
+                .map(PgBind::Int4)
+                .map_err(|_| bad(format_pg_int_out_of_range(*n, "INT4"))),
             Some(ty) if *ty == Type::INT8 => Ok(PgBind::Int8(*n)),
-            Some(ty) if *ty == Type::OID => {
-                u32::try_from(*n)
-                    .map(PgBind::Oid)
-                    .map_err(|_| bad(format_pg_int_out_of_range(*n, "OID")))
-            }
+            Some(ty) if *ty == Type::OID => u32::try_from(*n)
+                .map(PgBind::Oid)
+                .map_err(|_| bad(format_pg_int_out_of_range(*n, "OID"))),
             Some(ty) if *ty == Type::FLOAT4 => Ok(PgBind::Float4(*n as f32)),
             Some(ty) if *ty == Type::FLOAT8 => Ok(PgBind::Float8(*n as f64)),
             Some(ty) if *ty == Type::NUMERIC => Ok(PgBind::Numeric(PgNumeric(n.to_string()))),
@@ -1414,7 +1441,9 @@ fn extract_pg_cell(row: &Row, idx: usize, ty: &Type) -> CellValue {
         Type::DATE => get_pg_or_fallback::<NaiveDate, _>(row, idx, |d| {
             CellValue::from(d.format("%Y-%m-%d").to_string())
         }),
-        Type::TIME => get_pg_or_fallback::<NaiveTime, _>(row, idx, |t| CellValue::from(t.to_string())),
+        Type::TIME => {
+            get_pg_or_fallback::<NaiveTime, _>(row, idx, |t| CellValue::from(t.to_string()))
+        }
         Type::TIMETZ => get_pg_or_fallback::<PgTimeTz, _>(row, idx, |t| CellValue::from(t.0)),
         Type::TIMESTAMP => {
             get_pg_or_fallback::<NaiveDateTime, _>(row, idx, |dt| CellValue::from(dt.to_string()))
@@ -1426,9 +1455,7 @@ fn extract_pg_cell(row: &Row, idx: usize, ty: &Type) -> CellValue {
         Type::INET | Type::CIDR => {
             get_pg_or_fallback::<PgInet, _>(row, idx, |v| CellValue::from(v.0))
         }
-        Type::INTERVAL => {
-            get_pg_or_fallback::<PgInterval, _>(row, idx, |v| CellValue::from(v.0))
-        }
+        Type::INTERVAL => get_pg_or_fallback::<PgInterval, _>(row, idx, |v| CellValue::from(v.0)),
         Type::MACADDR | Type::MACADDR8 => {
             get_pg_or_fallback::<PgMacAddr, _>(row, idx, |v| CellValue::from(v.0))
         }
@@ -1436,9 +1463,9 @@ fn extract_pg_cell(row: &Row, idx: usize, ty: &Type) -> CellValue {
         Type::JSON | Type::JSONB => {
             get_pg_or_fallback::<PgRawJson, _>(row, idx, |v| CellValue::from(v.0))
         }
-        Type::BYTEA => {
-            get_pg_or_fallback::<Vec<u8>, _>(row, idx, |bytes| CellValue::from(format_pg_hex(&bytes)))
-        }
+        Type::BYTEA => get_pg_or_fallback::<Vec<u8>, _>(row, idx, |bytes| {
+            CellValue::from(format_pg_hex(&bytes))
+        }),
         _ if matches!(ty.kind(), Kind::Array(_)) => {
             get_pg_or_fallback::<PgGenericArray, _>(row, idx, |arr| CellValue::from(arr.0))
         }
@@ -1448,16 +1475,14 @@ fn extract_pg_cell(row: &Row, idx: usize, ty: &Type) -> CellValue {
 
 /// Fast-path object listing SQL for PostgreSQL: fetches schema, name, and kind without
 /// invoking per-row `obj_description(c.oid, 'pg_class')` lookups across tens of thousands of tables.
-pub(crate) const PG_LIST_OBJECTS_SQL: &str =
-    "SELECT n.nspname, c.relname, \
+pub(crate) const PG_LIST_OBJECTS_SQL: &str = "SELECT n.nspname, c.relname, \
      CASE c.relkind WHEN 'r' THEN 'TABLE' WHEN 'p' THEN 'TABLE' WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED_VIEW' ELSE 'TABLE' END \
      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
      WHERE c.relkind IN ('r','p','v','m') AND n.nspname = COALESCE($1, current_schema()) \
      ORDER BY c.relkind, c.relname";
 
 /// On-demand batch table/view remarks query for PostgreSQL (joins `pg_description` once).
-pub(crate) const PG_LIST_OBJECT_REMARKS_SQL: &str =
-    "SELECT c.relname, d.description \
+pub(crate) const PG_LIST_OBJECT_REMARKS_SQL: &str = "SELECT c.relname, d.description \
      FROM pg_class c \
      JOIN pg_namespace n ON n.oid = c.relnamespace \
      JOIN pg_description d ON d.objoid = c.oid AND d.classoid = 'pg_class'::regclass AND d.objsubid = 0 \
@@ -1500,8 +1525,8 @@ impl DbSession for PostgresSession {
     ) -> ZqlResult<RawQueryResult> {
         let _ = self.drain_notices();
         let cancel_tok = self.client.cancel_token();
-        let deadline = tokio::time::Instant::now()
-            + std::time::Duration::from_secs(timeout_secs.max(1));
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
 
         // Prepare statement first so we obtain exact parameter types (BUG-06) AND column metadata for 0-row results (BUG-23).
         let stmt = tokio::select! {
@@ -1597,8 +1622,8 @@ impl DbSession for PostgresSession {
     ) -> ZqlResult<super::QueryBatchSummary> {
         let _ = self.drain_notices();
         let cancel_tok = self.client.cancel_token();
-        let deadline = tokio::time::Instant::now()
-            + std::time::Duration::from_secs(timeout_secs.max(1));
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
 
         let stmt = tokio::select! {
             res = self.client.prepare(sql) => res.map_err(|e| self.handle_pg_err(e))?,
@@ -1708,8 +1733,8 @@ impl DbSession for PostgresSession {
         cancel: CancellationToken,
     ) -> ZqlResult<i64> {
         let cancel_tok = self.client.cancel_token();
-        let deadline = tokio::time::Instant::now()
-            + std::time::Duration::from_secs(timeout_secs.max(1));
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
 
         // When no parameters are passed and statement is a multi-statement or DDL utility script,
         // still try prepare first so typed binds work; if prepare succeeds execute via prepared stmt.
@@ -1879,7 +1904,8 @@ impl DbSession for PostgresSession {
                 let generated: Option<String> = r.get(7);
                 let is_generated = generated.as_deref() == Some("s");
                 let auto_inc = matches!(identity.as_deref(), Some("a" | "d"))
-                    || (!is_generated && dflt.as_deref().is_some_and(|d| d.starts_with("nextval(")));
+                    || (!is_generated
+                        && dflt.as_deref().is_some_and(|d| d.starts_with("nextval(")));
                 let extra = match (identity.as_deref(), generated.as_deref()) {
                     (Some("a"), _) => Some("GENERATED ALWAYS AS IDENTITY".into()),
                     (Some("d"), _) => Some("GENERATED BY DEFAULT AS IDENTITY".into()),
@@ -1935,7 +1961,9 @@ impl DbSession for PostgresSession {
                     unique: r.get(1),
                     primary_key_backing: r.get(2),
                     columns: r.get(3),
-                    index_type: am_name.filter(|s| !s.is_empty()).or_else(|| Some("BTREE".into())),
+                    index_type: am_name
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| Some("BTREE".into())),
                 }
             })
             .collect())
@@ -2004,18 +2032,21 @@ impl DbSession for PostgresSession {
             let table_name: String = r.get(0);
             let dflt: Option<String> = r.get(4);
             let auto_inc = dflt.as_deref().is_some_and(|d| d.starts_with("nextval("));
-            cols_by_table.entry(table_name).or_default().push(ColumnInfo {
-                name: r.get(1),
-                type_name: r.get(2),
-                column_size: None,
-                decimal_digits: None,
-                nullable: r.get(3),
-                default_value: dflt,
-                primary_key: r.get(5),
-                auto_increment: auto_inc,
-                remarks: r.get(6),
-                extra: None,
-            });
+            cols_by_table
+                .entry(table_name)
+                .or_default()
+                .push(ColumnInfo {
+                    name: r.get(1),
+                    type_name: r.get(2),
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: r.get(3),
+                    default_value: dflt,
+                    primary_key: r.get(5),
+                    auto_increment: auto_inc,
+                    remarks: r.get(6),
+                    extra: None,
+                });
         }
 
         let fk_rows = self
@@ -2040,13 +2071,16 @@ impl DbSession for PostgresSession {
         let mut fks_by_table: HashMap<String, Vec<ForeignKeyInfo>> = HashMap::new();
         for r in fk_rows {
             let table_name: String = r.get(0);
-            fks_by_table.entry(table_name).or_default().push(ForeignKeyInfo {
-                name: Some(r.get(1)),
-                column: r.get(2),
-                referenced_schema: Some(r.get(3)),
-                referenced_table: r.get(4),
-                referenced_column: r.get(5),
-            });
+            fks_by_table
+                .entry(table_name)
+                .or_default()
+                .push(ForeignKeyInfo {
+                    name: Some(r.get(1)),
+                    column: r.get(2),
+                    referenced_schema: Some(r.get(3)),
+                    referenced_table: r.get(4),
+                    referenced_column: r.get(5),
+                });
         }
 
         Ok(Some((cols_by_table, fks_by_table)))
@@ -2057,7 +2091,8 @@ impl DbSession for PostgresSession {
         namespace: Option<&str>,
         object_name: &str,
     ) -> ZqlResult<Option<String>> {
-        self.inspect_ddl_with_type(namespace, object_name, None).await
+        self.inspect_ddl_with_type(namespace, object_name, None)
+            .await
     }
 
     async fn inspect_ddl_with_type(
@@ -2340,7 +2375,10 @@ mod tests {
         assert_eq!(parse_pg_ssl_mode(Some("allow")), PgSslMode::Allow);
         assert_eq!(parse_pg_ssl_mode(Some("require")), PgSslMode::Require);
         assert_eq!(parse_pg_ssl_mode(Some("verify-ca")), PgSslMode::VerifyCa);
-        assert_eq!(parse_pg_ssl_mode(Some("verify-full")), PgSslMode::VerifyFull);
+        assert_eq!(
+            parse_pg_ssl_mode(Some("verify-full")),
+            PgSslMode::VerifyFull
+        );
     }
 
     #[test]
@@ -2387,7 +2425,10 @@ mod tests {
 
         let json_payload = br#"{"k":1,"empty":"","nil":null,"uni":"ok"}"#;
         let decoded_json = PgRawJson::from_sql(&Type::JSON, json_payload).unwrap();
-        assert_eq!(decoded_json.0, r#"{"k":1,"empty":"","nil":null,"uni":"ok"}"#);
+        assert_eq!(
+            decoded_json.0,
+            r#"{"k":1,"empty":"","nil":null,"uni":"ok"}"#
+        );
 
         let mut jsonb_payload = vec![1u8];
         jsonb_payload.extend_from_slice(json_payload);
@@ -2397,7 +2438,8 @@ mod tests {
         assert!(PgRawJson::from_sql(&Type::JSONB, &[]).is_err());
         assert!(PgRawJson::from_sql(&Type::JSONB, &[2u8, b'{', b'}']).is_err());
 
-        let mac = PgMacAddr::from_sql(&Type::MACADDR, &[0x08, 0x00, 0x2b, 0x01, 0x02, 0x03]).unwrap();
+        let mac =
+            PgMacAddr::from_sql(&Type::MACADDR, &[0x08, 0x00, 0x2b, 0x01, 0x02, 0x03]).unwrap();
         assert_eq!(mac.0, "08:00:2b:01:02:03");
         assert_eq!(format_pg_hex(&[0xde, 0xad, 0x00, 0x0f]), "\\xdead000f");
     }
