@@ -1344,3 +1344,489 @@ async fn fix_30_non_streaming_clickhouse_transfer_uses_paged_subquery_reads() {
         "must not execute unwrapped full-table query on non-streaming driver: {queries:?}"
     );
 }
+
+// ============================================================================
+// Round 2 regressions: #22 (mixed BLOB/TEXT fidelity), #05 (special unique indexes),
+// #07 (generated columns in migration), #08 (same-SQLite duplicate alias & colon names)
+// ============================================================================
+
+#[tokio::test]
+async fn fix_22_sqlite_mixed_blob_text_artifact_and_direct_migration_preserve_storage_class_and_l3()
+{
+    let e = TestEnv::new("fix22-mixed-blob");
+    let (src, _) = e.create_sqlite_conn("src", Environment::Dev, false);
+    let (dst_art, _) = e.create_sqlite_conn("dst-art", Environment::Dev, false);
+    let (dst_dir, _) = e.create_sqlite_conn("dst-dir", Environment::Dev, false);
+
+    e.exec(
+        src,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, payload BLOB)",
+    )
+    .await;
+    e.exec(
+        src,
+        "INSERT INTO items VALUES \
+            (1, '0xABCD'), \
+            (2, X'ABCD'), \
+            (3, X''), \
+            (4, ''), \
+            (5, NULL), \
+            (6, 'base64:q80='), \
+            (7, '\\xabcd')",
+    )
+    .await;
+
+    let expected = e
+        .query(
+            src,
+            "SELECT id, typeof(payload), hex(payload) FROM items ORDER BY id",
+        )
+        .await;
+
+    // 1. Artifact export -> import + L3
+    let exported = e
+        .services
+        .ops
+        .migration
+        .export_to_artifact(ExportArtifactRequest {
+            source_connection_id: src,
+            source_schema: Some("main".into()),
+            tables: vec![],
+            artifact_name: None,
+            storage_profile_id: None,
+            remote_path: None,
+            options: MigrationOptions::default(),
+            actor: "tester".into(),
+        })
+        .await
+        .unwrap();
+    let artifact = exported.artifact.unwrap();
+    let imported = e
+        .services
+        .ops
+        .migration
+        .import_from_artifact(ImportArtifactRequest {
+            artifact_id: artifact.id,
+            target_connection_id: dst_art,
+            target_schema: Some("main".into()),
+            tables: vec![],
+            conflict_mode: MigrationConflictMode::Fail,
+            options: MigrationOptions {
+                verification_level: VerificationLevel::L3FullHash,
+                ..Default::default()
+            },
+            actor: "tester".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(imported.job.status, "COMPLETED");
+    assert_eq!(imported.job.verify_status.as_deref(), Some("PASSED"));
+    assert_eq!(
+        e.query(
+            dst_art,
+            "SELECT id, typeof(payload), hex(payload) FROM items ORDER BY id",
+        )
+        .await,
+        expected,
+        "artifact import must preserve exact SQLite storage classes and bytes"
+    );
+
+    // Tampering row 1 on target from TEXT '0xABCD' to BLOB X'ABCD' MUST cause L3 to FAIL
+    e.exec(dst_art, "UPDATE items SET payload = X'ABCD' WHERE id = 1")
+        .await;
+    let reverify = e
+        .services
+        .ops
+        .migration
+        .verify_job(imported.job.id, VerificationLevel::L3FullHash)
+        .await
+        .unwrap();
+    assert!(
+        !reverify.passed,
+        "L3 must detect storage class mismatch between TEXT '0xABCD' and BLOB X'ABCD'"
+    );
+
+    // 2. Direct online migration + L3
+    let direct = e
+        .services
+        .ops
+        .migration
+        .start_direct_migration(DirectMigrationRequest {
+            source_connection_id: src,
+            source_schema: Some("main".into()),
+            target_connection_id: dst_dir,
+            target_schema: Some("main".into()),
+            tables: vec![],
+            conflict_mode: MigrationConflictMode::Fail,
+            options: MigrationOptions {
+                verification_level: VerificationLevel::L3FullHash,
+                ..Default::default()
+            },
+            actor: "tester".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(direct.job.status, "COMPLETED");
+    assert_eq!(direct.job.verify_status.as_deref(), Some("PASSED"));
+    assert_eq!(
+        e.query(
+            dst_dir,
+            "SELECT id, typeof(payload), hex(payload) FROM items ORDER BY id",
+        )
+        .await,
+        expected,
+        "direct migration must preserve exact SQLite storage classes and bytes"
+    );
+}
+
+#[tokio::test]
+async fn fix_05_special_unique_indexes_preserved_same_dialect_and_blocked_cross_dialect() {
+    for schema in [Some("main".to_string()), None] {
+        let e = TestEnv::new("fix05-special");
+        let (src, _) = e.create_sqlite_conn("src", Environment::Dev, false);
+        let (dst, _) = e.create_sqlite_conn("dst", Environment::Dev, false);
+
+        e.exec(
+            src,
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT)",
+        )
+        .await;
+        e.exec(src, "CREATE UNIQUE INDEX primary_email ON items(code)")
+            .await;
+        e.exec(src, "CREATE UNIQUE INDEX expr_code ON items(lower(code))")
+            .await;
+        e.exec(
+            src,
+            "CREATE TABLE scoped (id INTEGER PRIMARY KEY, code TEXT)",
+        )
+        .await;
+        e.exec(
+            src,
+            "CREATE UNIQUE INDEX by_pos_code ON scoped(code) WHERE id > 0",
+        )
+        .await;
+        e.exec(src, "INSERT INTO items VALUES (1, 'Abc')").await;
+        e.exec(
+            src,
+            "INSERT INTO scoped VALUES (-1, 'dup'), (-2, 'dup'), (1, 'pos')",
+        )
+        .await;
+
+        let direct = e
+            .services
+            .ops
+            .migration
+            .start_direct_migration(DirectMigrationRequest {
+                source_connection_id: src,
+                source_schema: schema.clone(),
+                target_connection_id: dst,
+                target_schema: schema.clone(),
+                tables: vec![],
+                conflict_mode: MigrationConflictMode::Fail,
+                options: MigrationOptions {
+                    create_indexes: true,
+                    verification_level: VerificationLevel::L3FullHash,
+                    ..Default::default()
+                },
+                actor: "tester".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(direct.job.status, "COMPLETED");
+        assert_eq!(direct.job.verify_status.as_deref(), Some("PASSED"));
+
+        // Verify both primary_email and lower(code) exist & enforce uniqueness on target
+        let items_idxs = e
+            .query(
+                dst,
+                "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='items' AND sql LIKE 'CREATE UNIQUE%'",
+            )
+            .await;
+        assert_eq!(items_idxs.len(), 2, "got: {items_idxs:?}");
+        assert!(
+            items_idxs.iter().any(|r| r[0]
+                .as_display_string()
+                .to_ascii_lowercase()
+                .contains("lower(code)")),
+            "missing expression unique index: {items_idxs:?}"
+        );
+        assert!(
+            e.exec_result(dst, "INSERT INTO items VALUES (2, 'abc')")
+                .await
+                .is_err(),
+            "expression unique index lower(code) must reject case-insensitive duplicate"
+        );
+
+        // Verify partial unique index preserves WHERE id > 0 (allows duplicates for id <= 0, rejects for id > 0)
+        let scoped_idxs = e
+            .query(
+                dst,
+                "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='scoped' AND sql LIKE 'CREATE UNIQUE%'",
+            )
+            .await;
+        assert_eq!(scoped_idxs.len(), 1, "got: {scoped_idxs:?}");
+        assert!(
+            scoped_idxs[0][0]
+                .as_display_string()
+                .to_ascii_lowercase()
+                .replace(' ', "")
+                .contains("whereid>0"),
+            "partial index lost WHERE predicate: {scoped_idxs:?}"
+        );
+        e.exec(dst, "INSERT INTO scoped VALUES (-3, 'dup')").await;
+        assert!(
+            e.exec_result(dst, "INSERT INTO scoped VALUES (2, 'pos')")
+                .await
+                .is_err(),
+            "partial unique index must reject duplicate for id > 0"
+        );
+
+        // Cross-dialect assessment to MySQL MUST block unique partial/expression indexes rather than silently dropping/widening
+        let assess = e
+            .services
+            .ops
+            .migration
+            .assess(&MigrationAssessRequest {
+                source_connection_id: Some(src),
+                source_artifact_id: None,
+                source_schema: schema.clone(),
+                target_connection_id: None,
+                target_db_type: Some(DbType::MySql),
+                target_schema: Some("app".into()),
+                tables: vec![],
+                options: MigrationOptions {
+                    create_indexes: true,
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        assert!(
+            !assess.ready,
+            "cross-dialect migration with unsupported unique expression/partial indexes must not be ready"
+        );
+        assert!(
+            assess.tables.iter().all(|t| !t.blocking_issues.is_empty()),
+            "both tables must report blocking issues: {:?}",
+            assess.tables
+        );
+    }
+}
+
+#[tokio::test]
+async fn fix_07_generated_columns_preserved_in_direct_and_artifact_migration_and_blocked_cross_dialect()
+ {
+    let e = TestEnv::new("fix07-generated");
+    let (src, _) = e.create_sqlite_conn("src", Environment::Dev, false);
+    let (dst_dir, _) = e.create_sqlite_conn("dst-dir", Environment::Dev, false);
+    let (dst_art, _) = e.create_sqlite_conn("dst-art", Environment::Dev, false);
+
+    e.exec(
+        src,
+        "CREATE TABLE items (\
+            id INTEGER PRIMARY KEY, \
+            code TEXT, \
+            calc_v INT GENERATED ALWAYS AS (id + 10) VIRTUAL, \
+            calc_s INT GENERATED ALWAYS AS (id * 2) STORED NOT NULL\
+        )",
+    )
+    .await;
+    e.exec(src, "INSERT INTO items(id, code) VALUES (1, 'a')")
+        .await;
+
+    // 1. Direct online migration preserves generated definitions and computes new & updated rows
+    let direct = e
+        .services
+        .ops
+        .migration
+        .start_direct_migration(DirectMigrationRequest {
+            source_connection_id: src,
+            source_schema: Some("main".into()),
+            target_connection_id: dst_dir,
+            target_schema: Some("main".into()),
+            tables: vec![],
+            conflict_mode: MigrationConflictMode::Fail,
+            options: MigrationOptions {
+                create_indexes: true,
+                verification_level: VerificationLevel::L3FullHash,
+                ..Default::default()
+            },
+            actor: "tester".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(direct.job.status, "COMPLETED");
+    assert_eq!(direct.job.verify_status.as_deref(), Some("PASSED"));
+
+    e.exec(dst_dir, "INSERT INTO items(id, code) VALUES (2, 'b')")
+        .await;
+    assert_eq!(
+        e.query(dst_dir, "SELECT calc_v, calc_s FROM items WHERE id = 2")
+            .await,
+        vec![vec![CellValue::Int(12), CellValue::Int(4)]]
+    );
+    e.exec(dst_dir, "UPDATE items SET id = 5 WHERE id = 1")
+        .await;
+    assert_eq!(
+        e.query(dst_dir, "SELECT calc_v, calc_s FROM items WHERE id = 5")
+            .await,
+        vec![vec![CellValue::Int(15), CellValue::Int(10)]]
+    );
+
+    // 2. Artifact export -> import also preserves generated columns
+    let exported = e
+        .services
+        .ops
+        .migration
+        .export_to_artifact(ExportArtifactRequest {
+            source_connection_id: src,
+            source_schema: Some("main".into()),
+            tables: vec![],
+            artifact_name: None,
+            storage_profile_id: None,
+            remote_path: None,
+            options: MigrationOptions::default(),
+            actor: "tester".into(),
+        })
+        .await
+        .unwrap();
+    let artifact = exported.artifact.unwrap();
+    let imported = e
+        .services
+        .ops
+        .migration
+        .import_from_artifact(ImportArtifactRequest {
+            artifact_id: artifact.id,
+            target_connection_id: dst_art,
+            target_schema: Some("main".into()),
+            tables: vec![],
+            conflict_mode: MigrationConflictMode::Fail,
+            options: MigrationOptions {
+                create_indexes: true,
+                verification_level: VerificationLevel::L3FullHash,
+                ..Default::default()
+            },
+            actor: "tester".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(imported.job.status, "COMPLETED");
+    assert_eq!(imported.job.verify_status.as_deref(), Some("PASSED"));
+    e.exec(dst_art, "INSERT INTO items(id, code) VALUES (3, 'c')")
+        .await;
+    assert_eq!(
+        e.query(dst_art, "SELECT calc_v, calc_s FROM items WHERE id = 3")
+            .await,
+        vec![vec![CellValue::Int(13), CellValue::Int(6)]]
+    );
+
+    // 3. Cross-dialect assessment MUST block rather than silently downgrading generated columns
+    let cross = e
+        .services
+        .ops
+        .migration
+        .assess(&MigrationAssessRequest {
+            source_connection_id: Some(src),
+            source_artifact_id: None,
+            source_schema: Some("main".into()),
+            target_connection_id: None,
+            target_db_type: Some(DbType::PostgreSql),
+            target_schema: Some("public".into()),
+            tables: vec![],
+            options: MigrationOptions::default(),
+        })
+        .await
+        .unwrap();
+    assert!(!cross.ready);
+    assert!(
+        !cross.tables[0].blocking_issues.is_empty(),
+        "cross-dialect generated columns must report blocking issues"
+    );
+}
+
+#[tokio::test]
+async fn fix_08_sqlite_same_db_transfer_rejects_duplicate_aliases_and_allows_colon_columns() {
+    let e = TestEnv::new("fix08-same-sqlite");
+    let (db, _) = e.create_sqlite_conn("same", Environment::Dev, false);
+
+    e.exec(db, "CREATE TABLE items (a INTEGER, b INTEGER)")
+        .await;
+    e.exec(db, "INSERT INTO items VALUES (1, 2), (3, 4)").await;
+    e.exec(db, "CREATE TABLE dest (id INTEGER PRIMARY KEY)")
+        .await;
+    e.exec(
+        db,
+        r#"CREATE TABLE colon_dest ("id" INTEGER PRIMARY KEY, "a:1" INTEGER)"#,
+    )
+    .await;
+    e.exec(
+        db,
+        r#"CREATE TABLE id_colon_dest ("id" INTEGER PRIMARY KEY, "id:1" INTEGER)"#,
+    )
+    .await;
+
+    // 1. Duplicate alias in same-DB SQLite transfer MUST be rejected before any write
+    for sql in [
+        "SELECT a AS id, b AS id FROM items",
+        "SELECT a AS id, b AS id FROM items LIMIT 1",
+    ] {
+        let mut req = transfer_req(db, db, ImportConflictMode::Insert);
+        req.source_table = None;
+        req.source_sql = Some(sql.into());
+        let err = e
+            .services
+            .ops
+            .data_transfer
+            .transfer(&req)
+            .await
+            .expect_err("duplicate aliases must be rejected on same-db SQLite transfer");
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert!(
+            e.query(db, "SELECT id FROM dest").await.is_empty(),
+            "target must remain empty after duplicate alias rejection"
+        );
+    }
+
+    // 2. Legitimate colon-containing column aliases MUST NOT be falsely flagged
+    let mut colon_req = transfer_req(db, db, ImportConflictMode::Insert);
+    colon_req.source_table = None;
+    colon_req.source_sql =
+        Some(r#"SELECT a AS "id", b AS "a:1" FROM items ORDER BY a LIMIT 2"#.into());
+    colon_req.target_table = "colon_dest".into();
+    let res = e
+        .services
+        .ops
+        .data_transfer
+        .transfer(&colon_req)
+        .await
+        .unwrap();
+    assert_eq!(res.rows_transferred, 2);
+    assert_eq!(
+        e.query(db, r#"SELECT "id", "a:1" FROM colon_dest ORDER BY "id""#)
+            .await,
+        vec![
+            vec![CellValue::Int(1), CellValue::Int(2)],
+            vec![CellValue::Int(3), CellValue::Int(4)],
+        ]
+    );
+
+    // 3. Legitimate `"id"` + `"id:1"` pair MUST also transfer cleanly without confusion
+    let mut id_colon_req = transfer_req(db, db, ImportConflictMode::Insert);
+    id_colon_req.source_table = None;
+    id_colon_req.source_sql =
+        Some(r#"SELECT a AS "id", b AS "id:1" FROM items ORDER BY a LIMIT 1"#.into());
+    id_colon_req.target_table = "id_colon_dest".into();
+    let res2 = e
+        .services
+        .ops
+        .data_transfer
+        .transfer(&id_colon_req)
+        .await
+        .unwrap();
+    assert_eq!(res2.rows_transferred, 1);
+    assert_eq!(
+        e.query(db, r#"SELECT "id", "id:1" FROM id_colon_dest"#)
+            .await,
+        vec![vec![CellValue::Int(1), CellValue::Int(2)]]
+    );
+}

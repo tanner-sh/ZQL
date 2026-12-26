@@ -789,6 +789,74 @@ pub(crate) fn format_index_create_failed(table: &str, ddl: &str, err: impl Displ
     }
 }
 
+pub(crate) fn format_unique_index_unsupported_blocking(
+    table: &str,
+    idx_name: &str,
+    target_db: &str,
+) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "表「{table}」的唯一索引「{idx_name}」（表达式索引、部分索引或目标不支持的索引）无法在目标方言 {target_db} 上无损保留；已阻断迁移以防止静默丢失或改变唯一约束。"
+        ),
+        Locale::ZhTw => format!(
+            "資料表「{table}」的唯一索引「{idx_name}」（運算式索引、部分索引或目標不支援的索引）無法在目標方言 {target_db} 上無損保留；已阻斷遷移以防止靜默遺失或改變唯一約束。"
+        ),
+        Locale::En => format!(
+            "Unique index \"{idx_name}\" on table \"{table}\" (expression, partial, or unsupported index) cannot be preserved losslessly on target dialect {target_db}; migration blocked to prevent silently dropping or altering uniqueness constraints."
+        ),
+    }
+}
+
+pub(crate) fn format_index_unsupported_warning(
+    table: &str,
+    idx_name: &str,
+    target_db: &str,
+) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "表「{table}」的非唯一索引「{idx_name}」无法在目标方言 {target_db} 上等价转换，已跳过。"
+        ),
+        Locale::ZhTw => format!(
+            "資料表「{table}」的非唯一索引「{idx_name}」無法在目標方言 {target_db} 上等價轉換，已略過。"
+        ),
+        Locale::En => format!(
+            "Non-unique index \"{idx_name}\" on table \"{table}\" cannot be equivalently translated for target dialect {target_db} and was skipped."
+        ),
+    }
+}
+
+pub(crate) fn format_generated_column_unsupported_blocking(
+    table: &str,
+    col: &str,
+    target_db: &str,
+) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "表「{table}」的生成列「{col}」缺少可迁移的生成表达式或目标方言 {target_db} 不支持等价保留；已阻断迁移以防止静默降级为普通列。"
+        ),
+        Locale::ZhTw => format!(
+            "資料表「{table}」的產生欄位「{col}」缺少可遷移的產生運算式或目標方言 {target_db} 不支援等價保留；已阻斷遷移以防止靜默降級為一般欄位。"
+        ),
+        Locale::En => format!(
+            "Generated column \"{col}\" on table \"{table}\" lacks a portable generation expression or cannot be equivalently preserved on target dialect {target_db}; migration blocked to prevent silent downgrade to a regular column."
+        ),
+    }
+}
+
+pub(crate) fn format_all_columns_generated_blocking(table: &str) -> String {
+    match current_locale() {
+        Locale::ZhCn => {
+            format!("表「{table}」的所有列均为生成列，没有可直接写入的列，无法执行数据迁移。")
+        }
+        Locale::ZhTw => format!(
+            "資料表「{table}」的所有欄位皆為產生欄位，沒有可直接寫入的欄位，無法執行資料遷移。"
+        ),
+        Locale::En => format!(
+            "All columns of table \"{table}\" are generated columns with no directly writable columns; data migration cannot proceed."
+        ),
+    }
+}
+
 pub(crate) fn format_zqlb_table_cell_limit(
     table: &str,
     col: &str,
@@ -889,6 +957,18 @@ mod extra_i18n_tests {
         });
         assert_trilingual("table_part_wire", || {
             format_zqlb_table_part_wire_limit("items", 300_000_000, 268_435_456)
+        });
+        assert_trilingual("unique_idx_blocking", || {
+            format_unique_index_unsupported_blocking("items", "by_code", "MySQL")
+        });
+        assert_trilingual("idx_warn", || {
+            format_index_unsupported_warning("items", "idx_note", "ClickHouse")
+        });
+        assert_trilingual("gen_col_blocking", || {
+            format_generated_column_unsupported_blocking("items", "calc", "PostgreSQL")
+        });
+        assert_trilingual("all_gen_blocking", || {
+            format_all_columns_generated_blocking("items")
         });
     }
 }

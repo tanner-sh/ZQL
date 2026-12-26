@@ -917,8 +917,7 @@ pub(crate) fn strip_pagination_helper_column(
         return;
     }
     for &idx in remove_indices.iter().rev() {
-        qr.columns.remove(idx);
-        qr.rows.remove_column(idx);
+        qr.remove_column(idx);
     }
 }
 

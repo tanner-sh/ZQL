@@ -86,12 +86,17 @@ fn table_view(t: &TableAssessment) -> Value {
     result["columns"] = json!(cols);
     result["createTableSql"] = json!([t.target_create_ddl]);
     result["postDataSql"] = json!(t.target_index_ddls);
-    result["findings"] = json!(
+    let mut findings: Vec<Value> = t
+        .blocking_issues
+        .iter()
+        .map(|v| json!({"severity":"ERROR","message":v}))
+        .collect();
+    findings.extend(
         t.warnings
             .iter()
-            .map(|v| json!({"severity":"WARNING","message":v}))
-            .collect::<Vec<_>>()
+            .map(|v| json!({"severity":"WARNING","message":v})),
     );
+    result["findings"] = json!(findings);
     result
 }
 

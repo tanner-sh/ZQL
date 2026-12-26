@@ -119,6 +119,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 fn default_migration_concurrency() -> Option<usize> {
     Some(DEFAULT_MIGRATION_CONCURRENCY)
 }
@@ -208,6 +212,8 @@ pub struct TableAssessment {
     pub target_create_ddl: String,
     pub target_index_ddls: Vec<String>,
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocking_issues: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,6 +225,8 @@ pub struct ColumnTypeMappingPreview {
     pub canonical_kind: CanonicalTypeKind,
     pub target_type: String,
     pub overridden: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_generated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -447,6 +455,7 @@ impl MigrationEngine {
         for detail in &source_details {
             table_assessments.push(build_table_assessment(
                 detail,
+                source_db_type,
                 target_db_type,
                 &target_jdbc_url,
                 req.target_schema.as_deref(),
@@ -465,7 +474,11 @@ impl MigrationEngine {
             )
             .await?;
         }
-        let ready = policy_warnings.is_empty() && !table_assessments.is_empty();
+        let has_blocking_issues = table_assessments
+            .iter()
+            .any(|t| !t.blocking_issues.is_empty());
+        let ready =
+            policy_warnings.is_empty() && !has_blocking_issues && !table_assessments.is_empty();
         Ok(MigrationAssessment {
             source_db_type,
             target_db_type,
@@ -521,6 +534,14 @@ impl MigrationEngine {
             return Err(ZqlError::bad_request(
                 MigrationMsg::NoMigratableTables.text(),
             ));
+        }
+        let blocking: Vec<String> = assessment
+            .tables
+            .iter()
+            .flat_map(|t| t.blocking_issues.iter().cloned())
+            .collect();
+        if !blocking.is_empty() {
+            return Err(ZqlError::bad_request(blocking.join("; ")));
         }
 
         let now = Utc::now().to_rfc3339();
@@ -949,12 +970,13 @@ impl MigrationEngine {
                                     MigrationMsg::ExportCancelled.text(),
                                 ));
                             }
-                            for r in &batch.rows {
+                            for (row_idx, r) in batch.rows.iter().enumerate() {
                                 cells_buf.clear();
                                 for (ci, v) in r.iter().enumerate() {
-                                    cells_buf.push(ZqlbCell::from_cell_value(
+                                    cells_buf.push(ZqlbCell::from_cell_value_typed(
                                         v,
                                         col_hints.get(ci).copied().flatten(),
+                                        batch.is_binary_cell(row_idx, ci),
                                     ));
                                 }
                                 tbl_stream.write_row(&cells_buf)?;
@@ -1031,31 +1053,21 @@ impl MigrationEngine {
                         )
                         .await
                     {
-                        Ok(qr) => {
+                        Ok(mut qr) => {
+                            if !used_keyset {
+                                crate::strip_pagination_helper_column(
+                                    &mut qr,
+                                    source_dialect.as_ref(),
+                                );
+                            }
                             let page_len = qr.rows.len();
-                            let drop_helper = (!used_keyset)
-                                .then(|| {
-                                    source_dialect.pagination_helper_column().and_then(|h| {
-                                        qr.columns
-                                            .last()
-                                            .filter(|c| {
-                                                c.label.eq_ignore_ascii_case(h)
-                                                    || c.key.eq_ignore_ascii_case(h)
-                                            })
-                                            .map(|_| qr.columns.len() - 1)
-                                    })
-                                })
-                                .flatten();
-                            for r in &qr.rows {
-                                let row_slice = match drop_helper {
-                                    Some(idx) if r.len() > idx => &r[..idx],
-                                    _ => r,
-                                };
+                            for (row_idx, r) in qr.rows.iter().enumerate() {
                                 cells_buf.clear();
-                                for (ci, v) in row_slice.iter().enumerate() {
-                                    cells_buf.push(ZqlbCell::from_cell_value(
+                                for (ci, v) in r.iter().enumerate() {
+                                    cells_buf.push(ZqlbCell::from_cell_value_typed(
                                         v,
                                         col_hints.get(ci).copied().flatten(),
+                                        qr.is_binary_cell(row_idx, ci),
                                     ));
                                 }
                                 if let Err(err) = tbl_stream.write_row(&cells_buf) {
@@ -1265,6 +1277,14 @@ impl MigrationEngine {
             return Err(ZqlError::bad_request(
                 MigrationMsg::NoImportableTables.text(),
             ));
+        }
+        let blocking: Vec<String> = assessment
+            .tables
+            .iter()
+            .flat_map(|t| t.blocking_issues.iter().cloned())
+            .collect();
+        if !blocking.is_empty() {
+            return Err(ZqlError::bad_request(blocking.join("; ")));
         }
 
         let now = Utc::now().to_rfc3339();
@@ -1793,10 +1813,6 @@ impl MigrationEngine {
             Some(cid) => Some(self.store.get_connection(cid)?),
             None => None,
         };
-        let assessment: Option<MigrationAssessment> = job
-            .assessment_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok());
 
         let mut results = Vec::new();
         let mut all_passed = true;
@@ -1812,41 +1828,14 @@ impl MigrationEngine {
                 job.target_schema.as_deref(),
                 &item.target_name,
             );
-            let mut binary_cols = binary_mask_from_assessment(assessment.as_ref(), item);
-            if binary_cols.is_empty()
-                && let Ok(dst_detail) = self
-                    .engine
-                    .metadata
-                    .object_detail_shared(
-                        target_conn_id,
-                        job.target_schema.as_deref(),
-                        &item.target_name,
-                    )
-                    .await
-            {
-                binary_cols = binary_mask_from_detail(&dst_detail);
-            }
             let (source_rows, source_digest) = if let Some(art_path) = artifact_path.as_ref() {
                 let path_owned = art_path.clone();
                 let tid = item.table_id.clone().unwrap_or_default();
-                let source_name = item.source_name.clone();
-                let binary_cols_bg = binary_cols.clone();
                 let cancel_bg = cancel.clone();
                 let locale = zql_core::i18n::current_locale();
                 tokio::task::spawn_blocking(move || -> ZqlResult<(u64, Option<String>)> {
                     zql_core::i18n::with_locale(locale, || {
                         let mut reader = ZqlPackageReader::open(&path_owned)?;
-                        let effective_mask = if !binary_cols_bg.is_empty() {
-                            binary_cols_bg
-                        } else {
-                            reader
-                                .schema
-                                .tables
-                                .iter()
-                                .find(|t| t.name == source_name)
-                                .map(binary_mask_from_detail)
-                                .unwrap_or_default()
-                        };
                         let paths: Vec<String> = reader
                             .manifest
                             .parts
@@ -1869,7 +1858,7 @@ impl MigrationEngine {
                                             || (level == VerificationLevel::L2Sampled
                                                 && count < L2_SAMPLE_LIMIT as u64)
                                         {
-                                            acc.add_zqlb_row(row, &effective_mask);
+                                            acc.add_zqlb_row(row, &[]);
                                         }
                                         count += 1;
                                     }
@@ -1896,24 +1885,11 @@ impl MigrationEngine {
                     job.source_schema.as_deref(),
                     &item.source_name,
                 );
-                let src_mask = if !binary_cols.is_empty() {
-                    binary_cols.clone()
-                } else if let Ok(src_detail) = self
-                    .engine
-                    .metadata
-                    .object_detail_shared(src.id, job.source_schema.as_deref(), &item.source_name)
-                    .await
-                {
-                    binary_mask_from_detail(&src_detail)
-                } else {
-                    Vec::new()
-                };
                 self.compute_table_verification(
                     src.id,
                     src_dialect.as_ref(),
                     &src_qualified,
                     level,
-                    &src_mask,
                     cancel,
                 )
                 .await?
@@ -1929,7 +1905,6 @@ impl MigrationEngine {
                     target_dialect.as_ref(),
                     &target_qualified,
                     level,
-                    &binary_cols,
                     cancel,
                 )
                 .await?;
@@ -2329,7 +2304,6 @@ impl MigrationEngine {
         dialect: &dyn zql_dialects::DatabaseDialect,
         qualified_table: &str,
         level: VerificationLevel,
-        binary_cols: &[bool],
         cancel: &CancellationToken,
     ) -> ZqlResult<(u64, Option<String>)> {
         check_verification_cancelled(cancel)?;
@@ -2369,10 +2343,13 @@ impl MigrationEngine {
                     .execute_query(&paged, &[], L2_SAMPLE_LIMIT, 180, cancel.clone())
                     .await?;
                 crate::strip_pagination_helper_column(&mut qr, dialect);
-                Some(accumulate_rows_digest_with_binary_mask(
-                    &qr.rows,
-                    binary_cols,
-                ))
+                let mut acc = RowDigestAccumulator::new();
+                for (row_idx, row) in qr.rows.iter().enumerate() {
+                    acc.add_row_with_binary_predicate(row, |col_idx| {
+                        qr.is_binary_cell(row_idx, col_idx)
+                    });
+                }
+                Some(acc.finish())
             }
             VerificationLevel::L3FullHash => {
                 let mut acc = RowDigestAccumulator::new();
@@ -2394,12 +2371,14 @@ impl MigrationEngine {
                                 drop(batch_rx);
                                 return Err(err);
                             }
-                            for row in &batch.rows {
+                            for (row_idx, row) in batch.rows.iter().enumerate() {
                                 if let Err(err) = check_verification_cancelled(cancel) {
                                     drop(batch_rx);
                                     return Err(err);
                                 }
-                                acc.add_row_with_binary_mask(row, binary_cols);
+                                acc.add_row_with_binary_predicate(row, |col_idx| {
+                                    batch.is_binary_cell(row_idx, col_idx)
+                                });
                             }
                         }
                         Ok::<(), ZqlError>(())
@@ -2425,9 +2404,11 @@ impl MigrationEngine {
                             .await?;
                         crate::strip_pagination_helper_column(&mut qr, dialect);
                         let page_len = qr.rows.len();
-                        for row in &qr.rows {
+                        for (row_idx, row) in qr.rows.iter().enumerate() {
                             check_verification_cancelled(cancel)?;
-                            acc.add_row_with_binary_mask(row, binary_cols);
+                            acc.add_row_with_binary_predicate(row, |col_idx| {
+                                qr.is_binary_cell(row_idx, col_idx)
+                            });
                         }
                         if page_len < MIGRATION_READ_CHUNK_SIZE {
                             break;
@@ -2529,41 +2510,6 @@ fn is_unique_index_ddl(sql: &str) -> bool {
     )
 }
 
-fn binary_mask_from_assessment(
-    assessment: Option<&MigrationAssessment>,
-    item: &MigrationItemRecord,
-) -> Vec<bool> {
-    let Some(a) = assessment else {
-        return Vec::new();
-    };
-    let Some(tbl) = a
-        .tables
-        .iter()
-        .find(|t| t.source_name == item.source_name && t.target_name == item.target_name)
-        .or_else(|| a.tables.iter().find(|t| t.source_name == item.source_name))
-    else {
-        return Vec::new();
-    };
-    tbl.column_mappings
-        .iter()
-        .map(|m| {
-            matches!(
-                m.canonical_kind,
-                CanonicalTypeKind::Binary | CanonicalTypeKind::Varbinary | CanonicalTypeKind::Blob
-            ) || package::is_binary_type_name(&m.source_type)
-                || package::is_binary_type_name(&m.target_type)
-        })
-        .collect()
-}
-
-fn binary_mask_from_detail(detail: &ObjectDetail) -> Vec<bool> {
-    detail
-        .columns
-        .iter()
-        .map(|c| package::is_binary_type_name(&c.type_name))
-        .collect()
-}
-
 fn check_verification_cancelled(cancel: &CancellationToken) -> ZqlResult<()> {
     if cancel.is_cancelled() {
         return Err(ZqlError::new(
@@ -2588,8 +2534,46 @@ fn enforce_target_write_policy(
     )
 }
 
+fn supports_generated_columns_ddl(db_type: DbType) -> bool {
+    matches!(
+        db_type,
+        DbType::Sqlite
+            | DbType::PostgreSql
+            | DbType::MySql
+            | DbType::MariaDb
+            | DbType::OceanBaseMySql
+    )
+}
+
+fn generated_column_storage_keyword(col: &ColumnInfo, db_type: DbType) -> &'static str {
+    let upper = col.extra.as_deref().unwrap_or("").to_ascii_uppercase();
+    if db_type == DbType::PostgreSql || upper.contains("STORED") || upper.contains("PERSISTENT") {
+        "STORED"
+    } else {
+        "VIRTUAL"
+    }
+}
+
+fn identifier_case_breaks_expressions(
+    detail: &ObjectDetail,
+    target_db_type: DbType,
+    policy: IdentifierCasePolicy,
+) -> bool {
+    if policy == IdentifierCasePolicy::Preserve
+        || target_db_type == DbType::Sqlite
+        || target_db_type.is_mysql_compatible()
+    {
+        return false;
+    }
+    detail
+        .columns
+        .iter()
+        .any(|c| policy.apply(&c.name) != c.name)
+}
+
 fn build_table_assessment(
     detail: &ObjectDetail,
+    source_db_type: DbType,
     target_db_type: DbType,
     target_jdbc_url: &str,
     target_schema: Option<&str>,
@@ -2598,10 +2582,14 @@ fn build_table_assessment(
 ) -> TableAssessment {
     let target_dialect = dialects.dialect_for(target_db_type, target_jdbc_url);
     let target_name = options.identifier_case_policy.apply(&detail.name);
+    let same_dialect = source_db_type == target_db_type;
+    let case_breaks_expr =
+        identifier_case_breaks_expressions(detail, target_db_type, options.identifier_case_policy);
     let mut column_mappings = Vec::with_capacity(detail.columns.len());
     let mut col_defs = Vec::with_capacity(detail.columns.len());
     let mut pk_cols = Vec::new();
     let mut warnings = Vec::new();
+    let mut blocking_issues = Vec::new();
 
     for col in &detail.columns {
         let target_col = options.identifier_case_policy.apply(&col.name);
@@ -2622,6 +2610,28 @@ fn build_table_assessment(
                 }
                 (mapped, false)
             };
+
+        let is_generated = zql_engine::data_edit::is_generated_column(col);
+        let preserved_gen_expr = if is_generated
+            && same_dialect
+            && supports_generated_columns_ddl(target_db_type)
+            && !case_breaks_expr
+        {
+            col.generated_expression
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+
+        if is_generated && preserved_gen_expr.is_none() {
+            blocking_issues.push(i18n::format_generated_column_unsupported_blocking(
+                &detail.name,
+                &col.name,
+                target_db_type.label(),
+            ));
+        }
 
         let def = if target_db_type == DbType::ClickHouse {
             // ClickHouse columns are non-nullable by default; nullable non-PK columns wrap in Nullable(T).
@@ -2647,6 +2657,10 @@ fn build_table_assessment(
                 target_dialect.quote_identifier(&target_col),
                 target_type
             );
+            if let Some(expr) = preserved_gen_expr {
+                let storage = generated_column_storage_keyword(col, target_db_type);
+                d.push_str(&format!(" GENERATED ALWAYS AS ({expr}) {storage}"));
+            }
             if !col.nullable {
                 d.push_str(" NOT NULL");
             }
@@ -2664,7 +2678,12 @@ fn build_table_assessment(
             canonical_kind: canonical.kind,
             target_type,
             overridden,
+            is_generated,
         });
+    }
+
+    if !column_mappings.is_empty() && column_mappings.iter().all(|c| c.is_generated) {
+        blocking_issues.push(i18n::format_all_columns_generated_blocking(&detail.name));
     }
 
     let qualified_target = qualify_table_name(target_dialect.as_ref(), target_schema, &target_name);
@@ -2693,17 +2712,37 @@ fn build_table_assessment(
     };
 
     let mut target_index_ddls = Vec::new();
-    if target_db_type != DbType::ClickHouse {
-        for idx in &detail.indexes {
-            if idx.primary_key_backing
-                || idx.name.to_ascii_lowercase().contains("primary")
-                || idx.columns.is_empty()
-            {
-                continue;
+    for idx in &detail.indexes {
+        if idx.primary_key_backing {
+            continue;
+        }
+        if target_db_type == DbType::ClickHouse {
+            if idx.unique && options.create_indexes {
+                blocking_issues.push(i18n::format_unique_index_unsupported_blocking(
+                    &detail.name,
+                    &idx.name,
+                    target_db_type.label(),
+                ));
+            } else {
+                warnings.push(i18n::format_index_unsupported_warning(
+                    &detail.name,
+                    &idx.name,
+                    target_db_type.label(),
+                ));
             }
-            let idx_name = options
-                .identifier_case_policy
-                .apply(&format!("idx_{}_{}", target_name, idx.name));
+            continue;
+        }
+
+        let has_filter = idx
+            .filter_condition
+            .as_deref()
+            .is_some_and(|f| !f.trim().is_empty());
+        let is_special = idx.has_expressions || has_filter || idx.columns.is_empty();
+        let idx_name = options
+            .identifier_case_policy
+            .apply(&format!("idx_{}_{}", target_name, idx.name));
+
+        if !is_special {
             let mapped_cols: Vec<String> = idx
                 .columns
                 .iter()
@@ -2716,6 +2755,35 @@ fn build_table_assessment(
                 &mapped_cols,
                 idx.unique,
             ));
+        } else {
+            let rewritten = if same_dialect && !case_breaks_expr {
+                idx.definition_sql.as_deref().and_then(|def_sql| {
+                    zql_dialects::rewrite_same_dialect_index_ddl(
+                        def_sql,
+                        target_dialect.as_ref(),
+                        target_schema,
+                        &target_name,
+                        &idx_name,
+                    )
+                })
+            } else {
+                None
+            };
+            if let Some(ddl) = rewritten {
+                target_index_ddls.push(ddl);
+            } else if idx.unique && options.create_indexes {
+                blocking_issues.push(i18n::format_unique_index_unsupported_blocking(
+                    &detail.name,
+                    &idx.name,
+                    target_db_type.label(),
+                ));
+            } else {
+                warnings.push(i18n::format_index_unsupported_warning(
+                    &detail.name,
+                    &idx.name,
+                    target_db_type.label(),
+                ));
+            }
         }
     }
 
@@ -2727,6 +2795,7 @@ fn build_table_assessment(
         target_create_ddl,
         target_index_ddls,
         warnings,
+        blocking_issues,
     }
 }
 
@@ -2748,12 +2817,25 @@ async fn copy_table_direct(
         qualify_table_name(source_dialect.as_ref(), source_schema, &tbl.source_name);
     let base_sql = build_ordered_select_sql(source_dialect.as_ref(), &src_qualified, detail);
 
-    let target_cols: Vec<String> = tbl
+    let writable_indices: Vec<usize> = tbl
         .column_mappings
         .iter()
-        .map(|c| c.target_column.clone())
+        .enumerate()
+        .filter(|(_, c)| !c.is_generated)
+        .map(|(i, _)| i)
         .collect();
-    let target_col_kinds = target_column_canonical_kinds(tbl);
+    if writable_indices.is_empty() {
+        return Err(ZqlError::bad_request(
+            i18n::format_all_columns_generated_blocking(&tbl.source_name),
+        ));
+    }
+    let all_col_kinds = target_column_canonical_kinds(tbl);
+    let target_cols: Vec<String> = writable_indices
+        .iter()
+        .map(|&i| tbl.column_mappings[i].target_column.clone())
+        .collect();
+    let target_col_kinds: Vec<CanonicalTypeKind> =
+        writable_indices.iter().map(|&i| all_col_kinds[i]).collect();
     let col_hints: Vec<Option<&ColumnInfo>> = tbl
         .column_mappings
         .iter()
@@ -2816,13 +2898,16 @@ async fn copy_table_direct(
                     let cells_rows: Vec<Vec<ZqlbCell>> = batch
                         .rows
                         .iter()
-                        .map(|r| {
-                            r.iter()
-                                .enumerate()
-                                .map(|(i, v)| {
-                                    ZqlbCell::from_cell_value(
+                        .enumerate()
+                        .map(|(row_idx, r)| {
+                            writable_indices
+                                .iter()
+                                .map(|&ci| {
+                                    let v = r.get(ci).unwrap_or(&CellValue::Null);
+                                    ZqlbCell::from_cell_value_typed(
                                         v,
-                                        col_hints.get(i).copied().flatten(),
+                                        col_hints.get(ci).copied().flatten(),
+                                        batch.is_binary_cell(row_idx, ci),
                                     )
                                 })
                                 .collect()
@@ -2875,7 +2960,7 @@ async fn copy_table_direct(
                     false,
                 ),
             };
-            let qr = {
+            let mut qr = {
                 let pooled = engine.pools.borrow(source.id).await?;
                 engine.pools.ensure_current(source)?;
                 pooled
@@ -2889,36 +2974,28 @@ async fn copy_table_direct(
                     )
                     .await?
             };
+            if !used_keyset {
+                crate::strip_pagination_helper_column(&mut qr, source_dialect.as_ref());
+            }
             let page_len = qr.rows.len();
             if page_len == 0 {
                 break;
             }
-            let drop_helper = (!used_keyset)
-                .then(|| {
-                    source_dialect.pagination_helper_column().and_then(|h| {
-                        qr.columns
-                            .last()
-                            .filter(|c| {
-                                c.label.eq_ignore_ascii_case(h) || c.key.eq_ignore_ascii_case(h)
-                            })
-                            .map(|_| qr.columns.len() - 1)
-                    })
-                })
-                .flatten();
 
             let cells_rows: Vec<Vec<ZqlbCell>> = qr
                 .rows
                 .iter()
-                .map(|r| {
-                    let slice = match drop_helper {
-                        Some(idx) if r.len() > idx => &r[..idx],
-                        _ => r,
-                    };
-                    slice
+                .enumerate()
+                .map(|(row_idx, r)| {
+                    writable_indices
                         .iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            ZqlbCell::from_cell_value(v, col_hints.get(i).copied().flatten())
+                        .map(|&ci| {
+                            let v = r.get(ci).unwrap_or(&CellValue::Null);
+                            ZqlbCell::from_cell_value_typed(
+                                v,
+                                col_hints.get(ci).copied().flatten(),
+                                qr.is_binary_cell(row_idx, ci),
+                            )
                         })
                         .collect()
                 })
@@ -2970,12 +3047,26 @@ async fn import_table_from_artifact(
     _options: &MigrationOptions,
     cancel: &CancellationToken,
 ) -> ZqlResult<(u64, u64, i32)> {
-    let target_cols: Vec<String> = tbl
+    let writable_indices: Vec<usize> = tbl
         .column_mappings
         .iter()
-        .map(|c| c.target_column.clone())
+        .enumerate()
+        .filter(|(_, c)| !c.is_generated)
+        .map(|(i, _)| i)
         .collect();
-    let target_col_kinds = target_column_canonical_kinds(tbl);
+    if writable_indices.is_empty() {
+        return Err(ZqlError::bad_request(
+            i18n::format_all_columns_generated_blocking(&tbl.source_name),
+        ));
+    }
+    let needs_projection = writable_indices.len() < tbl.column_mappings.len();
+    let all_col_kinds = target_column_canonical_kinds(tbl);
+    let target_cols: Vec<String> = writable_indices
+        .iter()
+        .map(|&i| tbl.column_mappings[i].target_column.clone())
+        .collect();
+    let target_col_kinds: Vec<CanonicalTypeKind> =
+        writable_indices.iter().map(|&i| all_col_kinds[i]).collect();
 
     let mut tx_writer = TableTxBatchWriter::open(
         engine,
@@ -3060,7 +3151,21 @@ async fn import_table_from_artifact(
         }
         match ev {
             PartStreamEvent::Batch(rows) => {
-                if let Err(err) = tx_writer.write_rows(&rows, cancel).await {
+                let res = if needs_projection {
+                    let projected: Vec<Vec<ZqlbCell>> = rows
+                        .into_iter()
+                        .map(|r| {
+                            writable_indices
+                                .iter()
+                                .map(|&ci| r.get(ci).cloned().unwrap_or(ZqlbCell::Null))
+                                .collect()
+                        })
+                        .collect();
+                    tx_writer.write_rows(&projected, cancel).await
+                } else {
+                    tx_writer.write_rows(&rows, cancel).await
+                };
+                if let Err(err) = res {
                     write_err = Some(err);
                     break;
                 }
@@ -3602,9 +3707,18 @@ impl RowDigestAccumulator {
     }
 
     pub fn add_row_with_binary_mask(&mut self, row: &[CellValue], binary_cols: &[bool]) {
+        self.add_row_with_binary_predicate(row, |idx| {
+            binary_cols.get(idx).copied().unwrap_or(false)
+        });
+    }
+
+    pub fn add_row_with_binary_predicate<F>(&mut self, row: &[CellValue], mut is_binary: F)
+    where
+        F: FnMut(usize) -> bool,
+    {
         let mut h = Sha256::new();
         for (idx, cell) in row.iter().enumerate() {
-            if binary_cols.get(idx).copied().unwrap_or(false) {
+            if is_binary(idx) {
                 hash_canonical_binary_cell(&mut h, cell);
             } else {
                 hash_canonical_cell(&mut h, cell);
@@ -3613,19 +3727,15 @@ impl RowDigestAccumulator {
         self.fold_row_digest(h.finalize());
     }
 
-    pub fn add_zqlb_row(&mut self, row: &[ZqlbCell], binary_cols: &[bool]) {
+    pub fn add_zqlb_row(&mut self, row: &[ZqlbCell], _binary_cols: &[bool]) {
         let mut h = Sha256::new();
-        for (idx, cell) in row.iter().enumerate() {
+        for cell in row {
             match cell {
                 ZqlbCell::Null => h.update(b"\x00\x1f"),
                 ZqlbCell::Bytes(b) | ZqlbCell::StreamBlob(b) => hash_binary_bytes(&mut h, b),
                 other => {
                     let cv = other.to_cell_value();
-                    if binary_cols.get(idx).copied().unwrap_or(false) {
-                        hash_canonical_binary_cell(&mut h, &cv);
-                    } else {
-                        hash_canonical_cell(&mut h, &cv);
-                    }
+                    hash_canonical_cell(&mut h, &cv);
                 }
             }
         }
@@ -4100,6 +4210,7 @@ mod tests {
             auto_increment: false,
             remarks: None,
             extra: None,
+            generated_expression: None,
         };
         assert_eq!(
             ZqlbCell::from_cell_value(&CellValue::Int(1), Some(&col_hint)),
@@ -4204,6 +4315,7 @@ mod tests {
             auto_increment: true,
             remarks: None,
             extra: None,
+            generated_expression: None,
         };
         let detail = ObjectDetail {
             schema_name: Some("app".into()),
@@ -4222,6 +4334,7 @@ mod tests {
                     auto_increment: false,
                     remarks: None,
                     extra: None,
+                    generated_expression: None,
                 },
             ],
             indexes: vec![],
@@ -4385,6 +4498,7 @@ mod tests {
                     auto_increment: false,
                     remarks: None,
                     extra: None,
+                    generated_expression: None,
                 },
                 ColumnInfo {
                     name: "msg".into(),
@@ -4397,6 +4511,7 @@ mod tests {
                     auto_increment: false,
                     remarks: None,
                     extra: None,
+                    generated_expression: None,
                 },
             ],
             indexes: vec![],
@@ -4550,6 +4665,7 @@ mod tests {
                     auto_increment: false,
                     default_value: None,
                     extra: None,
+                    generated_expression: None,
                     remarks: None,
                 },
                 ColumnInfo {
@@ -4562,6 +4678,7 @@ mod tests {
                     auto_increment: false,
                     default_value: None,
                     extra: None,
+                    generated_expression: None,
                     remarks: None,
                 },
             ],
@@ -4572,6 +4689,9 @@ mod tests {
                 columns: vec!["note".into()],
                 index_type: None,
                 primary_key_backing: false,
+                filter_condition: None,
+                has_expressions: false,
+                definition_sql: None,
             }],
             foreign_keys: vec![],
             incoming_foreign_keys: vec![],
@@ -4579,6 +4699,7 @@ mod tests {
         };
         let assess = build_table_assessment(
             &detail,
+            DbType::PostgreSql,
             DbType::ClickHouse,
             "http://127.0.0.1:8123/default",
             Some("analytics"),

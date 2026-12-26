@@ -1188,13 +1188,10 @@ impl BackupService {
         let mut completed_seen = 0usize;
         let mut before_id: Option<i64> = None;
 
-        loop {
-            let Ok(batch) =
-                self.store
-                    .list_backup_history_before_id(task_id, before_id, PRUNE_SCAN_BATCH_SIZE)
-            else {
-                break;
-            };
+        while let Ok(batch) =
+            self.store
+                .list_backup_history_before_id(task_id, before_id, PRUNE_SCAN_BATCH_SIZE)
+        {
             if batch.is_empty() {
                 break;
             }
@@ -2187,6 +2184,7 @@ mod tests {
                     .send(QueryBatch {
                         columns: cols.clone(),
                         rows,
+                        binary_cells: None,
                     })
                     .await
                     .is_err()
@@ -2240,6 +2238,7 @@ mod tests {
                 has_more: end < self.total_rows,
                 warnings: vec![],
                 extra_result_sets: vec![],
+                binary_cells: None,
             })
         }
         async fn execute_update(

@@ -196,6 +196,18 @@ impl ZqlbCell {
     /// Convert a `CellValue` (as returned by `zql-engine`) into a typed `ZqlbCell`
     /// using an optional `ColumnInfo` type hint. Preserves `NULL` vs `""`.
     pub fn from_cell_value(value: &CellValue, col_hint: Option<&ColumnInfo>) -> Self {
+        let is_binary = col_hint.is_some_and(|c| is_binary_type_name(&c.type_name));
+        Self::from_cell_value_typed(value, col_hint, is_binary)
+    }
+
+    /// Convert a `CellValue` into a typed `ZqlbCell` using the driver's actual per-cell
+    /// binary storage classification (`is_binary`), so SQLite `BLOB` columns storing text
+    /// such as `'0xABCD'` remain `ZqlbCell::String` instead of being decoded as binary (#22).
+    pub fn from_cell_value_typed(
+        value: &CellValue,
+        col_hint: Option<&ColumnInfo>,
+        is_binary: bool,
+    ) -> Self {
         let type_lower = col_hint
             .map(|c| c.type_name.to_ascii_lowercase())
             .unwrap_or_default();
@@ -224,7 +236,7 @@ impl ZqlbCell {
                 }
             }
             CellValue::String(s) => {
-                if is_binary_type_name(&type_lower) {
+                if is_binary {
                     let bytes = decode_binary_string(s);
                     if bytes.len() > INLINE_LOB_CAP_BYTES {
                         Self::StreamBlob(bytes)
@@ -1594,6 +1606,7 @@ mod tests {
             auto_increment: false,
             default_value: None,
             extra: None,
+            generated_expression: None,
             remarks: None,
         }
     }

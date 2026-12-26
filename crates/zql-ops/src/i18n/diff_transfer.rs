@@ -715,6 +715,20 @@ pub(crate) fn format_transfer_ambiguous_target_column(
     }
 }
 
+pub(crate) fn format_transfer_column_count_mismatch(expected: usize, actual: usize) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "分页读取结果集列数（{actual}）与源查询列头（{expected}）不一致，已中止数据传输。"
+        ),
+        Locale::ZhTw => format!(
+            "分頁讀取結果集欄位數（{actual}）與來源查詢欄位標頭（{expected}）不一致，已中止資料傳輸。"
+        ),
+        Locale::En => format!(
+            "Paged query column count ({actual}) does not match the source query header ({expected}); data transfer aborted."
+        ),
+    }
+}
+
 pub(crate) fn format_data_diff_key_type_incompatible(
     col: &str,
     src_type: &str,
@@ -770,6 +784,9 @@ mod extra_i18n_tests {
         });
         assert_trilingual("ambig_target", || {
             format_transfer_ambiguous_target_column("Id", &candidates)
+        });
+        assert_trilingual("col_cnt_mismatch", || {
+            format_transfer_column_count_mismatch(2, 3)
         });
         assert_trilingual("key_type", || {
             format_data_diff_key_type_incompatible("id", "INTEGER", "TEXT")

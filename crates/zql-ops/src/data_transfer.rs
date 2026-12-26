@@ -756,8 +756,49 @@ impl DataTransferService {
                     let mut rows_staged = 0usize;
                     let mut stmt_count = 0i64;
                     let mut col_match: Option<ColumnMatch> = None;
+                    let mut expected_col_count: Option<usize> = None;
                     let mut col_list = String::new();
                     let mut conflict: Option<zql_dialects::ImportConflictStyle> = None;
+
+                    // Inspect original unwrapped column labels before subquery wrapping on drivers
+                    // with zero-row prepare (`describe_query_columns`), preventing SQLite's derived-table
+                    // column renaming (`id` -> `id:1`) from hiding duplicate source aliases (#08).
+                    if is_user_sql
+                        && matches!(src_profile.db_type, DbType::Sqlite | DbType::PostgreSql)
+                    {
+                        let raw_cols = src_pooled
+                            .session()
+                            .describe_query_columns(&read_sql, 300, cancel.clone())
+                            .await?;
+                        if !raw_cols.is_empty() {
+                            let matched =
+                                Self::match_columns(&raw_cols, src_detail.as_ref(), &dst_detail)?;
+                            let c = dst_dialect
+                                .import_conflict_style(
+                                    req.conflict_mode,
+                                    &matched.matched_columns,
+                                    &dst_detail.primary_keys,
+                                )
+                                .ok_or_else(|| {
+                                    ZqlError::bad_request(
+                                        i18n::format_transfer_conflict_mode_unsupported(
+                                            dst_profile.db_type.label(),
+                                            req.conflict_mode,
+                                        ),
+                                    )
+                                })?;
+                            col_list = matched
+                                .matched_columns
+                                .iter()
+                                .map(|col| dst_dialect.quote_identifier(col))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            conflict = Some(c);
+                            col_match = Some(matched);
+                            expected_col_count = Some(raw_cols.len());
+                        }
+                    }
+
                     let mut offset = 0usize;
 
                     loop {
@@ -782,6 +823,17 @@ impl DataTransferService {
                             )
                             .await?;
                         crate::strip_pagination_helper_column(&mut qr, src_dialect.as_ref());
+                        if let Some(expected) = expected_col_count
+                            && !qr.columns.is_empty()
+                            && qr.columns.len() != expected
+                        {
+                            return Err(ZqlError::bad_request(
+                                i18n::format_transfer_column_count_mismatch(
+                                    expected,
+                                    qr.columns.len(),
+                                ),
+                            ));
+                        }
                         if col_match.is_none() && !qr.columns.is_empty() {
                             let matched =
                                 Self::match_columns(&qr.columns, src_detail.as_ref(), &dst_detail)?;
@@ -1108,6 +1160,55 @@ impl DataTransferService {
                     self.ensure_profiles_current(&src_profile, &dst_profile)?;
                     Some(s)
                 };
+                let mut expected_col_count: Option<usize> = None;
+
+                // Inspect original unwrapped column labels via zero-row prepare before subquery
+                // wrapping so SQLite's derived-table disambiguation (`id` -> `id:1`) never hides
+                // duplicate source aliases (#08) and legitimate colon names (`"a:1"`) are preserved.
+                if is_user_sql && matches!(src_profile.db_type, DbType::Sqlite | DbType::PostgreSql)
+                {
+                    let raw_cols = if let Some(src_pooled) = held_src.as_ref() {
+                        src_pooled
+                            .session()
+                            .describe_query_columns(&read_sql, 300, cancel.clone())
+                            .await?
+                    } else {
+                        let src_pooled = self.engine.pools.borrow(src_profile.id).await?;
+                        self.ensure_profiles_current(&src_profile, &dst_profile)?;
+                        src_pooled
+                            .session()
+                            .describe_query_columns(&read_sql, 300, cancel.clone())
+                            .await?
+                    };
+                    if !raw_cols.is_empty() {
+                        let matched =
+                            Self::match_columns(&raw_cols, src_detail.as_ref(), &dst_detail)?;
+                        let c = dst_dialect
+                            .import_conflict_style(
+                                req.conflict_mode,
+                                &matched.matched_columns,
+                                &dst_detail.primary_keys,
+                            )
+                            .ok_or_else(|| {
+                                ZqlError::bad_request(
+                                    i18n::format_transfer_conflict_mode_unsupported(
+                                        dst_profile.db_type.label(),
+                                        req.conflict_mode,
+                                    ),
+                                )
+                            })?;
+                        col_list = matched
+                            .matched_columns
+                            .iter()
+                            .map(|col| dst_dialect.quote_identifier(col))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        conflict = Some(c);
+                        col_match = Some(matched);
+                        expected_col_count = Some(raw_cols.len());
+                    }
+                }
+
                 let mut offset = 0usize;
                 loop {
                     if cancel.is_cancelled() {
@@ -1146,6 +1247,14 @@ impl DataTransferService {
                             .await?
                     };
                     crate::strip_pagination_helper_column(&mut qr, src_dialect.as_ref());
+                    if let Some(expected) = expected_col_count
+                        && !qr.columns.is_empty()
+                        && qr.columns.len() != expected
+                    {
+                        return Err(ZqlError::bad_request(
+                            i18n::format_transfer_column_count_mismatch(expected, qr.columns.len()),
+                        ));
+                    }
                     if col_match.is_none() && !qr.columns.is_empty() {
                         let matched =
                             Self::match_columns(&qr.columns, src_detail.as_ref(), &dst_detail)?;
@@ -1474,6 +1583,7 @@ mod tests {
                     auto_increment: false,
                     default_value: None,
                     extra: None,
+                    generated_expression: None,
                     remarks: None,
                 })
                 .collect(),
