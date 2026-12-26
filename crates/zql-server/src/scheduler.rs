@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zql_core::cron_eval::CronSchedule;
-use zql_core::{ZqlError, ZqlResult};
+use zql_core::{ErrorCode, ZqlError, ZqlResult};
 use zql_ops::{AppServices, parse_timezone};
 use zql_store::{AppUserRecord, NewAuditEvent, Store};
 
@@ -97,9 +97,36 @@ pub fn is_cron_due(
     schedule.is_due(&tz, Some(last), now)
 }
 
+struct ActiveScheduledRun {
+    handle: JoinHandle<bool>,
+    fired_at: DateTime<Utc>,
+    previous_fired: Option<DateTime<Utc>>,
+}
+
+/// Returns `true` when a scheduled task was rejected before execution due to transient
+/// queue saturation, pool exhaustion, or per-connection background busy/conflict state,
+/// meaning the cron window should remain eligible for retry on the next sweep tick (R-20).
+fn should_rollback_fired_on_error(err: &ZqlError) -> bool {
+    matches!(
+        err.code,
+        ErrorCode::ConnectionBackgroundBusy
+            | ErrorCode::ConnectionRestoreRunning
+            | ErrorCode::BackupAlreadyRunning
+            | ErrorCode::RestoreAlreadyRunning
+            | ErrorCode::ExportAlreadyRunning
+            | ErrorCode::ExportConnectionBusy
+            | ErrorCode::BackupQueueFull
+            | ErrorCode::ExportQueueFull
+            | ErrorCode::RestoreQueueFull
+            | ErrorCode::SqlFileQueueFull
+            | ErrorCode::MigrationQueueFull
+            | ErrorCode::RemotePoolExhausted
+    )
+}
+
 #[derive(Default)]
 pub struct WebScheduleSweep {
-    active: HashMap<(&'static str, i64), JoinHandle<()>>,
+    active: HashMap<(&'static str, i64), ActiveScheduledRun>,
     fired: HashMap<(&'static str, i64), DateTime<Utc>>,
 }
 
@@ -128,15 +155,59 @@ impl WebScheduleSweep {
         &mut self,
         key: (&'static str, i64),
         now: DateTime<Utc>,
-        task: impl Future<Output = ()> + Send + 'static,
+        task: impl Future<Output = bool> + Send + 'static,
     ) {
-        self.fired.insert(key, now);
-        self.active.insert(key, tokio::spawn(task));
+        let previous_fired = self.fired.insert(key, now);
+        self.active.insert(
+            key,
+            ActiveScheduledRun {
+                handle: tokio::spawn(task),
+                fired_at: now,
+                previous_fired,
+            },
+        );
+    }
+
+    fn apply_rollback(
+        &mut self,
+        key: (&'static str, i64),
+        fired_at: DateTime<Utc>,
+        previous_fired: Option<DateTime<Utc>>,
+    ) {
+        if self.fired.get(&key) == Some(&fired_at) {
+            match previous_fired {
+                Some(prev) => {
+                    self.fired.insert(key, prev);
+                }
+                None => {
+                    self.fired.remove(&key);
+                }
+            }
+        }
+    }
+
+    async fn reap_finished(&mut self) {
+        let finished_keys: Vec<(&'static str, i64)> = self
+            .active
+            .iter()
+            .filter(|(_, run)| run.handle.is_finished())
+            .map(|(k, _)| *k)
+            .collect();
+        for key in finished_keys {
+            if let Some(run) = self.active.remove(&key)
+                && matches!(run.handle.await, Ok(true))
+            {
+                self.apply_rollback(key, run.fired_at, run.previous_fired);
+            }
+        }
     }
 
     pub async fn drain_active(&mut self) {
-        for (_, handle) in self.active.drain() {
-            let _ = handle.await;
+        let drained: Vec<_> = self.active.drain().collect();
+        for (key, run) in drained {
+            if matches!(run.handle.await, Ok(true)) {
+                self.apply_rollback(key, run.fired_at, run.previous_fired);
+            }
         }
     }
 }
@@ -147,7 +218,7 @@ pub async fn sweep_due_schedules(
     sweep: &mut WebScheduleSweep,
     now: DateTime<Utc>,
 ) {
-    sweep.active.retain(|_, worker| !worker.is_finished());
+    sweep.reap_finished().await;
     let mut known = HashSet::new();
 
     // Load all enabled schedules off Tokio's async worker threads in one blocking batch,
@@ -205,13 +276,19 @@ pub async fn sweep_due_schedules(
                     task = %tname,
                     "Executing scheduled backup task"
                 );
-                if let Err(err) = svc.ops.backup.run_task(tid, "scheduler").await {
-                    tracing::warn!(
-                        target: "zql_web",
-                        task_id = tid,
-                        error = %err,
-                        "Scheduled backup task failed"
-                    );
+                match svc.ops.backup.run_task(tid, "scheduler").await {
+                    Ok(_) => false,
+                    Err(err) => {
+                        let retryable = should_rollback_fired_on_error(&err);
+                        tracing::warn!(
+                            target: "zql_web",
+                            task_id = tid,
+                            error = %err,
+                            retryable,
+                            "Scheduled backup task failed"
+                        );
+                        retryable
+                    }
                 }
             });
         }
@@ -236,13 +313,19 @@ pub async fn sweep_due_schedules(
                     task = %sq.name,
                     "Executing scheduled query export task"
                 );
-                if let Err(err) = svc.ops.scheduled_query.run_now(&sq, "scheduler").await {
-                    tracing::warn!(
-                        target: "zql_web",
-                        task_id = sq.id,
-                        error = %err,
-                        "Scheduled query export task failed"
-                    );
+                match svc.ops.scheduled_query.run_now(&sq, "scheduler").await {
+                    Ok(_) => false,
+                    Err(err) => {
+                        let retryable = should_rollback_fired_on_error(&err);
+                        tracing::warn!(
+                            target: "zql_web",
+                            task_id = sq.id,
+                            error = %err,
+                            retryable,
+                            "Scheduled query export task failed"
+                        );
+                        retryable
+                    }
                 }
             });
         }
@@ -268,13 +351,19 @@ pub async fn sweep_due_schedules(
                     schema = %target.schema_name,
                     "Executing scheduled schema snapshot"
                 );
-                if let Err(err) = svc.ops.snapshots.run_target(&target, "scheduler").await {
-                    tracing::warn!(
-                        target: "zql_web",
-                        target_id = target.id,
-                        error = %err,
-                        "Scheduled schema snapshot failed"
-                    );
+                match svc.ops.snapshots.run_target(&target, "scheduler").await {
+                    Ok(_) => false,
+                    Err(err) => {
+                        let retryable = should_rollback_fired_on_error(&err);
+                        tracing::warn!(
+                            target: "zql_web",
+                            target_id = target.id,
+                            error = %err,
+                            retryable,
+                            "Scheduled schema snapshot failed"
+                        );
+                        retryable
+                    }
                 }
             });
         }

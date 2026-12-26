@@ -1,4 +1,3 @@
-use crate::drawer::MGMT_NAV_WIDTH;
 use crate::i18n::connections::{
     ConnectionsMsg, format_cloned_connection_name, format_component_count, format_connection_count,
     format_connection_deleted, format_connection_saved, format_copied_dir_path,
@@ -7,7 +6,10 @@ use crate::i18n::connections::{
     format_imported_jdbc_driver, format_install_jdbc_driver_task, format_native_builtin_pill,
     is_driver_or_501_diagnostic_message,
 };
-use crate::runtime::{request_confirmation, run_on_tokio, update_weak};
+use crate::runtime::{
+    connection_has_saved_password, request_confirmation, run_blocking_on_tokio, run_on_tokio,
+    run_on_tokio_result, update_weak,
+};
 use crate::select_item::PlainSelectItem;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
@@ -22,7 +24,7 @@ use gpui_kit::{
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
         searchable_list::{SearchableListItem, SearchableVec},
-        select::{Select, SelectEvent, SelectState},
+        select::{SelectEvent, SelectState},
         switch::Switch,
     },
     div,
@@ -35,8 +37,9 @@ use std::sync::Arc;
 use zql_core::i18n::{Locale, current_locale};
 use zql_core::{
     ConnectionProfile, ConnectionRequest, DbType, DriverMode, DriverRuntimeOverview, Environment,
-    PASSWORD_MASK, SshAuthMode, SshTunnelConfig,
+    PASSWORD_MASK, SshAuthMode, SshTunnelConfig, ZqlError, ZqlResult,
 };
+use zql_store::ConnectionSecrets;
 use zql_engine::TestConnectionRequest;
 use zql_engine::drivers::components::{
     companion_maven_artifacts, default_maven_artifact, import_local_driver,
@@ -159,6 +162,246 @@ pub fn build_structured_jdbc_url(
             if db.is_empty() { "default" } else { db }
         ),
     }
+}
+
+/// Detect whether `jdbc_url` uses a non-standard / descriptor syntax (such as Oracle TNS
+/// `(DESCRIPTION=...)` or `tcps:` URLs) that cannot safely round-trip through structured fields,
+/// so the form should open in `manual_url = true` mode.
+pub fn url_requires_manual_mode(db_type: DbType, jdbc_url: &str) -> bool {
+    let raw = jdbc_url.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("description=") || lower.contains("tcps:") {
+        return true;
+    }
+    if db_type == DbType::Oracle && !lower.contains('@') {
+        return true;
+    }
+    false
+}
+
+/// Extract extra driver/TLS parameters from an existing JDBC URL so editing Host/Port/Database
+/// preserves security options such as `?sslmode=verify-full` or `;encrypt=true`.
+pub fn extract_url_extra_params(db_type: DbType, jdbc_url: &str) -> Option<String> {
+    let raw = jdbc_url.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match db_type {
+        DbType::SqlServer => {
+            let after_scheme = raw.split_once("://").map(|(_, r)| r).unwrap_or(raw);
+            let mut extra = Vec::new();
+            for seg in after_scheme.split(';').skip(1) {
+                let s = seg.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                if let Some((k, _)) = s.split_once('=')
+                    && (k.trim().eq_ignore_ascii_case("databaseName")
+                        || k.trim().eq_ignore_ascii_case("database"))
+                {
+                    continue;
+                }
+                extra.push(s);
+            }
+            if extra.is_empty() {
+                None
+            } else {
+                Some(format!(";{}", extra.join(";")))
+            }
+        }
+        DbType::Sqlite => {
+            let without = raw.strip_prefix("jdbc:").unwrap_or(raw);
+            let path = without.strip_prefix("sqlite:").unwrap_or(without);
+            path.find('?').map(|pos| path[pos..].to_string())
+        }
+        DbType::H2 => {
+            let without = raw.strip_prefix("jdbc:").unwrap_or(raw);
+            let target = without.strip_prefix("h2:").unwrap_or(without);
+            target.find(';').map(|pos| target[pos..].to_string())
+        }
+        DbType::Oracle => {
+            let after_at = raw.split_once('@').map(|(_, r)| r).unwrap_or(raw);
+            after_at.find('?').map(|pos| after_at[pos..].to_string())
+        }
+        _ => {
+            let after_scheme = raw.split_once("://").map(|(_, r)| r).unwrap_or(raw);
+            after_scheme
+                .find(['?', ';'])
+                .map(|pos| after_scheme[pos..].to_string())
+        }
+    }
+}
+
+/// Rebuild a JDBC URL from structured fields while preserving any existing extra query/semicolon
+/// parameters (TLS/SSL flags, timeouts, driver attributes) and Oracle SID syntax.
+pub fn rebuild_jdbc_url_preserving_params(
+    db_type: DbType,
+    current_url: &str,
+    host: &str,
+    port: &str,
+    database: &str,
+) -> String {
+    let extra = extract_url_extra_params(db_type, current_url);
+    // Preserve Oracle legacy SID format (`@host:port:SID`) when the original URL used SID rather than `@//host:port/service`.
+    let base = if db_type == DbType::Oracle {
+        let trimmed = current_url.trim();
+        let after_at = trimmed.split_once('@').map(|(_, r)| r).unwrap_or("");
+        let is_legacy_sid = !after_at.is_empty()
+            && !after_at.starts_with("//")
+            && !trimmed.to_ascii_lowercase().contains("description=");
+        if is_legacy_sid {
+            let h = if host.trim().is_empty() {
+                "localhost"
+            } else {
+                host.trim()
+            };
+            let p = if port.trim().is_empty() {
+                "1521"
+            } else {
+                port.trim()
+            };
+            let sid = if database.trim().is_empty() {
+                "ORCL"
+            } else {
+                database.trim()
+            };
+            format!("jdbc:oracle:thin:@{h}:{p}:{sid}")
+        } else {
+            build_structured_jdbc_url(db_type, host, port, database)
+        }
+    } else {
+        build_structured_jdbc_url(db_type, host, port, database)
+    };
+
+    match extra {
+        Some(suffix) => match db_type {
+            DbType::Sqlite if database.contains('?') => base,
+            DbType::H2 if database.contains(';') => base,
+            _ => format!("{base}{suffix}"),
+        },
+        None => base,
+    }
+}
+
+/// Normalize SSH port (`0` resolves to default port `22`).
+fn norm_ssh_port(port: u16) -> u16 {
+    if port == 0 { 22 } else { port }
+}
+
+fn norm_opt_trimmed(val: Option<&str>) -> Option<&str> {
+    val.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Returns `true` when a draft connection edit targets a different database dialect, URL, or
+/// username than the persisted `saved` profile (used to prevent leaking stored passwords).
+pub fn connection_db_target_changed(saved: &ConnectionProfile, draft: &ConnectionRequest) -> bool {
+    saved.db_type != draft.db_type
+        || saved.jdbc_url.trim() != draft.jdbc_url.trim()
+        || saved.username.trim() != draft.username.trim()
+}
+
+/// Returns `true` when a draft SSH tunnel config toggles SSH on/off or changes the SSH host,
+/// normalized port (`0 -> 22`), username, host-key verification policy, or pinned fingerprint
+/// relative to the persisted `saved` profile (`P1-06`).
+pub fn connection_ssh_target_changed(
+    saved: &ConnectionProfile,
+    draft_ssh: &SshTunnelConfig,
+) -> bool {
+    if saved.ssh.enabled != draft_ssh.enabled {
+        return true;
+    }
+    if !draft_ssh.enabled {
+        return false;
+    }
+    saved.ssh.host.trim() != draft_ssh.host.trim()
+        || norm_ssh_port(saved.ssh.port) != norm_ssh_port(draft_ssh.port)
+        || saved.ssh.username.trim() != draft_ssh.username.trim()
+        || saved.ssh.skip_host_key_check != draft_ssh.skip_host_key_check
+        || norm_opt_trimmed(saved.ssh.server_fingerprint.as_deref())
+            != norm_opt_trimmed(draft_ssh.server_fingerprint.as_deref())
+}
+
+fn ssh_tunnel_changed_for_db(
+    saved: &ConnectionProfile,
+    draft_ssh: Option<&SshTunnelConfig>,
+) -> bool {
+    match draft_ssh {
+        Some(ssh) => connection_ssh_target_changed(saved, ssh),
+        None => saved.ssh.enabled,
+    }
+}
+
+/// Safely resolve masked credentials for testing an edited connection draft.
+/// Rejects backfilling decrypted secrets from the store whenever the target DB endpoint,
+/// SSH tunnel routing, or SSH host-key verification policy changed relative to `saved` (`P1-06`).
+pub(crate) fn resolve_draft_test_credentials(
+    saved: &ConnectionProfile,
+    secrets: &ConnectionSecrets,
+    req: &mut ConnectionRequest,
+    locale: Locale,
+) -> ZqlResult<()> {
+    let ssh_changed = ssh_tunnel_changed_for_db(saved, req.ssh.as_ref());
+    if req.password.as_deref() == Some("") {
+        req.password = None;
+    } else if req.password.as_deref() == Some(PASSWORD_MASK) {
+        let has_stored_pw = secrets.password.as_deref().is_some_and(|p| !p.is_empty());
+        if has_stored_pw && (connection_db_target_changed(saved, req) || ssh_changed) {
+            return Err(ZqlError::bad_request(
+                ConnectionsMsg::ErrReenterDbPasswordOnTargetChange.get(locale),
+            ));
+        }
+        req.password = secrets.password.clone();
+    }
+
+    if let Some(ref mut ssh) = req.ssh {
+        if ssh.password.as_deref() == Some("") {
+            ssh.password = None;
+        }
+        if ssh.private_key.as_deref() == Some("") {
+            ssh.private_key = None;
+        }
+        if ssh.passphrase.as_deref() == Some("") {
+            ssh.passphrase = None;
+        }
+        if ssh.enabled {
+            let needs_stored_ssh_pw = ssh.password.as_deref() == Some(PASSWORD_MASK)
+                && secrets
+                    .ssh_password
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty());
+            let needs_stored_ssh_key = ssh.private_key.as_deref() == Some(PASSWORD_MASK)
+                && secrets
+                    .ssh_private_key
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty());
+            let needs_stored_ssh_pp = ssh.passphrase.as_deref() == Some(PASSWORD_MASK)
+                && secrets
+                    .ssh_passphrase
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty());
+
+            if (needs_stored_ssh_pw || needs_stored_ssh_key || needs_stored_ssh_pp)
+                && connection_ssh_target_changed(saved, ssh)
+            {
+                return Err(ZqlError::bad_request(
+                    ConnectionsMsg::ErrReenterSshSecretOnTargetChange.get(locale),
+                ));
+            }
+            if ssh.password.as_deref() == Some(PASSWORD_MASK) {
+                ssh.password = secrets.ssh_password.clone();
+            }
+            if ssh.private_key.as_deref() == Some(PASSWORD_MASK) {
+                ssh.private_key = secrets.ssh_private_key.clone();
+            }
+            if ssh.passphrase.as_deref() == Some(PASSWORD_MASK) {
+                ssh.passphrase = secrets.ssh_passphrase.clone();
+            }
+        }
+    }
+    Ok(())
 }
 
 fn split_host_and_port(host_port: &str) -> (String, String) {
@@ -555,6 +798,41 @@ enum ConnPanelTab {
     Drivers,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConnectionFormSnapshot {
+    db_type: DbType,
+    driver_mode: DriverMode,
+    environment: Environment,
+    readonly: bool,
+    manual_url: bool,
+    name: String,
+    host: String,
+    port: String,
+    db_name: String,
+    jdbc_url: String,
+    username: String,
+    password: String,
+    clear_db_password: bool,
+    group: String,
+    tags: String,
+    default_schema: String,
+    init_sql: String,
+    desc: String,
+    ssh_enabled: bool,
+    ssh_auth_mode: SshAuthMode,
+    ssh_skip_host_key: bool,
+    ssh_host: String,
+    ssh_port: String,
+    ssh_user: String,
+    ssh_pass: String,
+    clear_ssh_password: bool,
+    ssh_key: String,
+    clear_ssh_key: bool,
+    ssh_passphrase: String,
+    clear_ssh_passphrase: bool,
+    ssh_fingerprint: String,
+}
+
 /// Connections CRUD + SSH Tunnel editor + Tiered Driver Runtime panel.
 /// (Encrypted config archive export/import lives under System Settings -> 配置与归档.)
 pub struct ConnectionsPanelView {
@@ -578,6 +856,7 @@ pub struct ConnectionsPanelView {
 
     // Add / Edit connection form
     editing_id: Option<i64>,
+    form_generation: u64,
     db_type: DbType,
     db_type_select: Entity<SelectState<SearchableVec<DbTypeSelectItem>>>,
     driver_mode: DriverMode,
@@ -598,6 +877,8 @@ pub struct ConnectionsPanelView {
     jdbc_url_input: Entity<InputState>,
     username_input: Entity<InputState>,
     password_input: Entity<InputState>,
+    has_saved_db_password: bool,
+    clear_db_password: bool,
     group_input: Entity<InputState>,
     tags_input: Entity<InputState>,
     default_schema_input: Entity<InputState>,
@@ -614,9 +895,18 @@ pub struct ConnectionsPanelView {
     ssh_port_input: Entity<InputState>,
     ssh_user_input: Entity<InputState>,
     ssh_pass_input: Entity<InputState>,
+    has_saved_ssh_password: bool,
+    clear_ssh_password: bool,
     ssh_key_input: Entity<TextareaState>,
+    has_saved_ssh_key: bool,
+    clear_ssh_key: bool,
     ssh_passphrase_input: Entity<InputState>,
+    has_saved_ssh_passphrase: bool,
+    clear_ssh_passphrase: bool,
     ssh_fingerprint_input: Entity<InputState>,
+
+    // Unsaved draft tracking
+    form_baseline: Option<ConnectionFormSnapshot>,
 
     // Live pool online indicator + Feedback
     pooled_conn_ids: HashSet<i64>,
@@ -895,7 +1185,7 @@ impl ConnectionsPanelView {
             cx.notify();
         });
 
-        let view = Self {
+        let mut view = Self {
             services,
             app_state,
             sub_tab: ConnPanelTab::List,
@@ -912,6 +1202,7 @@ impl ConnectionsPanelView {
             env_filter_select,
             favorites_only: false,
             editing_id: None,
+            form_generation: 0,
             db_type: initial_db_type,
             db_type_select,
             driver_mode: initial_driver_mode,
@@ -941,6 +1232,8 @@ impl ConnectionsPanelView {
                     .placeholder(ConnectionsMsg::PasswordPlaceholder.get(locale))
                     .masked(true)
             }),
+            has_saved_db_password: false,
+            clear_db_password: false,
             group_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(ConnectionsMsg::GroupPlaceholder.get(locale))
@@ -985,20 +1278,27 @@ impl ConnectionsPanelView {
                     .placeholder(ConnectionsMsg::SshPasswordPlaceholder.get(locale))
                     .masked(true)
             }),
+            has_saved_ssh_password: false,
+            clear_ssh_password: false,
             ssh_key_input: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .placeholder(ConnectionsMsg::SshPrivateKeyPlaceholder.get(locale))
                     .rows(3)
             }),
+            has_saved_ssh_key: false,
+            clear_ssh_key: false,
             ssh_passphrase_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(ConnectionsMsg::SshPassphrasePlaceholder.get(locale))
                     .masked(true)
             }),
+            has_saved_ssh_passphrase: false,
+            clear_ssh_passphrase: false,
             ssh_fingerprint_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(ConnectionsMsg::SshFingerprintPlaceholder.get(locale))
             }),
+            form_baseline: None,
             pooled_conn_ids: HashSet::new(),
             busy: false,
             status_msg: None,
@@ -1019,6 +1319,7 @@ impl ConnectionsPanelView {
                 sub_app_state,
             ],
         };
+        view.form_baseline = Some(view.capture_form_snapshot(cx));
         view.refresh_pool_status(window, cx);
         view
     }
@@ -1146,9 +1447,191 @@ impl ConnectionsPanelView {
         let host = self.host_input.read(cx).value().to_string();
         let port = self.port_input.read(cx).value().to_string();
         let db = self.db_name_input.read(cx).value().to_string();
-        let url = build_structured_jdbc_url(self.db_type, &host, &port, &db);
+        let url = rebuild_jdbc_url_preserving_params(
+            self.db_type,
+            &self.last_synced_url,
+            &host,
+            &port,
+            &db,
+        );
         self.set_url_programmatically(url, window, cx);
         cx.notify();
+    }
+
+    fn capture_form_snapshot(&self, cx: &Context<Self>) -> ConnectionFormSnapshot {
+        ConnectionFormSnapshot {
+            db_type: self.db_type,
+            driver_mode: self.driver_mode,
+            environment: self.environment,
+            readonly: self.readonly,
+            manual_url: self.manual_url,
+            name: self.name_input.read(cx).value().to_string(),
+            host: self.host_input.read(cx).value().to_string(),
+            port: self.port_input.read(cx).value().to_string(),
+            db_name: self.db_name_input.read(cx).value().to_string(),
+            jdbc_url: self.jdbc_url_input.read(cx).value().to_string(),
+            username: self.username_input.read(cx).value().to_string(),
+            password: self.password_input.read(cx).value().to_string(),
+            clear_db_password: self.clear_db_password,
+            group: self.group_input.read(cx).value().to_string(),
+            tags: self.tags_input.read(cx).value().to_string(),
+            default_schema: self.default_schema_input.read(cx).value().to_string(),
+            init_sql: self.init_sql_editor.read(cx).value().to_string(),
+            desc: self.desc_input.read(cx).value().to_string(),
+            ssh_enabled: self.ssh_enabled,
+            ssh_auth_mode: self.ssh_auth_mode,
+            ssh_skip_host_key: self.ssh_skip_host_key,
+            ssh_host: self.ssh_host_input.read(cx).value().to_string(),
+            ssh_port: self.ssh_port_input.read(cx).value().to_string(),
+            ssh_user: self.ssh_user_input.read(cx).value().to_string(),
+            ssh_pass: self.ssh_pass_input.read(cx).value().to_string(),
+            clear_ssh_password: self.clear_ssh_password,
+            ssh_key: self.ssh_key_input.read(cx).value().to_string(),
+            clear_ssh_key: self.clear_ssh_key,
+            ssh_passphrase: self.ssh_passphrase_input.read(cx).value().to_string(),
+            clear_ssh_passphrase: self.clear_ssh_passphrase,
+            ssh_fingerprint: self.ssh_fingerprint_input.read(cx).value().to_string(),
+        }
+    }
+
+    fn is_form_dirty(&self, cx: &Context<Self>) -> bool {
+        self.form_baseline
+            .as_ref()
+            .is_some_and(|base| *base != self.capture_form_snapshot(cx))
+    }
+
+    fn reset_secret_fields_after_save(
+        &mut self,
+        profile: &ConnectionProfile,
+        has_db_password: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.has_saved_db_password = has_db_password;
+        self.clear_db_password = false;
+        self.password_input.update(cx, |i, cx| {
+            i.set_masked(true, window, cx);
+            i.set_value(if has_db_password { PASSWORD_MASK } else { "" }, window, cx);
+        });
+        self.has_saved_ssh_password = profile.ssh.has_password;
+        self.clear_ssh_password = false;
+        self.ssh_pass_input.update(cx, |i, cx| {
+            i.set_masked(true, window, cx);
+            i.set_value(
+                if profile.ssh.has_password {
+                    PASSWORD_MASK
+                } else {
+                    ""
+                },
+                window,
+                cx,
+            );
+        });
+        self.has_saved_ssh_key = profile.ssh.has_private_key;
+        self.clear_ssh_key = false;
+        self.ssh_key_input.update(cx, |i, cx| {
+            i.set_value(
+                if profile.ssh.has_private_key {
+                    PASSWORD_MASK
+                } else {
+                    ""
+                },
+                window,
+                cx,
+            );
+        });
+        self.has_saved_ssh_passphrase = profile.ssh.has_passphrase;
+        self.clear_ssh_passphrase = false;
+        self.ssh_passphrase_input.update(cx, |i, cx| {
+            i.set_masked(true, window, cx);
+            i.set_value(
+                if profile.ssh.has_passphrase {
+                    PASSWORD_MASK
+                } else {
+                    ""
+                },
+                window,
+                cx,
+            );
+        });
+    }
+
+    fn request_new_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if !self.is_form_dirty(cx) {
+            self.start_new_connection(window, cx);
+            return;
+        }
+        let locale = self.app_state.read(cx).locale();
+        let app_state = self.app_state.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let confirmed = request_confirmation(
+                app_state,
+                ConfirmationPrompt::NoticeConfirm {
+                    title: ConnectionsMsg::ConfirmDiscardDraftTitle.get(locale).into(),
+                    description: ConnectionsMsg::ConfirmDiscardDraftDesc.get(locale).into(),
+                    confirm_label: ConnectionsMsg::ConfirmDiscardDraftBtn.get(locale).into(),
+                    danger: true,
+                },
+                cx,
+            )
+            .await;
+            if confirmed.is_some() {
+                update_weak(&weak, cx, |this, window, cx| {
+                    this.start_new_connection(window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn request_load_into_form(
+        &mut self,
+        conn: ConnectionProfile,
+        as_clone: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        if !as_clone && self.editing_id == Some(conn.id) && self.sub_tab == ConnPanelTab::Form {
+            return;
+        }
+        if !as_clone && self.editing_id == Some(conn.id) && !self.is_form_dirty(cx) {
+            self.sub_tab = ConnPanelTab::Form;
+            cx.notify();
+            return;
+        }
+        if !self.is_form_dirty(cx) {
+            self.load_into_form(&conn, as_clone, window, cx);
+            return;
+        }
+        let locale = self.app_state.read(cx).locale();
+        let app_state = self.app_state.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let confirmed = request_confirmation(
+                app_state,
+                ConfirmationPrompt::NoticeConfirm {
+                    title: ConnectionsMsg::ConfirmDiscardDraftTitle.get(locale).into(),
+                    description: ConnectionsMsg::ConfirmDiscardDraftDesc.get(locale).into(),
+                    confirm_label: ConnectionsMsg::ConfirmDiscardDraftBtn.get(locale).into(),
+                    danger: true,
+                },
+                cx,
+            )
+            .await;
+            if confirmed.is_some() {
+                update_weak(&weak, cx, |this, window, cx| {
+                    this.load_into_form(&conn, as_clone, window, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     fn on_db_type_selected(
@@ -1190,9 +1673,18 @@ impl ConnectionsPanelView {
             cur_db
         };
 
-        self.set_structured_fields_programmatically(next_host, next_port, next_db, window, cx);
+        self.set_structured_fields_programmatically(
+            next_host.clone(),
+            next_port.clone(),
+            next_db.clone(),
+            window,
+            cx,
+        );
         if !self.manual_url {
-            self.sync_url_from_structured_fields(window, cx);
+            // Switching dialect rebuilds a clean dialect-specific URL instead of carrying over
+            // incompatible query/semicolon parameters from the previous dialect.
+            let url = build_structured_jdbc_url(new_dt, &next_host, &next_port, &next_db);
+            self.set_url_programmatically(url, window, cx);
         }
         cx.notify();
     }
@@ -1207,7 +1699,9 @@ impl ConnectionsPanelView {
         let engine = self.services.engine.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let ov = run_on_tokio(async move { engine.pool_overview().await }).await;
+            let Ok(ov) = run_on_tokio(async move { engine.pool_overview().await }).await else {
+                return;
+            };
             let ids: HashSet<i64> = ov.pools.into_iter().map(|p| p.connection_id).collect();
             update_weak(&weak, cx, |this, _, cx| {
                 this.pooled_conn_ids = ids;
@@ -1238,10 +1732,13 @@ impl ConnectionsPanelView {
         let engine = self.services.engine.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let overview = run_on_tokio(async move { engine.driver_overview() }).await;
+            let res = run_blocking_on_tokio(move || engine.driver_overview()).await;
             update_weak(&weak, cx, |this, _, cx| {
-                this.driver_overview = Some(overview);
                 this.driver_refreshing = false;
+                match res {
+                    Ok(overview) => this.driver_overview = Some(overview),
+                    Err(err) => this.driver_feedback = Some((false, err.message)),
+                }
                 cx.notify();
             });
         })
@@ -1324,11 +1821,25 @@ impl ConnectionsPanelView {
             prompt: Some(ConnectionsMsg::SelectJdbcDriverJarPrompt.get(locale).into()),
         });
         let root = self.services.store.home().drivers_dir();
+        let engine = self.services.engine.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let result = match paths.await {
                 Ok(Ok(Some(paths))) if !paths.is_empty() => {
-                    Some(run_on_tokio(async move { import_local_driver(&paths[0], &root) }).await)
+                    let jar_path = paths[0].clone();
+                    let imported = run_blocking_on_tokio(move || {
+                        import_local_driver(&jar_path, &root)
+                    })
+                    .await
+                    .and_then(|r| r);
+                    if imported.is_ok() {
+                        // Proactively refresh the EngineHub DriverSummaryCache after import.
+                        let _ = run_on_tokio_result(async move {
+                            engine.driver_runtime_summary().await
+                        })
+                        .await;
+                    }
+                    Some(imported)
                 }
                 Ok(Ok(_)) => None,
                 _ => Some(Err(zql_core::ZqlError::internal(
@@ -1357,6 +1868,7 @@ impl ConnectionsPanelView {
     }
 
     fn start_new_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form_generation = self.form_generation.wrapping_add(1);
         self.editing_id = None;
         self.db_type = DbType::PostgreSql;
         let pg_ix = DbTypeSelectItem::index_of(DbType::PostgreSql);
@@ -1377,6 +1889,14 @@ impl ConnectionsPanelView {
             .update(cx, |s, cx| s.set_selected_value(&Environment::Dev, window, cx));
         self.readonly = false;
         self.manual_url = false;
+        self.has_saved_db_password = false;
+        self.clear_db_password = false;
+        self.has_saved_ssh_password = false;
+        self.clear_ssh_password = false;
+        self.has_saved_ssh_key = false;
+        self.clear_ssh_key = false;
+        self.has_saved_ssh_passphrase = false;
+        self.clear_ssh_passphrase = false;
         self.ssh_expanded = false;
         self.ssh_enabled = false;
         self.ssh_auth_mode = SshAuthMode::Password;
@@ -1398,8 +1918,10 @@ impl ConnectionsPanelView {
         self.set_url_programmatically(DbType::PostgreSql.default_url().into(), window, cx);
         self.username_input
             .update(cx, |i, cx| i.set_value("", window, cx));
-        self.password_input
-            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.password_input.update(cx, |i, cx| {
+            i.set_masked(true, window, cx);
+            i.set_value("", window, cx);
+        });
         self.group_input
             .update(cx, |i, cx| i.set_value("", window, cx));
         self.tags_input
@@ -1416,15 +1938,20 @@ impl ConnectionsPanelView {
             .update(cx, |i, cx| i.set_value("22", window, cx));
         self.ssh_user_input
             .update(cx, |i, cx| i.set_value("", window, cx));
-        self.ssh_pass_input
-            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.ssh_pass_input.update(cx, |i, cx| {
+            i.set_masked(true, window, cx);
+            i.set_value("", window, cx);
+        });
         self.ssh_key_input
             .update(cx, |i, cx| i.set_value("", window, cx));
-        self.ssh_passphrase_input
-            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.ssh_passphrase_input.update(cx, |i, cx| {
+            i.set_masked(true, window, cx);
+            i.set_value("", window, cx);
+        });
         self.ssh_fingerprint_input
             .update(cx, |i, cx| i.set_value("", window, cx));
 
+        self.form_baseline = Some(self.capture_form_snapshot(cx));
         self.sub_tab = ConnPanelTab::Form;
         cx.notify();
     }
@@ -1436,6 +1963,7 @@ impl ConnectionsPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.form_generation = self.form_generation.wrapping_add(1);
         self.editing_id = if as_clone { None } else { Some(conn.id) };
         self.db_type = conn.db_type;
         let dt_ix = DbTypeSelectItem::index_of(conn.db_type);
@@ -1455,7 +1983,7 @@ impl ConnectionsPanelView {
         self.env_select
             .update(cx, |s, cx| s.set_selected_value(&conn.environment, window, cx));
         self.readonly = conn.readonly;
-        self.manual_url = false;
+        self.manual_url = url_requires_manual_mode(conn.db_type, &conn.jdbc_url);
         self.ssh_enabled = conn.ssh.enabled;
         self.ssh_expanded = conn.ssh.enabled;
         self.ssh_auth_mode = conn.ssh.auth_mode;
@@ -1488,10 +2016,15 @@ impl ConnectionsPanelView {
 
         self.username_input
             .update(cx, |i, cx| i.set_value(conn.username.clone(), window, cx));
-        // Show PASSWORD_MASK on edit so untouched secrets are preserved
-        let pass_placeholder = if as_clone { "" } else { PASSWORD_MASK };
-        self.password_input
-            .update(cx, |i, cx| i.set_value(pass_placeholder, window, cx));
+        // Only fill PASSWORD_MASK when a DB password is actually stored (never for passwordless SQLite).
+        let has_db_password =
+            !as_clone && connection_has_saved_password(&self.services.store, conn.id);
+        self.has_saved_db_password = has_db_password;
+        self.clear_db_password = false;
+        self.password_input.update(cx, |i, cx| {
+            i.set_masked(true, window, cx);
+            i.set_value(if has_db_password { PASSWORD_MASK } else { "" }, window, cx);
+        });
         self.group_input.update(cx, |i, cx| {
             i.set_value(conn.group_name.clone().unwrap_or_default(), window, cx);
         });
@@ -1512,9 +2045,12 @@ impl ConnectionsPanelView {
             .update(cx, |i, cx| i.set_value(conn.ssh.port.to_string(), window, cx));
         self.ssh_user_input
             .update(cx, |i, cx| i.set_value(conn.ssh.username.clone(), window, cx));
+        self.has_saved_ssh_password = !as_clone && conn.ssh.has_password;
+        self.clear_ssh_password = false;
         self.ssh_pass_input.update(cx, |i, cx| {
+            i.set_masked(true, window, cx);
             i.set_value(
-                if !as_clone && conn.ssh.has_password {
+                if self.has_saved_ssh_password {
                     PASSWORD_MASK
                 } else {
                     ""
@@ -1523,9 +2059,11 @@ impl ConnectionsPanelView {
                 cx,
             );
         });
+        self.has_saved_ssh_key = !as_clone && conn.ssh.has_private_key;
+        self.clear_ssh_key = false;
         self.ssh_key_input.update(cx, |i, cx| {
             i.set_value(
-                if !as_clone && conn.ssh.has_private_key {
+                if self.has_saved_ssh_key {
                     PASSWORD_MASK
                 } else {
                     ""
@@ -1534,9 +2072,12 @@ impl ConnectionsPanelView {
                 cx,
             );
         });
+        self.has_saved_ssh_passphrase = !as_clone && conn.ssh.has_passphrase;
+        self.clear_ssh_passphrase = false;
         self.ssh_passphrase_input.update(cx, |i, cx| {
+            i.set_masked(true, window, cx);
             i.set_value(
-                if !as_clone && conn.ssh.has_passphrase {
+                if self.has_saved_ssh_passphrase {
                     PASSWORD_MASK
                 } else {
                     ""
@@ -1553,6 +2094,7 @@ impl ConnectionsPanelView {
             );
         });
 
+        self.form_baseline = Some(self.capture_form_snapshot(cx));
         self.sub_tab = ConnPanelTab::Form;
         cx.notify();
     }
@@ -1593,16 +2135,20 @@ impl ConnectionsPanelView {
             let v = e.read(cx).value().trim().to_string();
             if v.is_empty() { None } else { Some(v) }
         };
-        let raw_pass = self.password_input.read(cx).value().to_string();
-        let password = if raw_pass.is_empty() || raw_pass == PASSWORD_MASK {
-            if self.editing_id.is_some() {
+        let resolve_field_secret = |raw: String, has_saved: bool, cleared: bool| -> Option<String> {
+            if !raw.is_empty() && raw != PASSWORD_MASK {
+                Some(raw)
+            } else if self.editing_id.is_some() && cleared {
+                Some(String::new())
+            } else if self.editing_id.is_some() && has_saved {
                 Some(PASSWORD_MASK.to_string())
             } else {
                 None
             }
-        } else {
-            Some(raw_pass)
         };
+        let raw_pass = self.password_input.read(cx).value().to_string();
+        let password =
+            resolve_field_secret(raw_pass, self.has_saved_db_password, self.clear_db_password);
         let init_sql_raw = self.init_sql_editor.read(cx).value().trim().to_string();
         let init_sql = if init_sql_raw.is_empty() {
             None
@@ -1611,9 +2157,21 @@ impl ConnectionsPanelView {
         };
 
         let ssh = if self.ssh_enabled {
-            let ssh_pass = self.ssh_pass_input.read(cx).value().to_string();
-            let ssh_key = self.ssh_key_input.read(cx).value().to_string();
-            let ssh_pp = self.ssh_passphrase_input.read(cx).value().to_string();
+            let ssh_pass = resolve_field_secret(
+                self.ssh_pass_input.read(cx).value().to_string(),
+                self.has_saved_ssh_password,
+                self.clear_ssh_password,
+            );
+            let ssh_key = resolve_field_secret(
+                self.ssh_key_input.read(cx).value().to_string(),
+                self.has_saved_ssh_key,
+                self.clear_ssh_key,
+            );
+            let ssh_pp = resolve_field_secret(
+                self.ssh_passphrase_input.read(cx).value().to_string(),
+                self.has_saved_ssh_passphrase,
+                self.clear_ssh_passphrase,
+            );
             Some(SshTunnelConfig {
                 enabled: true,
                 host: self.ssh_host_input.read(cx).value().trim().to_string(),
@@ -1626,21 +2184,9 @@ impl ConnectionsPanelView {
                     .unwrap_or(22),
                 username: self.ssh_user_input.read(cx).value().trim().to_string(),
                 auth_mode: self.ssh_auth_mode,
-                password: if ssh_pass.is_empty() {
-                    None
-                } else {
-                    Some(ssh_pass)
-                },
-                private_key: if ssh_key.is_empty() {
-                    None
-                } else {
-                    Some(ssh_key)
-                },
-                passphrase: if ssh_pp.is_empty() {
-                    None
-                } else {
-                    Some(ssh_pp)
-                },
+                password: ssh_pass,
+                private_key: ssh_key,
+                passphrase: ssh_pp,
                 server_fingerprint: opt(&self.ssh_fingerprint_input),
                 skip_host_key_check: self.ssh_skip_host_key,
             })
@@ -1667,6 +2213,9 @@ impl ConnectionsPanelView {
     }
 
     fn save_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         self.last_test_elapsed_ms = None;
         let req = match self.build_connection_request(cx) {
             Ok(r) => r,
@@ -1682,33 +2231,49 @@ impl ConnectionsPanelView {
 
         let services = self.services.clone();
         let editing_id = self.editing_id;
+        let expected_gen = self.form_generation;
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
-                if let Some(id) = editing_id {
+            let res = run_on_tokio_result(async move {
+                let profile = if let Some(id) = editing_id {
                     services
                         .engine
                         .update_connection(id, &req, "desktop")
-                        .await
+                        .await?
                 } else {
-                    services.engine.create_connection(&req, "desktop")
-                }
+                    services.engine.create_connection(&req, "desktop")?
+                };
+                let has_db_password = connection_has_saved_password(&services.store, profile.id);
+                Ok((profile, has_db_password))
             })
             .await;
 
-            update_weak(&weak, cx, |this, _, cx| {
+            update_weak(&weak, cx, |this, window, cx| {
                 let locale = this.app_state.read(cx).locale();
                 this.busy = false;
                 match res {
-                    Ok(profile) => {
-                        this.editing_id = Some(profile.id);
+                    Ok((profile, has_db_password)) => {
                         this.refresh_connections_in_state(cx);
-                        this.status_msg = Some((true, format_connection_saved(&profile.name, locale)));
-                        this.sub_tab = ConnPanelTab::List;
+                        // Guard against cross-connection clobbering if the form switched while saving.
+                        if this.form_generation == expected_gen {
+                            this.editing_id = Some(profile.id);
+                            this.reset_secret_fields_after_save(
+                                &profile,
+                                has_db_password,
+                                window,
+                                cx,
+                            );
+                            this.form_baseline = Some(this.capture_form_snapshot(cx));
+                            this.status_msg =
+                                Some((true, format_connection_saved(&profile.name, locale)));
+                            this.sub_tab = ConnPanelTab::List;
+                        }
                     }
                     Err(err) => {
-                        this.status_msg = Some((false, err.message));
+                        if this.form_generation == expected_gen {
+                            this.status_msg = Some((false, err.message));
+                        }
                     }
                 }
                 cx.notify();
@@ -1718,6 +2283,9 @@ impl ConnectionsPanelView {
     }
 
     fn test_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let mut req = match self.build_connection_request(cx) {
             Ok(r) => r,
             Err(e) => {
@@ -1727,6 +2295,8 @@ impl ConnectionsPanelView {
             }
         };
         let editing_id = self.editing_id;
+        let expected_gen = self.form_generation;
+        let locale = self.app_state.read(cx).locale();
         self.busy = true;
         self.status_msg = None;
         cx.notify();
@@ -1734,27 +2304,29 @@ impl ConnectionsPanelView {
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let resp = run_on_tokio(async move {
-                // Resolve untouched PASSWORD_MASK secrets from store when testing an edited connection
-                if let Some(id) = editing_id
-                    && let Ok(secrets) = services.store.get_connection_secrets(id)
-                {
-                    if req.password.as_deref() == Some(PASSWORD_MASK) {
-                        req.password = secrets.password;
+            let res = run_on_tokio_result(async move {
+                // Only resolve untouched PASSWORD_MASK secrets when target host/URL/username did NOT change.
+                if let Some(id) = editing_id {
+                    let saved = services.store.get_connection(id)?;
+                    let secrets = services.store.get_connection_secrets(id)?;
+                    resolve_draft_test_credentials(&saved, &secrets, &mut req, locale)?;
+                } else {
+                    if req.password.as_deref() == Some("") {
+                        req.password = None;
                     }
                     if let Some(ref mut ssh) = req.ssh {
-                        if ssh.password.as_deref() == Some(PASSWORD_MASK) {
-                            ssh.password = secrets.ssh_password;
+                        if ssh.password.as_deref() == Some("") {
+                            ssh.password = None;
                         }
-                        if ssh.private_key.as_deref() == Some(PASSWORD_MASK) {
-                            ssh.private_key = secrets.ssh_private_key;
+                        if ssh.private_key.as_deref() == Some("") {
+                            ssh.private_key = None;
                         }
-                        if ssh.passphrase.as_deref() == Some(PASSWORD_MASK) {
-                            ssh.passphrase = secrets.ssh_passphrase;
+                        if ssh.passphrase.as_deref() == Some("") {
+                            ssh.passphrase = None;
                         }
                     }
                 }
-                services
+                Ok(services
                     .engine
                     .test_draft_connection(&TestConnectionRequest {
                         db_type: req.db_type,
@@ -1764,13 +2336,23 @@ impl ConnectionsPanelView {
                         driver_mode: req.driver_mode,
                         ssh: req.ssh,
                     })
-                    .await
+                    .await)
             })
             .await;
             update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
-                this.last_test_elapsed_ms = Some(resp.elapsed_ms);
-                this.status_msg = Some((resp.ok, resp.message));
+                if this.form_generation == expected_gen {
+                    match res {
+                        Ok(resp) => {
+                            this.last_test_elapsed_ms = Some(resp.elapsed_ms);
+                            this.status_msg = Some((resp.ok, resp.message));
+                        }
+                        Err(err) => {
+                            this.last_test_elapsed_ms = None;
+                            this.status_msg = Some((false, err.message));
+                        }
+                    }
+                }
                 this.refresh_pool_status(window, cx);
                 cx.notify();
             });
@@ -1779,6 +2361,9 @@ impl ConnectionsPanelView {
     }
 
     fn test_saved(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         self.busy = true;
         self.status_msg = None;
         self.last_test_elapsed_ms = None;
@@ -1787,7 +2372,8 @@ impl ConnectionsPanelView {
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let res =
-                run_on_tokio(async move { services.engine.test_saved_connection(id).await }).await;
+                run_on_tokio_result(async move { services.engine.test_saved_connection(id).await })
+                    .await;
             update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
                 match res {
@@ -1814,6 +2400,9 @@ impl ConnectionsPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
         let locale = self.app_state.read(cx).locale();
         let services = self.services.clone();
         let app_state = self.app_state.clone();
@@ -1832,7 +2421,7 @@ impl ConnectionsPanelView {
             if confirmed.is_none() {
                 return;
             }
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 services.engine.delete_connection(id, true, "desktop").await
             })
             .await;
@@ -1932,20 +2521,22 @@ impl ConnectionsPanelView {
                     .item(
                         PopupMenuItem::new(ConnectionsMsg::MenuEditConnection.get(locale))
                             .icon(IconName::Pencil)
+                            .disabled(busy)
                             .on_click(move |_, window, cx| {
                                 let p = edit_profile.clone();
                                 e_edit.update(cx, |this, cx| {
-                                    this.load_into_form(&p, false, window, cx);
+                                    this.request_load_into_form(p, false, window, cx);
                                 });
                             }),
                     )
                     .item(
                         PopupMenuItem::new(ConnectionsMsg::MenuDuplicateConnection.get(locale))
                             .icon(IconName::Copy)
+                            .disabled(busy)
                             .on_click(move |_, window, cx| {
                                 let p = clone_profile.clone();
                                 e_clone.update(cx, |this, cx| {
-                                    this.load_into_form(&p, true, window, cx);
+                                    this.request_load_into_form(p, true, window, cx);
                                 });
                             }),
                     )
@@ -1954,6 +2545,7 @@ impl ConnectionsPanelView {
                         PopupMenuItem::new(ConnectionsMsg::MenuDeleteConnection.get(locale))
                             .icon(IconName::Trash)
                             .danger()
+                            .disabled(busy)
                             .on_click(move |_, window, cx| {
                                 let nm = del_name.clone();
                                 e_del.update(cx, |this, cx| {
@@ -1996,7 +2588,7 @@ impl ConnectionsPanelView {
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.load_into_form(&c_select, false, window, cx);
+                this.request_load_into_form(c_select.clone(), false, window, cx);
             }))
             .flex()
             .flex_col()
@@ -2256,7 +2848,7 @@ impl ConnectionsPanelView {
                     )
                     .child(
                         div().w(px(144.0)).flex_shrink_0().child(
-                            Select::new(&self.env_filter_select)
+                            styled_form_select(&self.env_filter_select, tokens, false)
                                 .id("conn-env-filter")
                                 .small()
                                 .menu_width(px(204.0)),
@@ -2445,10 +3037,17 @@ impl ConnectionsPanelView {
                 }
             }));
 
+        let draft_url_str = self.jdbc_url_input.read(cx).value().to_string();
+        let has_extra_params = extract_url_extra_params(self.db_type, &draft_url_str).is_some();
         let url_hint = if self.manual_url {
             (
                 SharedString::from(ConnectionsMsg::HintManualUrlEnabled.get(locale)),
                 tokens.text_muted,
+            )
+        } else if has_extra_params {
+            (
+                SharedString::from(ConnectionsMsg::HintUrlParamsPreserved.get(locale)),
+                tokens.primary,
             )
         } else {
             (
@@ -2506,6 +3105,52 @@ impl ConnectionsPanelView {
                 ));
 
         // 3. Authentication section: [Username | Password]
+        let password_field: AnyElement = if self.editing_id.is_some()
+            && self.has_saved_db_password
+            && !self.clear_db_password
+        {
+            labeled_field_with_action(
+                ConnectionsMsg::FieldPassword.get(locale),
+                Button::new("cf-clear-db-pass")
+                    .ghost()
+                    .small()
+                    .label(ConnectionsMsg::BtnClearSavedSecret.get(locale))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_db_password = true;
+                        this.password_input.update(cx, |i, cx| {
+                            i.set_masked(true, window, cx);
+                            i.set_value("", window, cx);
+                        });
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                Input::new(&self.password_input)
+                    .mask_toggle()
+                    .into_any_element(),
+                Some((
+                    ConnectionsMsg::HintPasswordKeep.get(locale).into(),
+                    tokens.text_muted,
+                )),
+                tokens,
+            )
+            .into_any_element()
+        } else {
+            labeled_field(
+                ConnectionsMsg::FieldPassword.get(locale),
+                Input::new(&self.password_input)
+                    .mask_toggle()
+                    .into_any_element(),
+                if self.editing_id.is_some() && self.clear_db_password {
+                    Some(ConnectionsMsg::HintSecretMarkedForClear.get(locale).into())
+                } else if self.editing_id.is_some() && self.has_saved_db_password {
+                    Some(ConnectionsMsg::HintPasswordKeep.get(locale).into())
+                } else {
+                    None
+                },
+                tokens,
+            )
+            .into_any_element()
+        };
         let auth_section = form_section(ConnectionsMsg::SectionAuth.get(locale), None, tokens).child(
             form_row()
                 .child(labeled_field(
@@ -2514,16 +3159,7 @@ impl ConnectionsPanelView {
                     None,
                     tokens,
                 ))
-                .child(labeled_field(
-                    ConnectionsMsg::FieldPassword.get(locale),
-                    Input::new(&self.password_input).into_any_element(),
-                    if self.editing_id.is_some() {
-                        Some(ConnectionsMsg::HintPasswordKeep.get(locale).into())
-                    } else {
-                        None
-                    },
-                    tokens,
-                )),
+                .child(password_field),
         );
 
         // 4. Security section (`M8`): Environment semantic 3-tone Select + Read-only Switch
@@ -2762,16 +3398,53 @@ impl ConnectionsPanelView {
                     )),
             )
             .when(self.ssh_auth_mode == SshAuthMode::Password, |d2| {
+                let ssh_pass_field: AnyElement = if self.editing_id.is_some()
+                    && self.has_saved_ssh_password
+                    && !self.clear_ssh_password
+                {
+                    labeled_field_with_action(
+                        ConnectionsMsg::FieldSshPassword.get(locale),
+                        Button::new("cf-clear-ssh-pass")
+                            .ghost()
+                            .small()
+                            .disabled(!self.ssh_enabled)
+                            .label(ConnectionsMsg::BtnClearSavedSecret.get(locale))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_ssh_password = true;
+                                this.ssh_pass_input.update(cx, |i, cx| {
+                                    i.set_masked(true, window, cx);
+                                    i.set_value("", window, cx);
+                                });
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                        Input::new(&self.ssh_pass_input)
+                            .mask_toggle()
+                            .disabled(!self.ssh_enabled)
+                            .into_any_element(),
+                        None,
+                        tokens,
+                    )
+                    .into_any_element()
+                } else {
+                    labeled_field(
+                        ConnectionsMsg::FieldSshPassword.get(locale),
+                        Input::new(&self.ssh_pass_input)
+                            .mask_toggle()
+                            .disabled(!self.ssh_enabled)
+                            .into_any_element(),
+                        if self.editing_id.is_some() && self.clear_ssh_password {
+                            Some(ConnectionsMsg::HintSecretMarkedForClear.get(locale).into())
+                        } else {
+                            None
+                        },
+                        tokens,
+                    )
+                    .into_any_element()
+                };
                 d2.child(
                     form_row()
-                        .child(labeled_field(
-                            ConnectionsMsg::FieldSshPassword.get(locale),
-                            Input::new(&self.ssh_pass_input)
-                                .disabled(!self.ssh_enabled)
-                                .into_any_element(),
-                            None,
-                            tokens,
-                        ))
+                        .child(ssh_pass_field)
                         .child(labeled_field(
                             ConnectionsMsg::FieldSshFingerprint.get(locale),
                             Input::new(&self.ssh_fingerprint_input)
@@ -2783,25 +3456,96 @@ impl ConnectionsPanelView {
                 )
             })
             .when(self.ssh_auth_mode == SshAuthMode::PrivateKey, |d2| {
-                d2.child(labeled_field(
-                    ConnectionsMsg::FieldSshPrivateKey.get(locale),
-                    Textarea::new(&self.ssh_key_input)
-                        .h(px(76.0))
-                        .disabled(!self.ssh_enabled)
-                        .into_any_element(),
-                    None,
-                    tokens,
-                ))
-                .child(
+                let ssh_key_field: AnyElement = if self.editing_id.is_some()
+                    && self.has_saved_ssh_key
+                    && !self.clear_ssh_key
+                {
+                    labeled_field_with_action(
+                        ConnectionsMsg::FieldSshPrivateKey.get(locale),
+                        Button::new("cf-clear-ssh-key")
+                            .ghost()
+                            .small()
+                            .disabled(!self.ssh_enabled)
+                            .label(ConnectionsMsg::BtnClearSavedSecret.get(locale))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_ssh_key = true;
+                                this.ssh_key_input.update(cx, |i, cx| {
+                                    i.set_value("", window, cx);
+                                });
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                        Textarea::new(&self.ssh_key_input)
+                            .h(px(76.0))
+                            .disabled(!self.ssh_enabled)
+                            .into_any_element(),
+                        None,
+                        tokens,
+                    )
+                    .into_any_element()
+                } else {
+                    labeled_field(
+                        ConnectionsMsg::FieldSshPrivateKey.get(locale),
+                        Textarea::new(&self.ssh_key_input)
+                            .h(px(76.0))
+                            .disabled(!self.ssh_enabled)
+                            .into_any_element(),
+                        if self.editing_id.is_some() && self.clear_ssh_key {
+                            Some(ConnectionsMsg::HintSecretMarkedForClear.get(locale).into())
+                        } else {
+                            None
+                        },
+                        tokens,
+                    )
+                    .into_any_element()
+                };
+                let ssh_pp_field: AnyElement = if self.editing_id.is_some()
+                    && self.has_saved_ssh_passphrase
+                    && !self.clear_ssh_passphrase
+                {
+                    labeled_field_with_action(
+                        ConnectionsMsg::FieldSshPassphrase.get(locale),
+                        Button::new("cf-clear-ssh-pp")
+                            .ghost()
+                            .small()
+                            .disabled(!self.ssh_enabled)
+                            .label(ConnectionsMsg::BtnClearSavedSecret.get(locale))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_ssh_passphrase = true;
+                                this.ssh_passphrase_input.update(cx, |i, cx| {
+                                    i.set_masked(true, window, cx);
+                                    i.set_value("", window, cx);
+                                });
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                        Input::new(&self.ssh_passphrase_input)
+                            .mask_toggle()
+                            .disabled(!self.ssh_enabled)
+                            .into_any_element(),
+                        None,
+                        tokens,
+                    )
+                    .into_any_element()
+                } else {
+                    labeled_field(
+                        ConnectionsMsg::FieldSshPassphrase.get(locale),
+                        Input::new(&self.ssh_passphrase_input)
+                            .mask_toggle()
+                            .disabled(!self.ssh_enabled)
+                            .into_any_element(),
+                        if self.editing_id.is_some() && self.clear_ssh_passphrase {
+                            Some(ConnectionsMsg::HintSecretMarkedForClear.get(locale).into())
+                        } else {
+                            None
+                        },
+                        tokens,
+                    )
+                    .into_any_element()
+                };
+                d2.child(ssh_key_field).child(
                     form_row()
-                        .child(labeled_field(
-                            ConnectionsMsg::FieldSshPassphrase.get(locale),
-                            Input::new(&self.ssh_passphrase_input)
-                                .disabled(!self.ssh_enabled)
-                                .into_any_element(),
-                            None,
-                            tokens,
-                        ))
+                        .child(ssh_pp_field)
                         .child(labeled_field(
                             ConnectionsMsg::FieldSshFingerprint.get(locale),
                             Input::new(&self.ssh_fingerprint_input)
@@ -2856,7 +3600,6 @@ impl ConnectionsPanelView {
                 .content(ssh_body),
         );
 
-        let draft_url_str = self.jdbc_url_input.read(cx).value().to_string();
         let draft_has_tls = jdbc_url_has_tls(&draft_url_str);
         let draft_tags: Vec<String> = self
             .tags_input
@@ -3432,7 +4175,7 @@ impl ConnectionsPanelView {
                             .gap(px(SPACE_XS))
                             .child(
                                 div().w(px(136.0)).flex_shrink_0().child(
-                                    Select::new(&self.env_filter_select)
+                                    styled_form_select(&self.env_filter_select, tokens, false)
                                         .id("conn-md-env-filter")
                                         .small()
                                         .menu_width(px(204.0)),
@@ -3572,7 +4315,6 @@ impl ConnectionsPanelView {
                             .flex_1()
                             .text_size(px(FONT_SM))
                             .text_color(fg)
-                            .when(!is_diag, |d| d.truncate())
                             .child(message),
                     ),
             );
@@ -3624,7 +4366,7 @@ impl Render for ConnectionsPanelView {
         } else {
             explorer_width + SHELL_INSET
         };
-        let panel_avail_w = viewport_w - SHELL_INSET * 2.0 - explorer_w - MGMT_NAV_WIDTH;
+        let panel_avail_w = viewport_w - SHELL_INSET * 2.0 - explorer_w;
         let use_master_detail =
             viewport_w >= 1100.0 && panel_avail_w >= MASTER_DETAIL_MIN_PANEL_WIDTH;
 
@@ -3683,8 +4425,9 @@ impl Render for ConnectionsPanelView {
                                 .small()
                                 .icon(IconName::Plus)
                                 .label(ConnectionsMsg::BtnNewConnection.get(locale))
+                                .disabled(self.busy)
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.start_new_connection(window, cx);
+                                    this.request_new_connection(window, cx);
                                 })),
                         ),
                 ),
@@ -3732,8 +4475,9 @@ impl Render for ConnectionsPanelView {
                                 .small()
                                 .icon(IconName::Plus)
                                 .label(ConnectionsMsg::BtnNewConnection.get(locale))
+                                .disabled(self.busy)
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.start_new_connection(window, cx);
+                                    this.request_new_connection(window, cx);
                                 })),
                         ),
                 ),
@@ -4240,5 +4984,317 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rebuild_jdbc_url_preserves_tls_and_driver_parameters() {
+        // PostgreSQL query params preserved across host/port/db edits (P1-05)
+        assert_eq!(
+            rebuild_jdbc_url_preserving_params(
+                DbType::PostgreSql,
+                "jdbc:postgresql://old.db:5432/prod?sslmode=verify-full&connect_timeout=10",
+                "new.db",
+                "5433",
+                "prod_v2"
+            ),
+            "jdbc:postgresql://new.db:5433/prod_v2?sslmode=verify-full&connect_timeout=10"
+        );
+        // SQL Server semicolon attributes preserved while updating databaseName
+        assert_eq!(
+            rebuild_jdbc_url_preserving_params(
+                DbType::SqlServer,
+                "jdbc:sqlserver://old.ms:1433;databaseName=erp;encrypt=true;trustServerCertificate=false",
+                "new.ms",
+                "1434",
+                "erp2"
+            ),
+            "jdbc:sqlserver://new.ms:1434;databaseName=erp2;encrypt=true;trustServerCertificate=false"
+        );
+        // MySQL TLS flags preserved
+        assert_eq!(
+            rebuild_jdbc_url_preserving_params(
+                DbType::MySql,
+                "jdbc:mysql://old:3306/shop?useSSL=true&requireSSL=true",
+                "new.mysql",
+                "3307",
+                "shop"
+            ),
+            "jdbc:mysql://new.mysql:3307/shop?useSSL=true&requireSSL=true"
+        );
+        // Oracle legacy SID format + query params preserved
+        assert_eq!(
+            rebuild_jdbc_url_preserving_params(
+                DbType::Oracle,
+                "jdbc:oracle:thin:@ora1:1521:ORCL?oracle.net.ssl_version=1.2",
+                "ora2",
+                "1522",
+                "ORCL2"
+            ),
+            "jdbc:oracle:thin:@ora2:1522:ORCL2?oracle.net.ssl_version=1.2"
+        );
+        // Oracle TNS descriptor triggers automatic manual mode
+        assert!(url_requires_manual_mode(
+            DbType::Oracle,
+            "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=ora)(PORT=2484)))"
+        ));
+        assert!(!url_requires_manual_mode(
+            DbType::PostgreSql,
+            "jdbc:postgresql://db.local:5432/app?sslmode=verify-full"
+        ));
+    }
+
+    #[test]
+    fn resolve_draft_test_credentials_blocks_exfiltration_when_target_changes() {
+        let saved = ConnectionProfile {
+            id: 1,
+            name: "prod-pg".into(),
+            db_type: DbType::PostgreSql,
+            jdbc_url: "jdbc:postgresql://prod.internal:5432/app?sslmode=verify-full".into(),
+            username: "app_user".into(),
+            environment: Environment::Prod,
+            readonly: false,
+            driver_mode: DriverMode::Auto,
+            group_name: None,
+            tags: vec![],
+            default_schema: None,
+            init_sql: None,
+            description: None,
+            ssh: SshTunnelSummary {
+                enabled: true,
+                host: "bastion.internal".into(),
+                port: 22,
+                username: "ops".into(),
+                auth_mode: SshAuthMode::PrivateKey,
+                has_password: false,
+                has_private_key: true,
+                has_passphrase: true,
+                server_fingerprint: None,
+                skip_host_key_check: false,
+            },
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let secrets = ConnectionSecrets {
+            password: Some("super-secret-db-pw".into()),
+            ssh_password: None,
+            ssh_private_key: Some("-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET".into()),
+            ssh_passphrase: Some("key-pass".into()),
+        };
+
+        // 1. Unchanged target safely backfills stored secrets.
+        let mut same_req = ConnectionRequest {
+            name: saved.name.clone(),
+            db_type: saved.db_type,
+            jdbc_url: saved.jdbc_url.clone(),
+            username: saved.username.clone(),
+            password: Some(PASSWORD_MASK.into()),
+            environment: Environment::Prod,
+            readonly: false,
+            driver_mode: DriverMode::Auto,
+            group_name: None,
+            tags: None,
+            default_schema: None,
+            init_sql: None,
+            description: None,
+            ssh: Some(SshTunnelConfig {
+                enabled: true,
+                host: "bastion.internal".into(),
+                port: 22,
+                username: "ops".into(),
+                auth_mode: SshAuthMode::PrivateKey,
+                password: None,
+                private_key: Some(PASSWORD_MASK.into()),
+                passphrase: Some(PASSWORD_MASK.into()),
+                server_fingerprint: None,
+                skip_host_key_check: false,
+            }),
+        };
+        resolve_draft_test_credentials(&saved, &secrets, &mut same_req, Locale::En)
+            .expect("unchanged target backfills");
+        assert_eq!(same_req.password.as_deref(), Some("super-secret-db-pw"));
+        assert_eq!(
+            same_req
+                .ssh
+                .as_ref()
+                .and_then(|s| s.private_key.as_deref()),
+            Some("-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET")
+        );
+
+        // 2. Modified DB host with masked password MUST be rejected (P1-06).
+        let mut evil_db = ConnectionRequest {
+            jdbc_url: "jdbc:postgresql://attacker.example:5432/app".into(),
+            password: Some(PASSWORD_MASK.into()),
+            ssh: None,
+            ..same_req.clone()
+        };
+        assert!(
+            resolve_draft_test_credentials(&saved, &secrets, &mut evil_db, Locale::En).is_err()
+        );
+        assert_eq!(evil_db.password.as_deref(), Some(PASSWORD_MASK));
+
+        // 3. Modified SSH host with masked private key MUST be rejected (P1-06).
+        let mut evil_ssh = ConnectionRequest {
+            password: Some("explicit-new-pw".into()),
+            ssh: Some(SshTunnelConfig {
+                enabled: true,
+                host: "evil-bastion.example".into(),
+                port: 22,
+                username: "ops".into(),
+                auth_mode: SshAuthMode::PrivateKey,
+                password: None,
+                private_key: Some(PASSWORD_MASK.into()),
+                passphrase: Some(PASSWORD_MASK.into()),
+                server_fingerprint: None,
+                skip_host_key_check: false,
+            }),
+            ..same_req.clone()
+        };
+        assert!(
+            resolve_draft_test_credentials(&saved, &secrets, &mut evil_ssh, Locale::En).is_err()
+        );
+
+        // 4. Changing SSH jump host while keeping DB URL & masked DB password MUST be rejected
+        //    even when supplying fresh attacker SSH credentials (prevents DB password exfiltration).
+        let mut ssh_host_change_db_masked = ConnectionRequest {
+            password: Some(PASSWORD_MASK.into()),
+            ssh: Some(SshTunnelConfig {
+                enabled: true,
+                host: "evil-bastion.example".into(),
+                port: 22,
+                username: "ops".into(),
+                auth_mode: SshAuthMode::PrivateKey,
+                password: None,
+                private_key: Some("-----BEGIN OPENSSH PRIVATE KEY-----\nATTACKER_KEY".into()),
+                passphrase: None,
+                server_fingerprint: None,
+                skip_host_key_check: false,
+            }),
+            ..same_req.clone()
+        };
+        assert!(
+            resolve_draft_test_credentials(
+                &saved,
+                &secrets,
+                &mut ssh_host_change_db_masked,
+                Locale::En
+            )
+            .is_err()
+        );
+
+        // 5. Toggling SSH off while keeping masked DB password MUST be rejected.
+        let mut ssh_disabled_db_masked = ConnectionRequest {
+            password: Some(PASSWORD_MASK.into()),
+            ssh: Some(SshTunnelConfig {
+                enabled: false,
+                host: "bastion.internal".into(),
+                port: 22,
+                username: "ops".into(),
+                auth_mode: SshAuthMode::PrivateKey,
+                password: None,
+                private_key: None,
+                passphrase: None,
+                server_fingerprint: None,
+                skip_host_key_check: false,
+            }),
+            ..same_req.clone()
+        };
+        assert!(
+            resolve_draft_test_credentials(
+                &saved,
+                &secrets,
+                &mut ssh_disabled_db_masked,
+                Locale::En
+            )
+            .is_err()
+        );
+
+        // 6. Downgrading skip_host_key_check on same host MUST be rejected (MITM guard).
+        let mut ssh_downgrade_host_check = ConnectionRequest {
+            password: Some("explicit-new-pw".into()),
+            ssh: Some(SshTunnelConfig {
+                enabled: true,
+                host: "bastion.internal".into(),
+                port: 22,
+                username: "ops".into(),
+                auth_mode: SshAuthMode::PrivateKey,
+                password: None,
+                private_key: Some(PASSWORD_MASK.into()),
+                passphrase: Some(PASSWORD_MASK.into()),
+                server_fingerprint: None,
+                skip_host_key_check: true,
+            }),
+            ..same_req.clone()
+        };
+        assert!(
+            resolve_draft_test_credentials(
+                &saved,
+                &secrets,
+                &mut ssh_downgrade_host_check,
+                Locale::En
+            )
+            .is_err()
+        );
+
+        // 7. Tampering server_fingerprint on same host MUST be rejected.
+        let mut ssh_tamper_fp = ConnectionRequest {
+            password: Some("explicit-new-pw".into()),
+            ssh: Some(SshTunnelConfig {
+                enabled: true,
+                host: "bastion.internal".into(),
+                port: 22,
+                username: "ops".into(),
+                auth_mode: SshAuthMode::PrivateKey,
+                password: None,
+                private_key: Some(PASSWORD_MASK.into()),
+                passphrase: Some(PASSWORD_MASK.into()),
+                server_fingerprint: Some("SHA256:evilfingerprint".into()),
+                skip_host_key_check: false,
+            }),
+            ..same_req.clone()
+        };
+        assert!(
+            resolve_draft_test_credentials(&saved, &secrets, &mut ssh_tamper_fp, Locale::En)
+                .is_err()
+        );
+
+        // 8. Port 0 normalizes to 22: non-22 saved port + draft port 0 MUST be rejected.
+        let mut saved_port_2222 = saved.clone();
+        saved_port_2222.ssh.port = 2222;
+        let mut draft_port_zero = ConnectionRequest {
+            password: Some("explicit-new-pw".into()),
+            ssh: Some(SshTunnelConfig {
+                enabled: true,
+                host: "bastion.internal".into(),
+                port: 0,
+                username: "ops".into(),
+                auth_mode: SshAuthMode::PrivateKey,
+                password: None,
+                private_key: Some(PASSWORD_MASK.into()),
+                passphrase: Some(PASSWORD_MASK.into()),
+                server_fingerprint: None,
+                skip_host_key_check: false,
+            }),
+            ..same_req.clone()
+        };
+        assert!(
+            resolve_draft_test_credentials(
+                &saved_port_2222,
+                &secrets,
+                &mut draft_port_zero,
+                Locale::En
+            )
+            .is_err()
+        );
+
+        // 9. Explicitly cleared password ("") resolves to None and succeeds even on new host.
+        let mut cleared_pw = ConnectionRequest {
+            jdbc_url: "jdbc:postgresql://new.internal:5432/app".into(),
+            password: Some(String::new()),
+            ssh: None,
+            ..same_req
+        };
+        resolve_draft_test_credentials(&saved, &secrets, &mut cleared_pw, Locale::En)
+            .expect("explicit clear succeeds");
+        assert_eq!(cleared_pw.password, None);
     }
 }

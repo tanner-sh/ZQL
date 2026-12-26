@@ -25,16 +25,28 @@ pub fn tokio_handle() -> Handle {
 }
 
 /// Run an async `Send + 'static` future on Tokio and await its result safely from GPUI's executor.
-pub async fn run_on_tokio<F, T>(fut: F) -> T
+/// Captures `JoinError` (including task panics / cancellation) and returns a `ZqlError` instead of
+/// panicking on the UI thread (which would abort the desktop process under release `panic = "abort"`).
+pub async fn run_on_tokio<F, T>(fut: F) -> ZqlResult<T>
 where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
     let handle = tokio_handle();
-    handle
-        .spawn(fut)
-        .await
-        .expect("background engine task panicked")
+    handle.spawn(fut).await.map_err(|join_err| {
+        eprintln!("[zql-ui-table] background engine task join error: {join_err}");
+        let locale = zql_core::i18n::current_locale();
+        ZqlError::internal(crate::i18n::CommonMsg::ErrBackgroundTaskFailed.get(locale))
+    })
+}
+
+/// Run an async `Send + 'static` future returning `ZqlResult<T>` on Tokio and flatten `JoinError`.
+pub async fn run_on_tokio_result<F, T>(fut: F) -> ZqlResult<T>
+where
+    F: Future<Output = ZqlResult<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    run_on_tokio(fut).await?
 }
 
 /// Prompt the user via `AppState::open_confirmation` and await their typed confirmation response.
@@ -91,4 +103,26 @@ pub fn update_weak<T: 'static>(
     f: impl FnOnce(&mut T, &mut Window, &mut gpui_kit::Context<T>),
 ) {
     let _ = weak.update_in(cx, f);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_on_tokio_catches_background_panic_without_aborting() {
+        let rt = tokio_handle();
+        let res: ZqlResult<i32> = rt.block_on(async {
+            run_on_tokio(async {
+                panic!("simulated driver panic");
+            })
+            .await
+        });
+        assert!(res.is_err());
+
+        let ok_res = rt.block_on(async {
+            run_on_tokio_result(async { Ok::<_, ZqlError>(42) }).await
+        });
+        assert_eq!(ok_res.ok(), Some(42));
+    }
 }

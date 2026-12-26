@@ -2,12 +2,13 @@ use crate::{
     i18n::{
         ModalMsg,
         modals::{
-            format_cell_viewer_stats, format_cell_viewer_title, format_confirm_high_risk_count,
+            format_cell_viewer_stats, format_cell_viewer_title, format_confirm_empty_feedback,
+            format_confirm_high_risk_count, format_confirm_mismatch_feedback,
             format_confirm_prod_description, format_confirm_prod_title,
             format_confirm_unscoped_title, format_invalid_json_error,
         },
     },
-    overlays::{ModalShell, guard_overlay_backdrop},
+    overlays::{ModalShell, clamp_modal_height, clamp_modal_width, guard_overlay_backdrop},
     primitives::{
         OVERLAY_CONFIRM_PRIORITY, OVERLAY_ROOT_PRIORITY, animate_modal_card, tinted_badge,
         window_overlay, zql_icon_button,
@@ -17,14 +18,14 @@ use crate::{
         WorkbenchEvent,
     },
     theme::{
-        BADGE_HEIGHT, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_MD, MODAL_FORM_WIDTH,
+        BADGE_HEIGHT, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_MD, ICON_SM, MODAL_FORM_WIDTH,
         MODAL_WIDE_WIDTH, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ThemeTokens,
         active_mono_font,
     },
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
@@ -37,7 +38,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px,
 };
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 /// Render one high-risk SQL preview line with dangerous DML/DDL keywords highlighted in `danger`
 /// while table/column clauses stay legible in crisp monospace `tokens.text`.
@@ -94,6 +95,17 @@ fn render_high_risk_sql_line(sql: &str, tokens: &ThemeTokens) -> Div {
     row
 }
 
+/// Three-state validation result for [`TypedConfirmationModal`]'s text input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypedConfirmInputState {
+    /// Required confirmation text is empty / whitespace-only.
+    Empty,
+    /// User typed non-empty text that does not match the required confirmation string.
+    Mismatch,
+    /// Input matches (or the prompt requires no typed confirmation text).
+    Matched,
+}
+
 /// Modal overlay for Production exact-name confirmation, Unscoped UPDATE/DELETE confirmation,
 /// and generic typed destructive action confirmations.
 pub struct TypedConfirmationModal {
@@ -101,6 +113,7 @@ pub struct TypedConfirmationModal {
     confirm_input: Entity<InputState>,
     focus_handle: FocusHandle,
     last_prompt_key: String,
+    submit_attempted: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -120,6 +133,7 @@ impl TypedConfirmationModal {
             window,
             |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) {
+                    this.submit_attempted = false;
                     cx.notify();
                 } else if matches!(ev, InputEvent::PressEnter { .. }) {
                     this.try_confirm(window, cx);
@@ -148,6 +162,7 @@ impl TypedConfirmationModal {
             confirm_input,
             focus_handle: cx.focus_handle(),
             last_prompt_key: String::new(),
+            submit_attempted: false,
             _subscriptions: vec![input_sub, lang_sub, app_obs],
         }
     }
@@ -163,13 +178,16 @@ impl TypedConfirmationModal {
         }
     }
 
-    fn prompt_key(prompt: &ConfirmationPrompt) -> String {
-        match prompt {
+    pub(crate) fn prompt_key(pending: &PendingConfirmation) -> String {
+        let base = match &pending.prompt {
             ConfirmationPrompt::Production {
                 connection_name,
                 action_label,
-                ..
-            } => format!("prod:{connection_name}:{action_label}"),
+                detail,
+            } => format!(
+                "prod:{connection_name}:{action_label}:{}",
+                detail.as_deref().unwrap_or("")
+            ),
             ConfirmationPrompt::UnscopedMutation {
                 connection_name,
                 statements,
@@ -184,24 +202,39 @@ impl TypedConfirmationModal {
                 confirm_label,
                 ..
             } => format!("notice:{title}:{confirm_label}"),
+        };
+        format!("{}|{base}", pending.id)
+    }
+
+    fn clear_input_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_prompt_key.clear();
+        self.submit_attempted = false;
+        if !self.confirm_input.read(cx).value().is_empty() {
+            self.confirm_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
         }
     }
 
-    fn can_confirm(&self, prompt: &ConfirmationPrompt, cx: &Context<Self>) -> bool {
-        confirmation_input_matches(prompt, &self.confirm_input.read(cx).value())
-    }
-
-    fn try_confirm(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn try_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pending: Option<PendingConfirmation> =
             self.app_state.read(cx).pending_confirmation.clone();
         let Some(pending) = pending else {
             return;
         };
         let raw_text = self.confirm_input.read(cx).value().to_string();
-        if !confirmation_input_matches(&pending.prompt, &raw_text) {
+        if evaluate_confirmation_input(&pending.prompt, &raw_text) != TypedConfirmInputState::Matched
+        {
+            self.submit_attempted = true;
+            if Self::required_text(&pending.prompt).is_some() {
+                self.confirm_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
+            cx.notify();
             return;
         }
         let typed_text = normalize_confirmation_input(&raw_text);
+        self.clear_input_state(window, cx);
         self.app_state.update(cx, |state, cx| {
             if let Some(p) = state.pending_confirmation.take() {
                 p.resolve(Some(ConfirmationResult { typed_text }));
@@ -211,7 +244,8 @@ impl TypedConfirmationModal {
         });
     }
 
-    fn cancel(&mut self, cx: &mut Context<Self>) {
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_input_state(window, cx);
         self.app_state.update(cx, |state, cx| {
             if let Some(p) = state.pending_confirmation.take() {
                 p.resolve(None);
@@ -229,13 +263,14 @@ impl Render for TypedConfirmationModal {
             (state.tokens(), state.locale(), state.pending_confirmation.clone())
         };
         let Some(pending) = pending else {
-            self.last_prompt_key.clear();
+            self.clear_input_state(window, cx);
             return div().into_any_element();
         };
 
-        let key = Self::prompt_key(&pending.prompt);
+        let key = Self::prompt_key(&pending);
         if self.last_prompt_key != key {
             self.last_prompt_key = key;
+            self.submit_attempted = false;
             let needs_input = Self::required_text(&pending.prompt).is_some();
             self.confirm_input.update(cx, |input, cx| {
                 input.set_value("", window, cx);
@@ -344,8 +379,9 @@ impl Render for TypedConfirmationModal {
             }
         };
 
-        let can_submit = self.can_confirm(&pending.prompt, cx);
-        let allow_enter_confirm = required_label.is_none();
+        let input_state =
+            evaluate_confirmation_input(&pending.prompt, self.confirm_input.read(cx).value().as_ref());
+        let can_submit = input_state == TypedConfirmInputState::Matched;
 
         let mut body = div()
             .flex()
@@ -466,10 +502,24 @@ impl Render for TypedConfirmationModal {
         }
 
         if let Some(expected) = required_label {
-            let status_pill = if can_submit {
-                tinted_badge(ModalMsg::ConfirmMatchedBadge.get(locale), tokens.success, &tokens)
-            } else {
-                div()
+            let show_empty_error =
+                input_state == TypedConfirmInputState::Empty && self.submit_attempted;
+            let is_mismatch = input_state == TypedConfirmInputState::Mismatch;
+            let status_pill = match input_state {
+                TypedConfirmInputState::Matched => {
+                    tinted_badge(ModalMsg::ConfirmMatchedBadge.get(locale), tokens.success, &tokens)
+                }
+                TypedConfirmInputState::Mismatch => tinted_badge(
+                    ModalMsg::ConfirmMismatchBadge.get(locale),
+                    tokens.danger,
+                    &tokens,
+                ),
+                TypedConfirmInputState::Empty if show_empty_error => tinted_badge(
+                    ModalMsg::ConfirmPendingBadge.get(locale),
+                    tokens.danger,
+                    &tokens,
+                ),
+                TypedConfirmInputState::Empty => div()
                     .h(px(BADGE_HEIGHT))
                     .flex_shrink_0()
                     .px(px(SPACE_SM))
@@ -482,17 +532,38 @@ impl Render for TypedConfirmationModal {
                     .text_size(px(FONT_XS))
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child(ModalMsg::ConfirmPendingBadge.get(locale))
+                    .child(ModalMsg::ConfirmPendingBadge.get(locale)),
             };
-            let input_ring_border = if can_submit {
-                ThemeTokens::color(tokens.success)
-            } else {
-                ThemeTokens::color_alpha(tokens.danger, 0.36)
+            let input_ring_border = match input_state {
+                TypedConfirmInputState::Matched => ThemeTokens::color(tokens.success),
+                TypedConfirmInputState::Mismatch => ThemeTokens::color(tokens.danger),
+                TypedConfirmInputState::Empty if show_empty_error => {
+                    ThemeTokens::color(tokens.danger)
+                }
+                TypedConfirmInputState::Empty => ThemeTokens::color_alpha(tokens.danger, 0.36),
             };
-            let input_ring_bg = if can_submit {
-                ThemeTokens::color_alpha(tokens.success, if tokens.mode.is_dark() { 0.10 } else { 0.05 })
+            let input_ring_bg = match input_state {
+                TypedConfirmInputState::Matched => ThemeTokens::color_alpha(
+                    tokens.success,
+                    if tokens.mode.is_dark() { 0.10 } else { 0.05 },
+                ),
+                TypedConfirmInputState::Mismatch => ThemeTokens::color_alpha(
+                    tokens.danger,
+                    if tokens.mode.is_dark() { 0.10 } else { 0.05 },
+                ),
+                TypedConfirmInputState::Empty if show_empty_error => ThemeTokens::color_alpha(
+                    tokens.danger,
+                    if tokens.mode.is_dark() { 0.10 } else { 0.05 },
+                ),
+                TypedConfirmInputState::Empty => ThemeTokens::transparent(),
+            };
+            let has_tinted_bg = can_submit || is_mismatch || show_empty_error;
+            let feedback_msg: Option<String> = if is_mismatch {
+                Some(format_confirm_mismatch_feedback(&expected, locale))
+            } else if show_empty_error {
+                Some(format_confirm_empty_feedback(&expected, locale))
             } else {
-                ThemeTokens::transparent()
+                None
             };
 
             body = body.child(
@@ -547,8 +618,26 @@ impl Render for TypedConfirmationModal {
                         Input::new(&self.confirm_input)
                             .focus_bordered(false)
                             .border_color(input_ring_border)
-                            .when(can_submit, |el| el.bg(input_ring_bg)),
-                    ),
+                            .when(has_tinted_bg, |el| el.bg(input_ring_bg)),
+                    )
+                    .when_some(feedback_msg, |el, msg| {
+                        el.child(
+                            div()
+                                .id("typed-confirm-feedback")
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_XS))
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(tokens.danger))
+                                .child(
+                                    Icon::new(IconName::CircleAlert)
+                                        .size(px(ICON_SM))
+                                        .flex_shrink_0()
+                                        .text_color(ThemeTokens::color(tokens.danger)),
+                                )
+                                .child(div().min_w_0().flex_1().child(msg)),
+                        )
+                    }),
             );
         }
 
@@ -567,18 +656,22 @@ impl Render for TypedConfirmationModal {
         };
 
         let view_weak_close = cx.entity().downgrade();
-        let on_close = Rc::new(move |_window: &mut Window, cx: &mut gpui_kit::App| {
-            let _ = view_weak_close.update(cx, |this, cx| this.cancel(cx));
+        let on_close = Rc::new(move |window: &mut Window, cx: &mut gpui_kit::App| {
+            let _ = view_weak_close.update(cx, |this, cx| this.cancel(window, cx));
         });
         let view_weak_enter = cx.entity().downgrade();
         let extra_key = Rc::new(
             move |ev: &KeyDownEvent, window: &mut Window, cx: &mut gpui_kit::App| {
-                if allow_enter_confirm && ev.keystroke.key == "enter" {
+                if ev.keystroke.key == "enter" {
                     cx.stop_propagation();
                     let _ = view_weak_enter.update(cx, |this, cx| this.try_confirm(window, cx));
                 }
             },
         );
+
+        let vp = window.viewport_size();
+        let card_w = clamp_modal_width(MODAL_FORM_WIDTH.min(548.0), vp.width.into());
+        let card_max_h = clamp_modal_height(vp.height.into(), vp.height.into());
 
         let backdrop_base = div()
             .id("typed-confirm-backdrop")
@@ -593,7 +686,10 @@ impl Render for TypedConfirmationModal {
                 "typed-confirm-anim",
                 div()
                     .id("typed-confirm-card")
-                    .w(px(MODAL_FORM_WIDTH.min(548.0)))
+                    .w(px(card_w))
+                    .min_w_0()
+                    .max_w_full()
+                    .max_h(px(card_max_h))
                     .rounded(ThemeTokens::radius_lg())
                     .bg(ThemeTokens::color(tokens.surface_raised))
                     .border_1()
@@ -664,7 +760,9 @@ impl Render for TypedConfirmationModal {
                             .child(
                                 zql_icon_button("confirm-close-x", ComponentIconName::Close)
                                     .tooltip(ModalMsg::CancelEscTooltip.get(locale))
-                                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel(window, cx)
+                                    })),
                             ),
                     )
                     .child(div().p(px(SPACE_XL)).child(body))
@@ -684,7 +782,9 @@ impl Render for TypedConfirmationModal {
                                 Button::new("confirm-cancel-btn")
                                     .ghost()
                                     .label(ModalMsg::CancelButton.get(locale))
-                                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel(window, cx)
+                                    })),
                             )
                             .child(ok_btn),
                     ),
@@ -704,17 +804,202 @@ impl Render for TypedConfirmationModal {
     }
 }
 
-/// 缓存单元格查看器尺寸与统计结果，避免打开状态下每帧重复物化整篇 Rope 与双扫全字符。
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct CellViewerMetricsCache {
-    text_rev: u64,
-    soft_wrap: bool,
-    vp_w_px: i32,
-    vp_h_px: i32,
-    card_w: f32,
-    card_h: f32,
-    char_count: usize,
-    line_count: usize,
+/// Lightweight request signature avoiding per-frame cloning or byte-comparison of large
+/// `CellViewerRequest::raw_text` payloads (up to 16 MiB).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CellViewerRequestSig {
+    seq: u64,
+    row_num: usize,
+    is_null: bool,
+    col_label_len: usize,
+    raw_text_len: usize,
+    raw_text_ptr: usize,
+}
+
+impl CellViewerRequestSig {
+    fn from_state(seq: u64, req: &CellViewerRequest) -> Self {
+        Self {
+            seq,
+            row_num: req.row_num,
+            is_null: req.is_null,
+            col_label_len: req.col_label.len(),
+            raw_text_len: req.raw_text.len(),
+            raw_text_ptr: req.raw_text.as_ptr() as usize,
+        }
+    }
+}
+
+/// Width beyond which `desired_w` is guaranteed to hit `MODAL_WIDE_WIDTH` (`860px`).
+const CELL_VIEWER_WIDTH_SATURATION_COLS: usize = 96;
+/// Visual-line count beyond which `desired_h` is guaranteed to hit the `720px` modal cap.
+const CELL_VIEWER_HEIGHT_SATURATION_LINES: usize = 32;
+/// Single-line column count beyond which a single wrapped line saturates both width & height.
+const CELL_VIEWER_SINGLE_LINE_WRAP_CAP: usize = 2_880;
+
+fn count_lines_like_str_lines(text: &str) -> usize {
+    if text.is_empty() {
+        return 1;
+    }
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    trimmed.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1
+}
+
+/// Precomputed sizing & telemetry snapshot for [`CellViewerModal`], computed ONCE on open or
+/// JSON format so `Render::render` stays O(1) with zero cloning or rescanning of multi-MiB cells.
+#[derive(Clone, Debug)]
+pub(crate) struct CellViewerTextMetrics {
+    pub(crate) raw_lines: usize,
+    pub(crate) max_line_cols: usize,
+    sampled_line_cols: Vec<usize>,
+    wrap_height_saturated: bool,
+}
+
+impl CellViewerTextMetrics {
+    pub(crate) fn from_text(text: &str) -> Self {
+        let raw_lines = count_lines_like_str_lines(text);
+        let mut max_line_cols = 0usize;
+        let mut sampled_line_cols = Vec::with_capacity(CELL_VIEWER_HEIGHT_SATURATION_LINES);
+        let mut wrap_height_saturated = raw_lines >= CELL_VIEWER_HEIGHT_SATURATION_LINES;
+
+        for (line_idx, line) in text.lines().enumerate() {
+            let need_sample = line_idx < CELL_VIEWER_HEIGHT_SATURATION_LINES;
+            let need_width = max_line_cols < CELL_VIEWER_WIDTH_SATURATION_COLS;
+            if !need_sample && !need_width {
+                break;
+            }
+            let cap = if need_sample {
+                CELL_VIEWER_SINGLE_LINE_WRAP_CAP
+            } else {
+                CELL_VIEWER_WIDTH_SATURATION_COLS
+            };
+            let cols = if line.is_ascii() {
+                line.len().min(cap)
+            } else {
+                let mut acc = 0usize;
+                for ch in line.chars() {
+                    acc += if ch.is_ascii() { 1 } else { 2 };
+                    if acc >= cap {
+                        acc = cap;
+                        break;
+                    }
+                }
+                acc
+            };
+            if cols > max_line_cols {
+                max_line_cols = cols;
+            }
+            if need_sample {
+                sampled_line_cols.push(cols);
+                if cols >= CELL_VIEWER_SINGLE_LINE_WRAP_CAP {
+                    wrap_height_saturated = true;
+                }
+            }
+        }
+
+        Self {
+            raw_lines,
+            max_line_cols,
+            sampled_line_cols,
+            wrap_height_saturated,
+        }
+    }
+
+    pub(crate) fn compute_dimensions(
+        &self,
+        soft_wrap: bool,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> (f32, f32) {
+        let max_w = (viewport_w - 64.0).clamp(360.0, MODAL_WIDE_WIDTH);
+        let min_w = 480.0_f32.min(max_w);
+        let desired_w = (self.max_line_cols as f32 * 8.6 + 132.0).clamp(min_w, max_w);
+        let chars_per_row = (((desired_w - 110.0) / 8.4).floor() as usize).max(28);
+        let visual_lines: usize = if soft_wrap {
+            if self.wrap_height_saturated {
+                CELL_VIEWER_HEIGHT_SATURATION_LINES
+            } else {
+                self.sampled_line_cols
+                    .iter()
+                    .map(|&cols| cols.div_ceil(chars_per_row).max(1))
+                    .sum::<usize>()
+                    .max(1)
+            }
+        } else {
+            self.raw_lines
+        };
+        let chrome_h = 136.0; // header + padding + footer
+        let max_h = (viewport_h * 0.80).clamp(240.0, 720.0);
+        let min_h = 220.0_f32.min(max_h);
+        let desired_h = (visual_lines as f32 * 22.0 + chrome_h + 24.0).clamp(min_h, max_h);
+        (desired_w, desired_h)
+    }
+}
+
+pub(crate) struct CellViewerCachedContent {
+    pub(crate) row_num: usize,
+    pub(crate) col_label: SharedString,
+    pub(crate) raw_text: Arc<String>,
+    pub(crate) displayed_text: Arc<String>,
+    pub(crate) is_json: bool,
+    pub(crate) raw_char_count: usize,
+    pub(crate) metrics: CellViewerTextMetrics,
+    cached_dims: Option<(i32, i32, bool, f32, f32)>,
+}
+
+impl CellViewerCachedContent {
+    pub(crate) fn from_request(req: &CellViewerRequest) -> Self {
+        let trimmed = req.raw_text.trim();
+        let is_json = !req.is_null
+            && ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+                || (trimmed.starts_with('[') && trimmed.ends_with(']')));
+        let raw_char_count = if req.raw_text.is_ascii() {
+            req.raw_text.len()
+        } else {
+            req.raw_text.chars().count()
+        };
+        let raw_text = Arc::new(req.raw_text.clone());
+        let displayed_text = if is_json {
+            serde_json::from_str::<serde_json::Value>(trimmed)
+                .and_then(|v| serde_json::to_string_pretty(&v))
+                .map(Arc::new)
+                .unwrap_or_else(|_| Arc::clone(&raw_text))
+        } else {
+            Arc::clone(&raw_text)
+        };
+        let metrics = CellViewerTextMetrics::from_text(displayed_text.as_str());
+        Self {
+            row_num: req.row_num,
+            col_label: SharedString::from(req.col_label.clone()),
+            raw_text,
+            displayed_text,
+            is_json,
+            raw_char_count,
+            metrics,
+            cached_dims: None,
+        }
+    }
+
+    pub(crate) fn update_displayed_text(&mut self, next: String, is_json: bool) {
+        self.metrics = CellViewerTextMetrics::from_text(&next);
+        self.displayed_text = Arc::new(next);
+        self.is_json = is_json;
+        self.cached_dims = None;
+    }
+
+    pub(crate) fn dimensions(&mut self, soft_wrap: bool, vp_w: f32, vp_h: f32) -> (f32, f32) {
+        let key_w = vp_w.round() as i32;
+        let key_h = vp_h.round() as i32;
+        if let Some((cw, ch, cwrap, w, h)) = self.cached_dims
+            && cw == key_w
+            && ch == key_h
+            && cwrap == soft_wrap
+        {
+            return (w, h);
+        }
+        let (w, h) = self.metrics.compute_dimensions(soft_wrap, vp_w, vp_h);
+        self.cached_dims = Some((key_w, key_h, soft_wrap, w, h));
+        (w, h)
+    }
 }
 
 /// Top-level dynamic cell full-content / JSON viewer modal mounted at the workbench root
@@ -722,12 +1007,11 @@ struct CellViewerMetricsCache {
 pub struct CellViewerModal {
     app_state: Entity<AppState>,
     focus_handle: FocusHandle,
-    active_req: Option<CellViewerRequest>,
+    synced_sig: Option<CellViewerRequestSig>,
+    cached: Option<CellViewerCachedContent>,
     editor: Option<Entity<EditorState>>,
     soft_wrap: bool,
     json_error: Option<String>,
-    text_rev: u64,
-    cached_metrics: Option<CellViewerMetricsCache>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -737,61 +1021,61 @@ impl CellViewerModal {
         Self {
             app_state,
             focus_handle: cx.focus_handle(),
-            active_req: None,
+            synced_sig: None,
+            cached: None,
             editor: None,
             soft_wrap: true,
             json_error: None,
-            text_rev: 0,
-            cached_metrics: None,
             _subscriptions: vec![obs],
         }
     }
 
-    fn close(&mut self, cx: &mut Context<Self>) {
-        self.active_req = None;
+    fn clear_cache(&mut self) {
+        self.synced_sig = None;
+        self.cached = None;
         self.editor = None;
         self.json_error = None;
-        self.cached_metrics = None;
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.clear_cache();
         self.app_state.update(cx, |s, cx| s.close_cell_viewer(cx));
     }
 
-    fn sync_request(
-        &mut self,
-        req: Option<CellViewerRequest>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.active_req == req {
+    fn sync_from_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_sig = {
+            let st = self.app_state.read(cx);
+            st.cell_viewer
+                .as_ref()
+                .map(|r| CellViewerRequestSig::from_state(st.cell_viewer_seq(), r))
+        };
+        if self.synced_sig == next_sig {
             return;
         }
-        self.active_req = req.clone();
+        self.synced_sig = next_sig;
         self.json_error = None;
-        self.text_rev = self.text_rev.wrapping_add(1);
-        self.cached_metrics = None;
-        if let Some(r) = req {
-            let trimmed = r.raw_text.trim();
-            let is_json = !r.is_null
-                && ((trimmed.starts_with('{') && trimmed.ends_with('}'))
-                    || (trimmed.starts_with('[') && trimmed.ends_with(']')));
-            let display_text = if is_json {
-                serde_json::from_str::<serde_json::Value>(trimmed)
-                    .and_then(|v| serde_json::to_string_pretty(&v))
-                    .unwrap_or_else(|_| r.raw_text.clone())
-            } else {
-                r.raw_text.clone()
-            };
-            let lang = if is_json { "json" } else { "text" };
+        let cached_opt = {
+            let st = self.app_state.read(cx);
+            st.cell_viewer
+                .as_ref()
+                .map(CellViewerCachedContent::from_request)
+        };
+        if let Some(cached) = cached_opt {
+            let lang = if cached.is_json { "json" } else { "text" };
             let wrap = self.soft_wrap;
+            let initial_value = (*cached.displayed_text).clone();
             let editor = cx.new(|cx| {
                 EditorState::new(window, cx)
                     .language(lang)
                     .line_number(true)
                     .soft_wrap(wrap)
-                    .default_value(display_text)
+                    .default_value(initial_value)
             });
+            self.cached = Some(cached);
             self.editor = Some(editor);
             window.focus(&self.focus_handle, cx);
         } else {
+            self.cached = None;
             self.editor = None;
         }
     }
@@ -804,102 +1088,38 @@ pub fn compute_cell_viewer_dimensions(
     viewport_w: f32,
     viewport_h: f32,
 ) -> (f32, f32) {
-    let max_w = (viewport_w - 64.0).clamp(360.0, MODAL_WIDE_WIDTH);
-    let min_w = 480.0_f32.min(max_w);
-    let mut max_line_cols = 0usize;
-    let mut raw_lines = 0usize;
-    for line in text.lines() {
-        raw_lines += 1;
-        let cols: usize = line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
-        if cols > max_line_cols {
-            max_line_cols = cols;
-        }
-    }
-    raw_lines = raw_lines.max(1);
-    let desired_w = (max_line_cols as f32 * 8.6 + 132.0).clamp(min_w, max_w);
-    let chars_per_row = (((desired_w - 110.0) / 8.4).floor() as usize).max(28);
-    let visual_lines: usize = if soft_wrap {
-        text.lines()
-            .map(|line| {
-                let cols: usize = line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
-                cols.div_ceil(chars_per_row).max(1)
-            })
-            .sum::<usize>()
-            .max(1)
-    } else {
-        raw_lines
-    };
-    let chrome_h = 136.0; // header + padding + footer
-    let max_h = (viewport_h * 0.80).clamp(240.0, 720.0);
-    let min_h = 220.0_f32.min(max_h);
-    let desired_h = (visual_lines as f32 * 22.0 + chrome_h + 24.0).clamp(min_h, max_h);
-    (desired_w, desired_h)
+    CellViewerTextMetrics::from_text(text).compute_dimensions(soft_wrap, viewport_w, viewport_h)
 }
 
 impl Render for CellViewerModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, locale, req) = {
+        let (tokens, locale) = {
             let st = self.app_state.read(cx);
-            (st.tokens(), st.locale(), st.cell_viewer.clone())
+            (st.tokens(), st.locale())
         };
-        self.sync_request(req, window, cx);
+        self.sync_from_state(window, cx);
         let Some(editor) = self.editor.clone() else {
             return div().into_any_element();
         };
-        let (col_label, row_num) = match self.active_req.as_ref() {
-            Some(r) => (r.col_label.clone(), r.row_num),
-            None => return div().into_any_element(),
-        };
-
         let vp = window.viewport_size();
-        let vp_w: f32 = vp.width.into();
-        let vp_h: f32 = vp.height.into();
-        let vp_w_px = vp_w.round() as i32;
-        let vp_h_px = vp_h.round() as i32;
-        let metrics = match self.cached_metrics {
-            Some(c)
-                if c.text_rev == self.text_rev
-                    && c.soft_wrap == self.soft_wrap
-                    && c.vp_w_px == vp_w_px
-                    && c.vp_h_px == vp_h_px =>
-            {
-                c
-            }
-            _ => {
-                let displayed_text = editor.read(cx).value().to_string();
-                let (card_w, card_h) = compute_cell_viewer_dimensions(
-                    &displayed_text,
-                    self.soft_wrap,
-                    vp_w,
-                    vp_h,
-                );
-                let char_count = self
-                    .active_req
-                    .as_ref()
-                    .map(|r| r.raw_text.chars().count())
-                    .unwrap_or(0);
-                let line_count = displayed_text.lines().count().max(1);
-                let computed = CellViewerMetricsCache {
-                    text_rev: self.text_rev,
-                    soft_wrap: self.soft_wrap,
-                    vp_w_px,
-                    vp_h_px,
-                    card_w,
-                    card_h,
-                    char_count,
-                    line_count,
-                };
-                self.cached_metrics = Some(computed);
-                computed
-            }
-        };
-        let card_w = metrics.card_w;
-        let card_h = metrics.card_h;
-        let char_count = metrics.char_count;
-        let line_count = metrics.line_count;
-        let editor_copy = editor.clone();
-        let json_err = self.json_error.clone();
         let soft_wrap = self.soft_wrap;
+        let (card_w, card_h, col_label, row_num, line_count, char_count, raw_copy, disp_copy) = {
+            let Some(cached) = self.cached.as_mut() else {
+                return div().into_any_element();
+            };
+            let (w, h) = cached.dimensions(soft_wrap, vp.width.into(), vp.height.into());
+            (
+                w,
+                h,
+                cached.col_label.clone(),
+                cached.row_num,
+                cached.metrics.raw_lines,
+                cached.raw_char_count,
+                Arc::clone(&cached.raw_text),
+                Arc::clone(&cached.displayed_text),
+            )
+        };
+        let json_err = self.json_error.clone();
 
         let view_weak = cx.entity().downgrade();
         let on_close = Rc::new(move |_window: &mut Window, cx: &mut gpui_kit::App| {
@@ -924,13 +1144,10 @@ impl Render for CellViewerModal {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.soft_wrap = !this.soft_wrap;
                 let wrap = this.soft_wrap;
-                if let Some(ref ed) = this.editor {
-                    let cur = ed.read(cx).value().to_string();
-                    let lang = if cur.trim().starts_with('{') || cur.trim().starts_with('[') {
-                        "json"
-                    } else {
-                        "text"
-                    };
+                if let Some(ref mut cached) = this.cached {
+                    cached.cached_dims = None;
+                    let lang = if cached.is_json { "json" } else { "text" };
+                    let cur = (*cached.displayed_text).clone();
                     this.editor = Some(cx.new(|cx| {
                         EditorState::new(window, cx)
                             .language(lang)
@@ -939,7 +1156,6 @@ impl Render for CellViewerModal {
                             .default_value(cur)
                     }));
                 }
-                this.cached_metrics = None;
                 cx.notify();
             }));
 
@@ -950,15 +1166,13 @@ impl Render for CellViewerModal {
             .label(ModalMsg::CellFormatJsonButton.get(locale))
             .on_click(cx.listener(|this, _, window, cx| {
                 let loc = this.app_state.read(cx).locale();
-                if let Some(ref ed) = this.editor {
-                    let raw = ed.read(cx).value().to_string();
-                    match serde_json::from_str::<serde_json::Value>(&raw)
+                if let (Some(cached), Some(ed)) = (this.cached.as_mut(), this.editor.clone()) {
+                    match serde_json::from_str::<serde_json::Value>(cached.displayed_text.as_str())
                         .and_then(|val| serde_json::to_string_pretty(&val))
                     {
                         Ok(pretty) => {
                             this.json_error = None;
-                            this.text_rev = this.text_rev.wrapping_add(1);
-                            this.cached_metrics = None;
+                            cached.update_displayed_text(pretty.clone(), true);
                             ed.update(cx, |st, cx| {
                                 st.set_value(pretty, window, cx);
                             });
@@ -999,11 +1213,9 @@ impl Render for CellViewerModal {
                     .ghost()
                     .icon(IconName::Copy)
                     .label(ModalMsg::CellCopyRawButton.get(locale))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(ref req) = this.active_req {
-                            cx.write_to_clipboard(ClipboardItem::new_string(req.raw_text.clone()));
-                        }
-                    })),
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string((*raw_copy).clone()));
+                    }),
             )
             .child(
                 Button::new("res-cv-copy-formatted")
@@ -1011,8 +1223,7 @@ impl Render for CellViewerModal {
                     .icon(IconName::Copy)
                     .label(ModalMsg::CellCopyFormattedButton.get(locale))
                     .on_click(move |_, _, cx| {
-                        let txt = editor_copy.read(cx).value().to_string();
-                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        cx.write_to_clipboard(ClipboardItem::new_string((*disp_copy).clone()));
                     }),
             )
             .into_any_element();
@@ -1020,7 +1231,7 @@ impl Render for CellViewerModal {
         let mut shell = ModalShell::new(
             "res-cell-viewer",
             IconName::Braces,
-            format_cell_viewer_title(&col_label, row_num, locale),
+            format_cell_viewer_title(col_label.as_ref(), row_num, locale),
         )
         .locale(locale)
         .priority(OVERLAY_ROOT_PRIORITY)
@@ -1060,11 +1271,51 @@ pub fn normalize_confirmation_input(raw: &str) -> String {
     raw.trim().to_string()
 }
 
+/// Evaluate `raw` into three explicit validation states (`Empty`, `Mismatch`, `Matched`).
+pub fn evaluate_confirmation_input(
+    prompt: &ConfirmationPrompt,
+    raw: &str,
+) -> TypedConfirmInputState {
+    match TypedConfirmationModal::required_text(prompt) {
+        None => TypedConfirmInputState::Matched,
+        Some(expected) => {
+            let normalized = normalize_confirmation_input(raw);
+            if normalized.is_empty() {
+                TypedConfirmInputState::Empty
+            } else if normalized == expected.trim() {
+                TypedConfirmInputState::Matched
+            } else {
+                TypedConfirmInputState::Mismatch
+            }
+        }
+    }
+}
+
 /// Check whether `raw` satisfies `prompt`'s required confirmation string.
 pub fn confirmation_input_matches(prompt: &ConfirmationPrompt, raw: &str) -> bool {
-    match TypedConfirmationModal::required_text(prompt) {
-        None => true,
-        Some(expected) => normalize_confirmation_input(raw) == expected.trim(),
+    evaluate_confirmation_input(prompt, raw) == TypedConfirmInputState::Matched
+}
+
+#[cfg(test)]
+impl TypedConfirmationModal {
+    pub(crate) fn confirm_input_value_for_test(&self, cx: &gpui_kit::App) -> String {
+        self.confirm_input.read(cx).value().to_string()
+    }
+
+    pub(crate) fn confirm_input_for_test(&self) -> Entity<InputState> {
+        self.confirm_input.clone()
+    }
+
+    pub(crate) fn submit_attempted_for_test(&self) -> bool {
+        self.submit_attempted
+    }
+
+    pub(crate) fn trigger_confirm_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.try_confirm(window, cx);
     }
 }
 

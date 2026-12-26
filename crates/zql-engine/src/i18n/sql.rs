@@ -167,6 +167,21 @@ zql_core::define_messages! {
             "初始化 SQL 僅支援工作階段設定，其他操作請在 SQL 工作區確認後執行。",
             "Initialization SQL only permits session settings; run other statements after confirming in the SQL workspace."
         ),
+        ManualTxSessionBroken => (
+            "当前手动事务会话已中断或损坏，请回滚以释放事务后重新开启。",
+            "目前手動交易工作階段已中斷或損壞，請回滾以釋放交易後重新開啟。",
+            "The active manual transaction session is broken or disconnected; roll back to release it and start a new transaction."
+        ),
+        ConnectionHasActiveManualTx => (
+            "该连接存在未结束的手动事务，请先提交或回滚后再修改、删除连接或关闭连接池。",
+            "該連線存在未結束的手動交易，請先提交或回滾後再修改、刪除連線或關閉連線池。",
+            "This connection has an active manual transaction; commit or roll it back before modifying, deleting, or closing its pool."
+        ),
+        ManualTxConnectionMismatch => (
+            "分页请求的连接 ID 与手动事务所属连接不一致。",
+            "分頁請求的連線 ID 與手動交易歸屬連線不符。",
+            "Paginated query connection ID does not match the active manual transaction's connection."
+        ),
     }
 }
 

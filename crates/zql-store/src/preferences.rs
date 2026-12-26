@@ -154,8 +154,21 @@ impl UserPreferences {
     /// Enforce size caps (recent objects max 16, recent commands max 5, recently closed tabs max 20).
     pub fn normalize(&mut self) {
         self.version = 3;
-        self.explorer_width = self.explorer_width.clamp(180.0, 640.0);
-        self.sql_split_ratio = self.sql_split_ratio.clamp(0.15, 0.85);
+        self.theme = match self.theme.trim().to_ascii_lowercase().as_str() {
+            "dark" => "dark".to_string(),
+            "system" => "system".to_string(),
+            _ => default_theme(),
+        };
+        self.explorer_width = if self.explorer_width.is_finite() {
+            self.explorer_width.clamp(180.0, 640.0)
+        } else {
+            default_explorer_width()
+        };
+        self.sql_split_ratio = if self.sql_split_ratio.is_finite() {
+            self.sql_split_ratio.clamp(0.15, 0.85)
+        } else {
+            default_sql_split_ratio()
+        };
         self.editor_font_size = if self.editor_font_size.is_finite() {
             self.editor_font_size.clamp(12.0, 20.0)
         } else {
@@ -239,12 +252,24 @@ impl PreferencesStore {
                 format!("Failed to read preferences {}: {e}", self.path.display()),
             )
         })?;
-        let mut prefs: UserPreferences = serde_json::from_str(&raw).unwrap_or_default();
+        let mut prefs: UserPreferences = match serde_json::from_str(&raw) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    target: "zql_store::preferences",
+                    path = %self.path.display(),
+                    error = %e,
+                    "Failed to parse preferences JSON; falling back to defaults"
+                );
+                UserPreferences::default()
+            }
+        };
         prefs.normalize();
         Ok(prefs)
     }
 
     pub fn save(&self, prefs: &UserPreferences) -> ZqlResult<()> {
+        use std::io::Write;
         let mut normalized = prefs.clone();
         normalized.normalize();
         if let Some(parent) = self.path.parent() {
@@ -264,21 +289,33 @@ impl PreferencesStore {
             )
         })?;
         let tmp = self.path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4()));
-        std::fs::write(&tmp, json).map_err(|e| {
-            ZqlError::new(
-                500,
-                ErrorCode::InternalError,
-                format!("Failed to write temp preferences {}: {e}", tmp.display()),
-            )
-        })?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| {
+        let write_result = (|| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+            }
+            std::fs::rename(&tmp, &self.path)?;
+            Ok(())
+        })();
+        if let Err(e) = write_result {
             let _ = std::fs::remove_file(&tmp);
-            ZqlError::new(
+            return Err(ZqlError::new(
                 500,
                 ErrorCode::InternalError,
                 format!("Failed to atomically save preferences {}: {e}", self.path.display()),
-            )
-        })?;
+            ));
+        }
         Ok(())
     }
 }

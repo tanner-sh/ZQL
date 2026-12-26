@@ -55,6 +55,31 @@ zql_core::define_messages! {
             "SFTP 伺服器未傳回檔案位元組大小。",
             "SFTP server did not return the file size in bytes."
         ),
+        RemoteFileNameInvalid => (
+            "远端备份文件名无效：仅允许当前目录下的普通文件名，禁止路径分隔符、目录跳转与控制字符。",
+            "遠端備份檔案名稱無效：僅允許目前目錄下的一般檔案名稱，禁止路徑分隔符號、目錄跳轉與控制字元。",
+            "Invalid remote backup file name: only a plain file name is allowed; path separators, traversal, and control characters are forbidden."
+        ),
+        RemotePathInvalid => (
+            "远端备份路径无效：禁止目录跳转（..）、越界绝对路径、反斜杠及控制字符。",
+            "遠端備份路徑無效：禁止目錄跳轉（..）、越界絕對路徑、反斜線及控制字元。",
+            "Invalid remote backup path: directory traversal (..), out-of-scope absolute paths, backslashes, and control characters are forbidden."
+        ),
+        SftpIoTimeout => (
+            "SFTP 认证或文件传输超时。",
+            "SFTP 驗證或檔案傳輸逾時。",
+            "SFTP authentication or file transfer timed out."
+        ),
+        FtpConnectTimeout => (
+            "FTP/FTPS 连接或登录超时。",
+            "FTP/FTPS 連線或登入逾時。",
+            "FTP/FTPS connection or login timed out."
+        ),
+        FtpIoTimeout => (
+            "FTP/FTPS 文件操作或数据传输超时。",
+            "FTP/FTPS 檔案操作或資料傳輸逾時。",
+            "FTP/FTPS file operation or data transfer timed out."
+        ),
         NetworkInvalidPort => (
             "文件服务端口应为 1 到 65535。",
             "檔案服務連接埠應為 1 到 65535。",
@@ -433,6 +458,14 @@ pub(crate) fn format_sftp_read_dir_failed(base: &str, err: impl Display) -> Stri
     }
 }
 
+pub(crate) fn format_sftp_mkdir_failed(dir: &str, err: impl Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("创建 SFTP 目录「{dir}」失败：{err}"),
+        Locale::ZhTw => format!("建立 SFTP 目錄「{dir}」失敗：{err}"),
+        Locale::En => format!("Failed to create SFTP directory \"{dir}\": {err}"),
+    }
+}
+
 pub(crate) fn format_sftp_probe_ok(host: &str, port: i32, base: &str) -> String {
     match current_locale() {
         Locale::ZhCn => format!("SFTP 读写与删除探测正常：{host}:{port}{base}"),
@@ -582,6 +615,14 @@ pub(crate) fn format_ftp_cwd_failed(err: impl Display) -> String {
         Locale::ZhCn => format!("切换 FTP 目录失败：{err}"),
         Locale::ZhTw => format!("切換 FTP 目錄失敗：{err}"),
         Locale::En => format!("Failed to change FTP directory: {err}"),
+    }
+}
+
+pub(crate) fn format_ftp_mkdir_failed(dir: &str, err: impl Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("创建 FTP 目录「{dir}」失败：{err}"),
+        Locale::ZhTw => format!("建立 FTP 目錄「{dir}」失敗：{err}"),
+        Locale::En => format!("Failed to create FTP directory \"{dir}\": {err}"),
     }
 }
 

@@ -242,6 +242,14 @@ pub fn empty_routine_name(locale: Locale) -> &'static str {
     )
 }
 
+pub fn invalid_routine_name(locale: Locale, detail: &str) -> String {
+    match locale {
+        Locale::ZhCn => format!("例程名称包含非法字符或格式无效：{detail}"),
+        Locale::ZhTw => format!("常式名稱包含無效字元或格式不正確：{detail}"),
+        Locale::En => format!("Routine name contains invalid characters or syntax: {detail}"),
+    }
+}
+
 pub fn sql_cancelled(locale: Locale) -> &'static str {
     locale.text(
         "SQL 执行已被取消",
@@ -347,6 +355,14 @@ pub fn tns_handshake_io_failed(locale: Locale, addr: &str, err: &dyn std::fmt::D
         Locale::ZhCn => format!("Oracle TNS 握手通信失败（{addr}）：{err}"),
         Locale::ZhTw => format!("Oracle TNS 交握通訊失敗（{addr}）：{err}"),
         Locale::En => format!("Oracle TNS handshake communication failed ({addr}): {err}"),
+    }
+}
+
+pub fn tns_descriptor_too_long(locale: Locale, len: usize, max: usize) -> String {
+    match locale {
+        Locale::ZhCn => format!("Oracle TNS 连接描述符过长（{len} 字节，最大允许 {max} 字节）"),
+        Locale::ZhTw => format!("Oracle TNS 連線描述元過長（{len} 位元組，最大允許 {max} 位元組）"),
+        Locale::En => format!("Oracle TNS connect descriptor is too long ({len} bytes, maximum {max} bytes)"),
     }
 }
 
@@ -549,6 +565,30 @@ pub fn oci_rollback_failed(locale: Locale) -> &'static str {
     )
 }
 
+pub fn oci_column_truncated(locale: Locale, column: &str) -> String {
+    match locale {
+        Locale::ZhCn => format!("Oracle OCI 读取列「{column}」时数据超过缓冲区上限被截断，请改用通用 JDBC Agent 读取超长字段"),
+        Locale::ZhTw => format!("Oracle OCI 讀取欄位「{column}」時資料超過緩衝區上限而被截斷，請改用通用 JDBC Agent 讀取超長欄位"),
+        Locale::En => format!("Oracle OCI value in column \"{column}\" exceeded fetch buffer limit and would be truncated; use the generic JDBC agent for oversized values"),
+    }
+}
+
+pub fn oci_default_schema_failed(locale: Locale, schema: &str, err: &str) -> String {
+    match locale {
+        Locale::ZhCn => format!("Oracle OCI 建连切换到默认 Schema「{schema}」失败：{err}"),
+        Locale::ZhTw => format!("Oracle OCI 連線切換至預設 Schema「{schema}」失敗：{err}"),
+        Locale::En => format!("Oracle OCI failed to switch to default schema \"{schema}\" during connect: {err}"),
+    }
+}
+
+pub fn oci_task_failed(locale: Locale, err: &dyn std::fmt::Display) -> String {
+    match locale {
+        Locale::ZhCn => format!("Oracle OCI 执行任务异常：{err}"),
+        Locale::ZhTw => format!("Oracle OCI 執行工作異常：{err}"),
+        Locale::En => format!("Oracle OCI execution task failed: {err}"),
+    }
+}
+
 // --- Dameng DM8 backend ---
 
 pub fn tcp_port_reachable(locale: Locale, addr: &str) -> String {
@@ -699,6 +739,54 @@ pub fn dm_rollback_failed(locale: Locale, rc: i16) -> String {
     }
 }
 
+pub fn dm_autocommit_failed(locale: Locale, rc: i16) -> String {
+    match locale {
+        Locale::ZhCn => format!("达梦 DPI 切换自动提交模式失败（rc={rc}）"),
+        Locale::ZhTw => format!("達夢 DPI 切換自動提交模式失敗（rc={rc}）"),
+        Locale::En => format!("Dameng DPI failed to toggle autocommit mode (rc={rc})"),
+    }
+}
+
+pub fn dm_default_schema_failed(locale: Locale, schema: &str, err: &str) -> String {
+    match locale {
+        Locale::ZhCn => format!("达梦 DPI 建连切换到默认 Schema「{schema}」失败：{err}"),
+        Locale::ZhTw => format!("達夢 DPI 連線切換至預設 Schema「{schema}」失敗：{err}"),
+        Locale::En => format!("Dameng DPI failed to switch to default schema \"{schema}\" during connect: {err}"),
+    }
+}
+
+pub fn dm_task_failed(locale: Locale, err: &dyn std::fmt::Display) -> String {
+    match locale {
+        Locale::ZhCn => format!("达梦 DPI 执行任务异常：{err}"),
+        Locale::ZhTw => format!("達夢 DPI 執行工作異常：{err}"),
+        Locale::En => format!("Dameng DPI execution task failed: {err}"),
+    }
+}
+
+pub fn dm_bind_failed(locale: Locale, pos: u16, rc: i16) -> String {
+    match locale {
+        Locale::ZhCn => format!("达梦 DPI 绑定第 {pos} 个参数失败（rc={rc}）"),
+        Locale::ZhTw => format!("達夢 DPI 繫結第 {pos} 個參數失敗（rc={rc}）"),
+        Locale::En => format!("Dameng DPI failed to bind parameter #{pos} (rc={rc})"),
+    }
+}
+
+pub fn dm_get_data_failed(locale: Locale, col: i16, rc: i16) -> String {
+    match locale {
+        Locale::ZhCn => format!("达梦 DPI 读取第 {col} 列数据失败（rc={rc}）"),
+        Locale::ZhTw => format!("達夢 DPI 讀取第 {col} 欄資料失敗（rc={rc}）"),
+        Locale::En => format!("Dameng DPI failed to read column #{col} (rc={rc})"),
+    }
+}
+
+pub fn dm_cell_too_large(locale: Locale, col: i16) -> String {
+    match locale {
+        Locale::ZhCn => format!("达梦 DPI 第 {col} 列数据超过 16 MiB 上限"),
+        Locale::ZhTw => format!("達夢 DPI 第 {col} 欄資料超過 16 MiB 上限"),
+        Locale::En => format!("Dameng DPI column #{col} value exceeds the 16 MiB limit"),
+    }
+}
+
 // --- H2 backend ---
 
 pub fn h2_tcp_reachable(locale: Locale, addr: &str) -> String {
@@ -780,6 +868,30 @@ pub fn h2_pg_ping_failed(locale: Locale, err: &dyn std::fmt::Display) -> String 
         Locale::ZhCn => format!("H2 PG Ping 失败：{err}"),
         Locale::ZhTw => format!("H2 PG Ping 失敗：{err}"),
         Locale::En => format!("H2 PG ping failed: {err}"),
+    }
+}
+
+pub fn h2_tls_unsupported(locale: Locale, sslmode: &str) -> String {
+    match locale {
+        Locale::ZhCn => format!("H2 原生 PG Wire 代理暂不支持 TLS 加密模式（{sslmode}），请改用通用 JDBC Agent 或关闭 TLS 后直连"),
+        Locale::ZhTw => format!("H2 原生 PG Wire 代理程式暫不支援 TLS 加密模式（{sslmode}），請改用通用 JDBC Agent 或關閉 TLS 後直連"),
+        Locale::En => format!("H2 native PG Wire agent does not support TLS mode ({sslmode}); use the generic JDBC agent or connect without TLS"),
+    }
+}
+
+pub fn h2_default_schema_failed(locale: Locale, schema: &str, err: &str) -> String {
+    match locale {
+        Locale::ZhCn => format!("H2 建连切换到默认 Schema「{schema}」失败：{err}"),
+        Locale::ZhTw => format!("H2 連線切換至預設 Schema「{schema}」失敗：{err}"),
+        Locale::En => format!("H2 failed to switch to default schema \"{schema}\" during connect: {err}"),
+    }
+}
+
+pub fn h2_cell_decode_failed(locale: Locale, col: &str, err: &dyn std::fmt::Display) -> String {
+    match locale {
+        Locale::ZhCn => format!("H2 解码列「{col}」失败：{err}"),
+        Locale::ZhTw => format!("H2 解碼欄位「{col}」失敗：{err}"),
+        Locale::En => format!("H2 failed to decode column \"{col}\": {err}"),
     }
 }
 
@@ -873,6 +985,7 @@ mod tests {
                 invalid_bind_params(loc, &"bad"),
                 invalid_invoke_routine_params(loc, &"bad"),
                 empty_routine_name(loc).to_string(),
+                invalid_routine_name(loc, "bad"),
                 sql_cancelled(loc).to_string(),
                 sql_timeout(loc, 30),
                 routine_cancelled(loc).to_string(),
@@ -886,6 +999,7 @@ mod tests {
                 tns_tcp_connect_failed(loc, "127.0.0.1:1521", &"refused"),
                 tns_handshake_timeout(loc, "127.0.0.1:1521"),
                 tns_handshake_io_failed(loc, "127.0.0.1:1521", &"reset"),
+                tns_descriptor_too_long(loc, 70000, 65477),
                 tns_accepted(loc, "127.0.0.1", 1521, 315, 8192),
                 tns_refused(loc, "127.0.0.1", 1521, "ORA-12514"),
                 tns_redirected(loc, "127.0.0.1", 1521, "host2:1521"),
@@ -908,6 +1022,9 @@ mod tests {
                 oci_connect_task_failed(loc, &"panic"),
                 oci_commit_failed(loc).to_string(),
                 oci_rollback_failed(loc).to_string(),
+                oci_column_truncated(loc, "BODY"),
+                oci_default_schema_failed(loc, "HR", "ORA-01435"),
+                oci_task_failed(loc, &"panic"),
                 tcp_port_reachable(loc, "127.0.0.1:5236"),
                 tcp_port_unreachable(loc, "127.0.0.1:5236", &"refused"),
                 tcp_probe_timeout(loc, "127.0.0.1:5236"),
@@ -925,6 +1042,12 @@ mod tests {
                 dm_connect_task_failed(loc, &"err"),
                 dm_commit_failed(loc, -1),
                 dm_rollback_failed(loc, -1),
+                dm_autocommit_failed(loc, -1),
+                dm_default_schema_failed(loc, "SYSDBA", "err"),
+                dm_task_failed(loc, &"panic"),
+                dm_bind_failed(loc, 1, -1),
+                dm_get_data_failed(loc, 1, -1),
+                dm_cell_too_large(loc, 1),
                 h2_tcp_reachable(loc, "127.0.0.1:9092"),
                 h2_tcp_unreachable(loc, "127.0.0.1:9092", &"refused"),
                 h2_tcp_timeout(loc, "127.0.0.1:9092"),
@@ -933,6 +1056,9 @@ mod tests {
                 h2_diagnostic_no_h2_feature(loc, "127.0.0.1", 5435, "test"),
                 h2_pg_connect_failed(loc, "127.0.0.1", 5435, &"refused"),
                 h2_pg_ping_failed(loc, &"closed"),
+                h2_tls_unsupported(loc, "require"),
+                h2_default_schema_failed(loc, "APP", "err"),
+                h2_cell_decode_failed(loc, "AMOUNT", &"bad wire"),
             ];
             for msg in samples {
                 assert!(!msg.trim().is_empty(), "Empty message for locale {loc:?}");

@@ -14,7 +14,7 @@ use zql_core::{
     ResultColumn,
 };
 use rusqlite::types::{Value as SqliteValue, ValueRef};
-use rusqlite::{Connection, InterruptHandle};
+use rusqlite::{Connection, InterruptHandle, OpenFlags};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -75,6 +75,7 @@ pub struct SqliteSession {
 impl SqliteSession {
     pub async fn connect(params: &ConnectParams) -> ZqlResult<Self> {
         let path = resolve_sqlite_path(&params.jdbc_url);
+        let readonly = params.readonly;
         let connect_locale = current_locale();
         let (init_tx, init_rx) =
             oneshot::channel::<ZqlResult<(std_mpsc::Sender<ScopedSqliteCmd>, InterruptHandle)>>();
@@ -84,12 +85,22 @@ impl SqliteSession {
             .spawn(move || {
                 let conn_res = if path == ":memory:" {
                     Connection::open_in_memory()
+                } else if readonly {
+                    Connection::open_with_flags(
+                        &path,
+                        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    )
                 } else {
                     Connection::open(&path)
                 };
                 let conn = match conn_res {
                     Ok(c) => {
-                        let _ = c.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 10000;");
+                        let init_pragmas = if readonly {
+                            "PRAGMA query_only = ON; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 10000;"
+                        } else {
+                            "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 10000;"
+                        };
+                        let _ = c.execute_batch(init_pragmas);
                         c
                     }
                     Err(e) => {
@@ -915,6 +926,7 @@ mod tests {
             connect_timeout_secs: 5,
             driver_mode: DriverMode::Native,
             drivers_dir: None,
+            readonly: false,
         };
         let sess = SqliteSession::connect(&params).await.unwrap();
         for &loc in Locale::ALL {
@@ -974,6 +986,7 @@ mod tests {
             connect_timeout_secs: 5,
             driver_mode: DriverMode::Native,
             drivers_dir: None,
+            readonly: false,
         };
         let sess = SqliteSession::connect(&params).await.unwrap();
         for stmt in [
@@ -1042,6 +1055,7 @@ mod tests {
             connect_timeout_secs: 5,
             driver_mode: DriverMode::Native,
             drivers_dir: None,
+            readonly: false,
         };
         let sess = SqliteSession::connect(&params).await.unwrap();
         assert!(sess.supports_streaming_batches());
@@ -1149,5 +1163,49 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::SqlCancelled);
+    }
+
+    #[tokio::test]
+    async fn sqlite_readonly_connection_enforces_read_only_open_and_query_only() {
+        let path = std::env::temp_dir().join(format!("zql-ro-{}.db", uuid::Uuid::new_v4()));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1);")
+                .unwrap();
+        }
+
+        let params = ConnectParams {
+            db_type: DbType::Sqlite,
+            jdbc_url: format!("jdbc:sqlite:{}", path.display()),
+            username: String::new(),
+            password: String::new(),
+            default_schema: None,
+            init_sql: None,
+            connect_timeout_secs: 5,
+            driver_mode: DriverMode::Native,
+            drivers_dir: None,
+            readonly: true,
+        };
+        let sess = SqliteSession::connect(&params).await.unwrap();
+        let res = sess
+            .execute_query("SELECT id FROM items", &[], 10, 5, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(res.rows, zql_core::CellRows::from(vec![vec![CellValue::Int(1)]]));
+
+        // Even direct driver-level writes & write PRAGMAs must fail on a read-only SQLite session
+        assert!(
+            sess.execute_update("INSERT INTO items VALUES (2)", &[], 5, CancellationToken::new())
+                .await
+                .is_err()
+        );
+        assert!(
+            sess.execute_update("PRAGMA user_version = 42", &[], 5, CancellationToken::new())
+                .await
+                .is_err()
+        );
+
+        drop(sess);
+        let _ = std::fs::remove_file(path);
     }
 }

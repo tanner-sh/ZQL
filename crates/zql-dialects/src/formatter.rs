@@ -1,4 +1,4 @@
-use crate::splitter::match_dollar_tag;
+use crate::lex;
 use zql_core::DbType;
 
 const MAJOR_CLAUSES: &[&str] = &[
@@ -60,6 +60,10 @@ impl SqlFormatter {
             return String::new();
         }
         let tokens = lex(trimmed, db_type);
+        // R-10: Return procedural blocks/routines verbatim so formatting never corrupts control flow.
+        if is_procedural_script(&tokens) {
+            return trimmed.to_string();
+        }
         let mut out = String::with_capacity(trimmed.len() + 32);
         let mut indent: usize = 0;
         let mut i = 0;
@@ -181,6 +185,84 @@ impl SqlFormatter {
     }
 }
 
+fn is_procedural_script(tokens: &[FmtTok]) -> bool {
+    // Single-pass O(N) check across `;`-delimited segments so multi-statement scripts
+    // never suffer exponential recursion and `BEGIN; SELECT CASE ... END; COMMIT;`
+    // is never misclassified as a compound procedural block.
+    for seg in tokens.split(|t| matches!(t, FmtTok::Punct(';'))) {
+        if is_procedural_segment(seg) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_procedural_segment(seg: &[FmtTok]) -> bool {
+    let mut words = seg.iter().filter_map(|t| match t {
+        FmtTok::Word(w) => Some(w.as_str()),
+        _ => None,
+    });
+    let Some(first) = words.next() else {
+        return false;
+    };
+    if first.eq_ignore_ascii_case("DECLARE")
+        || first.eq_ignore_ascii_case("DO")
+        || first.eq_ignore_ascii_case("DELIMITER")
+    {
+        return true;
+    }
+    if first.eq_ignore_ascii_case("BEGIN") {
+        // Pure short transaction statements (`BEGIN`, `BEGIN WORK`, `BEGIN TRANSACTION`,
+        // SQLite `BEGIN DEFERRED|IMMEDIATE|EXCLUSIVE [TRANSACTION]`) may be formatted normally;
+        // compound `BEGIN ...` blocks (`BEGIN NOT ATOMIC`, `BEGIN <stmt>`) stay verbatim.
+        let rest: Vec<&str> = words.take(3).collect();
+        if rest.is_empty() {
+            return false;
+        }
+        if rest.len() == 1
+            && (rest[0].eq_ignore_ascii_case("WORK")
+                || rest[0].eq_ignore_ascii_case("TRANSACTION")
+                || rest[0].eq_ignore_ascii_case("DEFERRED")
+                || rest[0].eq_ignore_ascii_case("IMMEDIATE")
+                || rest[0].eq_ignore_ascii_case("EXCLUSIVE"))
+        {
+            return false;
+        }
+        if rest.len() == 2
+            && (rest[0].eq_ignore_ascii_case("DEFERRED")
+                || rest[0].eq_ignore_ascii_case("IMMEDIATE")
+                || rest[0].eq_ignore_ascii_case("EXCLUSIVE"))
+            && rest[1].eq_ignore_ascii_case("TRANSACTION")
+        {
+            return false;
+        }
+        return true;
+    }
+    if first.eq_ignore_ascii_case("CREATE") {
+        for w in words.take(10) {
+            if w.eq_ignore_ascii_case("PROCEDURE")
+                || w.eq_ignore_ascii_case("FUNCTION")
+                || w.eq_ignore_ascii_case("TRIGGER")
+                || w.eq_ignore_ascii_case("PACKAGE")
+                || w.eq_ignore_ascii_case("EVENT")
+                || w.eq_ignore_ascii_case("TYPE")
+            {
+                return true;
+            }
+            if w.eq_ignore_ascii_case("TABLE")
+                || w.eq_ignore_ascii_case("VIEW")
+                || w.eq_ignore_ascii_case("INDEX")
+                || w.eq_ignore_ascii_case("SCHEMA")
+                || w.eq_ignore_ascii_case("DATABASE")
+                || w.eq_ignore_ascii_case("SEQUENCE")
+            {
+                return false;
+            }
+        }
+    }
+    false
+}
+
 fn push_indent(out: &mut String, level: usize) {
     for _ in 0..level {
         out.push_str("  ");
@@ -217,6 +299,9 @@ fn lex(sql: &str, db_type: DbType) -> Vec<FmtTok> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let is_mysql_family = db_type.is_mysql_compatible();
+    let is_pg = db_type == DbType::PostgreSql;
+    let is_oracle_family = db_type.is_oracle_family();
+    let nested_comments = lex::supports_nested_block_comments(db_type);
     let backslash_escapes_quote = is_mysql_family || db_type == DbType::ClickHouse;
     let supports_dollar_quote = matches!(db_type, DbType::PostgreSql | DbType::H2);
     let is_sqlserver = db_type == DbType::SqlServer;
@@ -230,8 +315,8 @@ fn lex(sql: &str, db_type: DbType) -> Vec<FmtTok> {
             i += 1;
             continue;
         }
-        // -- comment
-        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+        // -- comment (enforces MySQL trailing whitespace/control/EOF rule)
+        if lex::is_dash_line_comment(bytes, i, db_type) {
             let start = i;
             while i < len && bytes[i] != b'\n' {
                 i += 1;
@@ -248,106 +333,69 @@ fn lex(sql: &str, db_type: DbType) -> Vec<FmtTok> {
             out.push(FmtTok::Raw(sql[start..i].to_string()));
             continue;
         }
-        // /* comment */
+        // /* comment */ (nested for PG/MSSQL)
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             let start = i;
-            i += 2;
-            let mut closed = false;
-            while i + 1 < len {
-                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    i += 2;
-                    closed = true;
-                    break;
-                }
-                i += 1;
-            }
-            if !closed {
-                i = len;
-            }
-            out.push(FmtTok::Raw(sql[start..i].to_string()));
+            let (end, _) = lex::scan_block_comment(sql, i, nested_comments);
+            out.push(FmtTok::Raw(sql[start..end].to_string()));
+            i = end;
+            continue;
+        }
+        // PostgreSQL C-style escape string `E'...'` / `e'...'`
+        if is_pg
+            && let Some((end, _)) = lex::scan_pg_escape_string(sql, i)
+        {
+            out.push(FmtTok::Raw(sql[i..end].to_string()));
+            i = end;
+            continue;
+        }
+        // Oracle / OB-Oracle / Dameng alternative quoting `q'[...]'` / `Q'{...}'` / `nq'...'`
+        if is_oracle_family
+            && let Some((end, _)) = lex::scan_oracle_q_string(sql, i)
+        {
+            out.push(FmtTok::Raw(sql[i..end].to_string()));
+            i = end;
             continue;
         }
         // Single-quoted string literal (handles '' and MySQL/ClickHouse \')
         if b == b'\'' {
             let start = i;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && backslash_escapes_quote && i + 1 < len {
-                    let next_len = sql[i + 1..].chars().next().map_or(0, char::len_utf8);
-                    i += 1 + next_len;
-                    continue;
-                }
-                if bytes[i] == b'\'' {
-                    if i + 1 < len && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
-                i += ch_len;
-            }
-            out.push(FmtTok::Raw(sql[start..i].to_string()));
+            let (end, _) = lex::scan_single_quoted_string(sql, i, backslash_escapes_quote);
+            out.push(FmtTok::Raw(sql[start..end].to_string()));
+            i = end;
             continue;
         }
-        // Double-quoted or backtick identifier
-        if matches!(b, b'"' | b'`') {
-            let q = b;
+        // Double-quoted string/identifier (supports `\"` escape in MySQL family)
+        if b == b'"' {
             let start = i;
-            i += 1;
-            while i < len {
-                if bytes[i] == q {
-                    if i + 1 < len && bytes[i + 1] == q {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
-                i += ch_len;
-            }
-            out.push(FmtTok::Raw(sql[start..i].to_string()));
+            let (end, _) = lex::scan_quoted_ident_or_str(sql, i, b'"', is_mysql_family);
+            out.push(FmtTok::Raw(sql[start..end].to_string()));
+            i = end;
+            continue;
+        }
+        // Backtick identifier
+        if b == b'`' {
+            let start = i;
+            let (end, _) = lex::scan_quoted_ident_or_str(sql, i, b'`', false);
+            out.push(FmtTok::Raw(sql[start..end].to_string()));
+            i = end;
             continue;
         }
         // SQL Server bracket identifier `[...]`
         if is_sqlserver && b == b'[' {
             let start = i;
-            i += 1;
-            while i < len {
-                if bytes[i] == b']' {
-                    if i + 1 < len && bytes[i + 1] == b']' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
-                i += ch_len;
-            }
-            out.push(FmtTok::Raw(sql[start..i].to_string()));
+            let (end, _) = lex::scan_bracket_ident(sql, i);
+            out.push(FmtTok::Raw(sql[start..end].to_string()));
+            i = end;
             continue;
         }
         // PostgreSQL / H2 dollar-quoted string `$tag$...$tag$`
         if supports_dollar_quote
             && b == b'$'
-            && let Some(tag_end) = match_dollar_tag(bytes, i)
+            && let Some((end, _)) = lex::scan_dollar_quoted_string(sql, i)
         {
-            let start = i;
-            let tag = &bytes[i..=tag_end];
-            i = tag_end + 1;
-            let mut found_end = None;
-            while i + tag.len() <= len {
-                if &bytes[i..i + tag.len()] == tag {
-                    found_end = Some(i + tag.len());
-                    break;
-                }
-                i += 1;
-            }
-            i = found_end.unwrap_or(len);
-            out.push(FmtTok::Raw(sql[start..i].to_string()));
+            out.push(FmtTok::Raw(sql[i..end].to_string()));
+            i = end;
             continue;
         }
         // Positional placeholder `$1`, `$2`, ...
@@ -485,5 +533,87 @@ mod tests {
         assert!(mssql_fmt.contains("[a>=b]"), "got:\n{mssql_fmt}");
         assert!(mssql_fmt.contains("[dbo].[order items]"), "got:\n{mssql_fmt}");
         assert!(mssql_fmt.contains("[qty] >= 10"), "got:\n{mssql_fmt}");
+    }
+
+    #[test]
+    fn r07_r10_preserves_procedural_blocks_oracle_q_pg_escape_and_mysql_double_quotes() {
+        // R-10: Procedural blocks returned verbatim
+        for (db, proc_sql) in [
+            (
+                DbType::Oracle,
+                "DECLARE\n  v_cnt NUMBER := 0;\nBEGIN\n  IF v_cnt = 0 THEN\n    NULL;\n  END IF;\nEND;",
+            ),
+            (
+                DbType::Oracle,
+                "BEGIN\n  DBMS_OUTPUT.PUT_LINE('hi');\nEND;",
+            ),
+            (
+                DbType::MySql,
+                "CREATE PROCEDURE p_test(IN x INT)\nBEGIN\n  IF x > 0 THEN\n    SELECT x;\n  END IF;\nEND;",
+            ),
+            (
+                DbType::Oracle,
+                "CREATE OR REPLACE PACKAGE BODY pkg AS\n  PROCEDURE p IS BEGIN NULL; END;\nEND pkg;",
+            ),
+            (
+                DbType::PostgreSql,
+                "CREATE OR REPLACE FUNCTION f(x INT) RETURNS INT AS $$\nBEGIN\n  RETURN x + 1;\nEND;\n$$ LANGUAGE plpgsql;",
+            ),
+            (
+                DbType::Sqlite,
+                "CREATE TRIGGER trg_a AFTER INSERT ON t\nBEGIN\n  UPDATE t SET x = 1 WHERE id = NEW.id;\nEND;",
+            ),
+            (
+                DbType::PostgreSql,
+                "DO $$\nBEGIN\n  PERFORM 1;\nEND\n$$;",
+            ),
+        ] {
+            assert_eq!(
+                SqlFormatter::format(proc_sql, db),
+                proc_sql,
+                "{db:?} procedural block must remain verbatim"
+            );
+        }
+
+        // Oracle q'[...]' preserved verbatim during formatting
+        let ora_fmt = SqlFormatter::format(
+            "select q'[select from where '' >= 1]' from dual where id = 1",
+            DbType::Oracle,
+        );
+        assert!(ora_fmt.contains("q'[select from where '' >= 1]'"), "got:\n{ora_fmt}");
+
+        // PostgreSQL E'...' and nested block comments preserved verbatim
+        let pg_fmt = SqlFormatter::format(
+            r"select E'it\'s from where', /* outer /* inner */ */ id from users",
+            DbType::PostgreSql,
+        );
+        assert!(pg_fmt.contains(r"E'it\'s from where'"), "got:\n{pg_fmt}");
+        assert!(pg_fmt.contains("/* outer /* inner */ */"), "got:\n{pg_fmt}");
+
+        // MySQL double-quoted `\"` preserved verbatim
+        let my_fmt = SqlFormatter::format(
+            r#"select "hello \"from where\"" from users"#,
+            DbType::MySql,
+        );
+        assert!(my_fmt.contains(r#""hello \"from where\"""#), "got:\n{my_fmt}");
+
+        // Short transaction `BEGIN;` + `SELECT CASE ... END;` + `COMMIT;` must be formatted normally
+        let tx_input = "begin; select case when 1=1 then 1 end from dual; commit;";
+        let tx_case = SqlFormatter::format(tx_input, DbType::PostgreSql);
+        assert_ne!(tx_case, tx_input);
+        assert!(tx_case.contains("SELECT CASE WHEN 1 = 1 THEN 1 END\nFROM dual;"), "got:\n{tx_case}");
+
+        // MySQL `--1` is arithmetic `-(-1)`, NOT a line comment that swallows `from t`
+        let mysql_arith = SqlFormatter::format("select 1--1 from t", DbType::MySql);
+        assert!(mysql_arith.contains("\nFROM t"), "got:\n{mysql_arith}");
+
+        // Large 60-statement batch must format in linear O(N) time without exponential blowup
+        let batch: String = (1..=60)
+            .map(|n| format!("select {n} from t where id = {n};"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let batch_fmt = SqlFormatter::format(&batch, DbType::MySql);
+        assert!(batch_fmt.contains("SELECT 1"));
+        assert!(batch_fmt.contains("SELECT 60"));
     }
 }

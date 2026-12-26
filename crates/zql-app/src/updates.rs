@@ -88,6 +88,26 @@ async fn check(endpoint: &str, locale: Locale) -> Result<Option<Release>, String
     newer_for(&body, CURRENT, locale)
 }
 
+/// Returns `true` when an update check should proceed: manual requests always run,
+/// while automatic startup checks honor the user's `auto_check_updates` preference (P2-9).
+#[allow(dead_code)]
+pub fn should_run_update_check(manual: bool, auto_check_updates: bool) -> bool {
+    manual || auto_check_updates
+}
+
+#[allow(dead_code)]
+pub fn request_with_preference(
+    window: &mut Window,
+    cx: &mut App,
+    manual: bool,
+    auto_check_updates: bool,
+) {
+    if !should_run_update_check(manual, auto_check_updates) {
+        return;
+    }
+    request(window, cx, manual);
+}
+
 pub fn request(window: &mut Window, cx: &mut App, manual: bool) {
     let locale = current_locale();
     let endpoint = std::env::var("ZQL_UPDATE_URL").unwrap_or_default();
@@ -103,8 +123,19 @@ pub fn request(window: &mut Window, cx: &mut App, manual: bool) {
         }
         return;
     }
-    let worker =
-        tokio::runtime::Handle::current().spawn(async move { check(&endpoint, locale).await });
+    let Ok(rt_handle) = tokio::runtime::Handle::try_current() else {
+        if manual {
+            let _answer = window.prompt(
+                PromptLevel::Info,
+                &format!("ZQL {CURRENT}"),
+                Some(AppMsg::UpdateInitRequestFailed.get(locale)),
+                &[AppMsg::UpdateButtonAck.get(locale)],
+                cx,
+            );
+        }
+        return;
+    };
+    let worker = rt_handle.spawn(async move { check(&endpoint, locale).await });
     window
         .spawn(cx, async move |cx| {
             let prompt_locale = current_locale();
@@ -209,5 +240,13 @@ mod tests {
                 assert!(!contains_cjk(&err_url), "{err_url}");
             }
         }
+    }
+
+    #[test]
+    fn update_check_gate_respects_auto_check_preference_for_startup_only() {
+        assert!(!should_run_update_check(false, false));
+        assert!(should_run_update_check(false, true));
+        assert!(should_run_update_check(true, false));
+        assert!(should_run_update_check(true, true));
     }
 }

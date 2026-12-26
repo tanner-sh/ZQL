@@ -9,7 +9,8 @@ use zql_store::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -22,16 +23,40 @@ pub struct SchemaDriftResponse {
     pub audit_notice: String,
 }
 
+type SnapshotCaptureLockMap = HashMap<(i64, String), Arc<tokio::sync::Mutex<()>>>;
+
 /// Captures deduplicated schema snapshots (stripping `structure_version` before hashing)
 /// and computes drift against live schema without generating destructive rollback DDL.
 pub struct SchemaSnapshotService {
     store: Arc<Store>,
     engine: Arc<EngineHub>,
+    /// Segmented per-`(connection_id, normalized_schema)` async locks serializing
+    /// capture-and-persist windows to prevent concurrent DDL snapshot reordering (P-07).
+    capture_locks: Mutex<SnapshotCaptureLockMap>,
 }
 
 impl SchemaSnapshotService {
     pub fn new(store: Arc<Store>, engine: Arc<EngineHub>) -> Self {
-        Self { store, engine }
+        Self {
+            store,
+            engine,
+            capture_locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn capture_lock_for(&self, connection_id: i64, schema_name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = (connection_id, schema_name.trim().to_ascii_lowercase());
+        let mut locks = self
+            .capture_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if locks.len() > 256 {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        locks
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub async fn capture(
@@ -41,6 +66,9 @@ impl SchemaSnapshotService {
         label: Option<&str>,
         actor: &str,
     ) -> ZqlResult<(SchemaSnapshotCaptureResult, Vec<String>)> {
+        let scope_lock = self.capture_lock_for(connection_id, schema_name);
+        let _scope_guard = scope_lock.lock().await;
+
         let (details, warnings) = self.read_sorted_details(connection_id, schema_name).await?;
         let content = serde_json::to_string(&details)
             .map_err(|e| ZqlError::internal(i18n::format_snapshot_serialize_failed(e)))?;
@@ -341,4 +369,38 @@ pub(crate) fn is_drift_relevant_audit_action(action: &str) -> bool {
             | "OBJECT_DDL_EXECUTE"
             | "DDL_EXECUTE"
     ) || action.starts_with("SCHEMA_OBJECT_")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zql_store::{AppHome, CryptoService};
+
+    #[tokio::test]
+    async fn capture_locks_serialize_same_connection_schema_and_separate_distinct_schemas() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = AppHome::new(dir.path().to_path_buf());
+        let crypto = Arc::new(CryptoService::new("snapshot-test-key"));
+        let store = Arc::new(Store::open_with_crypto(home, crypto).expect("store"));
+        let engine = Arc::new(EngineHub::new(
+            store.clone(),
+            Arc::new(zql_dialects::DialectRegistry::default()),
+        ));
+        let svc = SchemaSnapshotService::new(store, engine);
+
+        let l1 = svc.capture_lock_for(7, "public");
+        let l2 = svc.capture_lock_for(7, "PUBLIC");
+        let l3 = svc.capture_lock_for(7, "analytics");
+        let l4 = svc.capture_lock_for(8, "public");
+
+        assert!(Arc::ptr_eq(&l1, &l2), "same connection+schema (case-insensitive) must share lock");
+        assert!(!Arc::ptr_eq(&l1, &l3), "different schemas must not block each other");
+        assert!(!Arc::ptr_eq(&l1, &l4), "different connections must not block each other");
+
+        let guard = l1.lock().await;
+        assert!(l2.try_lock().is_err(), "second caller on same key must wait");
+        assert!(l3.try_lock().is_ok(), "distinct schema must acquire immediately");
+        drop(guard);
+        assert!(l2.try_lock().is_ok(), "released lock becomes acquirable");
+    }
 }

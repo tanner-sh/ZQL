@@ -61,12 +61,27 @@ zql_core::define_messages! {
             "手動交易已回滾 (ROLLBACK)",
             "Manual transaction rolled back (ROLLBACK)"
         ),
+        SqlCancelledStatus => (
+            "SQL 执行已取消",
+            "SQL 執行已取消",
+            "SQL execution cancelled"
+        ),
+        TxExpiredClearedStatus => (
+            "原手动事务已超时或失效，已同步清理状态",
+            "原手動交易已逾時或失效，已同步清除狀態",
+            "Previous manual transaction expired or became invalid; state cleared"
+        ),
+        TxRecoveredStatus => (
+            "已同步恢复当前连接上的活跃手动事务",
+            "已同步恢復目前連線上的活躍手動交易",
+            "Recovered active manual transaction on this connection"
+        ),
 
         // Tooltips & menus
         TooltipFormatSql => (
-            "格式化 SQL（选中时仅格式化选中片段）(⌘⇧F)",
-            "格式化 SQL（選取時僅格式化選取片段）(⌘⇧F)",
-            "Format SQL (selection only when highlighted) (⌘⇧F)"
+            "格式化 SQL（选中时格式化选区，否则格式化光标所在语句）(⌘⇧F)",
+            "格式化 SQL（選取時格式化選區，否則格式化游標所在陳述式）(⌘⇧F)",
+            "Format SQL (selection or statement at cursor) (⌘⇧F)"
         ),
         TooltipHistory => (
             "SQL 执行历史与统计",
@@ -80,6 +95,11 @@ zql_core::define_messages! {
             "View Execution Plan (EXPLAIN)"
         ),
         TooltipManualTx => ("开启手动事务", "開啟手動交易", "Begin Manual Transaction"),
+        TooltipManualTxReadonly => (
+            "只读连接不支持开启手动事务",
+            "唯讀連線不支援開啟手動交易",
+            "Manual transactions are disabled on read-only connections"
+        ),
         TooltipCommitTx => (
             "提交手动事务 (COMMIT)",
             "提交手動交易 (COMMIT)",

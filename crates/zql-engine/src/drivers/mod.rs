@@ -118,6 +118,7 @@ pub struct ConnectParams {
     pub connect_timeout_secs: u64,
     pub driver_mode: DriverMode,
     pub drivers_dir: Option<PathBuf>,
+    pub readonly: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,19 +130,343 @@ pub struct ParsedEndpoint {
     pub params: HashMap<String, String>,
 }
 
+/// Redact inline credentials from a JDBC / native database URL before surfacing it in
+/// error messages, diagnostics, logs, or UI displays (P2-14).
+///
+/// Handles:
+/// - `scheme://user:pass@host[:port]/...` (authority only; preserves `@` in query/path)
+/// - `jdbc:oracle:thin:user/pass@//host:1521/service` and `oracle:thin:user/pass@host:1521:sid`
+/// - TNS descriptors containing `(PASSWORD=...)` / `(PWD=...)`
+/// - Query parameters (`?password=...&pwd=...`) and semicolon parameters (`;password=...;pwd=...`)
+pub fn sanitize_jdbc_url_for_display(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    // 1. Redact TNS `(PASSWORD=...)` / `(PWD=...)` pairs anywhere in the URL
+    let mut out = redact_tns_passwords(trimmed);
+
+    // 2. Redact Oracle thin `oracle:thin:<user>/<pass>@...` inline credentials
+    out = redact_oracle_thin_credentials(&out);
+
+    // 3. Redact `scheme://user:pass@host` inside the authority segment only
+    out = redact_authority_password(&out);
+
+    // 4. Redact sensitive query (`?k=v&...`) and semicolon (`;k=v;...`) parameters
+    redact_url_kv_params(&out)
+}
+
+fn is_sensitive_url_param_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "password"
+            | "passwd"
+            | "pwd"
+            | "pass"
+            | "secret"
+            | "token"
+            | "apikey"
+            | "api_key"
+            | "access_token"
+            | "auth_token"
+            | "private_key"
+            | "passphrase"
+            | "sslpassword"
+            | "truststorepassword"
+            | "keystorepassword"
+            | "client_secret"
+            | "sas_token"
+    ) || lower.ends_with("password")
+        || lower.ends_with("passwd")
+        || lower.ends_with("secret")
+        || lower.ends_with("passphrase")
+}
+
+fn redact_tns_passwords(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'(' {
+            let mut j = i + 1;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let key_start = j;
+            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let key = &input[key_start..j];
+            let mut k = j;
+            while k < len && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < len && bytes[k] == b'=' && is_sensitive_url_param_key(key) {
+                let eq_pos = k;
+                let mut v_end = eq_pos + 1;
+                while v_end < len && bytes[v_end] != b')' {
+                    v_end += 1;
+                }
+                out.push_str(&input[i..=eq_pos]);
+                out.push_str("***");
+                i = v_end;
+                continue;
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Locate the `@` separating optional Oracle `user/pass` credentials from the host/TNS target,
+/// ignoring any `@` inside `?query` / `#fragment` and allowing `@` inside the password itself.
+fn find_oracle_target_at(after_driver: &str) -> Option<usize> {
+    let pre_query = after_driver.split(['?', '#']).next().unwrap_or(after_driver);
+    pre_query.rfind('@')
+}
+
+/// Match `oracle:<driver>:` (e.g. `oracle:thin:`, `oracle:oci:`, `oracle:oci8:`) at the start of
+/// `stripped` (case-insensitive) and return the byte offset right after the second `:`.
+fn oracle_driver_prefix_len(stripped: &str) -> Option<usize> {
+    let bytes = stripped.as_bytes();
+    if bytes.len() < 8 || !stripped[..7].eq_ignore_ascii_case("oracle:") {
+        return None;
+    }
+    let mut i = 7usize;
+    let drv_start = i;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+    {
+        i += 1;
+    }
+    if i > drv_start && i < bytes.len() && bytes[i] == b':' {
+        Some(i + 1)
+    } else {
+        None
+    }
+}
+
+fn redact_oracle_thin_credentials(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let Some(pos) = lower.find("oracle:") else {
+        return input.to_string();
+    };
+    let Some(rel_end) = oracle_driver_prefix_len(&input[pos..]) else {
+        return input.to_string();
+    };
+    let cred_start = pos + rel_end;
+    let rest = &input[cred_start..];
+    // Inline form is `oracle:<drv>:user/pass@...`; `@` or `//` immediately after `:` has no inline creds
+    if rest.starts_with('@') || rest.starts_with("//") {
+        return input.to_string();
+    }
+    let Some(at_rel) = find_oracle_target_at(rest) else {
+        return input.to_string();
+    };
+    let creds = &rest[..at_rel];
+    let Some((user, _pass)) = creds.split_once('/') else {
+        return input.to_string();
+    };
+    format!(
+        "{}{user}/***{}",
+        &input[..cred_start],
+        &rest[at_rel..]
+    )
+}
+
+fn redact_authority_password(input: &str) -> String {
+    let Some(scheme_sep) = input.find("://") else {
+        return input.to_string();
+    };
+    let auth_start = scheme_sep + 3;
+    let after_scheme = &input[auth_start..];
+    let auth_end_rel = after_scheme
+        .find(['/', '?', '#', ';'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end_rel];
+    let Some((userinfo, host_part)) = authority.rsplit_once('@') else {
+        return input.to_string();
+    };
+    let Some((user, _pass)) = userinfo.split_once(':') else {
+        return input.to_string();
+    };
+    format!(
+        "{}{user}:***@{host_part}{}",
+        &input[..auth_start],
+        &after_scheme[auth_end_rel..]
+    )
+}
+
+fn redact_kv_list(segment: &str, sep: char) -> String {
+    if sep != ';' {
+        let mut out = String::with_capacity(segment.len());
+        for (idx, part) in segment.split(sep).enumerate() {
+            if idx > 0 {
+                out.push(sep);
+            }
+            if let Some((k, _v)) = part.split_once('=')
+                && is_sensitive_url_param_key(k)
+            {
+                out.push_str(k);
+                out.push_str("=***");
+            } else {
+                out.push_str(part);
+            }
+        }
+        return out;
+    }
+
+    // Semicolon-delimited JDBC properties (SQL Server / H2) may wrap values containing `;`
+    // inside `{...}` with `}}` escaping a literal `}`.
+    let bytes = segment.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut first = true;
+    while i < len {
+        let start = i;
+        let mut eq_pos: Option<usize> = None;
+        while i < len {
+            let b = bytes[i];
+            if b == b';' {
+                break;
+            }
+            if b == b'=' && eq_pos.is_none() {
+                eq_pos = Some(i);
+                i += 1;
+                if i < len && bytes[i] == b'{' {
+                    i += 1;
+                    while i < len {
+                        if bytes[i] == b'}' {
+                            if i + 1 < len && bytes[i + 1] == b'}' {
+                                i += 2;
+                            } else {
+                                i += 1;
+                                break;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            i += 1;
+        }
+        if !first {
+            out.push(';');
+        }
+        first = false;
+        let part = &segment[start..i];
+        if let Some(eq) = eq_pos
+            && is_sensitive_url_param_key(&segment[start..eq])
+        {
+            out.push_str(&segment[start..eq]);
+            out.push_str("=***");
+        } else {
+            out.push_str(part);
+        }
+        if i < len && bytes[i] == b';' {
+            i += 1;
+            if i == len {
+                out.push(';');
+            }
+        }
+    }
+    out
+}
+
+fn redact_url_kv_params(input: &str) -> String {
+    // Split optional `#fragment`
+    let (without_frag, frag) = match input.split_once('#') {
+        Some((l, r)) => (l, Some(r)),
+        None => (input, None),
+    };
+    // Split optional `?query`
+    let (before_query, query) = match without_frag.split_once('?') {
+        Some((l, r)) => (l, Some(r)),
+        None => (without_frag, None),
+    };
+
+    // Redact `;k=v` parameters in `before_query` (SQL Server, H2, etc.)
+    let sanitized_before = if let Some((head, semi_tail)) = before_query.split_once(';') {
+        format!("{head};{}", redact_kv_list(semi_tail, ';'))
+    } else {
+        before_query.to_string()
+    };
+
+    let mut out = sanitized_before;
+    if let Some(q) = query {
+        out.push('?');
+        // Redact both `&`-separated and `;`-separated parameters inside query strings
+        for (idx, amp_part) in q.split('&').enumerate() {
+            if idx > 0 {
+                out.push('&');
+            }
+            if let Some((k, _v)) = amp_part.split_once('=')
+                && is_sensitive_url_param_key(k)
+            {
+                out.push_str(k);
+                out.push_str("=***");
+            } else if amp_part.contains(';') {
+                out.push_str(&redact_kv_list(amp_part, ';'));
+            } else {
+                out.push_str(amp_part);
+            }
+        }
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+pub(crate) fn clickhouse_endpoint_uses_tls(ep: &ParsedEndpoint) -> bool {
+    let param_ssl = ep.params.iter().find(|(k, _)| {
+        k.eq_ignore_ascii_case("ssl")
+            || k.eq_ignore_ascii_case("secure")
+            || k.eq_ignore_ascii_case("use_ssl")
+    });
+    if let Some((_, v)) = param_ssl {
+        return matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        );
+    }
+    ep.scheme == "https" || ep.scheme.ends_with(":https") || ep.port == 8443
+}
+
 /// Parse common JDBC / native database URLs and rewrite `host:port` for SSH tunneling.
 pub fn parse_endpoint(db_type: DbType, raw_url: &str) -> Option<ParsedEndpoint> {
     let url = raw_url.trim();
     if url.is_empty() {
         return None;
     }
-    // Strip leading `jdbc:`
-    let stripped = url.strip_prefix("jdbc:").unwrap_or(url);
+    // Strip leading `jdbc:` (case-insensitive)
+    let stripped = if url.len() >= 5 && url[..5].eq_ignore_ascii_case("jdbc:") {
+        &url[5..]
+    } else {
+        url
+    };
 
-    // SQL Server format: `sqlserver://host:port;databaseName=db;...`
-    if let Some(rest) = stripped.strip_prefix("sqlserver://") {
+    // SQL Server format: `sqlserver://[user:pass@]host[:port];databaseName=db;...`
+    if stripped.len() >= 12 && stripped[..12].eq_ignore_ascii_case("sqlserver://") {
+        let rest = &stripped[12..];
         let mut parts = rest.split(';');
-        let host_port = parts.next().unwrap_or("localhost");
+        let raw_authority = parts.next().unwrap_or("localhost");
+        let host_port = raw_authority
+            .rsplit_once('@')
+            .map(|(_, hp)| hp)
+            .unwrap_or(raw_authority);
         let (host, port) = split_host_port(host_port, 1433);
         let mut params = HashMap::new();
         let mut database = String::new();
@@ -164,36 +489,71 @@ pub fn parse_endpoint(db_type: DbType, raw_url: &str) -> Option<ParsedEndpoint> 
         });
     }
 
-    // Oracle thin format: `oracle:thin:@//host:port/service` or `oracle:thin:@host:port:sid`
-    if let Some(rest) = stripped.strip_prefix("oracle:thin:@") {
-        let cleaned = rest.strip_prefix("//").unwrap_or(rest);
-        let (host_port, db) = if let Some((hp, svc)) = cleaned.split_once('/') {
-            (hp, svc.to_string())
-        } else {
-            let mut segs = cleaned.splitn(3, ':');
-            let h = segs.next().unwrap_or("localhost");
-            let p = segs.next().unwrap_or("1521");
-            let s = segs.next().unwrap_or("");
+    // Oracle thin / oci format:
+    // `oracle:<drv>:[user/pass]@//host[:port]/service[?k=v]` or `oracle:<drv>:[user/pass]@host:port:sid`
+    if let Some(prefix_len) = oracle_driver_prefix_len(stripped) {
+        let after_drv = &stripped[prefix_len..];
+        let at_pos = find_oracle_target_at(after_drv)?;
+        let after_at = &after_drv[at_pos + 1..];
+        let trimmed_target = after_at.trim();
+        // TNS descriptor `(DESCRIPTION=...)` cannot be parsed as a simple host:port
+        if trimmed_target.starts_with('(') {
+            return None;
+        }
+        let (target_no_query, query_part) = match trimmed_target.split_once('?') {
+            Some((t, q)) => (t, Some(q)),
+            None => (trimmed_target, None),
+        };
+        let mut params = HashMap::new();
+        if let Some(q) = query_part {
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    params.insert(k.to_string(), v.to_string());
+                }
+            }
+        }
+        let cleaned = target_no_query.strip_prefix("//").unwrap_or(target_no_query);
+        if let Some((host_port, svc)) = cleaned.split_once('/') {
+            let (host, port) = split_host_port(host_port, 1521);
             return Some(ParsedEndpoint {
                 scheme: "oracle".into(),
-                host: h.to_string(),
-                port: p.parse().unwrap_or(1521),
-                database: s.to_string(),
-                params: HashMap::new(),
+                host,
+                port,
+                database: svc.to_string(),
+                params,
             });
-        };
-        let (host, port) = split_host_port(host_port, 1521);
+        }
+        // `host:port:sid` or `[ipv6]:port:sid`
+        if cleaned.starts_with('[')
+            && let Some(close) = cleaned.find(']')
+        {
+            let host = cleaned[1..close].to_string();
+            let rest = cleaned[close + 1..].strip_prefix(':').unwrap_or("");
+            let (p_str, sid) = rest.split_once(':').unwrap_or((rest, ""));
+            return Some(ParsedEndpoint {
+                scheme: "oracle".into(),
+                host,
+                port: p_str.parse().unwrap_or(1521),
+                database: sid.to_string(),
+                params,
+            });
+        }
+        let mut segs = cleaned.splitn(3, ':');
+        let h = segs.next().unwrap_or("localhost");
+        let p = segs.next().unwrap_or("1521");
+        let s = segs.next().unwrap_or("");
         return Some(ParsedEndpoint {
             scheme: "oracle".into(),
-            host,
-            port,
-            database: db,
-            params: HashMap::new(),
+            host: h.to_string(),
+            port: p.parse().unwrap_or(1521),
+            database: s.to_string(),
+            params,
         });
     }
 
-    // Generic `scheme://[user:pass@]host[:port][/db][?k=v&...]`
+    // Generic `scheme://[user:pass@]host[:port][/db][?k=v&...][#frag]`
     let (scheme, after_scheme) = stripped.split_once("://")?;
+    let scheme_lower = scheme.to_ascii_lowercase();
     let default_port = match db_type {
         DbType::PostgreSql => 5432,
         DbType::MySql | DbType::MariaDb => 3306,
@@ -201,23 +561,37 @@ pub fn parse_endpoint(db_type: DbType, raw_url: &str) -> Option<ParsedEndpoint> 
         DbType::SqlServer => 1433,
         DbType::Oracle => 1521,
         DbType::Dameng => 5236,
-        DbType::ClickHouse => 8123,
+        DbType::ClickHouse => {
+            if scheme_lower == "https" || scheme_lower.ends_with(":https") {
+                8443
+            } else {
+                8123
+            }
+        }
         DbType::H2 => 5435,
         DbType::Sqlite => 0,
     };
-    let after_auth = after_scheme
+
+    // Strip optional `#fragment`
+    let after_scheme = after_scheme.split('#').next().unwrap_or(after_scheme);
+    // Isolate authority BEFORE searching for `@` so `@` in query params or paths is never misinterpreted (P1-13)
+    let auth_end = after_scheme
+        .find(['/', '?'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    let tail = &after_scheme[auth_end..];
+
+    let host_port = authority
         .rsplit_once('@')
-        .map(|(_, r)| r)
-        .unwrap_or(after_scheme);
-    let (path_part, query_part) = after_auth
-        .split_once('?')
-        .map(|(p, q)| (p, Some(q)))
-        .unwrap_or((after_auth, None));
-    let (host_port, database) = path_part
-        .split_once('/')
-        .map(|(hp, db)| (hp, db.to_string()))
-        .unwrap_or((path_part, String::new()));
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
     let (host, port) = split_host_port(host_port, default_port);
+
+    let (path_part, query_part) = match tail.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (tail, None),
+    };
+    let database = path_part.strip_prefix('/').unwrap_or(path_part).to_string();
 
     let mut params = HashMap::new();
     if let Some(q) = query_part {
@@ -229,7 +603,7 @@ pub fn parse_endpoint(db_type: DbType, raw_url: &str) -> Option<ParsedEndpoint> 
     }
 
     Some(ParsedEndpoint {
-        scheme: scheme.to_ascii_lowercase(),
+        scheme: scheme_lower,
         host,
         port,
         database,
@@ -237,28 +611,141 @@ pub fn parse_endpoint(db_type: DbType, raw_url: &str) -> Option<ParsedEndpoint> 
     })
 }
 
-/// Rewrite the `host:port` inside a JDBC/native URL to point at a local SSH tunnel port.
+/// Structurally rewrite ONLY the authority `host[:port]` inside a JDBC/native URL to point at a
+/// local SSH tunnel port (`127.0.0.1:<local_port>`), without mutating scheme names, userinfo,
+/// IPv6 brackets, or query parameters containing `@` (P1-13).
 pub fn rewrite_url_for_tunnel(db_type: DbType, raw_url: &str, local_port: u16) -> String {
-    let Some(ep) = parse_endpoint(db_type, raw_url) else {
+    let trimmed = raw_url.trim();
+    let Some(ep) = parse_endpoint(db_type, trimmed) else {
         return raw_url.to_string();
     };
-    let needle_with_port = format!("{}:{}", ep.host, ep.port);
     let replacement = format!("127.0.0.1:{local_port}");
-    if raw_url.contains(&needle_with_port) {
-        raw_url.replacen(&needle_with_port, &replacement, 1)
-    } else if !ep.host.is_empty() && raw_url.contains(&ep.host) {
-        raw_url.replacen(&ep.host, &replacement, 1)
+    let (jdbc_prefix, stripped) = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("jdbc:") {
+        (&trimmed[..5], &trimmed[5..])
     } else {
-        raw_url.to_string()
+        ("", trimmed)
+    };
+
+    // 1. SQL Server: `[jdbc:]sqlserver://[userinfo@]host[:port][;params...]`
+    if stripped.len() >= 12 && stripped[..12].eq_ignore_ascii_case("sqlserver://") {
+        let scheme_part = &stripped[..12];
+        let rest = &stripped[12..];
+        let (first_seg, semi_tail) = match rest.split_once(';') {
+            Some((f, t)) => (f, Some(t)),
+            None => (rest, None),
+        };
+        let userinfo_prefix = first_seg
+            .rsplit_once('@')
+            .map(|(u, _)| format!("{u}@"))
+            .unwrap_or_default();
+        return match semi_tail {
+            Some(tail) => format!("{jdbc_prefix}{scheme_part}{userinfo_prefix}{replacement};{tail}"),
+            None => format!("{jdbc_prefix}{scheme_part}{userinfo_prefix}{replacement}"),
+        };
     }
+
+    // 2. Oracle thin / oci: `[jdbc:]oracle:<drv>:[user/pass]@[//]host[:port][/service|:sid][?query]`
+    if let Some(prefix_len) = oracle_driver_prefix_len(stripped) {
+        let after_drv = &stripped[prefix_len..];
+        if let Some(at_pos) = find_oracle_target_at(after_drv) {
+            let prefix_up_to_at = &stripped[..prefix_len + at_pos + 1];
+            let target = &after_drv[at_pos + 1..];
+            let (target_no_query, query_suffix) = match target.find('?') {
+                Some(q) => (&target[..q], &target[q..]),
+                None => (target, ""),
+            };
+            let (slash_prefix, cleaned) = match target_no_query.strip_prefix("//") {
+                Some(c) => ("//", c),
+                None => ("", target_no_query),
+            };
+            if let Some(svc_pos) = cleaned.find('/') {
+                let svc_suffix = &cleaned[svc_pos..];
+                return format!(
+                    "{jdbc_prefix}{prefix_up_to_at}{slash_prefix}{replacement}{svc_suffix}{query_suffix}"
+                );
+            }
+            // `host:port:sid` or `[ipv6]:port:sid`
+            let sid_suffix = if cleaned.starts_with('[') {
+                cleaned
+                    .find(']')
+                    .and_then(|close| cleaned[close + 1..].strip_prefix(':'))
+                    .and_then(|rest| rest.find(':').map(|p| &rest[p..]))
+                    .unwrap_or("")
+            } else {
+                let mut iter = cleaned.splitn(3, ':');
+                let _h = iter.next();
+                let _p = iter.next();
+                match iter.next() {
+                    Some(sid) if !sid.is_empty() => {
+                        return format!(
+                            "{jdbc_prefix}{prefix_up_to_at}{slash_prefix}{replacement}:{sid}{query_suffix}"
+                        );
+                    }
+                    _ => "",
+                }
+            };
+            return format!(
+                "{jdbc_prefix}{prefix_up_to_at}{slash_prefix}{replacement}{sid_suffix}{query_suffix}"
+            );
+        }
+    }
+
+    // 3. Generic `[jdbc:]scheme://[userinfo@]host[:port][/path][?query][#frag]`
+    if let Some(scheme_sep) = stripped.find("://") {
+        let orig_scheme = &stripped[..scheme_sep];
+        let after_scheme = &stripped[scheme_sep + 3..];
+        let auth_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..auth_end];
+        let tail = &after_scheme[auth_end..];
+        let userinfo_prefix = authority
+            .rsplit_once('@')
+            .map(|(u, _)| format!("{u}@"))
+            .unwrap_or_default();
+
+        // Preserve ClickHouse TLS intent when port 8443 is rewritten to an ephemeral local port (P1-13)
+        let effective_scheme: std::borrow::Cow<'_, str> =
+            if db_type == DbType::ClickHouse && clickhouse_endpoint_uses_tls(&ep) {
+                let lower = orig_scheme.to_ascii_lowercase();
+                if lower == "https" || lower.ends_with(":https") {
+                    std::borrow::Cow::Borrowed(orig_scheme)
+                } else if lower == "http" {
+                    std::borrow::Cow::Borrowed("https")
+                } else if lower == "clickhouse:http" || lower == "clickhouse" {
+                    std::borrow::Cow::Borrowed("clickhouse:https")
+                } else {
+                    std::borrow::Cow::Owned(format!("{orig_scheme}:https"))
+                }
+            } else {
+                std::borrow::Cow::Borrowed(orig_scheme)
+            };
+
+        return format!("{jdbc_prefix}{effective_scheme}://{userinfo_prefix}{replacement}{tail}");
+    }
+
+    raw_url.to_string()
 }
 
 fn split_host_port(hp: &str, default_port: u16) -> (String, u16) {
-    if let Some((h, p)) = hp.rsplit_once(':')
-        && let Ok(port) = p.parse::<u16>() {
-            return (h.trim_matches(['[', ']']).to_string(), port);
-        }
-    (hp.trim_matches(['[', ']']).to_string(), default_port)
+    let trimmed = hp.trim();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some(close) = rest.find(']')
+    {
+        let host = rest[..close].to_string();
+        let after = &rest[close + 1..];
+        let port = after
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        return (host, port);
+    }
+    if let Some((h, p)) = trimmed.rsplit_once(':')
+        && let Ok(port) = p.parse::<u16>()
+    {
+        return (h.to_string(), port);
+    }
+    (trimmed.trim_matches(['[', ']']).to_string(), default_port)
 }
 
 /// Batch payload streamed from [`DbSession::query_batches`].
@@ -712,6 +1199,13 @@ pub async fn open_session(params: &ConnectParams) -> ZqlResult<Arc<dyn DbSession
         ),
     };
 
+    if matches!(
+        params.db_type,
+        DbType::OceanBaseMySql | DbType::OceanBaseOracle
+    ) {
+        verify_oceanbase_compatibility_mode(params.db_type, session.as_ref()).await?;
+    }
+
     if let Some(init_sql) = params.init_sql.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         for span in SqlSplitter::split_for_classification(init_sql, params.db_type) {
             let stmt = span.sql.as_str();
@@ -752,6 +1246,145 @@ pub(crate) fn encode_hex_prefixed(prefix: &str, bytes: &[u8]) -> String {
     out.push_str(prefix);
     encode_hex_into(&mut out, bytes);
     out
+}
+
+/// Verify that an OceanBase connection's selected compatibility mode (`OceanBaseMySql` vs
+/// `OceanBaseOracle`) matches the actual target tenant compatibility mode (R-12).
+pub(crate) async fn verify_oceanbase_compatibility_mode(
+    db_type: DbType,
+    session: &dyn DbSession,
+) -> ZqlResult<()> {
+    fn extract_mode_value(res: &RawQueryResult) -> Option<String> {
+        let row = res.rows.first()?;
+        // `SHOW VARIABLES LIKE ...` returns `(Variable_name, Value)`; single-col queries return `(Value,)`
+        let cell = if row.len() >= 2 { row.get(1) } else { row.first() }?;
+        if cell.is_null() {
+            return None;
+        }
+        let val = cell.as_display_string().trim().to_ascii_uppercase();
+        (!val.is_empty()).then_some(val)
+    }
+
+    match db_type {
+        DbType::OceanBaseMySql => {
+            match session
+                .execute_query(
+                    "SHOW VARIABLES LIKE 'ob_compatibility_mode'",
+                    &[],
+                    5,
+                    5,
+                    CancellationToken::new(),
+                )
+                .await
+            {
+                Ok(res) => {
+                    if let Some(mode) = extract_mode_value(&res)
+                        && mode.contains("ORACLE")
+                    {
+                        return Err(ZqlError::new(
+                            400,
+                            zql_core::ErrorCode::ConnectionTestFailed,
+                            crate::i18n::drivers::format_oceanbase_mode_mismatch(
+                                DbType::OceanBaseMySql,
+                                "ORACLE",
+                            ),
+                        ));
+                    }
+                }
+                Err(err) => {
+                    let upper = err.message.to_ascii_uppercase();
+                    if upper.contains("ORA-") || upper.contains("OBE-") {
+                        // Confirm whether the target tenant responds to Oracle compatibility probes
+                        if let Ok(res) = session
+                            .execute_query(
+                                "SELECT COMPATIBILITY_MODE FROM DBA_OB_TENANTS WHERE TENANT_NAME = SYS_CONTEXT('USERENV', 'CON_NAME')",
+                                &[],
+                                1,
+                                5,
+                                CancellationToken::new(),
+                            )
+                            .await
+                            && let Some(mode) = extract_mode_value(&res)
+                            && mode.contains("ORACLE")
+                        {
+                            return Err(ZqlError::new(
+                                400,
+                                zql_core::ErrorCode::ConnectionTestFailed,
+                                crate::i18n::drivers::format_oceanbase_mode_mismatch(
+                                    DbType::OceanBaseMySql,
+                                    "ORACLE",
+                                ),
+                            ));
+                        }
+                        if session
+                            .execute_query("SELECT 1 FROM DUAL", &[], 1, 5, CancellationToken::new())
+                            .await
+                            .is_ok()
+                        {
+                            return Err(ZqlError::new(
+                                400,
+                                zql_core::ErrorCode::ConnectionTestFailed,
+                                crate::i18n::drivers::format_oceanbase_mode_mismatch(
+                                    DbType::OceanBaseMySql,
+                                    "ORACLE",
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        DbType::OceanBaseOracle => {
+            for probe_sql in [
+                "SELECT COMPATIBILITY_MODE FROM DBA_OB_TENANTS WHERE TENANT_NAME = SYS_CONTEXT('USERENV', 'CON_NAME')",
+                "SELECT VALUE FROM V$OB_PARAMETERS WHERE NAME = 'ob_compatibility_mode'",
+            ] {
+                if let Ok(res) = session
+                    .execute_query(probe_sql, &[], 5, 5, CancellationToken::new())
+                    .await
+                    && let Some(mode) = extract_mode_value(&res)
+                {
+                    if mode.contains("MYSQL") {
+                        return Err(ZqlError::new(
+                            400,
+                            zql_core::ErrorCode::ConnectionTestFailed,
+                            crate::i18n::drivers::format_oceanbase_mode_mismatch(
+                                DbType::OceanBaseOracle,
+                                "MYSQL",
+                            ),
+                        ));
+                    }
+                    if mode.contains("ORACLE") {
+                        return Ok(());
+                    }
+                }
+            }
+            // Fallback: if Oracle dictionary views lacked privileges or failed because target is MySQL tenant
+            if let Ok(res) = session
+                .execute_query(
+                    "SHOW VARIABLES LIKE 'ob_compatibility_mode'",
+                    &[],
+                    5,
+                    5,
+                    CancellationToken::new(),
+                )
+                .await
+                && let Some(mode) = extract_mode_value(&res)
+                && mode.contains("MYSQL")
+            {
+                return Err(ZqlError::new(
+                    400,
+                    zql_core::ErrorCode::ConnectionTestFailed,
+                    crate::i18n::drivers::format_oceanbase_mode_mismatch(
+                        DbType::OceanBaseOracle,
+                        "MYSQL",
+                    ),
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[allow(deprecated)]
@@ -836,6 +1469,7 @@ mod tests {
             connect_timeout_secs: 5,
             driver_mode: DriverMode::Native,
             drivers_dir: None,
+            readonly: false,
         };
         let sess = open_session(&sqlite_params).await.unwrap();
         let res = sess
@@ -884,6 +1518,7 @@ mod tests {
                 connect_timeout_secs: 5,
                 driver_mode: DriverMode::Native,
                 drivers_dir: None,
+                readonly: false,
             };
             let err = match open_session(&params).await {
                 Ok(_) => panic!("expected 501 for disabled {db_type:?}"),
@@ -902,6 +1537,278 @@ mod tests {
                     .and_then(|v| v.as_str()),
                 Some(expected_feature)
             );
+        }
+    }
+
+    #[test]
+    fn parses_and_rewrites_edge_case_urls_without_breaking_scheme_ipv6_or_query_at() {
+        // Hostname matching scheme substring must not corrupt scheme (P1-13)
+        assert_eq!(
+            rewrite_url_for_tunnel(DbType::PostgreSql, "jdbc:postgresql://postgres/app", 40123),
+            "jdbc:postgresql://127.0.0.1:40123/app"
+        );
+        assert_eq!(
+            rewrite_url_for_tunnel(DbType::MySql, "jdbc:mysql://mysql/app", 40124),
+            "jdbc:mysql://127.0.0.1:40124/app"
+        );
+        // IPv6 host must not leave dangling brackets
+        let ipv6 = parse_endpoint(DbType::PostgreSql, "jdbc:postgresql://[::1]:5432/prod").unwrap();
+        assert_eq!(ipv6.host, "::1");
+        assert_eq!(ipv6.port, 5432);
+        assert_eq!(
+            rewrite_url_for_tunnel(DbType::PostgreSql, "jdbc:postgresql://[::1]:5432/prod", 40125),
+            "jdbc:postgresql://127.0.0.1:40125/prod"
+        );
+        // `@` in query parameters must not split authority (P1-13)
+        let with_query_at = parse_endpoint(
+            DbType::PostgreSql,
+            "jdbc:postgresql://db.internal:5432/prod?applicationName=ops@corp",
+        )
+        .unwrap();
+        assert_eq!(with_query_at.host, "db.internal");
+        assert_eq!(with_query_at.port, 5432);
+        assert_eq!(with_query_at.database, "prod");
+        assert_eq!(
+            with_query_at.params.get("applicationName").map(String::as_str),
+            Some("ops@corp")
+        );
+        assert_eq!(
+            rewrite_url_for_tunnel(
+                DbType::PostgreSql,
+                "jdbc:postgresql://user:pass@postgres/prod?applicationName=ops@corp",
+                40126
+            ),
+            "jdbc:postgresql://user:pass@127.0.0.1:40126/prod?applicationName=ops@corp"
+        );
+        // ClickHouse HTTPS via `jdbc:clickhouse:https://` and via port 8443 over SSH tunnel (P1-13)
+        let ch_https = parse_endpoint(
+            DbType::ClickHouse,
+            "jdbc:clickhouse:https://ch.internal/analytics",
+        )
+        .unwrap();
+        assert_eq!(ch_https.scheme, "clickhouse:https");
+        assert_eq!(ch_https.port, 8443);
+        assert!(clickhouse_endpoint_uses_tls(&ch_https));
+
+        let ch_tunnel_8443 = rewrite_url_for_tunnel(
+            DbType::ClickHouse,
+            "jdbc:clickhouse://ch.internal:8443/analytics",
+            40127,
+        );
+        assert_eq!(ch_tunnel_8443, "jdbc:clickhouse:https://127.0.0.1:40127/analytics");
+        let ch_tunnel_ep = parse_endpoint(DbType::ClickHouse, &ch_tunnel_8443).unwrap();
+        assert!(clickhouse_endpoint_uses_tls(&ch_tunnel_ep));
+    }
+
+    #[test]
+    fn sanitizes_jdbc_url_credentials_across_all_supported_formats() {
+        assert_eq!(
+            sanitize_jdbc_url_for_display(
+                "jdbc:postgresql://alice:s3cr3t@db.local:5432/app?sslmode=require&password=xyz"
+            ),
+            "jdbc:postgresql://alice:***@db.local:5432/app?sslmode=require&password=***"
+        );
+        assert_eq!(
+            sanitize_jdbc_url_for_display(
+                "jdbc:sqlserver://sa:p@ss@mssql.local:1433;databaseName=erp;Password={top;s}}ecret};encrypt=true"
+            ),
+            "jdbc:sqlserver://sa:***@mssql.local:1433;databaseName=erp;Password=***;encrypt=true"
+        );
+        assert_eq!(
+            sanitize_jdbc_url_for_display("jdbc:oracle:thin:scott/p@ss@//ora.local:1521/ORCLPDB1"),
+            "jdbc:oracle:thin:scott/***@//ora.local:1521/ORCLPDB1"
+        );
+        assert_eq!(
+            sanitize_jdbc_url_for_display("jdbc:oracle:oci:scott/Secret99@//ora.local:1521/orcl"),
+            "jdbc:oracle:oci:scott/***@//ora.local:1521/orcl"
+        );
+        assert_eq!(
+            sanitize_jdbc_url_for_display(
+                "jdbc:mysql://host:3306/db?useSSL=false;password=LeakMe99&foo=1"
+            ),
+            "jdbc:mysql://host:3306/db?useSSL=false;password=***&foo=1"
+        );
+        // Oracle tunnel endpoint parsing & rewrite when password itself contains `@`
+        let ora_at = parse_endpoint(
+            DbType::Oracle,
+            "jdbc:oracle:thin:scott/p@ss@//ora.local:1521/ORCLPDB1?app=ops@corp",
+        )
+        .unwrap();
+        assert_eq!(ora_at.host, "ora.local");
+        assert_eq!(ora_at.port, 1521);
+        assert_eq!(ora_at.database, "ORCLPDB1");
+        assert_eq!(
+            rewrite_url_for_tunnel(
+                DbType::Oracle,
+                "jdbc:oracle:thin:scott/p@ss@//ora.local:1521/ORCLPDB1?app=ops@corp",
+                40128
+            ),
+            "jdbc:oracle:thin:scott/p@ss@//127.0.0.1:40128/ORCLPDB1?app=ops@corp"
+        );
+        assert_eq!(
+            sanitize_jdbc_url_for_display("jdbc:oracle:thin:scott/tiger@//ora.local:1521/ORCLPDB1"),
+            "jdbc:oracle:thin:scott/***@//ora.local:1521/ORCLPDB1"
+        );
+        assert_eq!(
+            sanitize_jdbc_url_for_display(
+                "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(HOST=ora)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=orcl)(PASSWORD=mySecret)))"
+            ),
+            "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(HOST=ora)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=orcl)(PASSWORD=***)))"
+        );
+        assert_eq!(
+            sanitize_jdbc_url_for_display("jdbc:mysql://host:3306/db?pwd=123&applicationName=ops@corp"),
+            "jdbc:mysql://host:3306/db?pwd=***&applicationName=ops@corp"
+        );
+        assert_eq!(
+            sanitize_jdbc_url_for_display("jdbc:h2:mem:test;USER=sa;PASSWORD=secret"),
+            "jdbc:h2:mem:test;USER=sa;PASSWORD=***"
+        );
+    }
+
+    #[tokio::test]
+    async fn oceanbase_compatibility_mode_probe_rejects_mismatched_tenant() {
+        struct MockObSession {
+            ob_mode: &'static str,
+        }
+
+        #[async_trait]
+        impl DbSession for MockObSession {
+            async fn ping(&self) -> ZqlResult<()> { Ok(()) }
+            async fn server_info(&self) -> ZqlResult<DatabaseServerInfo> {
+                Ok(DatabaseServerInfo {
+                    db_type: DbType::OceanBaseMySql,
+                    product_name: "OceanBase".into(),
+                    product_version: "4.2".into(),
+                    driver_name: "mock".into(),
+                    current_namespace: None,
+                    current_user: None,
+                })
+            }
+            async fn execute_query(
+                &self,
+                sql: &str,
+                _params: &[CellValue],
+                _max_rows: usize,
+                _timeout_secs: u64,
+                _cancel: CancellationToken,
+            ) -> ZqlResult<RawQueryResult> {
+                if sql.contains("ob_compatibility_mode") || sql.contains("DBA_OB_TENANTS") {
+                    let row = if sql.starts_with("SHOW ") {
+                        vec![
+                            CellValue::String("ob_compatibility_mode".into()),
+                            CellValue::String(self.ob_mode.into()),
+                        ]
+                    } else {
+                        vec![CellValue::String(self.ob_mode.into())]
+                    };
+                    return Ok(RawQueryResult {
+                        rows: CellRows::from(vec![row]),
+                        ..Default::default()
+                    });
+                }
+                Ok(RawQueryResult::default())
+            }
+            async fn execute_update(&self, _sql: &str, _params: &[CellValue], _t: u64, _c: CancellationToken) -> ZqlResult<i64> { Ok(0) }
+            async fn begin_transaction(&self) -> ZqlResult<()> { Ok(()) }
+            async fn commit_transaction(&self) -> ZqlResult<()> { Ok(()) }
+            async fn rollback_transaction(&self) -> ZqlResult<()> { Ok(()) }
+            async fn current_namespace(&self) -> ZqlResult<Option<String>> { Ok(None) }
+            async fn activate_namespace(&self, _ns: &str) -> ZqlResult<()> { Ok(()) }
+            async fn list_namespaces(&self) -> ZqlResult<Vec<String>> { Ok(vec![]) }
+            async fn list_objects(&self, _ns: Option<&str>) -> ZqlResult<Vec<RawObjectSummary>> { Ok(vec![]) }
+            async fn inspect_columns(&self, _ns: Option<&str>, _t: &str) -> ZqlResult<Vec<ColumnInfo>> { Ok(vec![]) }
+            async fn inspect_indexes(&self, _ns: Option<&str>, _t: &str) -> ZqlResult<Vec<IndexInfo>> { Ok(vec![]) }
+            async fn inspect_foreign_keys(&self, _ns: Option<&str>, _t: &str) -> ZqlResult<Vec<ForeignKeyInfo>> { Ok(vec![]) }
+            async fn inspect_ddl(&self, _ns: Option<&str>, _o: &str) -> ZqlResult<Option<String>> { Ok(None) }
+        }
+
+        let oracle_tenant = MockObSession { ob_mode: "oracle" };
+        let mysql_tenant = MockObSession { ob_mode: "mysql" };
+
+        assert!(verify_oceanbase_compatibility_mode(DbType::OceanBaseMySql, &mysql_tenant).await.is_ok());
+        assert!(verify_oceanbase_compatibility_mode(DbType::OceanBaseOracle, &oracle_tenant).await.is_ok());
+
+        let err1 = verify_oceanbase_compatibility_mode(DbType::OceanBaseMySql, &oracle_tenant)
+            .await
+            .unwrap_err();
+        assert_eq!(err1.code, zql_core::ErrorCode::ConnectionTestFailed);
+        assert!(err1.message.contains("ORACLE"));
+
+        let err2 = verify_oceanbase_compatibility_mode(DbType::OceanBaseOracle, &mysql_tenant)
+            .await
+            .unwrap_err();
+        assert_eq!(err2.code, zql_core::ErrorCode::ConnectionTestFailed);
+        assert!(err2.message.contains("MYSQL"));
+    }
+
+    #[cfg(any(
+        feature = "driver-postgres",
+        feature = "driver-mysql",
+        feature = "driver-mssql",
+        feature = "driver-clickhouse"
+    ))]
+    #[tokio::test]
+    async fn driver_url_parse_errors_redact_inline_passwords() {
+        let secret = "S3cr3tPass!99";
+        let mk = |db_type: DbType, jdbc_url: String| ConnectParams {
+            db_type,
+            jdbc_url,
+            username: "admin".into(),
+            password: String::new(),
+            default_schema: None,
+            init_sql: None,
+            connect_timeout_secs: 2,
+            driver_mode: zql_core::DriverMode::Native,
+            drivers_dir: None,
+            readonly: false,
+        };
+
+        #[cfg(feature = "driver-postgres")]
+        {
+            let pg_err = postgres::PostgresSession::connect(&mk(
+                DbType::PostgreSql,
+                format!("jdbc:postgresql://admin:{secret}@:notaport/db?password={secret}"),
+            ))
+            .await
+            .err()
+            .unwrap();
+            assert!(!pg_err.message.contains(secret), "pg leaked: {}", pg_err.message);
+        }
+
+        #[cfg(feature = "driver-mysql")]
+        {
+            let mysql_err = mysql::MySqlSession::connect(&mk(
+                DbType::MySql,
+                format!("jdbc:mysql://admin:{secret}@:notaport/db?password={secret}"),
+            ))
+            .await
+            .err()
+            .unwrap();
+            assert!(!mysql_err.message.contains(secret), "mysql leaked: {}", mysql_err.message);
+        }
+
+        #[cfg(feature = "driver-mssql")]
+        {
+            let mssql_err = mssql::MsSqlSession::connect(&mk(
+                DbType::SqlServer,
+                format!("jdbc:sqlserver://:notaport;user=sa;password={secret}"),
+            ))
+            .await
+            .err()
+            .unwrap();
+            assert!(!mssql_err.message.contains(secret), "mssql leaked: {}", mssql_err.message);
+        }
+
+        #[cfg(feature = "driver-clickhouse")]
+        {
+            let ch_err = clickhouse::ClickHouseSession::connect(&mk(
+                DbType::ClickHouse,
+                format!("jdbc:clickhouse://admin:{secret}@:notaport/default?password={secret}"),
+            ))
+            .await
+            .err()
+            .unwrap();
+            assert!(!ch_err.message.contains(secret), "clickhouse leaked: {}", ch_err.message);
         }
     }
 }

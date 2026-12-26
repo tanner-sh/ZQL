@@ -1,7 +1,7 @@
 use crate::i18n::backup::{self, BackupMsg};
 use crate::runtime::{
     delete_backup_history, ensure_production_confirmation, list_restore_jobs, request_confirmation,
-    run_on_tokio, update_weak,
+    run_on_tokio, run_on_tokio_result, update_weak,
 };
 use crate::select_item::PlainSelectItem;
 use gpui_kit::{
@@ -10,7 +10,7 @@ use gpui_kit::{
     UniformListScrollHandle, Window,
     assets::IconName,
     component::{
-        IndexPath, Sizable as _,
+        Disableable as _, Icon, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -25,10 +25,10 @@ use gpui_kit::{
 };
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zql_core::i18n::{Locale, current_locale};
-use zql_core::{BackupTask, DbType, ErrorCode, RestoreConflictMode};
+use zql_core::{BackupTask, DbType, ErrorCode, RestoreConflictMode, ZqlError, ZqlResult};
 use zql_ops::{
     AppServices, BackupStorageRegistry, BackupVerificationResponse, NativeToolsResponse,
     RestoreNativeOptions, RestorePreflightResponse, RestoreStartRequest,
@@ -39,7 +39,7 @@ use zql_store::{
     StorageProfileRequest, StorageProfileSecrets,
 };
 use zql_ui_shell::{
-    AppState, CONTROL_MD, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, FONT_XS,
+    AppState, CONTROL_MD, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_SM,
     MGMT_CONTENT_MAX_W, PanelEmpty, PanelLoading, ROW_LIST_TWO_LINE, SPACE_2XS, SPACE_LG, SPACE_MD,
     SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption, SelectTone, ThemeTokens,
     ToneSelectItem, WorkbenchEvent, active_mono_font, callout_box, callout_row, centered_content,
@@ -50,6 +50,277 @@ use zql_ui_shell::{
 };
 
 const STORAGE_PROTOCOL_OPTIONS: &[&str] = &["SFTP", "FTP", "SMB", "NFS"];
+
+const COMMON_IANA_TIMEZONES: &[&str] = &[
+    "UTC",
+    "Asia/Shanghai",
+    "Asia/Hong_Kong",
+    "Asia/Taipei",
+    "Asia/Tokyo",
+    "Asia/Seoul",
+    "Asia/Singapore",
+    "Asia/Kolkata",
+    "Europe/London",
+    "Europe/Berlin",
+    "Europe/Paris",
+    "America/New_York",
+    "America/Chicago",
+    "America/Denver",
+    "America/Los_Angeles",
+    "America/Sao_Paulo",
+    "Australia/Sydney",
+];
+
+/// Best-effort detection of the host OS IANA timezone name (falls back to `"UTC"`).
+pub fn detect_local_iana_timezone() -> String {
+    if let Ok(tz) = std::env::var("TZ") {
+        let trimmed = tz.trim().trim_start_matches(':');
+        if !trimmed.is_empty() && (trimmed == "UTC" || trimmed.contains('/')) {
+            return trimmed.to_string();
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(link) = std::fs::read_link("/etc/localtime") {
+            let link_str = link.to_string_lossy();
+            if let Some((_, zone)) = link_str.split_once("zoneinfo/") {
+                let z = zone.trim_matches('/');
+                if !z.is_empty() {
+                    return z.to_string();
+                }
+            }
+        }
+        if let Ok(content) = std::fs::read_to_string("/etc/timezone") {
+            let z = content.trim();
+            if !z.is_empty() {
+                return z.to_string();
+            }
+        }
+    }
+    "UTC".to_string()
+}
+
+/// Build searchable IANA timezone dropdown options, prioritizing OS local timezone and preserving
+/// any custom IANA value from an edited task.
+pub(crate) fn build_schedule_timezone_items(
+    local_tz: &str,
+    extra_tz: Option<&str>,
+    locale: Locale,
+) -> Vec<PlainSelectItem<String>> {
+    let mut seen = Vec::new();
+    let mut items = Vec::new();
+    let local_trimmed = local_tz.trim();
+    if !local_trimmed.is_empty() {
+        seen.push(local_trimmed.to_string());
+        items.push(PlainSelectItem::new(
+            local_trimmed.to_string(),
+            backup::format_tz_local_label(local_trimmed, locale),
+        ));
+    }
+    if let Some(custom) = extra_tz.map(str::trim).filter(|s| !s.is_empty())
+        && !seen.iter().any(|s| s == custom)
+    {
+        seen.push(custom.to_string());
+        items.push(PlainSelectItem::new(custom.to_string(), custom.to_string()));
+    }
+    for &tz in COMMON_IANA_TIMEZONES {
+        if !seen.iter().any(|s| s == tz) {
+            seen.push(tz.to_string());
+            items.push(PlainSelectItem::new(tz.to_string(), tz));
+        }
+    }
+    items
+}
+
+/// Parse optional positive integer `retention_count` (`> 0`) from form text with localized error.
+pub fn parse_retention_count_for(raw: &str, locale: Locale) -> Result<Option<i32>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<i32>()
+        .ok()
+        .filter(|&c| c > 0)
+        .map(Some)
+        .ok_or_else(|| BackupMsg::ErrRetentionCountPositive.get(locale).into())
+}
+
+/// Pure helper resolving per-task retention days strictly from persisted task map (with optional
+/// global env fallback) — NEVER reading an unrelated form input box (`P1-07`).
+pub(crate) fn resolve_task_retention_days(
+    task_map: &HashMap<i64, u32>,
+    task_id: i64,
+    env_fallback: Option<u32>,
+) -> Option<u32> {
+    task_map
+        .get(&task_id)
+        .copied()
+        .filter(|&d| d > 0)
+        .or_else(|| env_fallback.filter(|&d| d > 0))
+}
+
+fn retention_days_store_path(store: &zql_store::Store) -> PathBuf {
+    store.home().data_dir().join("backup-retention-days.json")
+}
+
+pub(crate) fn load_retention_days_store(path: &Path) -> HashMap<i64, u32> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<HashMap<String, u32>>(&raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let id = k.parse::<i64>().ok()?;
+            (v > 0).then_some((id, v))
+        })
+        .collect()
+}
+
+pub(crate) fn save_retention_days_store(path: &Path, map: &HashMap<i64, u32>) -> ZqlResult<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| ZqlError::internal(e.to_string()))?;
+    }
+    let serializable: std::collections::BTreeMap<String, u32> = map
+        .iter()
+        .filter(|&(_, &v)| v > 0)
+        .map(|(&k, &v)| (k.to_string(), v))
+        .collect();
+    let payload = serde_json::to_vec_pretty(&serializable)
+        .map_err(|e| ZqlError::internal(e.to_string()))?;
+    let tmp = path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4().simple()));
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| ZqlError::internal(e.to_string()))?;
+        f.write_all(&payload)
+            .map_err(|e| ZqlError::internal(e.to_string()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, &payload).map_err(|e| ZqlError::internal(e.to_string()))?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ZqlError::internal(e.to_string()));
+    }
+    Ok(())
+}
+
+/// Returns `true` if a storage profile draft modified target protocol, host, port, username,
+/// SMB share, NFS export, TLS mode, or host verification policy relative to the saved record (`P1-06`).
+pub fn storage_target_changed(saved: &StorageProfileRecord, draft: &StorageProfileRequest) -> bool {
+    fn norm(o: Option<&str>) -> &str {
+        o.map(str::trim).unwrap_or("")
+    }
+    fn norm_ftp_tls(o: Option<&str>) -> &str {
+        let v = norm(o);
+        if v.is_empty() { "NONE" } else { v }
+    }
+    !saved
+        .storage_type
+        .trim()
+        .eq_ignore_ascii_case(draft.storage_type.trim())
+        || saved.host.trim() != draft.host.trim()
+        || saved.port != draft.port
+        || norm(saved.username.as_deref()) != norm(draft.username.as_deref())
+        || norm(saved.smb_share.as_deref()) != norm(draft.smb_share.as_deref())
+        || norm(saved.nfs_export_path.as_deref()) != norm(draft.nfs_export_path.as_deref())
+        || saved.skip_server_verification != draft.skip_server_verification
+        || norm(saved.server_fingerprint.as_deref()) != norm(draft.server_fingerprint.as_deref())
+        || !norm_ftp_tls(saved.ftp_tls_mode.as_deref())
+            .eq_ignore_ascii_case(norm_ftp_tls(draft.ftp_tls_mode.as_deref()))
+}
+
+/// Safely resolve credentials for testing an edited storage profile draft.
+/// Never backfills stored decrypted secrets when target host/endpoint/username/TLS/verification
+/// policy changed (`P1-06`), while permitting fresh key or auth-mode swaps without false positives.
+pub(crate) fn resolve_storage_draft_secrets(
+    saved: &StorageProfileRecord,
+    existing_secrets: &StorageProfileSecrets,
+    draft: &StorageProfileRequest,
+    locale: Locale,
+) -> ZqlResult<StorageProfileSecrets> {
+    fn is_non_empty(o: Option<&str>) -> bool {
+        o.map(str::trim).is_some_and(|s| !s.is_empty())
+    }
+    if storage_target_changed(saved, draft) {
+        let proto = draft.storage_type.trim().to_ascii_uppercase();
+        let sftp_mode = draft
+            .sftp_auth_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("PASSWORD")
+            .to_ascii_uppercase();
+
+        if proto == "SFTP" && sftp_mode == "PRIVATE_KEY" {
+            // Active credential is the private key; passphrase is optional so a newly pasted
+            // passphrase-less private key succeeds without leaking any previously saved secrets.
+            if !is_non_empty(draft.private_key.as_deref())
+                && is_non_empty(existing_secrets.private_key.as_deref())
+            {
+                return Err(ZqlError::bad_request(
+                    BackupMsg::ErrStorageReenterCredentials.get(locale),
+                ));
+            }
+            return Ok(StorageProfileSecrets {
+                password: None,
+                private_key: draft.private_key.clone(),
+                private_key_passphrase: draft.private_key_passphrase.clone(),
+            });
+        }
+        if matches!(proto.as_str(), "SFTP" | "FTP" | "SMB") {
+            if !is_non_empty(draft.password.as_deref())
+                && is_non_empty(existing_secrets.password.as_deref())
+            {
+                return Err(ZqlError::bad_request(
+                    BackupMsg::ErrStorageReenterCredentials.get(locale),
+                ));
+            }
+            return Ok(StorageProfileSecrets {
+                password: draft.password.clone(),
+                private_key: None,
+                private_key_passphrase: None,
+            });
+        }
+        return Ok(StorageProfileSecrets {
+            password: None,
+            private_key: None,
+            private_key_passphrase: None,
+        });
+    }
+    Ok(StorageProfileSecrets {
+        password: draft
+            .password
+            .clone()
+            .or_else(|| existing_secrets.password.clone()),
+        private_key: draft
+            .private_key
+            .clone()
+            .or_else(|| existing_secrets.private_key.clone()),
+        private_key_passphrase: draft
+            .private_key_passphrase
+            .clone()
+            .or_else(|| existing_secrets.private_key_passphrase.clone()),
+    })
+}
+
+/// Returns `true` if a restore job terminated in the high-risk `UNKNOWN` commit outcome (`UI-20`).
+pub fn is_restore_job_unknown(job: &RestoreJobRecord) -> bool {
+    job.status.trim().eq_ignore_ascii_case("UNKNOWN")
+        || job
+            .phase
+            .as_deref()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("UNKNOWN"))
+}
 
 fn build_backup_scope_items(locale: Locale) -> Vec<PlainSelectItem<String>> {
     vec![
@@ -341,7 +612,10 @@ pub struct BackupPanelView {
     task_schema_input: Entity<InputState>,
     task_tables_input: Entity<InputState>,
     task_cron_input: Entity<InputState>,
-    task_tz_input: Entity<InputState>,
+    local_iana_tz: String,
+    task_tz: String,
+    task_tz_select: Entity<SelectState<SearchableVec<PlainSelectItem<String>>>>,
+    task_legacy_missing_tz: bool,
     task_retention_input: Entity<InputState>,
     task_retention_days_input: Entity<InputState>,
     task_retention_days_map: HashMap<i64, u32>,
@@ -604,10 +878,32 @@ impl BackupPanelView {
                 }
             },
         );
-        let env_retention_days = std::env::var("ZQL_BACKUP_RETENTION_DAYS")
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .filter(|&d| d > 0);
+        let local_iana_tz = detect_local_iana_timezone();
+        let task_tz_items = build_schedule_timezone_items(&local_iana_tz, None, locale);
+        let task_tz_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(task_tz_items),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+        let task_tz_sub = cx.subscribe_in(
+            &task_tz_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<String>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(tz)) = ev
+                    && this.task_tz != *tz
+                {
+                    this.task_tz = tz.clone();
+                    this.task_legacy_missing_tz = false;
+                    cx.notify();
+                }
+            },
+        );
+        let persisted_retention_days =
+            load_retention_days_store(&retention_days_store_path(&services.store));
         let mut view = Self {
             services,
             app_state,
@@ -641,25 +937,20 @@ impl BackupPanelView {
                     .placeholder(BackupMsg::PlaceholderTaskCron.get(locale))
                     .default_value("0 2 * * *")
             }),
-            task_tz_input: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(BackupMsg::PlaceholderTaskTz.get(locale))
-                    .default_value("Asia/Shanghai")
-            }),
+            task_tz: local_iana_tz.clone(),
+            local_iana_tz,
+            task_tz_select,
+            task_legacy_missing_tz: false,
             task_retention_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(BackupMsg::PlaceholderTaskRetentionCount.get(locale))
                     .default_value("10")
             }),
             task_retention_days_input: cx.new(|cx| {
-                let mut st = InputState::new(window, cx)
-                    .placeholder(BackupMsg::PlaceholderTaskRetentionDays.get(locale));
-                if let Some(days) = env_retention_days {
-                    st = st.default_value(days.to_string());
-                }
-                st
+                InputState::new(window, cx)
+                    .placeholder(BackupMsg::PlaceholderTaskRetentionDays.get(locale))
             }),
-            task_retention_days_map: HashMap::new(),
+            task_retention_days_map: persisted_retention_days,
             task_storage_id: None,
             task_storage_select,
             task_remote_path_input: cx.new(|cx| {
@@ -751,6 +1042,7 @@ impl BackupPanelView {
                 storage_select_sub,
                 task_scope_sub,
                 task_method_sub,
+                task_tz_sub,
                 restore_format_sub,
                 restore_conflict_sub,
                 sp_type_sub,
@@ -849,6 +1141,22 @@ impl BackupPanelView {
             s.set_items(SearchableVec::new(build_ftp_tls_items(locale)), window, cx);
             s.set_selected_value(&cur_ftp_tls, window, cx);
         });
+
+        self.sync_task_tz_select(locale, window, cx);
+    }
+
+    fn sync_task_tz_select(
+        &mut self,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = build_schedule_timezone_items(&self.local_iana_tz, Some(&self.task_tz), locale);
+        let cur = self.task_tz.clone();
+        self.task_tz_select.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(items), window, cx);
+            s.set_selected_value(&cur, window, cx);
+        });
     }
 
     fn apply_storage_protocol_change(
@@ -875,12 +1183,11 @@ impl BackupPanelView {
     }
 
     fn update_placeholders(&self, locale: Locale, window: &mut Window, cx: &mut Context<Self>) {
-        let inputs: [(&Entity<InputState>, BackupMsg); 24] = [
+        let inputs: [(&Entity<InputState>, BackupMsg); 23] = [
             (&self.task_name_input, BackupMsg::PlaceholderTaskName),
             (&self.task_schema_input, BackupMsg::PlaceholderTaskSchema),
             (&self.task_tables_input, BackupMsg::PlaceholderTaskTables),
             (&self.task_cron_input, BackupMsg::PlaceholderTaskCron),
-            (&self.task_tz_input, BackupMsg::PlaceholderTaskTz),
             (
                 &self.task_retention_input,
                 BackupMsg::PlaceholderTaskRetentionCount,
@@ -936,6 +1243,8 @@ impl BackupPanelView {
         self.history = services.ops.backup.list_history(None, 200).unwrap_or_default();
         self.restore_jobs = list_restore_jobs(&services.store, 50).unwrap_or_default();
         self.storage_profiles = services.store.list_storage_profiles().unwrap_or_default();
+        self.task_retention_days_map =
+            load_retention_days_store(&retention_days_store_path(&services.store));
         self.sync_storage_select(locale, window, cx);
         self.sync_task_method_select(locale, window, cx);
         self.detect_native_tools(window, cx);
@@ -946,10 +1255,13 @@ impl BackupPanelView {
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let resp =
+            let res =
                 run_on_tokio(async move { services.ops.native_tools.detect_all().await }).await;
             update_weak(&weak, cx, |this, _, cx| {
-                this.native_tools = Some(resp);
+                match res {
+                    Ok(resp) => this.native_tools = Some(resp),
+                    Err(err) => this.status_msg = Some((false, err.message)),
+                }
                 cx.notify();
             });
         })
@@ -959,7 +1271,7 @@ impl BackupPanelView {
     fn preview_cron(&mut self, cx: &mut Context<Self>) {
         let locale = self.app_state.read(cx).locale();
         let expr = self.task_cron_input.read(cx).value().trim().to_string();
-        let tz = self.task_tz_input.read(cx).value().trim().to_string();
+        let tz = self.task_tz.trim().to_string();
         match preview_cron_schedule(&expr, if tz.is_empty() { None } else { Some(&tz) }, 5) {
             Ok(runs) => {
                 self.cron_preview = runs;
@@ -1004,15 +1316,16 @@ impl BackupPanelView {
         self.task_cron_input.update(cx, |i, cx| {
             i.set_value(task.cron.clone().unwrap_or_default(), window, cx);
         });
-        self.task_tz_input.update(cx, |i, cx| {
-            i.set_value(
-                task.schedule_zone
-                    .clone()
-                    .unwrap_or_else(|| "Asia/Shanghai".into()),
-                window,
-                cx,
-            );
-        });
+        let raw_tz = task
+            .schedule_zone
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        self.task_legacy_missing_tz = raw_tz.is_none();
+        self.task_tz = raw_tz
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "UTC".to_string());
+        self.sync_task_tz_select(locale, window, cx);
         self.task_retention_input.update(cx, |i, cx| {
             i.set_value(task.retention_count.unwrap_or(10).to_string(), window, cx);
         });
@@ -1045,6 +1358,9 @@ impl BackupPanelView {
         self.task_storage_id = None;
         self.task_storage_select
             .update(cx, |s, cx| s.set_selected_value(&None, window, cx));
+        self.task_legacy_missing_tz = false;
+        self.task_tz = self.local_iana_tz.clone();
+        self.sync_task_tz_select(locale, window, cx);
         self.cron_preview.clear();
         self.task_name_input
             .update(cx, |i, cx| i.set_value("", window, cx));
@@ -1110,21 +1426,214 @@ impl BackupPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        cx.notify();
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let cancelled =
+            let res =
                 run_on_tokio(async move { services.ops.backup.cancel_run(&rec).await }).await;
             update_weak(&weak, cx, |this, window, cx| {
                 let locale = this.app_state.read(cx).locale();
-                this.status_msg = Some((
-                    cancelled,
-                    if cancelled {
-                        BackupMsg::StatusCancelRequested.get(locale).into()
-                    } else {
-                        BackupMsg::StatusCancelUnavailable.get(locale).into()
-                    },
-                ));
+                this.busy = false;
+                match res {
+                    Ok(cancelled) => {
+                        this.status_msg = Some((
+                            cancelled,
+                            if cancelled {
+                                BackupMsg::StatusCancelRequested.get(locale).into()
+                            } else {
+                                BackupMsg::StatusCancelUnavailable.get(locale).into()
+                            },
+                        ));
+                    }
+                    Err(err) => this.status_msg = Some((false, err.message)),
+                }
+                this.reload_all(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn delete_backup_task_confirmed(
+        &mut self,
+        task_id: i64,
+        task_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let locale = self.app_state.read(cx).locale();
+        let app_state = self.app_state.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let confirmed = request_confirmation(
+                app_state,
+                ConfirmationPrompt::NoticeConfirm {
+                    title: BackupMsg::ConfirmDeleteTaskTitle.get(locale).into(),
+                    description: backup::format_confirm_delete_task_desc(&task_name, locale),
+                    confirm_label: BackupMsg::BtnConfirmDelete.get(locale).into(),
+                    danger: true,
+                },
+                cx,
+            )
+            .await;
+            if confirmed.is_none() {
+                return;
+            }
+            update_weak(&weak, cx, |this, window, cx| {
+                let cur_locale = this.app_state.read(cx).locale();
+                match this.services.ops.backup.delete_task(task_id, "desktop") {
+                    Ok(()) => {
+                        this.task_retention_days_map.remove(&task_id);
+                        let _ = save_retention_days_store(
+                            &retention_days_store_path(&this.services.store),
+                            &this.task_retention_days_map,
+                        );
+                        if this.editing_task_id == Some(task_id) {
+                            this.reset_task_form(window, cx);
+                        }
+                        this.status_msg =
+                            Some((true, backup::format_task_deleted(&task_name, cur_locale)));
+                        this.reload_all(window, cx);
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn delete_backup_history_confirmed(
+        &mut self,
+        history_id: i64,
+        file_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let locale = self.app_state.read(cx).locale();
+        let app_state = self.app_state.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let confirmed = request_confirmation(
+                app_state,
+                ConfirmationPrompt::NoticeConfirm {
+                    title: BackupMsg::ConfirmDeleteHistoryTitle.get(locale).into(),
+                    description: backup::format_confirm_delete_history_desc(
+                        history_id, &file_path, locale,
+                    ),
+                    confirm_label: BackupMsg::BtnConfirmDelete.get(locale).into(),
+                    danger: true,
+                },
+                cx,
+            )
+            .await;
+            if confirmed.is_none() {
+                return;
+            }
+            update_weak(&weak, cx, |this, window, cx| {
+                let cur_locale = this.app_state.read(cx).locale();
+                match delete_backup_history(&this.services.store, history_id) {
+                    Ok(()) => {
+                        this.status_msg =
+                            Some((true, backup::format_history_deleted(history_id, cur_locale)));
+                        this.reload_all(window, cx);
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn delete_storage_profile_confirmed(
+        &mut self,
+        sp_id: i64,
+        sp_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let locale = self.app_state.read(cx).locale();
+        let app_state = self.app_state.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let confirmed = request_confirmation(
+                app_state,
+                ConfirmationPrompt::NoticeConfirm {
+                    title: BackupMsg::ConfirmDeleteStorageTitle.get(locale).into(),
+                    description: backup::format_confirm_delete_storage_desc(&sp_name, locale),
+                    confirm_label: BackupMsg::BtnConfirmDelete.get(locale).into(),
+                    danger: true,
+                },
+                cx,
+            )
+            .await;
+            if confirmed.is_none() {
+                return;
+            }
+            update_weak(&weak, cx, |this, window, cx| {
+                let cur_locale = this.app_state.read(cx).locale();
+                match this.services.store.delete_storage_profile(sp_id) {
+                    Ok(()) => {
+                        if this.editing_sp_id == Some(sp_id) {
+                            this.reset_storage_form(window, cx);
+                        }
+                        this.status_msg =
+                            Some((true, backup::format_storage_deleted(&sp_name, cur_locale)));
+                        this.reload_all(window, cx);
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_restore_job(&mut self, job_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        cx.notify();
+        let services = self.services.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = run_on_tokio_result(async move {
+                services.ops.restore.cancel_restore_job(job_id).await
+            })
+            .await;
+            update_weak(&weak, cx, |this, window, cx| {
+                let locale = this.app_state.read(cx).locale();
+                this.busy = false;
+                match res {
+                    Ok(_) => {
+                        this.status_msg = Some((
+                            true,
+                            BackupMsg::StatusRestoreCancelRequested.get(locale).into(),
+                        ));
+                    }
+                    Err(err) => this.status_msg = Some((false, err.message)),
+                }
                 this.reload_all(window, cx);
             });
         })
@@ -1156,13 +1665,15 @@ impl BackupPanelView {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        let retention = self
-            .task_retention_input
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<i32>()
-            .ok();
+        let retention_raw = self.task_retention_input.read(cx).value().to_string();
+        let retention = match parse_retention_count_for(&retention_raw, locale) {
+            Ok(c) => c,
+            Err(msg) => {
+                self.status_msg = Some((false, msg));
+                cx.notify();
+                return;
+            }
+        };
         let retention_days_raw = self.task_retention_days_input.read(cx).value().to_string();
         let retention_days = match parse_retention_days_for(&retention_days_raw, locale) {
             Ok(d) => d,
@@ -1195,6 +1706,10 @@ impl BackupPanelView {
             self.task_method.clone()
         };
 
+        let tz_opt = {
+            let v = self.task_tz.trim();
+            if v.is_empty() { None } else { Some(v.to_string()) }
+        };
         let req = BackupTaskRequest {
             name,
             connection_id: conn_id,
@@ -1204,7 +1719,7 @@ impl BackupPanelView {
             table_names,
             backup_method: effective_method,
             cron: opt(&self.task_cron_input),
-            schedule_zone: opt(&self.task_tz_input),
+            schedule_zone: tz_opt,
             retention_count: retention,
             storage_profile_id: self.task_storage_id,
             remote_path: opt(&self.task_remote_path_input),
@@ -1220,6 +1735,14 @@ impl BackupPanelView {
                 } else {
                     self.task_retention_days_map.remove(&task.id);
                 }
+                if let Err(err) = save_retention_days_store(
+                    &retention_days_store_path(&self.services.store),
+                    &self.task_retention_days_map,
+                ) {
+                    self.status_msg = Some((false, err.message));
+                    cx.notify();
+                    return;
+                }
                 self.status_msg = Some((
                     true,
                     backup::format_task_saved(editing.is_some(), &task.name, locale),
@@ -1234,18 +1757,12 @@ impl BackupPanelView {
         }
     }
 
-    fn effective_retention_days_for_task(&self, task_id: i64, cx: &Context<Self>) -> Option<u32> {
-        if let Some(&days) = self.task_retention_days_map.get(&task_id) {
-            return Some(days);
-        }
-        let form_raw = self.task_retention_days_input.read(cx).value().to_string();
-        if let Ok(Some(days)) = parse_retention_days(&form_raw) {
-            return Some(days);
-        }
-        std::env::var("ZQL_BACKUP_RETENTION_DAYS")
+    fn effective_retention_days_for_task(&self, task_id: i64) -> Option<u32> {
+        let env_days = std::env::var("ZQL_BACKUP_RETENTION_DAYS")
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
-            .filter(|&d| d > 0)
+            .filter(|&d| d > 0);
+        resolve_task_retention_days(&self.task_retention_days_map, task_id, env_days)
     }
 
     fn prune_task_retention(
@@ -1254,9 +1771,12 @@ impl BackupPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
         let locale = self.app_state.read(cx).locale();
         let keep_count = task.retention_count.filter(|&k| k > 0).map(|k| k as usize);
-        let retention_days = self.effective_retention_days_for_task(task.id, cx);
+        let retention_days = self.effective_retention_days_for_task(task.id);
         if keep_count.is_none() && retention_days.is_none() {
             self.status_msg = Some((
                 false,
@@ -1273,7 +1793,7 @@ impl BackupPanelView {
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let pruned = run_on_tokio(async move {
+            let res = run_on_tokio(async move {
                 services
                     .ops
                     .backup
@@ -1284,10 +1804,15 @@ impl BackupPanelView {
             update_weak(&weak, cx, |this, window, cx| {
                 let locale = this.app_state.read(cx).locale();
                 this.busy = false;
-                this.status_msg = Some((
-                    true,
-                    backup::format_retention_pruned(&tname, pruned, retention_days, locale),
-                ));
+                match res {
+                    Ok(pruned) => {
+                        this.status_msg = Some((
+                            true,
+                            backup::format_retention_pruned(&tname, pruned, retention_days, locale),
+                        ));
+                    }
+                    Err(err) => this.status_msg = Some((false, err.message)),
+                }
                 this.reload_all(window, cx);
             });
         })
@@ -1295,6 +1820,9 @@ impl BackupPanelView {
     }
 
     fn run_backup_now(&mut self, task_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let keep_count = self
             .tasks
             .iter()
@@ -1302,14 +1830,14 @@ impl BackupPanelView {
             .and_then(|t| t.retention_count)
             .filter(|&k| k > 0)
             .map(|k| k as usize);
-        let retention_days = self.effective_retention_days_for_task(task_id, cx);
+        let retention_days = self.effective_retention_days_for_task(task_id);
         self.busy = true;
         self.status_msg = None;
         cx.notify();
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 let rec = services.ops.backup.run_task(task_id, "desktop").await?;
                 let pruned = if rec.status == "SUCCESS" && retention_days.is_some() {
                     services
@@ -1355,15 +1883,19 @@ impl BackupPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
         self.busy = true;
         self.last_verify = None;
         cx.notify();
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res =
-                run_on_tokio(async move { services.ops.backup.verify_history(&rec, "desktop").await })
-                    .await;
+            let res = run_on_tokio_result(async move {
+                services.ops.backup.verify_history(&rec, "desktop").await
+            })
+            .await;
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
                 match res {
@@ -1380,6 +1912,9 @@ impl BackupPanelView {
     }
 
     fn run_preflight(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let locale = self.app_state.read(cx).locale();
         let Some(conn_id) = self.app_state.read(cx).active_connection_id else {
             self.status_msg = Some((
@@ -1410,7 +1945,7 @@ impl BackupPanelView {
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 services
                     .ops
                     .restore
@@ -1465,6 +2000,9 @@ impl BackupPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
         let locale = self.app_state.read(cx).locale();
         let Some(conn_id) = self.app_state.read(cx).active_connection_id else {
             return;
@@ -1562,7 +2100,7 @@ impl BackupPanelView {
                 }
             };
 
-            let first_res = run_on_tokio(run_once(
+            let first_res = run_on_tokio_result(run_once(
                 services.clone(),
                 req.clone(),
                 native_opts.clone(),
@@ -1586,7 +2124,7 @@ impl BackupPanelView {
                     )
                     .await;
                     if confirmed.is_some() {
-                        run_on_tokio(run_once(services, req, native_opts, true)).await
+                        run_on_tokio_result(run_once(services, req, native_opts, true)).await
                     } else {
                         update_weak(&weak, cx, |this, _, cx| {
                             this.busy = false;
@@ -1603,14 +2141,26 @@ impl BackupPanelView {
                 this.busy = false;
                 match res {
                     Ok(job) => {
-                        let ok = matches!(job.status.as_str(), "SUCCESS" | "RUNNING" | "QUEUED");
-                        let label = backup::format_restore_job_status(
-                            submit_background,
-                            job.id,
-                            &job.status,
-                            locale,
-                        );
-                        this.status_msg = Some((ok, label));
+                        if is_restore_job_unknown(&job) {
+                            this.status_msg = Some((
+                                false,
+                                backup::format_restore_unknown_status(
+                                    job.id,
+                                    job.message.as_deref(),
+                                    locale,
+                                ),
+                            ));
+                        } else {
+                            let ok =
+                                matches!(job.status.as_str(), "SUCCESS" | "RUNNING" | "QUEUED");
+                            let label = backup::format_restore_job_status(
+                                submit_background,
+                                job.id,
+                                &job.status,
+                                locale,
+                            );
+                            this.status_msg = Some((ok, label));
+                        }
                         this.reload_all(window, cx);
                     }
                     Err(err) => this.status_msg = Some((false, err.message)),
@@ -1726,12 +2276,16 @@ impl BackupPanelView {
         self.sp_user_input.update(cx, |i, cx| {
             i.set_value(sp.username.clone().unwrap_or_default(), window, cx);
         });
-        self.sp_pass_input
-            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.sp_pass_input.update(cx, |i, cx| {
+            i.set_masked(true, window, cx);
+            i.set_value("", window, cx);
+        });
         self.sp_private_key_input
             .update(cx, |i, cx| i.set_value("", window, cx));
-        self.sp_passphrase_input
-            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.sp_passphrase_input.update(cx, |i, cx| {
+            i.set_masked(true, window, cx);
+            i.set_value("", window, cx);
+        });
         self.sp_fingerprint_input.update(cx, |i, cx| {
             i.set_value(
                 sp.server_fingerprint.clone().unwrap_or_default(),
@@ -1802,6 +2356,9 @@ impl BackupPanelView {
         ] {
             inp.update(cx, |i, cx| i.set_value("", window, cx));
         }
+        for inp in [&self.sp_pass_input, &self.sp_passphrase_input] {
+            inp.update(cx, |i, cx| i.set_masked(true, window, cx));
+        }
         self.sp_private_key_input
             .update(cx, |i, cx| i.set_value("", window, cx));
         cx.notify();
@@ -1842,6 +2399,9 @@ impl BackupPanelView {
     }
 
     fn test_draft_storage_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let locale = self.app_state.read(cx).locale();
         let req = match self.build_storage_request(locale, cx) {
             Ok(r) => r,
@@ -1858,17 +2418,17 @@ impl BackupPanelView {
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
-                let existing_secrets = editing_id
-                    .and_then(|id| services.store.get_storage_profile_secrets(id).ok())
-                    .unwrap_or_default();
-                let secrets = StorageProfileSecrets {
-                    password: req.password.clone().or(existing_secrets.password),
-                    private_key: req.private_key.clone().or(existing_secrets.private_key),
-                    private_key_passphrase: req
-                        .private_key_passphrase
-                        .clone()
-                        .or(existing_secrets.private_key_passphrase),
+            let res = run_on_tokio_result(async move {
+                let secrets = if let Some(id) = editing_id {
+                    let saved = services.store.get_storage_profile(id)?;
+                    let existing_secrets = services.store.get_storage_profile_secrets(id)?;
+                    resolve_storage_draft_secrets(&saved, &existing_secrets, &req, locale)?
+                } else {
+                    StorageProfileSecrets {
+                        password: req.password.clone(),
+                        private_key: req.private_key.clone(),
+                        private_key_passphrase: req.private_key_passphrase.clone(),
+                    }
                 };
                 let draft_profile = StorageProfileRecord {
                     id: editing_id.unwrap_or(0),
@@ -1918,26 +2478,46 @@ impl BackupPanelView {
     }
 
     fn test_storage_profile(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         self.busy = true;
         self.status_msg = None;
         cx.notify();
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 let profile = services.store.get_storage_profile(id)?;
                 let secrets = services.store.get_storage_profile_secrets(id)?;
-                let storage = BackupStorageRegistry::for_profile(profile, secrets)?;
-                storage.test_connection().await
+                let test_res = match BackupStorageRegistry::for_profile(profile, secrets) {
+                    Ok(storage) => storage.test_connection().await,
+                    Err(err) => Err(err),
+                };
+                match &test_res {
+                    Ok(msg) => {
+                        let _ = services
+                            .store
+                            .record_storage_profile_test(id, "SUCCESS", Some(msg));
+                    }
+                    Err(err) => {
+                        let _ = services.store.record_storage_profile_test(
+                            id,
+                            "FAILED",
+                            Some(&err.message),
+                        );
+                    }
+                }
+                test_res
             })
             .await;
-            update_weak(&weak, cx, |this, _, cx| {
+            update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
                 match res {
                     Ok(msg) => this.status_msg = Some((true, msg)),
                     Err(err) => this.status_msg = Some((false, err.message)),
                 }
-                cx.notify();
+                this.reload_all(window, cx);
             });
         })
         .detach();
@@ -2097,8 +2677,18 @@ impl BackupPanelView {
                                 ))
                                 .child(labeled_field(
                                     BackupMsg::FieldScheduleZone.get(locale),
-                                    Input::new(&self.task_tz_input).into_any_element(),
-                                    None,
+                                    styled_form_select(&self.task_tz_select, tokens, false)
+                                        .id("bk-tz-select")
+                                        .into_any_element(),
+                                    if self.task_legacy_missing_tz {
+                                        Some(
+                                            BackupMsg::HintLegacyTaskMissingTimezone
+                                                .get(locale)
+                                                .into(),
+                                        )
+                                    } else {
+                                        None
+                                    },
                                     tokens,
                                 )),
                         )
@@ -2198,6 +2788,9 @@ impl BackupPanelView {
                                     .flex_col()
                                     .children(tasks.into_iter().map(|t| {
                                         let tid = t.id;
+                                        let t_name_del = t.name.clone();
+                                        let t_missing_tz = t.cron.as_deref().is_some_and(|c| !c.trim().is_empty())
+                                            && t.schedule_zone.as_deref().map(str::trim).unwrap_or("").is_empty();
                                         let t_edit = t.clone();
                                         let t_toggle = t.clone();
                                         let t_prune = t.clone();
@@ -2217,6 +2810,7 @@ impl BackupPanelView {
                                                 let e3 = e_menu.clone();
                                                 let tg = t_toggle.clone();
                                                 let pr = t_prune.clone();
+                                                let del_name = t_name_del.clone();
                                                 menu.min_w(px(220.0))
                                                     .item(
                                                         PopupMenuItem::new(if enabled {
@@ -2226,6 +2820,7 @@ impl BackupPanelView {
                                                             BackupMsg::MenuEnableSchedule
                                                                 .get(locale)
                                                         })
+                                                        .disabled(busy)
                                                         .on_click(move |_, window, cx| {
                                                             let t_ref = tg.clone();
                                                             e1.update(cx, |this, cx| {
@@ -2256,16 +2851,13 @@ impl BackupPanelView {
                                                         )
                                                         .icon(IconName::Trash)
                                                         .danger()
+                                                        .disabled(busy)
                                                         .on_click(move |_, window, cx| {
+                                                            let nm = del_name.clone();
                                                             e3.update(cx, |this, cx| {
-                                                                let _ = this
-                                                                    .services
-                                                                    .ops
-                                                                    .backup
-                                                                    .delete_task(
-                                                                        tid, "desktop",
-                                                                    );
-                                                                this.reload_all(window, cx);
+                                                                this.delete_backup_task_confirmed(
+                                                                    tid, nm, window, cx,
+                                                                );
                                                             });
                                                         }),
                                                     )
@@ -2372,6 +2964,14 @@ impl BackupPanelView {
                                                                 ),
                                                                 tokens,
                                                             ))
+                                                            .when(t_missing_tz, |d| {
+                                                                d.child(tinted_badge(
+                                                                    BackupMsg::BadgeMissingTimezone
+                                                                        .get(locale),
+                                                                    tokens.warning,
+                                                                    tokens,
+                                                                ))
+                                                            })
                                                             .child(
                                                                 div()
                                                                     .min_w_0()
@@ -2480,8 +3080,10 @@ impl BackupPanelView {
                         let is_running = matches!(h.status.as_str(), "RUNNING" | "PENDING");
                         let fp = h.file_path.clone().unwrap_or_default();
                         let fp_copy = fp.clone();
+                        let fp_del = fp.clone();
                         let fp_restore = fp.clone();
                         let e_menu = entity.clone();
+                        let row_busy = this.busy;
 
                         let more_btn = zql_icon_button(
                             ("bkh-more", hid as usize),
@@ -2490,6 +3092,7 @@ impl BackupPanelView {
                         .tooltip(BackupMsg::TooltipMoreActions.get(locale))
                         .dropdown_menu(move |menu: PopupMenu, _, _| {
                             let fp_c = fp_copy.clone();
+                            let fp_d = fp_del.clone();
                             let e_del = e_menu.clone();
                             menu.min_w(px(200.0))
                                 .item(
@@ -2510,13 +3113,13 @@ impl BackupPanelView {
                                     )
                                     .icon(IconName::Trash)
                                     .danger()
+                                    .disabled(row_busy)
                                     .on_click(move |_, window, cx| {
+                                        let fp_arg = fp_d.clone();
                                         e_del.update(cx, |this, cx| {
-                                            let _ = delete_backup_history(
-                                                &this.services.store,
-                                                hid,
+                                            this.delete_backup_history_confirmed(
+                                                hid, fp_arg, window, cx,
                                             );
-                                            this.reload_all(window, cx);
                                         });
                                     }),
                                 )
@@ -2619,6 +3222,7 @@ impl BackupPanelView {
                                                     .small()
                                                     .icon(IconName::Square)
                                                     .label(BackupMsg::BtnCancelTask.get(locale))
+                                                    .disabled(row_busy)
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             this.cancel_backup_run(
@@ -2636,6 +3240,7 @@ impl BackupPanelView {
                                                 .small()
                                                 .icon(IconName::CircleCheck)
                                                 .label(BackupMsg::BtnVerifySha256.get(locale))
+                                                .disabled(row_busy)
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.verify_history(
@@ -3144,7 +3749,9 @@ impl BackupPanelView {
                                 })),
                         )
                     })
-                    .child(
+                    .child({
+                        let has_unknown_job = jobs.iter().any(is_restore_job_unknown);
+                        let busy_restore = self.busy;
                         section_card(tokens)
                             .child(group_header(
                                 backup::format_restore_jobs_header(jobs.len(), locale),
@@ -3152,6 +3759,58 @@ impl BackupPanelView {
                                 None,
                                 tokens,
                             ))
+                            .when(has_unknown_job, |d| {
+                                d.child(
+                                    callout_box(tokens.danger)
+                                        .relative()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .top_0()
+                                                .bottom_0()
+                                                .w(px(3.0))
+                                                .bg(ThemeTokens::color(tokens.danger)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(SPACE_SM))
+                                                .child(
+                                                    Icon::new(IconName::TriangleAlert)
+                                                        .size(px(ICON_SM))
+                                                        .flex_shrink_0()
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.danger,
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(FONT_MD))
+                                                        .font_weight(
+                                                            gpui_kit::FontWeight::SEMIBOLD,
+                                                        )
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.danger,
+                                                        ))
+                                                        .child(
+                                                            BackupMsg::UnknownRestoreBannerTitle
+                                                                .get(locale),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(FONT_SM))
+                                                .text_color(ThemeTokens::color(tokens.text))
+                                                .child(
+                                                    BackupMsg::UnknownRestoreBannerDesc.get(locale),
+                                                ),
+                                        ),
+                                )
+                            })
                             .child(if jobs.is_empty() {
                                 div()
                                     .py(px(SPACE_MD))
@@ -3164,10 +3823,16 @@ impl BackupPanelView {
                                     .flex()
                                     .flex_col()
                                     .children(jobs.into_iter().map(|j| {
-                                        let status_hex = if j.status == "SUCCESS" {
-                                            tokens.success
-                                        } else if j.status == "FAILED" {
+                                        let jid = j.id;
+                                        let is_unknown = is_restore_job_unknown(&j);
+                                        let is_active_job = matches!(
+                                            j.status.as_str(),
+                                            "RUNNING" | "QUEUED" | "PENDING"
+                                        );
+                                        let status_hex = if is_unknown || j.status == "FAILED" {
                                             tokens.danger
+                                        } else if j.status == "SUCCESS" {
+                                            tokens.success
                                         } else if j.status == "RUNNING" {
                                             tokens.primary
                                         } else {
@@ -3182,22 +3847,53 @@ impl BackupPanelView {
                                             0.0
                                         };
                                         flat_row(tokens)
+                                            .when(is_unknown, |r| {
+                                                r.bg(ThemeTokens::color_alpha(tokens.danger, 0.08))
+                                            })
                                             .child(
                                                 div()
                                                     .min_w_0()
                                                     .flex_1()
-                                                    .overflow_hidden()
-                                                    .truncate()
-                                                    .text_size(px(FONT_MD))
-                                                    .text_color(ThemeTokens::color(tokens.text))
-                                                    .child(format!(
-                                                        "#{} {} → {} ({}/{})",
-                                                        j.id,
-                                                        j.source_name,
-                                                        j.target_db_type,
-                                                        j.progress_current,
-                                                        j.progress_total
-                                                    )),
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(SPACE_2XS))
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .truncate()
+                                                            .text_size(px(FONT_MD))
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text,
+                                                            ))
+                                                            .child(format!(
+                                                                "#{} {} → {} ({}/{})",
+                                                                j.id,
+                                                                j.source_name,
+                                                                j.target_db_type,
+                                                                j.progress_current,
+                                                                j.progress_total
+                                                            )),
+                                                    )
+                                                    .when(is_unknown, |d2| {
+                                                        d2.child(
+                                                            div()
+                                                                .text_size(px(FONT_SM))
+                                                                .font_weight(
+                                                                    gpui_kit::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(ThemeTokens::color(
+                                                                    tokens.danger,
+                                                                ))
+                                                                .child(
+                                                                    backup::format_restore_unknown_status(
+                                                                        j.id,
+                                                                        j.message.as_deref(),
+                                                                        locale,
+                                                                    ),
+                                                                ),
+                                                        )
+                                                    }),
                                             )
                                             .child(
                                                 div()
@@ -3205,6 +3901,29 @@ impl BackupPanelView {
                                                     .items_center()
                                                     .gap(px(SPACE_MD))
                                                     .flex_shrink_0()
+                                                    .when(is_active_job, |d2| {
+                                                        d2.child(
+                                                            Button::new((
+                                                                "rst-job-cancel",
+                                                                jid as usize,
+                                                            ))
+                                                            .danger()
+                                                            .small()
+                                                            .icon(IconName::Square)
+                                                            .label(
+                                                                BackupMsg::BtnCancelRestore
+                                                                    .get(locale),
+                                                            )
+                                                            .disabled(busy_restore)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.cancel_restore_job(
+                                                                        jid, window, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        )
+                                                    })
                                                     .child(
                                                         div()
                                                             .w(px(84.0))
@@ -3223,8 +3942,8 @@ impl BackupPanelView {
                                             )
                                     }))
                                     .into_any_element()
-                            }),
-                    ),
+                            })
+                    }),
             )
     }
 
@@ -3371,7 +4090,9 @@ impl BackupPanelView {
                                     form_row()
                                         .child(labeled_field(
                                             BackupMsg::FieldPassword.get(locale),
-                                            Input::new(&self.sp_pass_input).into_any_element(),
+                                            Input::new(&self.sp_pass_input)
+                                                .mask_toggle()
+                                                .into_any_element(),
                                             None,
                                             tokens,
                                         ))
@@ -3398,6 +4119,7 @@ impl BackupPanelView {
                                         .child(labeled_field(
                                             BackupMsg::FieldKeyPassphrase.get(locale),
                                             Input::new(&self.sp_passphrase_input)
+                                                .mask_toggle()
                                                 .into_any_element(),
                                             None,
                                             tokens,
@@ -3433,7 +4155,9 @@ impl BackupPanelView {
                                     ))
                                     .child(labeled_field(
                                         BackupMsg::FieldPassword.get(locale),
-                                        Input::new(&self.sp_pass_input).into_any_element(),
+                                        Input::new(&self.sp_pass_input)
+                                            .mask_toggle()
+                                            .into_any_element(),
                                         None,
                                         tokens,
                                     )),
@@ -3469,7 +4193,9 @@ impl BackupPanelView {
                                     ))
                                     .child(labeled_field(
                                         BackupMsg::FieldPassword.get(locale),
-                                        Input::new(&self.sp_pass_input).into_any_element(),
+                                        Input::new(&self.sp_pass_input)
+                                            .mask_toggle()
+                                            .into_any_element(),
                                         None,
                                         tokens,
                                     )),
@@ -3598,8 +4324,10 @@ impl BackupPanelView {
                                     .flex_col()
                                     .children(profiles.into_iter().map(|sp| {
                                         let spid = sp.id;
+                                        let sp_name_del = sp.name.clone();
                                         let sp_edit = sp.clone();
                                         let e_del = entity.clone();
+                                        let sp_busy = self.busy;
 
                                         let more_btn = zql_icon_button(
                                             ("sp-more", spid as usize),
@@ -3608,19 +4336,20 @@ impl BackupPanelView {
                                         .tooltip(BackupMsg::TooltipMoreActions.get(locale))
                                             .dropdown_menu(move |menu: PopupMenu, _, _| {
                                                 let e_d = e_del.clone();
+                                                let nm = sp_name_del.clone();
                                                 menu.min_w(px(200.0)).item(
                                                     PopupMenuItem::new(
                                                         BackupMsg::MenuDeleteStorage.get(locale),
                                                     )
                                                     .icon(IconName::Trash)
                                                     .danger()
+                                                    .disabled(sp_busy)
                                                     .on_click(move |_, window, cx| {
+                                                        let del_name = nm.clone();
                                                         e_d.update(cx, |this, cx| {
-                                                            let _ = this
-                                                                .services
-                                                                .store
-                                                                .delete_storage_profile(spid);
-                                                            this.reload_all(window, cx);
+                                                            this.delete_storage_profile_confirmed(
+                                                                spid, del_name, window, cx,
+                                                            );
                                                         });
                                                     }),
                                                 )
@@ -4114,5 +4843,234 @@ mod tests {
         assert_eq!(conflicts[0].tone, SelectTone::Normal);
         assert_eq!(conflicts[1].tone, SelectTone::Normal);
         assert_eq!(conflicts[2].tone, SelectTone::Danger);
+    }
+
+    #[test]
+    fn storage_draft_secrets_never_exfiltrate_to_changed_host() {
+        let saved = StorageProfileRecord {
+            id: 5,
+            name: "prod-sftp".into(),
+            storage_type: "SFTP".into(),
+            host: "backup.internal".into(),
+            port: Some(22),
+            base_path: Some("/backups".into()),
+            username: Some("backup".into()),
+            has_password: true,
+            smb_share: None,
+            smb_domain: None,
+            nfs_export_path: None,
+            nfs_uid: None,
+            nfs_gid: None,
+            nfs_groups: None,
+            ftp_tls_mode: None,
+            sftp_auth_mode: Some("PASSWORD".into()),
+            has_private_key: false,
+            has_private_key_passphrase: false,
+            server_fingerprint: None,
+            skip_server_verification: false,
+            enabled: true,
+            last_test_status: None,
+            last_test_message: None,
+            last_tested_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let secrets = StorageProfileSecrets {
+            password: Some("sftp-secret-pw".into()),
+            private_key: None,
+            private_key_passphrase: None,
+        };
+        // Same target preserves stored secret.
+        let same_draft = StorageProfileRequest {
+            name: "prod-sftp".into(),
+            storage_type: "SFTP".into(),
+            host: "backup.internal".into(),
+            port: Some(22),
+            username: Some("backup".into()),
+            ..Default::default()
+        };
+        let resolved =
+            resolve_storage_draft_secrets(&saved, &secrets, &same_draft, Locale::En).unwrap();
+        assert_eq!(resolved.password.as_deref(), Some("sftp-secret-pw"));
+
+        // Changed host with empty password MUST be rejected (P1-06).
+        let changed_host = StorageProfileRequest {
+            host: "attacker.example".into(),
+            ..same_draft.clone()
+        };
+        assert!(resolve_storage_draft_secrets(&saved, &secrets, &changed_host, Locale::En).is_err());
+
+        // Changed host with explicitly re-entered password succeeds with ONLY the new password.
+        let reentered = StorageProfileRequest {
+            host: "new-backup.internal".into(),
+            password: Some("fresh-pw".into()),
+            ..same_draft.clone()
+        };
+        let resolved_new =
+            resolve_storage_draft_secrets(&saved, &secrets, &reentered, Locale::En).unwrap();
+        assert_eq!(resolved_new.password.as_deref(), Some("fresh-pw"));
+
+        // Downgrading skip_server_verification (false -> true) MUST be rejected.
+        let downgrade_verify = StorageProfileRequest {
+            skip_server_verification: true,
+            ..same_draft.clone()
+        };
+        assert!(
+            resolve_storage_draft_secrets(&saved, &secrets, &downgrade_verify, Locale::En).is_err()
+        );
+
+        // Tampering server_fingerprint MUST be rejected.
+        let tamper_fp = StorageProfileRequest {
+            server_fingerprint: Some("SHA256:evil".into()),
+            ..same_draft
+        };
+        assert!(resolve_storage_draft_secrets(&saved, &secrets, &tamper_fp, Locale::En).is_err());
+
+        // Downgrading FTP TLS mode (EXPLICIT -> NONE) MUST be rejected.
+        let saved_ftps = StorageProfileRecord {
+            storage_type: "FTP".into(),
+            port: Some(21),
+            ftp_tls_mode: Some("EXPLICIT".into()),
+            sftp_auth_mode: None,
+            ..saved.clone()
+        };
+        let downgrade_ftps = StorageProfileRequest {
+            name: "prod-ftps".into(),
+            storage_type: "FTP".into(),
+            host: "backup.internal".into(),
+            port: Some(21),
+            username: Some("backup".into()),
+            ftp_tls_mode: Some("NONE".into()),
+            ..Default::default()
+        };
+        assert!(
+            resolve_storage_draft_secrets(&saved_ftps, &secrets, &downgrade_ftps, Locale::En)
+                .is_err()
+        );
+
+        // Changing host and pasting a NEW passphrase-less private key when saved profile had a
+        // passphrase-protected private key MUST succeed without leaking old secrets.
+        let saved_key_profile = StorageProfileRecord {
+            has_password: false,
+            sftp_auth_mode: Some("PRIVATE_KEY".into()),
+            has_private_key: true,
+            has_private_key_passphrase: true,
+            ..saved
+        };
+        let saved_key_secrets = StorageProfileSecrets {
+            password: Some("legacy-pw".into()),
+            private_key: Some("OLD_KEY".into()),
+            private_key_passphrase: Some("OLD_PP".into()),
+        };
+        let new_host_unencrypted_key = StorageProfileRequest {
+            name: "prod-sftp".into(),
+            storage_type: "SFTP".into(),
+            host: "dr-backup.internal".into(),
+            port: Some(22),
+            username: Some("backup".into()),
+            sftp_auth_mode: Some("PRIVATE_KEY".into()),
+            private_key: Some("FRESH_UNENCRYPTED_KEY".into()),
+            private_key_passphrase: None,
+            ..Default::default()
+        };
+        let resolved_key = resolve_storage_draft_secrets(
+            &saved_key_profile,
+            &saved_key_secrets,
+            &new_host_unencrypted_key,
+            Locale::En,
+        )
+        .expect("fresh passphrase-less key on new host should succeed");
+        assert_eq!(resolved_key.password, None);
+        assert_eq!(
+            resolved_key.private_key.as_deref(),
+            Some("FRESH_UNENCRYPTED_KEY")
+        );
+        assert_eq!(resolved_key.private_key_passphrase, None);
+
+        // Changing host and switching SFTP auth mode to PASSWORD with a fresh password succeeds
+        // and never leaks the previously saved private key/passphrase.
+        let new_host_switch_to_pw = StorageProfileRequest {
+            name: "prod-sftp".into(),
+            storage_type: "SFTP".into(),
+            host: "dr-backup.internal".into(),
+            port: Some(22),
+            username: Some("backup".into()),
+            sftp_auth_mode: Some("PASSWORD".into()),
+            password: Some("BRAND_NEW_PW".into()),
+            ..Default::default()
+        };
+        let resolved_pw = resolve_storage_draft_secrets(
+            &saved_key_profile,
+            &saved_key_secrets,
+            &new_host_switch_to_pw,
+            Locale::En,
+        )
+        .expect("switching to password on new host should succeed");
+        assert_eq!(resolved_pw.password.as_deref(), Some("BRAND_NEW_PW"));
+        assert_eq!(resolved_pw.private_key, None);
+        assert_eq!(resolved_pw.private_key_passphrase, None);
+    }
+
+    #[test]
+    fn retention_days_store_persists_per_task_and_never_falls_back_to_unrelated_form() {
+        let dir = std::env::temp_dir().join(format!("zql-ret-days-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("backup-retention-days.json");
+        let mut map = HashMap::new();
+        map.insert(101_i64, 30_u32);
+        save_retention_days_store(&path, &map).expect("save store");
+        let loaded = load_retention_days_store(&path);
+        assert_eq!(resolve_task_retention_days(&loaded, 101, None), Some(30));
+        // Unconfigured task 202 returns None (no cross-task bleed).
+        assert_eq!(resolve_task_retention_days(&loaded, 202, None), None);
+        assert_eq!(resolve_task_retention_days(&loaded, 202, Some(14)), Some(14));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // retention_count rejects <= 0 and garbage.
+        assert_eq!(parse_retention_count_for("", Locale::En).unwrap(), None);
+        assert_eq!(parse_retention_count_for("7", Locale::En).unwrap(), Some(7));
+        assert!(parse_retention_count_for("0", Locale::En).is_err());
+        assert!(parse_retention_count_for("-3", Locale::En).is_err());
+        assert!(parse_retention_count_for("abc", Locale::En).is_err());
+    }
+
+    #[test]
+    fn timezone_presets_and_unknown_restore_detection_work() {
+        use zql_core::i18n::contains_cjk;
+        for &loc in Locale::ALL {
+            let items = build_schedule_timezone_items("Asia/Tokyo", Some("Pacific/Auckland"), loc);
+            assert_eq!(items[0].value, "Asia/Tokyo");
+            assert_eq!(items[1].value, "Pacific/Auckland");
+            assert!(items.iter().any(|i| i.value == "UTC"));
+            if loc == Locale::En {
+                for it in &items {
+                    assert!(!contains_cjk(it.label.as_ref()));
+                }
+            }
+        }
+        let unknown_job = RestoreJobRecord {
+            id: 9,
+            source_kind: "UPLOAD".into(),
+            source_id: 0,
+            source_name: "prod.sql".into(),
+            source_file_path: "/tmp/prod.sql".into(),
+            source_checksum: None,
+            file_format: "SQL".into(),
+            source_db_type: None,
+            target_connection_id: 1,
+            target_db_type: "POSTGRESQL".into(),
+            conflict_mode: "SAFE".into(),
+            namespace_mapping: None,
+            status: "UNKNOWN".into(),
+            phase: Some("UNKNOWN".into()),
+            progress_current: 10,
+            progress_total: 10,
+            message: Some("COMMIT disconnected".into()),
+            cancel_requested: false,
+            actor: "desktop".into(),
+            started_at: None,
+            finished_at: None,
+            created_at: String::new(),
+        };
+        assert!(is_restore_job_unknown(&unknown_job));
     }
 }

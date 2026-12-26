@@ -71,6 +71,9 @@ mod tests {
                 routine_invoke::format_console_output_heading(3, loc),
                 routine_invoke::format_modal_title("Function", "fn_calc", loc),
                 routine_invoke::format_param_list_heading(2, loc),
+                routine_invoke::format_result_set_truncated(200, 500, loc),
+                routine_invoke::format_timeout_bg_hint("timed out", loc),
+                routine_invoke::format_param_type_err("p_id", "INT", "abc", loc),
                 // schema_objects
                 schema_objects::format_create_replace_title("View", loc),
                 schema_objects::format_drop_kind_title("View", loc),
@@ -149,6 +152,11 @@ mod tests {
                 editable_table::format_cell_json_err("EOF", loc),
                 editable_table::format_validation_banner(1, 2, "invalid", loc),
                 editable_table::format_validation_banner(3, 2, "invalid", loc),
+                editable_table::format_col_uint_err("uid", "BIGINT UNSIGNED", "-1", loc),
+                editable_table::format_col_uint_parse_err("uid", "UINT64", "abc", loc),
+                editable_table::format_col_non_char_empty_err("age", "INTEGER", loc),
+                editable_table::format_batch_limit_exceeded(1200, 1000, loc),
+                editable_table::format_default_value_placeholder("CURRENT_TIMESTAMP"),
                 // table_workspace
                 table_workspace::format_read_file_err("/tmp/a.csv", "not found", loc),
                 table_workspace::format_dock_filter_count(2, loc),
@@ -195,6 +203,15 @@ mod tests {
                 table_workspace::format_page_summary(1, 1, loc),
                 table_workspace::format_page_summary(2, 100, loc),
                 table_workspace::format_page_size_label(100, loc),
+                table_workspace::format_filtered_rows_status("orders", 1, loc),
+                table_workspace::format_filtered_rows_status("orders", 42, loc),
+                table_workspace::format_filtered_count_recalc_label(1, loc),
+                table_workspace::format_filtered_count_recalc_label(42, loc),
+                table_workspace::format_import_file_too_large("/tmp/big.csv", 120, 100, loc),
+                table_workspace::format_filter_invalid_val("age", "abc", loc),
+                table_workspace::format_filter_unknown_col("ghost", loc),
+                table_workspace::format_prod_count_action("orders", loc),
+                table_workspace::format_prod_count_detail("orders", loc),
             ];
             for s in samples {
                 assert!(!s.trim().is_empty(), "empty formatted output for {loc:?}");

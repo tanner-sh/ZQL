@@ -130,15 +130,18 @@ pub async fn resolve_connection(client: &ApiClient, conn_ref: &str) -> CliResult
         .filter(|c| c.name == target_name)
         .collect();
 
-    match matches.len() {
-        1 => Ok(matches.into_iter().next().unwrap()),
-        0 => Err(CliError::execution(
+    let mut iter = matches.into_iter();
+    match (iter.next(), iter.next()) {
+        (Some(single), None) => Ok(single),
+        (None, _) => Err(CliError::execution(
             "CONNECTION_NOT_FOUND",
             i18n::format_connection_not_found(trimmed, locale),
         )),
-        _ => {
-            let list = matches
-                .iter()
+        (Some(first), Some(second)) => {
+            let all = std::iter::once(first)
+                .chain(std::iter::once(second))
+                .chain(iter);
+            let list = all
                 .map(|c| format!("  #{} {} ({}, {})", c.id, c.name, c.db_type, c.environment))
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -273,6 +276,60 @@ pub fn bind_sql_params(sql: &str, params: &BTreeMap<String, String>) -> String {
     bind_sql_params_for_db(sql, params, None)
 }
 
+/// Returns `true` for dialects where `\` escapes quotes inside standard `'...'` literals.
+pub(crate) fn dialect_escapes_backslash(db_type: Option<&str>) -> bool {
+    !matches!(
+        db_type.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some(
+            "postgresql"
+                | "postgres"
+                | "sqlite"
+                | "sqlserver"
+                | "mssql"
+                | "oracle"
+                | "oceanbase-oracle"
+                | "oceanbase_oracle"
+                | "dm"
+                | "dameng"
+                | "h2"
+        )
+    )
+}
+
+/// Returns `true` for MySQL/MariaDB-family dialects where `--` requires trailing whitespace/control/EOF
+/// to start a line comment and `#` starts a line comment.
+pub(crate) fn dialect_is_mysql_family(db_type: Option<&str>) -> bool {
+    matches!(
+        db_type.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("mysql" | "mariadb" | "oceanbase-mysql" | "oceanbase_mysql")
+    )
+}
+
+/// Returns `true` for dialects supporting nested `/* outer /* inner */ */` block comments.
+pub(crate) fn dialect_supports_nested_block_comments(db_type: Option<&str>) -> bool {
+    matches!(
+        db_type.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("postgresql" | "postgres" | "sqlserver" | "mssql" | "clickhouse")
+    )
+}
+
+/// Returns `true` if `bytes[start..]` starts a PostgreSQL `E'...'` / `e'...'` escape string literal
+/// (not preceded by an identifier character) under PostgreSQL or unknown dialect.
+pub(crate) fn is_pg_escape_string_start(bytes: &[u8], start: usize, db_type: Option<&str>) -> bool {
+    let pg_or_unknown = matches!(
+        db_type.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        None | Some("postgresql" | "postgres")
+    );
+    if !pg_or_unknown {
+        return false;
+    }
+    let len = bytes.len();
+    if start + 1 >= len || !matches!(bytes[start], b'e' | b'E') || bytes[start + 1] != b'\'' {
+        return false;
+    }
+    start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_')
+}
+
 /// Dialect-aware client-side `:param` fallback binding for endpoints that do not accept structured `params`.
 /// Escapes `\` -> `\\` and `'` -> `''` for MySQL/MariaDB/ClickHouse (or unknown dialect) to prevent
 /// backslash quote-breakout SQL injection.
@@ -285,20 +342,9 @@ pub fn bind_sql_params_for_db(
         return sql.to_string();
     }
 
-    let escape_backslash = !matches!(
-        db_type.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some(
-            "postgresql"
-                | "postgres"
-                | "sqlite"
-                | "sqlserver"
-                | "mssql"
-                | "oracle"
-                | "oceanbase_oracle"
-                | "dameng"
-                | "h2"
-        )
-    );
+    let escape_backslash = dialect_escapes_backslash(db_type);
+    let is_mysql = dialect_is_mysql_family(db_type);
+    let nested_block_comments = dialect_supports_nested_block_comments(db_type);
 
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -307,15 +353,24 @@ pub fn bind_sql_params_for_db(
 
     while i < len {
         let ch = bytes[i];
-        // Single-quoted string literal (handles '' and MySQL/ClickHouse \')
-        if ch == b'\'' {
+        // Oracle alternative quoting literal `q'[...]'`, `Q'!...!'`, `nq'(...)'`
+        if let Some(q_end) = match_oracle_q_quote(bytes, i) {
+            out.push_str(&sql[i..q_end]);
+            i = q_end;
+            continue;
+        }
+        // PostgreSQL `E'...'` / `e'...'` escape string literal (always honors `\'`, `\\`, and `''`)
+        if is_pg_escape_string_start(bytes, i, db_type) {
+            out.push(ch as char);
             out.push('\'');
-            i += 1;
+            i += 2;
             while i < len {
                 if bytes[i] == b'\\' && i + 1 < len {
                     out.push('\\');
                     i += 1;
-                    let c = sql[i..].chars().next().unwrap();
+                    let Some(c) = sql[i..].chars().next() else {
+                        break;
+                    };
                     out.push(c);
                     i += c.len_utf8();
                     continue;
@@ -330,8 +385,43 @@ pub fn bind_sql_params_for_db(
                         break;
                     }
                 } else {
-                    let s = &sql[i..];
-                    let c = s.chars().next().unwrap();
+                    let Some(c) = sql[i..].chars().next() else {
+                        break;
+                    };
+                    out.push(c);
+                    i += c.len_utf8();
+                }
+            }
+            continue;
+        }
+        // Single-quoted string literal (handles ''; handles \' only for backslash-escaping dialects)
+        if ch == b'\'' {
+            out.push('\'');
+            i += 1;
+            while i < len {
+                if escape_backslash && bytes[i] == b'\\' && i + 1 < len {
+                    out.push('\\');
+                    i += 1;
+                    let Some(c) = sql[i..].chars().next() else {
+                        break;
+                    };
+                    out.push(c);
+                    i += c.len_utf8();
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    out.push('\'');
+                    i += 1;
+                    if i < len && bytes[i] == b'\'' {
+                        out.push('\'');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let Some(c) = sql[i..].chars().next() else {
+                        break;
+                    };
                     out.push(c);
                     i += c.len_utf8();
                 }
@@ -354,8 +444,9 @@ pub fn bind_sql_params_for_db(
                         break;
                     }
                 } else {
-                    let s = &sql[i..];
-                    let c = s.chars().next().unwrap();
+                    let Some(c) = sql[i..].chars().next() else {
+                        break;
+                    };
                     out.push(c);
                     i += c.len_utf8();
                 }
@@ -377,8 +468,9 @@ pub fn bind_sql_params_for_db(
                         break;
                     }
                 } else {
-                    let s = &sql[i..];
-                    let c = s.chars().next().unwrap();
+                    let Some(c) = sql[i..].chars().next() else {
+                        break;
+                    };
                     out.push(c);
                     i += c.len_utf8();
                 }
@@ -404,10 +496,19 @@ pub fn bind_sql_params_for_db(
             out.push_str(&sql[start..i]);
             continue;
         }
-        // Line comment --
-        if ch == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+        // Line comment -- (MySQL/MariaDB requires whitespace, control char, or EOF after `--`)
+        if ch == b'-'
+            && i + 1 < len
+            && bytes[i + 1] == b'-'
+            && (!is_mysql
+                || i + 2 >= len
+                || bytes[i + 2].is_ascii_whitespace()
+                || bytes[i + 2].is_ascii_control())
+        {
             while i < len {
-                let c = sql[i..].chars().next().unwrap();
+                let Some(c) = sql[i..].chars().next() else {
+                    break;
+                };
                 out.push(c);
                 i += c.len_utf8();
                 if c == '\n' {
@@ -416,17 +517,42 @@ pub fn bind_sql_params_for_db(
             }
             continue;
         }
-        // Block comment /* ... */
+        // MySQL/MariaDB `#` line comment
+        if is_mysql && ch == b'#' {
+            while i < len {
+                let Some(c) = sql[i..].chars().next() else {
+                    break;
+                };
+                out.push(c);
+                i += c.len_utf8();
+                if c == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        // Block comment /* ... */ (supports nesting for PostgreSQL, SQL Server, ClickHouse)
         if ch == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             out.push_str("/*");
             i += 2;
-            while i < len {
+            let mut cdepth = 1usize;
+            while i < len && cdepth > 0 {
+                if nested_block_comments && bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*'
+                {
+                    out.push_str("/*");
+                    i += 2;
+                    cdepth += 1;
+                    continue;
+                }
                 if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
                     out.push_str("*/");
                     i += 2;
-                    break;
+                    cdepth -= 1;
+                    continue;
                 }
-                let c = sql[i..].chars().next().unwrap();
+                let Some(c) = sql[i..].chars().next() else {
+                    break;
+                };
                 out.push(c);
                 i += c.len_utf8();
             }
@@ -458,12 +584,52 @@ pub fn bind_sql_params_for_db(
             }
         }
 
-        let c = sql[i..].chars().next().unwrap();
+        let Some(c) = sql[i..].chars().next() else {
+            break;
+        };
         out.push(c);
         i += c.len_utf8();
     }
 
     out
+}
+
+pub(crate) fn match_oracle_q_quote(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    let q_pos = if matches!(bytes.get(start), Some(b'q' | b'Q')) {
+        start
+    } else if matches!(bytes.get(start), Some(b'n' | b'N'))
+        && matches!(bytes.get(start + 1), Some(b'q' | b'Q'))
+    {
+        start + 1
+    } else {
+        return None;
+    };
+    if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        return None;
+    }
+    if bytes.get(q_pos + 1) != Some(&b'\'') {
+        return None;
+    }
+    let delim = *bytes.get(q_pos + 2)?;
+    if delim.is_ascii_whitespace() {
+        return None;
+    }
+    let close_delim = match delim {
+        b'[' => b']',
+        b'(' => b')',
+        b'{' => b'}',
+        b'<' => b'>',
+        other => other,
+    };
+    let mut j = q_pos + 3;
+    while j + 1 < len {
+        if bytes[j] == close_delim && bytes[j + 1] == b'\'' {
+            return Some(j + 2);
+        }
+        j += 1;
+    }
+    None
 }
 
 pub(crate) fn match_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
@@ -501,6 +667,10 @@ fn format_sql_param_literal(raw: &str, escape_backslash: bool) -> String {
         return "FALSE".to_string();
     }
     if is_plain_sql_number(raw) {
+        if raw.starts_with('-') {
+            // Parenthesize negative numbers so `-:param` becomes `-(-1)` instead of a `--1` line comment.
+            return format!("({raw})");
+        }
         return raw.to_string();
     }
     let sanitized = raw.replace('\0', "");

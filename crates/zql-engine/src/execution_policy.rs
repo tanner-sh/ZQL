@@ -54,6 +54,11 @@ pub(crate) fn validate_pooled_batch(batch: &ParsedSqlBatch, db_type: DbType) -> 
     Ok(())
 }
 
+/// Pooled-session transaction-boundary validation for callers that only hold raw SQL text.
+pub(crate) fn validate_pooled_statement(sql: &str, db_type: DbType) -> ZqlResult<()> {
+    check_transactions(sql, db_type, false)
+}
+
 fn check_transactions(sql: &str, db_type: DbType, managed: bool) -> ZqlResult<()> {
     for span in SqlSplitter::split_for_classification(sql, db_type) {
         let kind = SqlClassifier::classify(&span.sql, db_type).detailed_kind;

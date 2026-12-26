@@ -45,6 +45,17 @@ zql_core::define_messages! {
         TooltipMoreActions => ("更多对象操作", "更多物件操作", "More Object Actions"),
         MenuLoadStarterDdl => ("载入初始 DDL 模板", "載入初始 DDL 範本", "Load Starter DDL Template"),
         BtnConfirmExec => ("确认执行", "確認執行", "Confirm Execute"),
+        DiscardSourceTitle => (
+            "放弃未保存的源码修改？",
+            "放棄未儲存的原始碼修改？",
+            "Discard unsaved source changes?"
+        ),
+        DiscardSourceDesc => (
+            "当前对象源码存在未保存修改，继续切换或重载将丢失这些更改。",
+            "目前物件原始碼存在未儲存的修改，繼續切換或重新載入將遺失這些變更。",
+            "Current object source has unsaved changes. Continuing will discard them."
+        ),
+        DiscardSourceConfirm => ("放弃修改", "放棄修改", "Discard Changes"),
     }
 }
 

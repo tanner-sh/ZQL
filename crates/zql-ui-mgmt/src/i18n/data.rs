@@ -25,6 +25,7 @@ zql_core::define_messages! {
         LabelTimezone => ("调度时区", "排程時區", "Schedule Timezone"),
         BtnSendToSqlWorkbench => ("发送到 SQL 工作台", "傳送至 SQL 工作台", "Send to SQL Workbench"),
         BtnEdit => ("编辑", "編輯", "Edit"),
+        BtnDelete => ("确认删除", "確認刪除", "Delete"),
         BtnRefresh => ("刷新", "重新整理", "Refresh"),
         BtnCollapse => ("收起", "收合", "Collapse"),
         PlaceholderDefaultSchema => ("默认 Schema", "預設 Schema", "Default schema"),
@@ -114,6 +115,31 @@ zql_core::define_messages! {
         SnapshotsMenuClearB => ("取消目标 B", "取消目標 B", "Clear Target B"),
         SnapshotsMenuSetB => ("设为对比目标 B", "設為比對目標 B", "Set as Target B"),
         SnapshotsMenuDeleteSnapshot => ("删除历史快照", "刪除歷史快照", "Delete Snapshot"),
+        SnapshotsConfirmDeleteTargetTitle => (
+            "删除定时基线策略",
+            "刪除排程基準策略",
+            "Delete Scheduled Baseline Policy"
+        ),
+        SnapshotsConfirmDeleteTargetDesc => (
+            "删除后将停止该 Schema 的定时结构快照采集（不影响已保存历史快照）。确认删除？",
+            "刪除後將停止該 Schema 的排程結構快照擷取（不影響已儲存歷史快照）。確認刪除？",
+            "Deleting this policy stops scheduled schema snapshot capture for this schema (existing snapshots remain). Continue?"
+        ),
+        SnapshotsConfirmDeleteSnapshotTitle => (
+            "删除历史结构快照",
+            "刪除歷史結構快照",
+            "Delete Historical Schema Snapshot"
+        ),
+        SnapshotsConfirmDeleteSnapshotDesc => (
+            "确认永久删除该历史结构快照？此操作不可撤销。",
+            "確認永久刪除該歷史結構快照？此操作無法復原。",
+            "Permanently delete this historical schema snapshot? This action cannot be undone."
+        ),
+        SnapshotsErrKeepCount => (
+            "保留份数须为 1–3650 之间的正整数。",
+            "保留份數須為 1–3650 之間的正整數。",
+            "Keep snapshots count must be an integer between 1 and 3650."
+        ),
         DriftStatusAdded => ("新增", "新增", "Added"),
         DriftStatusRemoved => ("删除", "刪除", "Removed"),
         DriftStatusModified => ("变更", "變更", "Modified"),
@@ -173,6 +199,7 @@ zql_core::define_messages! {
         // ── 4. Schema Export (`SchemaExportPanelView`) ──
         SchemaExportFilterPlaceholder => ("过滤对象名...", "篩選物件名稱...", "Filter objects..."),
         SchemaExportBtnRefreshObjects => ("刷新对象", "重新整理物件", "Refresh Objects"),
+        SchemaExportBtnBackendSearch => ("全库检索", "全庫檢索", "Search DB"),
         SchemaExportBtnSaveSql => ("另存为 .sql…", "另存為 .sql…", "Save as .sql…"),
         SchemaExportNotifTitle => ("导出 Schema DDL", "匯出 Schema DDL", "Export Schema DDL"),
         SchemaExportBtnOpenSql => ("在 SQL 工作台打开", "在 SQL 工作台開啟", "Open in SQL Workbench"),
@@ -244,6 +271,16 @@ zql_core::define_messages! {
         ScheduledMenuDisableTask => ("停用定时任务", "停用排程任務", "Disable Schedule"),
         ScheduledMenuEnableTask => ("启用定时任务", "啟用排程任務", "Enable Schedule"),
         ScheduledMenuDeleteTask => ("删除定时任务", "刪除排程任務", "Delete Schedule"),
+        ScheduledConfirmDeleteTitle => (
+            "删除定时查询导出任务",
+            "刪除排程查詢匯出任務",
+            "Delete Scheduled Export Task"
+        ),
+        ScheduledConfirmDeleteDesc => (
+            "删除后将停止后续定时调度执行。确认删除该定时导出任务？",
+            "刪除後將停止後續排程執行。確認刪除該排程匯出任務？",
+            "Deleting this task stops future scheduled runs. Delete this scheduled export task?"
+        ),
         ScheduledBtnOpenFile => ("打开文件", "開啟檔案", "Open File"),
         ScheduledBtnDownloadSave => ("下载另存", "下載另存", "Save As"),
         ScheduledDownloadNotifTitle => ("下载导出产物", "下載匯出檔案", "Download Export"),
@@ -601,6 +638,14 @@ pub fn format_snapshot_deleted(id: i64, locale: Locale) -> String {
     }
 }
 
+pub fn format_snapshot_target_deleted(schema: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("已删除定时快照策略「{schema}」"),
+        Locale::ZhTw => format!("已刪除排程快照策略「{schema}」"),
+        Locale::En => format!("Deleted scheduled snapshot policy \"{schema}\""),
+    }
+}
+
 // ── 3. Data Diff formatters ──────────────────────────────────────────────────
 
 pub fn format_filter_all(count: usize, locale: Locale) -> String {
@@ -741,6 +786,33 @@ pub fn format_schema_export_selection_summary(
         Locale::ZhCn => format!("已选 {selected} / 匹配 {matched}（不选默认导出全部）"),
         Locale::ZhTw => format!("已選 {selected} / 符合 {matched}（未選取時預設匯出全部）"),
         Locale::En => format!("Selected {selected} / {matched} matched (empty = export all)"),
+    }
+}
+
+pub fn format_schema_export_search_truncated(
+    shown: usize,
+    total: usize,
+    locale: Locale,
+) -> String {
+    match locale {
+        Locale::ZhCn => {
+            format!("后端对象检索已截断：显示前 {shown} / 共匹配 {total} 个对象，请输入更精确关键字")
+        }
+        Locale::ZhTw => {
+            format!("後端物件檢索已截斷：顯示前 {shown} / 共符合 {total} 個物件，請輸入更精確關鍵字")
+        }
+        Locale::En => format!(
+            "Backend object search truncated: showing top {shown} of {total} matched {}; narrow the keyword to refine",
+            en_plural(total, "object", "objects")
+        ),
+    }
+}
+
+pub fn format_scheduled_deleted(name: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("已删除定时导出任务「{name}」"),
+        Locale::ZhTw => format!("已刪除排程匯出任務「{name}」"),
+        Locale::En => format!("Deleted scheduled export \"{name}\""),
     }
 }
 
@@ -1185,6 +1257,7 @@ pub fn assert_all_valid() {
             format_table_count_pill(10, loc),
             format_snapshot_meta_line("2026-01-01", "2026-01-02", "abcdef123456", loc),
             format_snapshot_deleted(7, loc),
+            format_snapshot_target_deleted("public", loc),
             format_filter_all(5, loc),
             format_data_diff_source_only_tab(2, loc),
             format_data_diff_modified_tab(3, loc),
@@ -1205,6 +1278,9 @@ pub fn assert_all_valid() {
             format_saved_to_path("/tmp/schema.sql", loc),
             format_all_types_count(18, loc),
             format_schema_export_selection_summary(3, 10, loc),
+            format_schema_export_search_truncated(200, 350, loc),
+            format_schema_export_search_truncated(1, 1, loc),
+            format_scheduled_deleted("daily-orders", loc),
             format_scheduled_editing_status("daily-orders", loc),
             format_scheduled_export_toggle_action(true, "daily-orders", loc),
             format_scheduled_export_toggle_action(false, "daily-orders", loc),

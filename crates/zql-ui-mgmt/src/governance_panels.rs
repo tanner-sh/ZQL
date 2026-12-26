@@ -1,17 +1,20 @@
 use crate::i18n::governance::{
-    GovernanceMsg, format_access_mode_badge, format_access_template_applied,
-    format_access_toolbar_summary, format_audit_csv_exported, format_audit_entry_meta,
-    format_audit_jump_invalid, format_audit_record_count, format_audit_target,
-    format_audit_verify_summary, format_group_member_header, format_group_section_title,
-    format_pat_issued_list_title, format_pat_scope_selected_count, format_user_created,
-    format_user_list_title, format_user_password_reset, format_user_role_menu_label,
+    GovernanceMsg, format_access_mode_badge, format_access_mode_updated,
+    format_access_template_applied, format_access_toolbar_summary, format_audit_csv_exported,
+    format_audit_csv_exported_capped, format_audit_entry_meta, format_audit_invalid_entry_missing,
+    format_audit_jump_invalid, format_audit_loaded_invalid_entry, format_audit_page_range,
+    format_audit_record_count, format_audit_target, format_audit_verify_summary,
+    format_confirm_delete_group_desc, format_group_deleted, format_group_member_header,
+    format_group_section_title, format_pat_issued_list_title, format_pat_scope_selected_count,
+    format_user_created, format_user_enabled_updated, format_user_list_title,
+    format_user_password_reset, format_user_role_menu_label, format_user_role_updated,
     format_user_total_count, format_webhook_client_init_failed, format_webhook_ping_non_success,
     format_webhook_ping_ok, format_webhook_post_failed, format_webhook_serialize_failed,
 };
 use crate::runtime::{
-    delete_user_group, get_connection_access_policy, list_all_access_tokens,
-    list_connection_access_grants, reset_local_user_password, run_on_tokio,
-    update_user_role_and_enabled, update_weak,
+    delete_user_group, get_audit_log_by_id, get_connection_access_policy, list_all_access_tokens,
+    list_connection_access_grants, request_confirmation, reset_local_user_password,
+    run_on_tokio_result, update_user_role_and_enabled, update_weak,
 };
 use crate::select_item::PlainSelectItem;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -24,7 +27,7 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
-        input::{Input, InputState},
+        input::{Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
         searchable_list::SearchableVec,
@@ -49,15 +52,19 @@ use zql_store::{
     ConnectionAccessPolicyRecord,
 };
 use zql_ui_shell::{
-    AppState, ConnectionSelectCallback, ConnectionSelectOptions, FONT_MD, FONT_MONO, FONT_SM,
-    ICON_SM, MODAL_FORM_WIDTH, ModalShell, OVERLAY_WORKSPACE_PRIORITY, OverlayCloseCallback,
-    PanelEmpty, ROW_LIST_TWO_LINE, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
-    SelectTone, ThemeTokens, ToneSelectItem, WorkbenchEvent, callout_box, centered_content,
-    connection_select_trigger, control_well_bg, field_label, flat_row, form_cell, form_row,
-    form_section, group_header, inline_feedback_banner, labeled_field, list_row, mono_code_badge,
-    neutral_badge, panel_toolbar, readonly_badge_for, section_card, settings_card,
-    styled_form_select, subtle_card, tinted_badge,
+    AppState, ConfirmationPrompt, ConnectionSelectCallback, ConnectionSelectOptions, FONT_MD,
+    FONT_MONO, FONT_SM, ICON_SM, MODAL_FORM_WIDTH, ModalShell, OVERLAY_WORKSPACE_PRIORITY,
+    OverlayCloseCallback, PanelEmpty, ROW_LIST_TWO_LINE, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
+    SPACE_XL, SPACE_XS, SelectTone, ThemeTokens, ToneSelectItem, WorkbenchEvent, callout_box,
+    callout_row, centered_content, connection_select_trigger, control_well_bg, field_label,
+    flat_row, form_cell, form_row, form_section, group_header, inline_feedback_banner,
+    labeled_field, list_row, mono_code_badge, neutral_badge, panel_toolbar, readonly_badge_for,
+    section_card, settings_card, styled_form_select, subtle_card, tinted_badge,
 };
+
+const AUDIT_PAGE_SIZE: usize = 200;
+const MAX_PAT_EXPIRY_DAYS: i64 = 3_650;
+const PAT_MODAL_OVERLAY_KEY: &str = "mgmt-pat-modal";
 
 pub const ALL_USER_ROLES: &[&str] = &["VIEWER", "OPERATOR", "ADMIN"];
 
@@ -190,11 +197,67 @@ fn parse_date_to_ms(date_str: &str, end_of_day: bool) -> Option<i64> {
     }
     let d = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").ok()?;
     let dt = if end_of_day {
-        d.and_hms_opt(23, 59, 59)?
+        d.and_hms_milli_opt(23, 59, 59, 999)?
     } else {
-        d.and_hms_opt(0, 0, 0)?
+        d.and_hms_milli_opt(0, 0, 0, 0)?
     };
     Some(dt.and_utc().timestamp_millis())
+}
+
+/// Strictly parse an optional `YYYY-MM-DD` audit filter date; rejects malformed non-empty strings
+/// instead of silently dropping the filter (`P2-16`).
+pub(crate) fn parse_date_filter_strict(
+    date_str: &str,
+    end_of_day: bool,
+    locale: Locale,
+) -> Result<Option<i64>, String> {
+    let trimmed = date_str.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    parse_date_to_ms(trimmed, end_of_day)
+        .map(Some)
+        .ok_or_else(|| GovernanceMsg::AuditInvalidDateFilter.get(locale).to_string())
+}
+
+/// Strictly parse an optional integer connection ID filter (`P2-16`).
+pub(crate) fn parse_conn_id_filter_strict(
+    raw: &str,
+    locale: Locale,
+) -> Result<Option<i64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<i64>()
+        .map(Some)
+        .map_err(|_| GovernanceMsg::AuditInvalidConnId.get(locale).to_string())
+}
+
+/// Strictly parse and validate optional PAT expiry days (`1..=3650`) using overflow-safe
+/// `Duration::try_days` + `checked_add_signed` so malformed or huge values never panic or
+/// silently issue a never-expiring token (`P1-09`).
+pub(crate) fn parse_pat_expiry_days_for(
+    raw: &str,
+    now: DateTime<Utc>,
+    locale: Locale,
+) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let days = trimmed
+        .parse::<i64>()
+        .ok()
+        .filter(|&d| (1..=MAX_PAT_EXPIRY_DAYS).contains(&d))
+        .ok_or_else(|| GovernanceMsg::PatInvalidExpiryDays.get(locale).to_string())?;
+    let delta = Duration::try_days(days)
+        .ok_or_else(|| GovernanceMsg::PatInvalidExpiryDays.get(locale).to_string())?;
+    let expiry = now
+        .checked_add_signed(delta)
+        .ok_or_else(|| GovernanceMsg::PatInvalidExpiryDays.get(locale).to_string())?;
+    Ok(Some(expiry.to_rfc3339()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -431,13 +494,14 @@ pub struct AuditLogPanelView {
     webhook_secret_input: Entity<InputState>,
 
     entries: Vec<AuditLogEntry>,
+    page_offset: usize,
+    has_more: bool,
     audit_scroll_handle: UniformListScrollHandle,
     selected_entry: Option<AuditLogEntry>,
     verification: Option<AuditChainVerification>,
     busy: bool,
     status_msg: Option<(bool, String)>,
-    _app_state_sub: Subscription,
-    _lang_sub: Subscription,
+    _subs: Vec<Subscription>,
 }
 
 impl AuditLogPanelView {
@@ -448,8 +512,8 @@ impl AuditLogPanelView {
         cx: &mut Context<Self>,
     ) -> Self {
         let locale = app_state.read(cx).locale();
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
-        let _lang_sub = cx.subscribe_in(
+        let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let lang_sub = cx.subscribe_in(
             &app_state,
             window,
             |this, _, ev: &WorkbenchEvent, window, cx| {
@@ -515,33 +579,57 @@ impl AuditLogPanelView {
                 }
             },
         );
+        let actor_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(GovernanceMsg::AuditFilterActorPlaceholder.get(locale))
+        });
+        let action_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(GovernanceMsg::AuditFilterActionPlaceholder.get(locale))
+        });
+        let conn_id_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(GovernanceMsg::AuditFilterConnIdPlaceholder.get(locale))
+        });
+        let keyword_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(GovernanceMsg::AuditFilterKeywordPlaceholder.get(locale))
+        });
+        let from_date_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(GovernanceMsg::AuditFilterFromDatePlaceholder.get(locale))
+        });
+        let to_date_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(GovernanceMsg::AuditFilterToDatePlaceholder.get(locale))
+        });
+
+        let mut subs = vec![app_state_sub, lang_sub];
+        for inp in [
+            &actor_input,
+            &action_input,
+            &conn_id_input,
+            &keyword_input,
+            &from_date_input,
+            &to_date_input,
+        ] {
+            subs.push(cx.subscribe_in(inp, window, |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) && !this.busy {
+                    this.page_offset = 0;
+                    this.query(cx);
+                }
+            }));
+        }
+
         let mut view = Self {
             services,
             app_state,
-            actor_input: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(GovernanceMsg::AuditFilterActorPlaceholder.get(locale))
-            }),
-            action_input: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(GovernanceMsg::AuditFilterActionPlaceholder.get(locale))
-            }),
-            conn_id_input: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(GovernanceMsg::AuditFilterConnIdPlaceholder.get(locale))
-            }),
-            keyword_input: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(GovernanceMsg::AuditFilterKeywordPlaceholder.get(locale))
-            }),
-            from_date_input: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(GovernanceMsg::AuditFilterFromDatePlaceholder.get(locale))
-            }),
-            to_date_input: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(GovernanceMsg::AuditFilterToDatePlaceholder.get(locale))
-            }),
+            actor_input,
+            action_input,
+            conn_id_input,
+            keyword_input,
+            from_date_input,
+            to_date_input,
             webhook_open: false,
             webhook_url_input: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -553,58 +641,120 @@ impl AuditLogPanelView {
                     .masked(true)
             }),
             entries: Vec::new(),
+            page_offset: 0,
+            has_more: false,
             audit_scroll_handle: UniformListScrollHandle::new(),
             selected_entry: None,
             verification: None,
             busy: false,
             status_msg: None,
-            _app_state_sub,
-            _lang_sub,
+            _subs: subs,
         };
         view.query(cx);
         view
     }
 
-    fn build_query(&self, cx: &Context<Self>, limit: Option<usize>) -> AuditLogQuery {
+    fn build_query(
+        &self,
+        cx: &Context<Self>,
+        limit: Option<usize>,
+        offset: Option<usize>,
+    ) -> Result<AuditLogQuery, String> {
+        let locale = self.app_state.read(cx).locale();
         let opt = |e: &Entity<InputState>| {
             let v = e.read(cx).value().trim().to_string();
             if v.is_empty() { None } else { Some(v) }
         };
-        AuditLogQuery {
+        let connection_id =
+            parse_conn_id_filter_strict(&self.conn_id_input.read(cx).value(), locale)?;
+        let from_ms =
+            parse_date_filter_strict(&self.from_date_input.read(cx).value(), false, locale)?;
+        let to_ms = parse_date_filter_strict(&self.to_date_input.read(cx).value(), true, locale)?;
+        if let (Some(f), Some(t)) = (from_ms, to_ms)
+            && f > t
+        {
+            return Err(GovernanceMsg::AuditInvalidDateRange.get(locale).to_string());
+        }
+        Ok(AuditLogQuery {
             actor: opt(&self.actor_input),
             action: opt(&self.action_input),
-            connection_id: self
-                .conn_id_input
-                .read(cx)
-                .value()
-                .trim()
-                .parse::<i64>()
-                .ok(),
+            connection_id,
             keyword: opt(&self.keyword_input),
-            from_ms: parse_date_to_ms(&self.from_date_input.read(cx).value(), false),
-            to_ms: parse_date_to_ms(&self.to_date_input.read(cx).value(), true),
+            from_ms,
+            to_ms,
             limit,
-            offset: Some(0),
-        }
+            offset,
+        })
     }
 
     pub fn query(&mut self, cx: &mut Context<Self>) {
-        let q = self.build_query(cx, Some(200));
+        if self.busy {
+            return;
+        }
+        let q = match self.build_query(cx, Some(AUDIT_PAGE_SIZE + 1), Some(self.page_offset)) {
+            Ok(q) => q,
+            Err(msg) => {
+                self.status_msg = Some((false, msg));
+                cx.notify();
+                return;
+            }
+        };
+        self.status_msg = None;
         match self.services.store.query_audit_logs(&q) {
-            Ok(list) => self.entries = list,
+            Ok(mut list) => {
+                self.has_more = list.len() > AUDIT_PAGE_SIZE;
+                if self.has_more {
+                    list.truncate(AUDIT_PAGE_SIZE);
+                }
+                self.entries = list;
+                self.audit_scroll_handle
+                    .scroll_to_item(0, ScrollStrategy::Top);
+            }
             Err(e) => self.status_msg = Some((false, e.message)),
         }
         cx.notify();
     }
 
+    fn jump_to_audit_entry(&mut self, bad_id: i64, cx: &mut Context<Self>) {
+        let locale = self.app_state.read(cx).locale();
+        if let Some((idx, found)) = self
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.id == bad_id)
+        {
+            self.selected_entry = Some(found.clone());
+            self.audit_scroll_handle
+                .scroll_to_item(idx, ScrollStrategy::Center);
+            cx.notify();
+            return;
+        }
+        match get_audit_log_by_id(&self.services.store, bad_id) {
+            Ok(Some(entry)) => {
+                self.selected_entry = Some(entry);
+                self.status_msg = Some((true, format_audit_loaded_invalid_entry(bad_id, locale)));
+            }
+            Ok(None) => {
+                self.status_msg = Some((false, format_audit_invalid_entry_missing(bad_id, locale)));
+            }
+            Err(e) => {
+                self.status_msg = Some((false, e.message));
+            }
+        }
+        cx.notify();
+    }
+
     fn verify_chain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         self.busy = true;
         self.status_msg = None;
         cx.notify();
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move { services.store.verify_audit_chain() }).await;
+            let res = run_on_tokio_result(async move { services.store.verify_audit_chain() }).await;
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
                 match res {
@@ -620,6 +770,9 @@ impl AuditLogPanelView {
     }
 
     fn test_webhook_ping(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let locale = self.app_state.read(cx).locale();
         let url = self.webhook_url_input.read(cx).value().trim().to_string();
         if url.is_empty() {
@@ -640,7 +793,7 @@ impl AuditLogPanelView {
 
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 let payload = serde_json::json!({
                     "event": "WEBHOOK_TEST_PING",
                     "actor": "desktop",
@@ -648,13 +801,22 @@ impl AuditLogPanelView {
                     "detail": "ZQL audit webhook ping",
                     "timestamp": Utc::now().to_rfc3339(),
                 });
-                let body = serde_json::to_vec(&payload)
-                    .map_err(|e| format_webhook_serialize_failed(&e.to_string(), locale))?;
+                let body = serde_json::to_vec(&payload).map_err(|e| {
+                    zql_core::ZqlError::internal(format_webhook_serialize_failed(
+                        &e.to_string(),
+                        locale,
+                    ))
+                })?;
                 let client = reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .timeout(std::time::Duration::from_secs(8))
                     .build()
-                    .map_err(|e| format_webhook_client_init_failed(&e.to_string(), locale))?;
+                    .map_err(|e| {
+                        zql_core::ZqlError::internal(format_webhook_client_init_failed(
+                            &e.to_string(),
+                            locale,
+                        ))
+                    })?;
                 let mut req = client
                     .post(&url)
                     .header("Content-Type", "application/json")
@@ -664,13 +826,18 @@ impl AuditLogPanelView {
                     req = req.header("X-ZQL-Signature", sig);
                 }
                 let resp = req.body(body).send().await.map_err(|e| {
-                    format_webhook_post_failed(&e.without_url().to_string(), locale)
+                    zql_core::ZqlError::internal(format_webhook_post_failed(
+                        &e.without_url().to_string(),
+                        locale,
+                    ))
                 })?;
                 let status = resp.status();
                 if status.is_success() {
                     Ok(format_webhook_ping_ok(status.as_u16(), locale))
                 } else {
-                    Err(format_webhook_ping_non_success(status.as_u16(), locale))
+                    Err(zql_core::ZqlError::internal(
+                        format_webhook_ping_non_success(status.as_u16(), locale),
+                    ))
                 }
             })
             .await;
@@ -679,7 +846,7 @@ impl AuditLogPanelView {
                 this.busy = false;
                 match res {
                     Ok(msg) => this.status_msg = Some((true, msg)),
-                    Err(err) => this.status_msg = Some((false, err)),
+                    Err(err) => this.status_msg = Some((false, err.message)),
                 }
                 cx.notify();
             });
@@ -688,37 +855,63 @@ impl AuditLogPanelView {
     }
 
     fn export_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let q = match self.build_query(cx, Some(10_000), Some(0)) {
+            Ok(q) => q,
+            Err(msg) => {
+                self.status_msg = Some((false, msg));
+                cx.notify();
+                return;
+            }
+        };
         let default_dir = self.app_state.read(cx).default_export_dir();
         let rx = cx.prompt_for_new_path(&default_dir, Some("zql-audit-log.csv"));
-        let q = self.build_query(cx, Some(10_000));
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let Ok(Ok(Some(path))) = rx.await else {
                 return;
             };
-            let res = run_on_tokio(async move {
-                let csv_text = services.store.export_audit_logs_csv(&q)?;
+            update_weak(&weak, cx, |this, _, cx| {
+                this.busy = true;
+                this.status_msg = None;
+                cx.notify();
+            });
+            let res = run_on_tokio_result(async move {
+                let exported = services.store.export_audit_csv(&q)?;
                 if let Some(parent) = path.parent() {
-                    let _ = tokio::fs::create_dir_all(parent).await;
+                    tokio::fs::create_dir_all(parent)
+                        .await
+                        .map_err(|e| zql_core::ZqlError::internal(e.to_string()))?;
                 }
-                tokio::fs::write(&path, csv_text.as_bytes())
+                tokio::fs::write(&path, &exported.csv_bytes)
                     .await
                     .map_err(|e| zql_core::ZqlError::internal(e.to_string()))?;
-                Ok::<_, zql_core::ZqlError>(path)
+                Ok::<_, zql_core::ZqlError>((path, exported.row_count, exported.capped))
             })
             .await;
             update_weak(&weak, cx, |this, _, cx| {
                 let locale = this.app_state.read(cx).locale();
+                this.busy = false;
                 match res {
-                    Ok(p) => {
+                    Ok((p, row_count, capped)) => {
                         let path_str = p.display().to_string();
-                        let msg = format_audit_csv_exported(&path_str, locale);
-                        this.status_msg = Some((true, msg.clone()));
+                        let msg = if capped {
+                            format_audit_csv_exported_capped(&path_str, row_count, locale)
+                        } else {
+                            format_audit_csv_exported(&path_str, locale)
+                        };
+                        this.status_msg = Some((!capped, msg.clone()));
                         this.app_state.update(cx, |s, cx| {
                             s.remember_export_dir(&p, cx);
                             s.push_notification(
-                                zql_ui_shell::NotificationKind::Success,
+                                if capped {
+                                    zql_ui_shell::NotificationKind::Warning
+                                } else {
+                                    zql_ui_shell::NotificationKind::Success
+                                },
                                 GovernanceMsg::AuditExportNotifTitle.get(locale),
                                 msg,
                                 Some(path_str),
@@ -770,6 +963,40 @@ impl Render for AuditLogPanelView {
                                         format_audit_record_count(entry_count, locale),
                                         &tokens,
                                     ))
+                                    .child(neutral_badge(
+                                        format_audit_page_range(
+                                            self.page_offset,
+                                            entry_count,
+                                            locale,
+                                        ),
+                                        &tokens,
+                                    ))
+                                    .child(
+                                        Button::new("audit-prev-page")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::ChevronLeft)
+                                            .label(GovernanceMsg::AuditPrevPageButton.get(locale))
+                                            .disabled(self.busy || self.page_offset == 0)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.page_offset =
+                                                    this.page_offset.saturating_sub(AUDIT_PAGE_SIZE);
+                                                this.query(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("audit-next-page")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::ChevronRight)
+                                            .label(GovernanceMsg::AuditNextPageButton.get(locale))
+                                            .disabled(self.busy || !self.has_more)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.page_offset =
+                                                    this.page_offset.saturating_add(AUDIT_PAGE_SIZE);
+                                                this.query(cx);
+                                            })),
+                                    )
                                     .child(
                                         Button::new("audit-verify-chain")
                                             .outline()
@@ -816,6 +1043,7 @@ impl Render for AuditLogPanelView {
                                             .tooltip(
                                                 GovernanceMsg::AuditExportCsvTooltip.get(locale),
                                             )
+                                            .disabled(self.busy)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.export_csv(window, cx);
                                             })),
@@ -826,7 +1054,11 @@ impl Render for AuditLogPanelView {
                                             .small()
                                             .icon(IconName::Search)
                                             .label(GovernanceMsg::AuditSearchButton.get(locale))
-                                            .on_click(cx.listener(|this, _, _, cx| this.query(cx))),
+                                            .disabled(self.busy)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.page_offset = 0;
+                                                this.query(cx);
+                                            })),
                                     ),
                             ),
                     )
@@ -891,30 +1123,48 @@ impl Render for AuditLogPanelView {
                                 .border_t_1()
                                 .border_color(ThemeTokens::color(tokens.border))
                                 .flex()
-                                .items_end()
-                                .gap(px(SPACE_MD))
-                                .child(labeled_field(
-                                    GovernanceMsg::AuditWebhookUrlLabel.get(locale),
-                                    Input::new(&self.webhook_url_input).into_any_element(),
-                                    None,
-                                    &tokens,
+                                .flex_col()
+                                .gap(px(SPACE_SM))
+                                .child(callout_row(
+                                    IconName::Info,
+                                    tokens.primary,
+                                    GovernanceMsg::AuditWebhookTestOnlyNotice.get(locale),
                                 ))
-                                .child(div().w(px(236.0)).flex_shrink_0().child(labeled_field(
-                                    GovernanceMsg::AuditWebhookSecretLabel.get(locale),
-                                    Input::new(&self.webhook_secret_input).into_any_element(),
-                                    None,
-                                    &tokens,
-                                )))
                                 .child(
-                                    Button::new("audit-webhook-ping")
-                                        .secondary()
-                                        .label(
-                                            GovernanceMsg::AuditWebhookSendPingButton.get(locale),
-                                        )
-                                        .loading(self.busy)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.test_webhook_ping(window, cx);
-                                        })),
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_end()
+                                        .gap(px(SPACE_MD))
+                                        .child(labeled_field(
+                                            GovernanceMsg::AuditWebhookUrlLabel.get(locale),
+                                            Input::new(&self.webhook_url_input).into_any_element(),
+                                            None,
+                                            &tokens,
+                                        ))
+                                        .child(div().w(px(236.0)).flex_shrink_0().child(
+                                            labeled_field(
+                                                GovernanceMsg::AuditWebhookSecretLabel.get(locale),
+                                                Input::new(&self.webhook_secret_input)
+                                                    .mask_toggle()
+                                                    .into_any_element(),
+                                                None,
+                                                &tokens,
+                                            ),
+                                        ))
+                                        .child(
+                                            Button::new("audit-webhook-ping")
+                                                .secondary()
+                                                .label(
+                                                    GovernanceMsg::AuditWebhookSendPingButton
+                                                        .get(locale),
+                                                )
+                                                .loading(self.busy)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.test_webhook_ping(window, cx);
+                                                })),
+                                        ),
                                 ),
                         )
                     }),
@@ -1000,17 +1250,7 @@ impl Render for AuditLogPanelView {
                                             .small()
                                             .label(format_audit_jump_invalid(bad_id, locale))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some((idx, found)) = this
-                                                    .entries
-                                                    .iter()
-                                                    .enumerate()
-                                                    .find(|(_, e)| e.id == bad_id)
-                                                {
-                                                    this.selected_entry = Some(found.clone());
-                                                    this.audit_scroll_handle
-                                                        .scroll_to_item(idx, ScrollStrategy::Center);
-                                                    cx.notify();
-                                                }
+                                                this.jump_to_audit_entry(bad_id, cx);
                                             })),
                                     )
                                 }),
@@ -1605,7 +1845,9 @@ impl Render for UserManagementPanelView {
                             form_row()
                                 .child(labeled_field(
                                     GovernanceMsg::UserInitialPasswordLabel.get(locale),
-                                    Input::new(&self.password_input).into_any_element(),
+                                    Input::new(&self.password_input)
+                                        .mask_toggle()
+                                        .into_any_element(),
                                     None,
                                     &tokens,
                                 ))
@@ -1644,12 +1886,16 @@ impl Render for UserManagementPanelView {
                             ))
                             .child(labeled_field(
                                 GovernanceMsg::UserResetPasswordFieldLabel.get(locale),
-                                Input::new(&self.reset_pass_input).into_any_element(),
+                                Input::new(&self.reset_pass_input)
+                                    .mask_toggle()
+                                    .into_any_element(),
                                 None,
                                 &tokens,
                             ))
                             .children(self.users.iter().map(|u| {
                                 let uid = u.id;
+                                let uname_role = u.username.clone();
+                                let uname_en = u.username.clone();
                                 let enabled = u.enabled;
                                 let role = u.role.clone();
                                 let role_en = role.clone();
@@ -1710,22 +1956,44 @@ impl Render for UserManagementPanelView {
                                                                 let is_cur =
                                                                     cur_role_menu == target_role;
                                                                 let ent = ent_role.clone();
+                                                                let uname = uname_role.clone();
                                                                 menu = menu.item(
                                                                     PopupMenuItem::new(target_role)
                                                                         .checked(is_cur)
                                                                         .on_click(
                                                                             move |_, _, cx| {
                                                                                 if !is_cur {
+                                                                                    let uname_c =
+                                                                                        uname.clone();
                                                                                     ent.update(
                                                                                         cx,
                                                                                         |this, cx| {
-                                                                                            let _ = update_user_role_and_enabled(
+                                                                                            let loc = this
+                                                                                                .app_state
+                                                                                                .read(cx)
+                                                                                                .locale();
+                                                                                            match update_user_role_and_enabled(
                                                                                                 &this.services.store,
                                                                                                 uid,
                                                                                                 target_role,
                                                                                                 enabled,
-                                                                                            );
-                                                                                            this.reload(cx);
+                                                                                            ) {
+                                                                                                Ok(()) => {
+                                                                                                    this.status_msg = Some((
+                                                                                                        true,
+                                                                                                        format_user_role_updated(
+                                                                                                            &uname_c,
+                                                                                                            target_role,
+                                                                                                            loc,
+                                                                                                        ),
+                                                                                                    ));
+                                                                                                    this.reload(cx);
+                                                                                                }
+                                                                                                Err(e) => {
+                                                                                                    this.status_msg = Some((false, e.message));
+                                                                                                    cx.notify();
+                                                                                                }
+                                                                                            }
                                                                                         },
                                                                                     );
                                                                                 }
@@ -1747,13 +2015,28 @@ impl Render for UserManagementPanelView {
                                                         GovernanceMsg::UserEnableButton.get(locale)
                                                     })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let _ = update_user_role_and_enabled(
+                                                        let loc = this.app_state.read(cx).locale();
+                                                        match update_user_role_and_enabled(
                                                             &this.services.store,
                                                             uid,
                                                             &role_en,
                                                             !enabled,
-                                                        );
-                                                        this.reload(cx);
+                                                        ) {
+                                                            Ok(()) => {
+                                                                this.status_msg = Some((
+                                                                    true,
+                                                                    format_user_enabled_updated(
+                                                                        &uname_en, !enabled, loc,
+                                                                    ),
+                                                                ));
+                                                                this.reload(cx);
+                                                            }
+                                                            Err(e) => {
+                                                                this.status_msg =
+                                                                    Some((false, e.message));
+                                                                cx.notify();
+                                                            }
+                                                        }
                                                     })),
                                             )
                                             .when(is_local, |d| {
@@ -1855,8 +2138,8 @@ impl AccessTokenModal {
         let lang_sub = cx.subscribe_in(
             &app_state,
             window,
-            |this, _, ev: &WorkbenchEvent, window, cx| {
-                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+            |this, _, ev: &WorkbenchEvent, window, cx| match ev {
+                WorkbenchEvent::LanguageChanged(locale) => {
                     let locale = *locale;
                     this.token_name_input.update(cx, |input, cx| {
                         input.set_placeholder(
@@ -1883,6 +2166,10 @@ impl AccessTokenModal {
                     });
                     cx.notify();
                 }
+                WorkbenchEvent::CloseTab(_) if this.open => {
+                    this.close(cx);
+                }
+                _ => {}
             },
         );
         let user_select =
@@ -1955,11 +2242,22 @@ impl AccessTokenModal {
         self.open = true;
         self.revealed_token = None;
         self.status_msg = None;
+        self.app_state.update(cx, |s, cx| {
+            if s.set_local_modal_active(PAT_MODAL_OVERLAY_KEY, true) {
+                cx.notify();
+            }
+        });
         self.reload(cx);
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.open = false;
+        self.revealed_token = None;
+        self.app_state.update(cx, |s, cx| {
+            s.set_local_modal_active(PAT_MODAL_OVERLAY_KEY, false);
+            cx.emit(WorkbenchEvent::RestoreFocus);
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -2010,15 +2308,18 @@ impl AccessTokenModal {
             cx.notify();
             return;
         }
-        let expires_at = self
-            .expiry_days_input
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<i64>()
-            .ok()
-            .filter(|d| *d > 0)
-            .map(|d| (Utc::now() + Duration::days(d)).to_rfc3339());
+        let expires_at = match parse_pat_expiry_days_for(
+            &self.expiry_days_input.read(cx).value(),
+            Utc::now(),
+            locale,
+        ) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.status_msg = Some((false, msg));
+                cx.notify();
+                return;
+            }
+        };
         let scope = if self.scope_selected { "SELECTED" } else { "ALL" };
         let ids: Vec<i64> = self.scoped_conn_ids.iter().copied().collect();
 
@@ -2281,11 +2582,28 @@ impl Render for AccessTokenModal {
                                                     .disabled(revoked)
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
-                                                            let _ = this
+                                                            let loc =
+                                                                this.app_state.read(cx).locale();
+                                                            match this
                                                                 .services
                                                                 .store
-                                                                .revoke_access_token(&tid);
-                                                            this.reload(cx);
+                                                                .revoke_access_token(&tid)
+                                                            {
+                                                                Ok(_) => {
+                                                                    this.status_msg = Some((
+                                                                        true,
+                                                                        GovernanceMsg::PatRevokedNotice
+                                                                            .get(loc)
+                                                                            .into(),
+                                                                    ));
+                                                                    this.reload(cx);
+                                                                }
+                                                                Err(e) => {
+                                                                    this.status_msg =
+                                                                        Some((false, e.message));
+                                                                    cx.notify();
+                                                                }
+                                                            }
                                                         },
                                                     )),
                                             )
@@ -2449,11 +2767,25 @@ impl AccessManagementPanelView {
                 if current_mode == next_mode.as_str() {
                     return;
                 }
-                let _ = this
-                    .services
-                    .store
-                    .set_connection_access_policy(cid, next_mode, None);
-                this.reload(cx);
+                let loc = this.app_state.read(cx).locale();
+                match this.services.store.update_connection_access_mode(
+                    cid,
+                    next_mode,
+                    Some("desktop"),
+                ) {
+                    Ok(policy) => {
+                        this.status_msg = Some((
+                            true,
+                            format_access_mode_updated(&policy.access_mode, loc),
+                        ));
+                        this.reload(cx);
+                    }
+                    Err(e) => {
+                        this.status_msg = Some((false, e.message));
+                        this.selects_dirty = true;
+                        cx.notify();
+                    }
+                }
             },
         );
         let grantee_type_select = cx.new(|cx| {
@@ -2617,16 +2949,19 @@ impl AccessManagementPanelView {
         let wanted: HashSet<ConnectionPermission> =
             permission_template_grants(tpl).into_iter().collect();
         for &(perm, _) in ALL_CONNECTION_PERMISSIONS {
-            if wanted.contains(&perm) {
-                let _ = self
-                    .services
+            let res = if wanted.contains(&perm) {
+                self.services
                     .store
-                    .grant_connection_permission(cid, gtype, gid, perm);
+                    .grant_connection_permission(cid, gtype, gid, perm)
             } else {
-                let _ = self
-                    .services
+                self.services
                     .store
-                    .revoke_connection_permission(cid, gtype, gid, perm);
+                    .revoke_connection_permission(cid, gtype, gid, perm)
+            };
+            if let Err(e) = res {
+                self.status_msg = Some((false, e.message));
+                self.reload(cx);
+                return;
             }
         }
         let tpl_label = match tpl {
@@ -2802,6 +3137,7 @@ impl Render for AccessManagementPanelView {
                                 )
                                 .children(self.groups.iter().map(|g| {
                                     let gid = g.id;
+                                    let gname_del = g.name.clone();
                                     let members: HashSet<i64> =
                                         g.member_user_ids.iter().copied().collect();
                                     list_row(("grp-row", gid as usize), false, &tokens)
@@ -2840,20 +3176,23 @@ impl Render for AccessManagementPanelView {
                                                             .when(!is_mem, |b| b.ghost())
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
-                                                                    if is_mem {
-                                                                        let _ = this
-                                                                            .services
+                                                                    let res = if is_mem {
+                                                                        this.services
                                                                             .store
                                                                             .remove_user_from_group(
                                                                                 gid, uid,
-                                                                            );
+                                                                            )
                                                                     } else {
-                                                                        let _ = this
-                                                                            .services
+                                                                        this.services
                                                                             .store
                                                                             .add_user_to_group(
                                                                                 gid, uid,
-                                                                            );
+                                                                            )
+                                                                    };
+                                                                    if let Err(e) = res {
+                                                                        this.status_msg = Some((
+                                                                            false, e.message,
+                                                                        ));
                                                                     }
                                                                     this.reload(cx);
                                                                 },
@@ -2867,13 +3206,65 @@ impl Render for AccessManagementPanelView {
                                                 .small()
                                                 .icon(IconName::Trash)
                                                 .label(GovernanceMsg::GroupRemoveButton.get(locale))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let _ = delete_user_group(
-                                                        &this.services.store,
-                                                        gid,
-                                                    );
-                                                    this.reload(cx);
-                                                })),
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        let loc = this.app_state.read(cx).locale();
+                                                        let app_state = this.app_state.clone();
+                                                        let weak = cx.entity().downgrade();
+                                                        let name_c = gname_del.clone();
+                                                        cx.spawn_in(window, async move |_, cx| {
+                                                            let confirmed = request_confirmation(
+                                                                app_state,
+                                                                ConfirmationPrompt::NoticeConfirm {
+                                                                    title: GovernanceMsg::ConfirmDeleteGroupTitle
+                                                                        .get(loc)
+                                                                        .into(),
+                                                                    description:
+                                                                        format_confirm_delete_group_desc(
+                                                                            &name_c, loc,
+                                                                        ),
+                                                                    confirm_label:
+                                                                        GovernanceMsg::BtnConfirmDelete
+                                                                            .get(loc)
+                                                                            .into(),
+                                                                    danger: true,
+                                                                },
+                                                                cx,
+                                                            )
+                                                            .await;
+                                                            if confirmed.is_none() {
+                                                                return;
+                                                            }
+                                                            update_weak(&weak, cx, |this, _, cx| {
+                                                                let cur_loc = this
+                                                                    .app_state
+                                                                    .read(cx)
+                                                                    .locale();
+                                                                match delete_user_group(
+                                                                    &this.services.store,
+                                                                    gid,
+                                                                ) {
+                                                                    Ok(()) => {
+                                                                        this.status_msg = Some((
+                                                                            true,
+                                                                            format_group_deleted(
+                                                                                &name_c, cur_loc,
+                                                                            ),
+                                                                        ));
+                                                                        this.reload(cx);
+                                                                    }
+                                                                    Err(e) => {
+                                                                        this.status_msg = Some((
+                                                                            false, e.message,
+                                                                        ));
+                                                                        cx.notify();
+                                                                    }
+                                                                }
+                                                            });
+                                                        })
+                                                        .detach();
+                                                    },
+                                                )),
                                         )
                                 })),
                             )
@@ -3058,26 +3449,31 @@ impl Render for AccessManagementPanelView {
                                                                                   checked: &bool,
                                                                                   _,
                                                                                   cx| {
-                                                                                if *checked {
-                                                                                    let _ = this
-                                                                                        .services
+                                                                                let res = if *checked {
+                                                                                    this.services
                                                                                         .store
                                                                                         .grant_connection_permission(
                                                                                             cid,
                                                                                             gtype,
                                                                                             gid,
                                                                                             perm,
-                                                                                        );
+                                                                                        )
                                                                                 } else {
-                                                                                    let _ = this
-                                                                                        .services
+                                                                                    this.services
                                                                                         .store
                                                                                         .revoke_connection_permission(
                                                                                             cid,
                                                                                             gtype,
                                                                                             gid,
                                                                                             perm,
-                                                                                        );
+                                                                                        )
+                                                                                };
+                                                                                if let Err(e) = res {
+                                                                                    this.status_msg =
+                                                                                        Some((
+                                                                                            false,
+                                                                                            e.message,
+                                                                                        ));
                                                                                 }
                                                                                 this.reload(cx);
                                                                             },
@@ -3280,5 +3676,57 @@ mod tests {
         assert_eq!(group_items.len(), 1);
         assert_eq!(group_items[0].value, 21);
         assert_eq!(group_items[0].label.as_ref(), "dba-team");
+    }
+
+    #[test]
+    fn pat_expiry_days_rejects_invalid_and_huge_values_without_panicking() {
+        let now = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        // Blank explicitly means never expires.
+        assert_eq!(parse_pat_expiry_days_for("", now, Locale::En).unwrap(), None);
+        assert_eq!(
+            parse_pat_expiry_days_for("   ", now, Locale::En).unwrap(),
+            None
+        );
+        // Valid 1..=3650 days succeed.
+        assert!(
+            parse_pat_expiry_days_for("30", now, Locale::En)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            parse_pat_expiry_days_for("3650", now, Locale::En)
+                .unwrap()
+                .is_some()
+        );
+        // Huge overflow value, non-numeric, zero, negative, and >3650 all error cleanly (no panic, no silent None).
+        for bad in ["9999999999999", "3651", "0", "-1", "30d", "abc"] {
+            assert!(
+                parse_pat_expiry_days_for(bad, now, Locale::En).is_err(),
+                "expected error for invalid PAT expiry input {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_date_and_conn_filters_include_end_of_day_999ms_and_reject_invalid() {
+        let start = parse_date_filter_strict("2026-01-15", false, Locale::En)
+            .unwrap()
+            .unwrap();
+        let end = parse_date_filter_strict("2026-01-15", true, Locale::En)
+            .unwrap()
+            .unwrap();
+        assert_eq!(end - start, 86_399_999);
+        assert_eq!(parse_date_filter_strict("", false, Locale::En).unwrap(), None);
+        assert!(parse_date_filter_strict("2026-13-40", false, Locale::En).is_err());
+        assert!(parse_date_filter_strict("yesterday", true, Locale::En).is_err());
+
+        assert_eq!(parse_conn_id_filter_strict("", Locale::En).unwrap(), None);
+        assert_eq!(
+            parse_conn_id_filter_strict("42", Locale::En).unwrap(),
+            Some(42)
+        );
+        assert!(parse_conn_id_filter_strict("abc", Locale::En).is_err());
     }
 }

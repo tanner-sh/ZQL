@@ -12,7 +12,7 @@ use zql_engine::{EngineHub, QueryBatch};
 use zql_store::{NewAuditEvent, SqlFileExecutionRecord, Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufWriter, Write};
 use std::sync::Arc;
 use std::time::Instant;
@@ -72,6 +72,7 @@ pub struct DataTransferService {
     coordinator: Arc<BackgroundTaskCoordinator>,
 }
 
+#[derive(Debug)]
 struct ColumnMatch {
     matched_indices: Vec<usize>,
     matched_columns: Vec<String>,
@@ -97,6 +98,7 @@ impl DataTransferService {
         req: &DataTransferRequest,
         src_db_type: zql_core::DbType,
         src_dialect: &dyn zql_dialects::DatabaseDialect,
+        src_detail: Option<&zql_core::ObjectDetail>,
     ) -> ZqlResult<String> {
         if let Some(sql) = req.source_sql.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let trimmed = sql.trim_end_matches(';');
@@ -109,7 +111,12 @@ impl DataTransferService {
             Ok(trimmed.to_string())
         } else if let Some(tbl) = req.source_table.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let q = src_dialect.qualified_name(req.source_schema.as_deref(), tbl);
-            Ok(format!("SELECT * FROM {q}"))
+            let order_cols = build_transfer_order_by_cols(src_dialect, src_detail);
+            if order_cols.is_empty() {
+                Ok(format!("SELECT * FROM {q}"))
+            } else {
+                Ok(format!("SELECT * FROM {q} ORDER BY {}", order_cols.join(", ")))
+            }
         } else {
             Err(ZqlError::bad_request(
                 DiffTransferMsg::TransferSourceMissing.text(),
@@ -119,10 +126,33 @@ impl DataTransferService {
 
     fn match_columns(
         raw_columns: &[zql_core::ResultColumn],
+        src_detail: Option<&zql_core::ObjectDetail>,
         dst_detail: &zql_core::ObjectDetail,
     ) -> ZqlResult<ColumnMatch> {
+        let src_types: HashMap<String, &str> = src_detail
+            .map(|d| {
+                d.columns
+                    .iter()
+                    .map(|c| (c.name.to_lowercase(), c.type_name.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let dst_types: HashMap<String, &str> = dst_detail
+            .columns
+            .iter()
+            .map(|c| (c.name.to_lowercase(), c.type_name.as_str()))
+            .collect();
+
         for col in raw_columns {
-            if col.type_name.as_deref().is_some_and(is_binary_or_lob) {
+            let lower = col.label.to_lowercase();
+            let src_type = col
+                .type_name
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| src_types.get(&lower).copied());
+            if src_type.is_some_and(is_binary_or_lob)
+                || dst_types.get(&lower).copied().is_some_and(is_binary_or_lob)
+            {
                 return Err(ZqlError::bad_request(
                     i18n::format_transfer_binary_col_unsupported(&col.label),
                 ));
@@ -289,7 +319,23 @@ impl DataTransferService {
         let dst_dialect = self
             .dialects
             .dialect_for(dst_profile.db_type, &dst_profile.jdbc_url);
-        let read_sql = Self::resolve_read_sql(req, src_profile.db_type, src_dialect.as_ref())?;
+        let src_detail = if req.source_sql.as_deref().map(str::trim).is_none_or(str::is_empty)
+            && let Some(tbl) = req.source_table.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            self.engine
+                .metadata
+                .object_detail(src_profile.id, req.source_schema.as_deref(), tbl)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let read_sql = Self::resolve_read_sql(
+            req,
+            src_profile.db_type,
+            src_dialect.as_ref(),
+            src_detail.as_ref(),
+        )?;
         let dst_detail = self
             .engine
             .metadata
@@ -304,10 +350,11 @@ impl DataTransferService {
         );
         let op_guard = self
             .coordinator
-            .register_guarded(
+            .register_guarded_for_connections(
                 &op_id,
                 OperationKind::DataTransfer,
                 Some(dst_profile.id),
+                &[src_profile.id],
                 i18n::format_transfer_prepare_title(&req.target_table),
                 100,
             )
@@ -414,7 +461,11 @@ impl DataTransferService {
                             ));
                         }
                         if col_match.is_none() {
-                            let matched = Self::match_columns(&batch.columns, &dst_detail)?;
+                            let matched = Self::match_columns(
+                                &batch.columns,
+                                src_detail.as_ref(),
+                                &dst_detail,
+                            )?;
                             let c = dst_dialect
                                 .import_conflict_style(
                                     req.conflict_mode,
@@ -482,7 +533,8 @@ impl DataTransferService {
                 let (rows_staged, stmt_count, mut col_match) = cons_res?;
                 let summary = prod_res?;
                 if col_match.is_none() && !summary.columns.is_empty() {
-                    let matched = Self::match_columns(&summary.columns, &dst_detail)?;
+                    let matched =
+                        Self::match_columns(&summary.columns, src_detail.as_ref(), &dst_detail)?;
                     let _ = dst_dialect
                         .import_conflict_style(
                             req.conflict_mode,
@@ -542,7 +594,12 @@ impl DataTransferService {
             checksum_sha256: checksum,
             detected_charset: "UTF-8".into(),
             statement_delimiter: None,
-            transaction_mode: "SCRIPT".into(),
+            transaction_mode: if dst_dialect.supports_transactions() {
+                "SCRIPT"
+            } else {
+                "AUTOCOMMIT"
+            }
+            .into(),
             end_of_file_action: "COMMIT".into(),
             transaction_control_count: 0,
             opaque_count: 0,
@@ -634,7 +691,23 @@ impl DataTransferService {
         let dst_dialect = self
             .dialects
             .dialect_for(dst_profile.db_type, &dst_profile.jdbc_url);
-        let read_sql = Self::resolve_read_sql(req, src_profile.db_type, src_dialect.as_ref())?;
+        let src_detail = if req.source_sql.as_deref().map(str::trim).is_none_or(str::is_empty)
+            && let Some(tbl) = req.source_table.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            self.engine
+                .metadata
+                .object_detail(src_profile.id, req.source_schema.as_deref(), tbl)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let read_sql = Self::resolve_read_sql(
+            req,
+            src_profile.db_type,
+            src_dialect.as_ref(),
+            src_detail.as_ref(),
+        )?;
 
         let dst_detail = self
             .engine
@@ -650,10 +723,11 @@ impl DataTransferService {
         );
         let op_guard = self
             .coordinator
-            .register_guarded(
+            .register_guarded_for_connections(
                 &op_id,
                 OperationKind::DataTransfer,
                 Some(dst_profile.id),
+                &[src_profile.id],
                 i18n::format_transfer_title(&req.target_table),
                 100,
             )
@@ -695,7 +769,7 @@ impl DataTransferService {
                     }
                     let page_sql =
                         src_dialect.page_query(&read_sql, TRANSFER_STREAM_PAGE_SIZE, offset);
-                    let qr = {
+                    let mut qr = {
                         let src_pooled = self.engine.pools.borrow(src_profile.id).await?;
                         src_pooled
                             .session()
@@ -708,8 +782,10 @@ impl DataTransferService {
                             )
                             .await?
                     };
+                    crate::strip_pagination_helper_column(&mut qr, src_dialect.as_ref());
                     if col_match.is_none() {
-                        let matched = Self::match_columns(&qr.columns, &dst_detail)?;
+                        let matched =
+                            Self::match_columns(&qr.columns, src_detail.as_ref(), &dst_detail)?;
                         let c = dst_dialect
                             .import_conflict_style(
                                 req.conflict_mode,
@@ -797,7 +873,11 @@ impl DataTransferService {
                             ));
                         }
                         if col_match.is_none() {
-                            let matched = match Self::match_columns(&batch.columns, &dst_detail) {
+                            let matched = match Self::match_columns(
+                                &batch.columns,
+                                src_detail.as_ref(),
+                                &dst_detail,
+                            ) {
                                 Ok(m) => m,
                                 Err(err) => {
                                     drop(batch_rx);
@@ -873,7 +953,8 @@ impl DataTransferService {
                 cons_res?;
                 let summary = prod_res?;
                 if col_match.is_none() && !summary.columns.is_empty() {
-                    let matched = Self::match_columns(&summary.columns, &dst_detail)?;
+                    let matched =
+                        Self::match_columns(&summary.columns, src_detail.as_ref(), &dst_detail)?;
                     let _ = dst_dialect
                         .import_conflict_style(
                             req.conflict_mode,
@@ -942,5 +1023,133 @@ impl DataTransferService {
             skipped_source_columns: matched.skipped_source_columns,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
+    }
+}
+
+fn build_transfer_order_by_cols(
+    dialect: &dyn zql_dialects::DatabaseDialect,
+    detail: Option<&zql_core::ObjectDetail>,
+) -> Vec<String> {
+    let Some(d) = detail else {
+        return Vec::new();
+    };
+    if !d.primary_keys.is_empty() {
+        return d
+            .primary_keys
+            .iter()
+            .map(|c| dialect.quote_identifier(c))
+            .collect();
+    }
+    let pk_cols: Vec<String> = d
+        .columns
+        .iter()
+        .filter(|c| c.primary_key)
+        .map(|c| dialect.quote_identifier(&c.name))
+        .collect();
+    if !pk_cols.is_empty() {
+        return pk_cols;
+    }
+    d.columns
+        .iter()
+        .filter(|c| !is_binary_or_lob(&c.type_name))
+        .map(|c| dialect.quote_identifier(&c.name))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zql_core::{ColumnInfo, DbType, ObjectDetail, ResultColumn};
+    use zql_dialects::DialectRegistry;
+
+    fn sample_detail(cols: Vec<(&str, &str, bool)>, pks: Vec<&str>) -> ObjectDetail {
+        ObjectDetail {
+            schema_name: None,
+            name: "items".into(),
+            object_type: "TABLE".into(),
+            remarks: None,
+            columns: cols
+                .into_iter()
+                .map(|(n, t, pk)| ColumnInfo {
+                    name: n.into(),
+                    type_name: t.into(),
+                    column_size: None,
+                    decimal_digits: None,
+                    nullable: !pk,
+                    primary_key: pk,
+                    auto_increment: false,
+                    default_value: None,
+                    extra: None,
+                    remarks: None,
+                })
+                .collect(),
+            primary_keys: pks.into_iter().map(String::from).collect(),
+            indexes: vec![],
+            foreign_keys: vec![],
+            incoming_foreign_keys: vec![],
+            structure_version: String::new(),
+        }
+    }
+
+    #[test]
+    fn deterministic_order_by_prefers_primary_keys_then_non_lob_columns() {
+        let reg = DialectRegistry::default();
+        let pg = reg.dialect_for(DbType::PostgreSql, "");
+
+        let with_pk = sample_detail(
+            vec![("id", "INTEGER", true), ("name", "TEXT", false), ("raw", "BLOB", false)],
+            vec!["id"],
+        );
+        assert_eq!(
+            build_transfer_order_by_cols(pg.as_ref(), Some(&with_pk)),
+            vec!["\"id\""]
+        );
+
+        let no_pk = sample_detail(
+            vec![("code", "TEXT", false), ("payload", "BLOB", false), ("qty", "INT", false)],
+            vec![],
+        );
+        assert_eq!(
+            build_transfer_order_by_cols(pg.as_ref(), Some(&no_pk)),
+            vec!["\"code\"", "\"qty\""]
+        );
+    }
+
+    #[test]
+    fn match_columns_rejects_sqlite_blob_even_when_result_column_type_name_is_none() {
+        // P2-13: SQLite queries return `ResultColumn.type_name = None`; declared `src_detail` must still block BLOB.
+        let src_cols = vec![
+            ResultColumn {
+                key: "id".into(),
+                label: "id".into(),
+                type_name: None,
+                nullable: false,
+                source_table: None,
+                source_column: None,
+                editable: false,
+                remarks: None,
+            },
+            ResultColumn {
+                key: "payload".into(),
+                label: "payload".into(),
+                type_name: None,
+                nullable: true,
+                source_table: None,
+                source_column: None,
+                editable: false,
+                remarks: None,
+            },
+        ];
+        let src_detail = sample_detail(
+            vec![("id", "INTEGER", true), ("payload", "BLOB", false)],
+            vec!["id"],
+        );
+        let dst_detail = sample_detail(
+            vec![("id", "INTEGER", true), ("payload", "TEXT", false)],
+            vec!["id"],
+        );
+        let err = DataTransferService::match_columns(&src_cols, Some(&src_detail), &dst_detail)
+            .expect_err("SQLite BLOB source column must be rejected via src_detail");
+        assert_eq!(err.status, 400);
     }
 }

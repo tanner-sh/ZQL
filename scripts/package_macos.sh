@@ -38,6 +38,7 @@ TRIM_EXPORTS=1
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --target)
+      [[ $# -ge 2 ]] || { echo "错误：--target 需要目标三元组参数" >&2; exit 2; }
       RUST_TARGET="$2"
       shift 2
       ;;
@@ -46,10 +47,12 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --out-dir)
+      [[ $# -ge 2 ]] || { echo "错误：--out-dir 需要输出目录参数" >&2; exit 2; }
       OUT_DIR="$2"
       shift 2
       ;;
     --dmg-format)
+      [[ $# -ge 2 ]] || { echo "错误：--dmg-format 需要格式参数（ULMO 或 UDZO）" >&2; exit 2; }
       DMG_FORMAT="$2"
       shift 2
       ;;
@@ -80,6 +83,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case "$DMG_FORMAT" in
+  ULMO|UDZO) ;;
+  *)
+    echo "错误：不支持的 --dmg-format 值：$DMG_FORMAT（仅支持 ULMO 或 UDZO）" >&2
+    exit 2
+    ;;
+esac
+
 # 从根 Cargo.toml 的 [workspace.package] 唯一事实源读取版本号
 VERSION="$(awk '
   /^\[workspace\.package\]/ { in_ws = 1; next }
@@ -104,8 +115,9 @@ else
   PROFILE_OUT_DIR="$ZQL_RELEASE_PROFILE"
 fi
 
+CARGO_TARGET_BASE="${CARGO_TARGET_DIR:-target}"
 if [[ -n "$RUST_TARGET" ]]; then
-  BIN_DIR="target/${RUST_TARGET}/${PROFILE_OUT_DIR}"
+  BIN_DIR="${CARGO_TARGET_BASE}/${RUST_TARGET}/${PROFILE_OUT_DIR}"
   case "$RUST_TARGET" in
     aarch64-*) ARCH_LABEL="arm64" ;;
     x86_64-*)  ARCH_LABEL="x64" ;;
@@ -113,7 +125,7 @@ if [[ -n "$RUST_TARGET" ]]; then
   esac
   TARGET_ARGS=(--target "$RUST_TARGET")
 else
-  BIN_DIR="target/${PROFILE_OUT_DIR}"
+  BIN_DIR="${CARGO_TARGET_BASE}/${PROFILE_OUT_DIR}"
   case "$(uname -m)" in
     arm64)  ARCH_LABEL="arm64" ;;
     x86_64) ARCH_LABEL="x64" ;;
@@ -181,15 +193,15 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     ENCODED_FLAGS="${ENCODED_FLAGS:+${ENCODED_FLAGS}${ENCODED_SEP}}${flag}"
   done
 
-  echo "==> 编译 zql-app（profile=${ZQL_RELEASE_PROFILE}）..."
+  echo "==> 编译 zql-app（profile=${ZQL_RELEASE_PROFILE}，--locked）..."
   CARGO_ENCODED_RUSTFLAGS="${ENCODED_FLAGS}" \
-    cargo rustc --profile "${ZQL_RELEASE_PROFILE}" -p zql-app --bin zql-app ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} ${RUSTC_EXTRA_ARGS[@]+"${RUSTC_EXTRA_ARGS[@]}"}
+    cargo rustc --locked --profile "${ZQL_RELEASE_PROFILE}" -p zql-app --bin zql-app ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} ${RUSTC_EXTRA_ARGS[@]+"${RUSTC_EXTRA_ARGS[@]}"}
 
   if [[ "$INCLUDE_CLI" -eq 1 ]]; then
-    # 独立编译 zql-cli，避免工作区联合编译触发 tiberius -> tokio-rustls/aws_lc_rs 或宽特性污染
-    echo "==> 独立编译 zql CLI（profile=${ZQL_RELEASE_PROFILE}，避免跨 crate 特性污染）..."
+    # 独立编译 zql-cli，避免工作区联合编译触发宽特性或 TLS 特性污染
+    echo "==> 独立编译 zql CLI（profile=${ZQL_RELEASE_PROFILE}，--locked，避免跨 crate 特性污染）..."
     CARGO_ENCODED_RUSTFLAGS="${ENCODED_FLAGS}" \
-      cargo rustc --profile "${ZQL_RELEASE_PROFILE}" -p zql-cli --bin zql ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} ${RUSTC_EXTRA_ARGS[@]+"${RUSTC_EXTRA_ARGS[@]}"}
+      cargo rustc --locked --profile "${ZQL_RELEASE_PROFILE}" -p zql-cli --bin zql ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} ${RUSTC_EXTRA_ARGS[@]+"${RUSTC_EXTRA_ARGS[@]}"}
   fi
 fi
 
@@ -272,14 +284,41 @@ if [[ "$INCLUDE_CLI" -eq 1 ]]; then
   chmod +x "${APP_BUNDLE}/Contents/MacOS/zql"
 fi
 
-# 代码签名（默认 ad-hoc，提供 ZQL_CODESIGN_IDENTITY 时启用 Hardened Runtime）
+# 代码签名（遵循 Apple 由内向外逐项签名规范，不使用已废弃的 --deep；
+# 默认 ad-hoc，提供 ZQL_CODESIGN_IDENTITY 时启用 Hardened Runtime 与时间戳）
+sign_binary() {
+  local target="$1"
+  if [[ -n "${ZQL_CODESIGN_IDENTITY:-}" ]]; then
+    codesign --force --options runtime --timestamp --sign "$ZQL_CODESIGN_IDENTITY" "$target"
+  else
+    codesign --force --sign - "$target"
+  fi
+}
+
 if [[ -n "${ZQL_CODESIGN_IDENTITY:-}" ]]; then
-  echo "==> 使用开发者证书签名：${ZQL_CODESIGN_IDENTITY}"
-  codesign --force --deep --options runtime --timestamp --sign "$ZQL_CODESIGN_IDENTITY" "$APP_BUNDLE"
+  echo "==> 使用开发者证书由内向外签名：${ZQL_CODESIGN_IDENTITY}"
 else
-  echo "==> 执行 ad-hoc 签名..."
-  codesign --force --deep --sign - "$APP_BUNDLE"
+  echo "==> 执行 ad-hoc 由内向外签名..."
 fi
+
+# 1. 签名可能附带的嵌套动态库或原生代理二进制（排除 .jar 等非 Mach-O 归档）
+while IFS= read -r -d '' nested_bin; do
+  if file "$nested_bin" | grep -q "Mach-O"; then
+    sign_binary "$nested_bin"
+  fi
+done < <(find "${APP_BUNDLE}/Contents/Resources" -type f \( -perm -111 -o -name '*.dylib' -o -name '*.so' \) ! -name '*.jar' -print0)
+
+# 2. 签名嵌套辅助可执行文件（zql CLI）
+if [[ "$INCLUDE_CLI" -eq 1 ]]; then
+  sign_binary "${APP_BUNDLE}/Contents/MacOS/zql"
+fi
+
+# 3. 签名主可执行文件（zql-app）
+sign_binary "${APP_BUNDLE}/Contents/MacOS/zql-app"
+
+# 4. 最后签名最外层 .app 包并做严格验签
+sign_binary "$APP_BUNDLE"
+codesign --verify --strict "$APP_BUNDLE"
 
 # 输出 ZQL.app 副本到输出目录
 rm -rf "${OUT_ABS}/ZQL.app"

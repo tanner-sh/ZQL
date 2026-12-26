@@ -16,18 +16,21 @@ pub mod workspace;
 
 pub use command_console::{CommandConsoleView, CommandOnError, ConsoleLogEntry};
 pub use drawers::{
-    HistoryDrawerTab, InsertSqlCallback, LoadSqlCallback, SqlFileExecutionDrawer,
-    SqlFileSubmitHook, SqlFileSubmitRequest, SqlHistoryDrawer, SqlSnippetDrawer,
+    HistoryDrawerTab, InsertSqlCallback, LoadSqlCallback, SqlFileCancelHook, SqlFileCancelTarget,
+    SqlFileExecutionDrawer, SqlFileSubmitHook, SqlFileSubmitRequest, SqlHistoryDrawer,
+    SqlSnippetDrawer,
 };
 pub use editor::{
     CompletionItem, FormatSqlTarget, ReferencedTable, SqlEditorView, apply_completion_to_text,
     build_relation_knowledge, byte_offset_to_lsp_position, compute_sql_completions,
     compute_sql_completions_rich, dialect_sql_functions, extract_referenced_table_refs,
-    extract_referenced_tables, format_sql_for_selection, identifier_at_cursor, statement_at_cursor,
-    trailing_identifier,
+    extract_referenced_tables, format_sql_for_selection, format_sql_for_selection_or_cursor,
+    identifier_at_cursor, statement_at_cursor, trailing_identifier,
 };
 pub use explain::ExplainInsightsView;
-pub use export_modal::{SqlExportModal, SqlExportScope};
+pub use export_modal::{
+    SqlExportModal, SqlExportScope, cell_value_looks_truncated, result_has_truncated_cells,
+};
 pub use gpui_kit;
 pub use zql_core;
 pub use zql_dialects;
@@ -37,8 +40,8 @@ pub use zql_ui_shell;
 pub use params_modal::{ParamSubmitCallback, ParamValueType, SqlParameterModal};
 pub use result_grid::{
     EditCellCallback, ExportCallback, PageCallback, PaneModeCallback, PushdownChangeCallback,
-    ResultGridView, ResultSubTab, RetryCallback, SqlResultTableDelegate, ViewCellCallback,
-    cell_matches_filter_rule, parse_edited_cell_value,
+    ResultCommitPreviewState, ResultGridView, ResultSubTab, RetryCallback, SqlResultTableDelegate,
+    StageEditOutcome, ViewCellCallback, cell_matches_filter_rule, parse_edited_cell_value,
 };
 pub use workspace::{ResultsPaneMode, SqlWorkspaceView};
 
@@ -588,6 +591,7 @@ mod tests {
                         connection_id: 1,
                         schema_name: Some("main".into()),
                         sql: "SELECT * FROM users".into(),
+                        params: HashMap::new(),
                         result: Arc::new(sample_result.clone()),
                         selected_rows: vec![vec![CellValue::Int(1), CellValue::String("Alice".into())]],
                     },

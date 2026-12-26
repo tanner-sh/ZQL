@@ -3738,52 +3738,69 @@ async fn bug03_readonly_background_script_blocks_unknown_statements_over_http_an
         .await
         .unwrap();
 
+    let mut ro_sqlite_req = ConnectionRequest {
+        name: "ro-sqlite".into(),
+        db_type: DbType::Sqlite,
+        jdbc_url: sqlite_url,
+        username: String::new(),
+        password: None,
+        environment: Environment::Dev,
+        readonly: true,
+        driver_mode: zql_core::DriverMode::Auto,
+        group_name: None,
+        tags: None,
+        default_schema: None,
+        init_sql: None,
+        description: None,
+        ssh: None,
+    };
     let ro_sqlite = services
         .engine
-        .create_connection(
-            &ConnectionRequest {
-                name: "ro-sqlite".into(),
-                db_type: DbType::Sqlite,
-                jdbc_url: sqlite_url,
-                username: String::new(),
-                password: None,
-                environment: Environment::Dev,
-                readonly: true,
-                driver_mode: zql_core::DriverMode::Auto,
-                group_name: None,
-                tags: None,
-                default_schema: None,
-                init_sql: None,
-                description: None,
-                ssh: None,
-            },
-            "setup",
-        )
+        .create_connection(&ro_sqlite_req, "setup")
         .unwrap();
 
     // Readonly PostgreSQL profile (never dialed because pre-flight ExecutionGuard rejects first)
+    let mut ro_pg_req = ConnectionRequest {
+        name: "ro-pg".into(),
+        db_type: DbType::PostgreSql,
+        jdbc_url: "jdbc:postgresql://127.0.0.1:59999/never_dialed".into(),
+        username: "ro".into(),
+        password: None,
+        environment: Environment::Dev,
+        readonly: true,
+        driver_mode: zql_core::DriverMode::Auto,
+        group_name: None,
+        tags: None,
+        default_schema: None,
+        init_sql: None,
+        description: None,
+        ssh: None,
+    };
     let ro_pg = services
         .engine
-        .create_connection(
-            &ConnectionRequest {
-                name: "ro-pg".into(),
-                db_type: DbType::PostgreSql,
-                jdbc_url: "jdbc:postgresql://127.0.0.1:59999/never_dialed".into(),
-                username: "ro".into(),
-                password: None,
-                environment: Environment::Dev,
-                readonly: true,
-                driver_mode: zql_core::DriverMode::Auto,
-                group_name: None,
-                tags: None,
-                default_schema: None,
-                init_sql: None,
-                description: None,
-                ssh: None,
-            },
-            "setup",
-        )
+        .create_connection(&ro_pg_req, "setup")
         .unwrap();
+
+    // UI-17: store layer must reject granting Full/DataWrite to a readonly connection
+    let ro_grant_err = store
+        .create_mcp_agent(
+            "agent-ro-rejected",
+            false,
+            false,
+            &[
+                (ro_sqlite.id, McpAccessLevel::Full),
+                (ro_pg.id, McpAccessLevel::Full),
+            ],
+        )
+        .unwrap_err();
+    assert_eq!(ro_grant_err.status, 400);
+    assert_eq!(ro_grant_err.code, zql_core::ErrorCode::BadRequest);
+
+    // Defense-in-depth scenario: agent was granted Full before connections were toggled to readonly
+    ro_sqlite_req.readonly = false;
+    ro_pg_req.readonly = false;
+    store.update_connection(ro_sqlite.id, &ro_sqlite_req).unwrap();
+    store.update_connection(ro_pg.id, &ro_pg_req).unwrap();
 
     let full_agent = store
         .create_mcp_agent(
@@ -3796,6 +3813,11 @@ async fn bug03_readonly_background_script_blocks_unknown_statements_over_http_an
             ],
         )
         .unwrap();
+
+    ro_sqlite_req.readonly = true;
+    ro_pg_req.readonly = true;
+    store.update_connection(ro_sqlite.id, &ro_sqlite_req).unwrap();
+    store.update_connection(ro_pg.id, &ro_pg_req).unwrap();
 
     let handle = ZqlServer::start(services, ephemeral_loopback()).await.unwrap();
     let base = handle.base_url().to_string();

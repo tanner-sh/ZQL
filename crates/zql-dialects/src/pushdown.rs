@@ -129,20 +129,20 @@ impl SqlResultPushdown {
         numbered_placeholders: bool,
         param_offset: usize,
     ) -> ZqlResult<PushdownSql> {
-        let clean_base = base_sql.trim().trim_end_matches(';').trim_end();
-        let source = if dialect.db_type() == DbType::SqlServer && !query.sorts.is_empty() {
-            if let Some(order_pos) = sqlserver_bare_order_by_offset(clean_base) {
-                clean_base[..order_pos].trim_end().to_string()
+        let db_type = dialect.db_type();
+        let clean_base = crate::lex::prepare_appendable_sql(base_sql, db_type);
+        let source = if db_type == DbType::SqlServer && !query.sorts.is_empty() {
+            if let Some(order_pos) = sqlserver_bare_order_by_offset(&clean_base) {
+                crate::lex::prepare_appendable_sql(&clean_base[..order_pos], db_type)
             } else {
-                dialect.result_pushdown_source(clean_base)
+                dialect.result_pushdown_source(&clean_base)
             }
         } else {
-            dialect.result_pushdown_source(clean_base)
+            dialect.result_pushdown_source(&clean_base)
         };
         let mut sql = format!("SELECT * FROM ({source}) zql_view");
         let mut bind_values: Vec<String> = Vec::new();
-        let empty_is_null = dialect.db_type().is_oracle_family();
-        let db_type = dialect.db_type();
+        let empty_is_null = db_type.is_oracle_family();
         let (_, like_escape_clause) = Self::like_escape_clause(db_type);
 
         let next_placeholder = |binds: &mut Vec<String>, val: String| -> String {
@@ -601,5 +601,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p4.sql.matches("OFFSET").count(), 1, "got: {}", p4.sql);
+    }
+
+    #[test]
+    fn r02_trailing_line_comments_do_not_swallow_pushdown_closing_paren_or_limit() {
+        let reg = DialectRegistry::new();
+        let empty_q = TableQuery::default();
+
+        // PostgreSQL trailing `--` comment + semicolon before comment
+        let pg = reg.dialect_for(DbType::PostgreSql, "");
+        let pg_pushed = SqlResultPushdown::wrap(
+            pg.as_ref(),
+            "SELECT * FROM orders; -- trailing comment",
+            &empty_q,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            pg_pushed.sql,
+            "SELECT * FROM (SELECT * FROM orders -- trailing comment\n) zql_view"
+        );
+        let pg_paged = pg.page_query("SELECT * FROM orders -- trailing comment", 20, 0);
+        assert_eq!(
+            pg_paged,
+            "SELECT * FROM orders -- trailing comment\nLIMIT 20 OFFSET 0"
+        );
+
+        // MySQL trailing `#` comment
+        let mysql = reg.dialect_for(DbType::MySql, "");
+        let my_pushed = SqlResultPushdown::wrap(
+            mysql.as_ref(),
+            "SELECT * FROM orders # hash comment",
+            &empty_q,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            my_pushed.sql,
+            "SELECT * FROM (SELECT * FROM orders # hash comment\n) zql_view"
+        );
+        let my_paged = mysql.page_query("SELECT * FROM orders # hash comment", 10, 5);
+        assert_eq!(
+            my_paged,
+            "SELECT * FROM orders # hash comment\nLIMIT 10 OFFSET 5"
+        );
+
+        // `--` inside string literal must NOT be treated as a comment
+        let str_pushed = SqlResultPushdown::wrap(
+            pg.as_ref(),
+            "SELECT '-- not a comment' AS note",
+            &empty_q,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            str_pushed.sql,
+            "SELECT * FROM (SELECT '-- not a comment' AS note) zql_view"
+        );
     }
 }

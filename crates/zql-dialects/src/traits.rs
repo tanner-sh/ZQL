@@ -193,6 +193,11 @@ pub trait DatabaseDialect: Send + Sync {
         format!("'{}'", iso_text.replace('\'', "''"))
     }
 
+    /// Format raw binary bytes as a dialect-native hex/bytea literal for logical backup/export scripts.
+    fn script_binary_literal(&self, bytes: &[u8]) -> String {
+        format!("X'{}'", zql_core::sql_export::encode_hex_upper(bytes))
+    }
+
     fn script_statement_separator(&self) -> &'static str {
         ";"
     }
@@ -210,7 +215,9 @@ pub trait DatabaseDialect: Send + Sync {
     }
 
     fn page_query(&self, base_sql: &str, limit: usize, offset: usize) -> String {
-        format!("{base_sql} LIMIT {limit} OFFSET {offset}")
+        let clean = crate::lex::prepare_appendable_sql(base_sql, self.db_type());
+        let sep = if clean.ends_with('\n') { "" } else { " " };
+        format!("{clean}{sep}LIMIT {limit} OFFSET {offset}")
     }
 
     fn explain_sql(&self, sql: &str) -> Option<String> {

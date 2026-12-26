@@ -117,29 +117,25 @@ pub fn parse_allowed_method(raw: &str) -> CliResult<Method> {
 /// Validate that `zql api` only targets `/api/*` relative paths (never full URLs,
 /// protocol-relative paths, or `..` path traversal segments).
 pub fn validate_relative_api_path(api_path: &str) -> CliResult<()> {
-    let trimmed = api_path.trim();
-    if trimmed.starts_with("//") || has_uri_scheme(trimmed) {
-        return Err(CliError::usage(
-            "INVALID_API_PATH",
-            i18n::format_api_path_no_full_url(api_path),
-        ));
-    }
-    if !trimmed.starts_with("/api/") {
-        return Err(CliError::usage(
-            "INVALID_API_PATH",
-            i18n::format_api_path_prefix(api_path),
-        ));
-    }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if api_path.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(CliError::usage(
             "INVALID_API_PATH",
             i18n::format_api_path_control_chars(api_path),
         ));
     }
-    let path_only = trimmed
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(trimmed);
+    if api_path.starts_with("//") || has_uri_scheme(api_path) {
+        return Err(CliError::usage(
+            "INVALID_API_PATH",
+            i18n::format_api_path_no_full_url(api_path),
+        ));
+    }
+    if !api_path.starts_with("/api/") {
+        return Err(CliError::usage(
+            "INVALID_API_PATH",
+            i18n::format_api_path_prefix(api_path),
+        ));
+    }
+    let path_only = api_path.split(['?', '#']).next().unwrap_or(api_path);
     if path_only.contains('\\') {
         return Err(CliError::usage(
             "INVALID_API_PATH",

@@ -646,6 +646,7 @@ fn profile_persistence_and_commands_roundtrip() {
         name: "team".into(),
         url: Some("https://team.example.com/".into()),
         token: Some("zql_pat_secret123".into()),
+        token_stdin: false,
         headers: vec!["X-Gateway=env:GW_SECRET".into(), "X-Team: core".into()],
         clear_headers: false,
         ca: Some("/tmp/ca.pem".into()),
@@ -2475,4 +2476,1587 @@ async fn desktop_client_skips_upfront_probe_and_resolves_numeric_id_directly() {
     );
 
     server_task.await.unwrap();
+}
+
+// ===========================================================================
+// 11. Wave 2A Security, Reliability & Regression Tests
+// ===========================================================================
+
+#[test]
+fn p2_2_insecure_http_warning_profile_url_hygiene_and_token_stdin() {
+    use zql_cli::commands::auth::handle_profile_set_with_reader;
+    use zql_cli::config::instance::{is_insecure_remote_http_url, is_loopback_host};
+
+    // 1. Loopback vs non-loopback HTTP detection
+    assert!(is_loopback_host("localhost"));
+    assert!(is_loopback_host("LOCALHOST."));
+    assert!(is_loopback_host("127.0.0.1"));
+    assert!(is_loopback_host("127.0.0.2"));
+    assert!(is_loopback_host("[::1]"));
+    assert!(is_loopback_host("::1"));
+    assert!(is_loopback_host("[::ffff:127.0.0.1]"));
+    assert!(!is_loopback_host("db.internal"));
+    assert!(!is_loopback_host("10.0.0.5"));
+    assert!(!is_loopback_host("0.0.0.0"));
+
+    assert!(!is_insecure_remote_http_url("http://127.0.0.1:15173"));
+    assert!(!is_insecure_remote_http_url("http://localhost:8080"));
+    assert!(!is_insecure_remote_http_url("http://[::1]:8080"));
+    assert!(!is_insecure_remote_http_url("https://remote.example.com"));
+    assert!(is_insecure_remote_http_url("http://remote.example.com:8080"));
+    assert!(is_insecure_remote_http_url("http://10.0.0.5:8080"));
+
+    // 2. Embedded credentials in server URL rejected
+    let embed_err = normalize_server_url("https://user:secret@remote.example.com").unwrap_err();
+    assert_eq!(embed_err.code, "INVALID_SERVER_URL");
+
+    // 3. ApiClient warning predicate triggers only for non-loopback http:// with PAT or Basic Auth
+    let remote_pat_client = ApiClient::new(
+        ResolvedInstance {
+            label: "remote".into(),
+            url: "http://remote.example.com:8080".into(),
+            token: Some("zql_pat_demo123".into()),
+            headers: BTreeMap::new(),
+            basic_auth: None,
+            ca_file: None,
+            cert_file: None,
+            key_file: None,
+            source: InstanceSource::Profile,
+        },
+        Duration::from_secs(5),
+        true,
+        HashMap::new(),
+    )
+    .unwrap();
+    assert!(
+        remote_pat_client
+            .insecure_http_credential_warning(&RequestOptions::get())
+            .is_some()
+    );
+    // Probe without PAT or Basic Auth does not warn
+    assert!(
+        remote_pat_client
+            .insecure_http_credential_warning(&RequestOptions {
+                method: Method::GET,
+                include_auth: false,
+                ..Default::default()
+            })
+            .is_none()
+    );
+
+    let remote_basic_client = ApiClient::new(
+        ResolvedInstance {
+            label: "remote-gw".into(),
+            url: "http://192.168.1.50:8080".into(),
+            token: None,
+            headers: BTreeMap::new(),
+            basic_auth: Some(ProfileBasicAuth {
+                username: "gw".into(),
+                password_env: "GW_PW".into(),
+            }),
+            ca_file: None,
+            cert_file: None,
+            key_file: None,
+            source: InstanceSource::Profile,
+        },
+        Duration::from_secs(5),
+        true,
+        HashMap::from([("GW_PW".into(), "secret".into())]),
+    )
+    .unwrap();
+    assert!(
+        remote_basic_client
+            .insecure_http_credential_warning(&RequestOptions::get())
+            .is_some()
+    );
+
+    let local_pat_client = ApiClient::new(
+        ResolvedInstance {
+            label: "local".into(),
+            url: "http://127.0.0.1:15173".into(),
+            token: Some("zql_pat_demo123".into()),
+            headers: BTreeMap::new(),
+            basic_auth: None,
+            ca_file: None,
+            cert_file: None,
+            key_file: None,
+            source: InstanceSource::Profile,
+        },
+        Duration::from_secs(5),
+        true,
+        HashMap::new(),
+    )
+    .unwrap();
+    assert!(
+        local_pat_client
+            .insecure_http_credential_warning(&RequestOptions::get())
+            .is_none()
+    );
+
+    // 4. Strict header validation (never silently drop malformed PAT or Basic Auth username)
+    let bad_pat_client = ApiClient::new(
+        ResolvedInstance {
+            label: "bad".into(),
+            url: "https://remote.example.com".into(),
+            token: Some("zql_pat_abc\r\nX-Inject: 1".into()),
+            headers: BTreeMap::new(),
+            basic_auth: None,
+            ca_file: None,
+            cert_file: None,
+            key_file: None,
+            source: InstanceSource::Profile,
+        },
+        Duration::from_secs(5),
+        true,
+        HashMap::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        bad_pat_client.build_headers(&RequestOptions::get()).unwrap_err().code,
+        "INVALID_TOKEN_FORMAT"
+    );
+
+    let bad_basic_client = ApiClient::new(
+        ResolvedInstance {
+            label: "bad-basic".into(),
+            url: "https://remote.example.com".into(),
+            token: None,
+            headers: BTreeMap::new(),
+            basic_auth: Some(ProfileBasicAuth {
+                username: "bad:user".into(),
+                password_env: "GW_PW".into(),
+            }),
+            ca_file: None,
+            cert_file: None,
+            key_file: None,
+            source: InstanceSource::Profile,
+        },
+        Duration::from_secs(5),
+        true,
+        HashMap::from([("GW_PW".into(), "secret".into())]),
+    )
+    .unwrap();
+    assert_eq!(
+        bad_basic_client.build_headers(&RequestOptions::get()).unwrap_err().code,
+        "INVALID_BASIC_AUTH"
+    );
+
+    // 5. CLI parsing for `profile set --token-stdin`
+    let parsed = Cli::try_parse_from([
+        "zql",
+        "profile",
+        "set",
+        "corp",
+        "--url",
+        "https://corp.example.com",
+        "--token-stdin",
+    ])
+    .unwrap();
+    match parsed.command {
+        Some(Command::Profile {
+            action: ProfileCommand::Set(args),
+        }) => {
+            assert!(args.token_stdin);
+            assert!(args.token.is_none());
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // 6. `profile set --token-stdin` & URL change credential hygiene
+    let dir = temp_dir("p2-2-hygiene");
+    let path = dir.join("profiles.json");
+
+    // Create profile using --token-stdin
+    let create_args = ProfileSetArgs {
+        name: "corp".into(),
+        url: Some("https://host-a.example.com".into()),
+        token: None,
+        token_stdin: true,
+        headers: vec!["X-Gw=env:GW_KEY".into()],
+        clear_headers: false,
+        ca: Some("/tmp/ca.pem".into()),
+        cert: None,
+        key: None,
+        basic_user: Some("gwuser".into()),
+        basic_pass_env: Some("GW_PASS".into()),
+        clear_basic_auth: false,
+    };
+    handle_profile_set_with_reader(
+        &create_args,
+        &path,
+        true,
+        "zql_pat_from_stdin_123\n".as_bytes(),
+    )
+    .unwrap();
+    let cfg = load_profiles(&path).unwrap();
+    assert_eq!(cfg.profiles["corp"].token.as_deref(), Some("zql_pat_from_stdin_123"));
+    assert!(cfg.profiles["corp"].headers.is_some());
+    assert!(cfg.profiles["corp"].basic_auth.is_some());
+
+    // Conflict: both --token and --token-stdin rejected
+    let conflict_args = ProfileSetArgs {
+        name: "corp".into(),
+        url: None,
+        token: Some("zql_pat_inline".into()),
+        token_stdin: true,
+        headers: vec![],
+        clear_headers: false,
+        ca: None,
+        cert: None,
+        key: None,
+        basic_user: None,
+        basic_pass_env: None,
+        clear_basic_auth: false,
+    };
+    assert_eq!(
+        handle_profile_set_with_reader(&conflict_args, &path, true, "zql_pat_stdin".as_bytes())
+            .unwrap_err()
+            .code,
+        "CONFLICTING_TOKEN_INPUT"
+    );
+
+    // Same canonical URL preserves credentials
+    let same_url_args = ProfileSetArgs {
+        name: "corp".into(),
+        url: Some("https://host-a.example.com///".into()),
+        token: None,
+        token_stdin: false,
+        headers: vec![],
+        clear_headers: false,
+        ca: None,
+        cert: None,
+        key: None,
+        basic_user: None,
+        basic_pass_env: None,
+        clear_basic_auth: false,
+    };
+    handle_profile_set(&same_url_args, &path, true).unwrap();
+    let same_cfg = load_profiles(&path).unwrap();
+    assert_eq!(same_cfg.profiles["corp"].token.as_deref(), Some("zql_pat_from_stdin_123"));
+    assert!(same_cfg.profiles["corp"].headers.is_some());
+    assert!(same_cfg.profiles["corp"].basic_auth.is_some());
+
+    // Changing URL to a different host clears old token, headers, basic_auth (while keeping CA)
+    let change_url_args = ProfileSetArgs {
+        name: "corp".into(),
+        url: Some("https://host-b.example.com".into()),
+        token: None,
+        token_stdin: false,
+        headers: vec![],
+        clear_headers: false,
+        ca: None,
+        cert: None,
+        key: None,
+        basic_user: None,
+        basic_pass_env: None,
+        clear_basic_auth: false,
+    };
+    handle_profile_set(&change_url_args, &path, true).unwrap();
+    let changed_cfg = load_profiles(&path).unwrap();
+    let corp = &changed_cfg.profiles["corp"];
+    assert_eq!(corp.url, "https://host-b.example.com");
+    assert!(corp.token.is_none(), "old PAT must be cleared on URL change");
+    assert!(corp.headers.is_none(), "old headers must be cleared on URL change");
+    assert!(corp.basic_auth.is_none(), "old Basic Auth must be cleared on URL change");
+    assert_eq!(corp.ca_file.as_deref(), Some("/tmp/ca.pem"));
+
+    // Changing URL while explicitly re-setting new credentials keeps ONLY the new credentials
+    let change_and_reset_args = ProfileSetArgs {
+        name: "corp".into(),
+        url: Some("https://host-c.example.com".into()),
+        token: None,
+        token_stdin: true,
+        headers: vec!["X-New=env:NEW_GW".into()],
+        clear_headers: false,
+        ca: None,
+        cert: None,
+        key: None,
+        basic_user: None,
+        basic_pass_env: None,
+        clear_basic_auth: false,
+    };
+    handle_profile_set_with_reader(
+        &change_and_reset_args,
+        &path,
+        true,
+        "zql_pat_host_c\n".as_bytes(),
+    )
+    .unwrap();
+    let host_c = &load_profiles(&path).unwrap().profiles["corp"];
+    assert_eq!(host_c.url, "https://host-c.example.com");
+    assert_eq!(host_c.token.as_deref(), Some("zql_pat_host_c"));
+    assert_eq!(
+        host_c.headers.as_ref().unwrap().get("X-New").map(String::as_str),
+        Some("env:NEW_GW")
+    );
+    assert!(!host_c.headers.as_ref().unwrap().contains_key("X-Gw"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn p2_3_jdbc_url_password_redaction_unit_and_subprocess() {
+    use std::process::Command as ProcessCommand;
+    use zql_cli::commands::conn::sanitize_jdbc_url;
+
+    let cases = [
+        (
+            "jdbc:postgresql://alice:s3cr3t@db.internal:5432/prod",
+            "jdbc:postgresql://alice:******@db.internal:5432/prod",
+        ),
+        (
+            "postgresql://alice:p@ss:w0rd@db.internal:5432/prod?sslmode=require",
+            "postgresql://alice:******@db.internal:5432/prod?sslmode=require",
+        ),
+        (
+            "jdbc:mysql://localhost:3306/app?user=root&password=MyP@ss&useSSL=false",
+            "jdbc:mysql://localhost:3306/app?user=root&password=******&useSSL=false",
+        ),
+        (
+            "jdbc:sqlserver://host:1433;databaseName=app;user=sa;password=S3cr3t!;encrypt=true",
+            "jdbc:sqlserver://host:1433;databaseName=app;user=sa;password=******;encrypt=true",
+        ),
+        (
+            "jdbc:sqlserver://host:1433;PWD={my;semi;pass};encrypt=true",
+            "jdbc:sqlserver://host:1433;PWD=******;encrypt=true",
+        ),
+        (
+            "jdbc:oracle:thin:scott/tiger@//host:1521/orcl",
+            "jdbc:oracle:thin:scott/******@//host:1521/orcl",
+        ),
+        (
+            "jdbc:oracle:thin:scott/p@ss@host:1521:xe",
+            "jdbc:oracle:thin:scott/******@host:1521:xe",
+        ),
+        (
+            "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=h)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=s)(PASSWORD=topsecret)))",
+            "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=h)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=s)(PASSWORD=******)))",
+        ),
+        (
+            "jdbc:oracle:thin:scott/tiger@(DESCRIPTION=(CONNECT_DATA=(PASSWORD=inner)))",
+            "jdbc:oracle:thin:scott/******@(DESCRIPTION=(CONNECT_DATA=(PASSWORD=******)))",
+        ),
+        (
+            "jdbc:postgresql://localhost:5432/app?trustStorePassword=jksPass&sslmode=verify-full",
+            "jdbc:postgresql://localhost:5432/app?trustStorePassword=******&sslmode=verify-full",
+        ),
+        (
+            "jdbc:postgresql://alice:密码@123@host:5432/db?password=foo;bar&ssl=true",
+            "jdbc:postgresql://alice:******@host:5432/db?password=******&ssl=true",
+        ),
+        (
+            "jdbc:mysql://host:3306/db?useSSL=false;password=mixedSemi",
+            "jdbc:mysql://host:3306/db?useSSL=false;password=******",
+        ),
+        (
+            "jdbc:sqlite:/tmp/demo.db",
+            "jdbc:sqlite:/tmp/demo.db",
+        ),
+        (
+            "jdbc:oracle:thin:@//localhost:1521/ORCLPDB1",
+            "jdbc:oracle:thin:@//localhost:1521/ORCLPDB1",
+        ),
+        (
+            "jdbc:mysql://alice@localhost:3306/demo",
+            "jdbc:mysql://alice@localhost:3306/demo",
+        ),
+    ];
+    for (raw, expected) in cases {
+        assert_eq!(sanitize_jdbc_url(raw), expected, "failed for {raw}");
+    }
+
+    // End-to-end subprocess check for both `conn ls --format json` and `conn info --format table`
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let (status, body) = if first.starts_with("GET /api/system/info ") {
+                    (
+                        "200 OK",
+                        r#"{"product":"ZQL","version":"1.0.3","apiVersion":1,"mode":"web","authMode":"DISABLED"}"#,
+                    )
+                } else if first.starts_with("GET /api/connections ") {
+                    (
+                        "200 OK",
+                        r#"[{"id":1,"name":"pg-secret","dbType":"postgresql","environment":"dev","jdbcUrl":"jdbc:postgresql://alice:SuperSecretPG@db.internal:5432/app?password=QuerySecret99","readonly":false}]"#,
+                    )
+                } else if first.starts_with("GET /api/connections/1/server-info ") {
+                    ("200 OK", r#"{"product":"PostgreSQL","version":"16.1"}"#)
+                } else {
+                    ("404 Not Found", r#"{"code":"NOT_FOUND","message":"not found"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let bin = env!("CARGO_BIN_EXE_zql");
+    let server_url = format!("http://{addr}");
+
+    let ls_out = tokio::task::spawn_blocking({
+        let server_url = server_url.clone();
+        move || {
+            ProcessCommand::new(bin)
+                .args(["--server", &server_url, "--format", "json", "conn", "ls"])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(ls_out.status.success(), "stderr: {}", String::from_utf8_lossy(&ls_out.stderr));
+    let ls_stdout = String::from_utf8_lossy(&ls_out.stdout);
+    assert!(!ls_stdout.contains("SuperSecretPG"), "leaked authority password: {ls_stdout}");
+    assert!(!ls_stdout.contains("QuerySecret99"), "leaked query password: {ls_stdout}");
+    assert!(ls_stdout.contains("alice:******@db.internal:5432/app?password=******"), "{ls_stdout}");
+
+    let info_out = tokio::task::spawn_blocking(move || {
+        ProcessCommand::new(bin)
+            .args(["--server", &server_url, "--format", "table", "conn", "info", "pg-secret"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(info_out.status.success(), "stderr: {}", String::from_utf8_lossy(&info_out.stderr));
+    let info_stdout = String::from_utf8_lossy(&info_out.stdout);
+    assert!(!info_stdout.contains("SuperSecretPG"), "leaked authority password: {info_stdout}");
+    assert!(!info_stdout.contains("QuerySecret99"), "leaked query password: {info_stdout}");
+    assert!(info_stdout.contains("alice:******@db.internal:5432/app?password=******"), "{info_stdout}");
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn p2_6_dialect_codes_and_tx_exec_real_dialect_passthrough() {
+    use std::sync::{Arc, Mutex};
+    use zql_cli::commands::sql::handle_tx_command;
+
+    let params = parse_sql_params(&[r"path=C:\data\file.txt".into(), "who=O'Brien".into()]).unwrap();
+    let sql = "INSERT INTO docs(dir, path, who) VALUES ('C:\\', :path, :who)";
+
+    // Exact DbType::code() values (`dm`, `oceanbase-oracle`, `postgresql`, `sqlite`, `sqlserver`, `oracle`, `h2`)
+    // must NOT double backslashes AND must not treat `\'` inside standard SQL literals as quote escape!
+    for code in [
+        "dm",
+        "oceanbase-oracle",
+        "postgresql",
+        "sqlite",
+        "sqlserver",
+        "oracle",
+        "h2",
+    ] {
+        let bound = bind_sql_params_for_db(sql, &params, Some(code));
+        assert_eq!(
+            bound,
+            r"INSERT INTO docs(dir, path, who) VALUES ('C:\', 'C:\data\file.txt', 'O''Brien')",
+            "unexpected binding for dialect {code}"
+        );
+    }
+    // MySQL / MariaDB / OceanBase-MySQL / ClickHouse escape backslashes
+    for code in ["mysql", "mariadb", "oceanbase-mysql", "clickhouse"] {
+        let bound = bind_sql_params_for_db(
+            "INSERT INTO docs(path, who) VALUES (:path, :who)",
+            &params,
+            Some(code),
+        );
+        assert_eq!(
+            bound,
+            r"INSERT INTO docs(path, who) VALUES ('C:\\data\\file.txt', 'O''Brien')",
+            "unexpected MySQL-family binding for dialect {code}"
+        );
+    }
+
+    // End-to-end `TxCommand::Exec`: auto-detects connection's real dialect (`dm`) via `/api/connections`
+    // + `/api/sql/transactions/active`, preserving single backslashes!
+    let tx_id = "11111111-2222-3333-4444-555555555555";
+    let captured_sql: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let cap_srv = captured_sql.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let cap = cap_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let (status, resp_body) = if first.starts_with("GET /api/system/info ") {
+                    (
+                        "200 OK",
+                        r#"{"product":"ZQL","version":"1.0.3","apiVersion":1,"mode":"web","authMode":"DISABLED"}"#,
+                    )
+                } else if first.starts_with("GET /api/connections ") {
+                    (
+                        "200 OK",
+                        r#"[{"id":1,"name":"dev-mysql","dbType":"mysql","environment":"dev","jdbcUrl":"jdbc:mysql://localhost/a"},{"id":2,"name":"dev-dm","dbType":"dm","environment":"dev","jdbcUrl":"jdbc:dm://localhost:5236"}]"#,
+                    )
+                } else if first.starts_with("GET /api/sql/transactions/active?connectionId=1 ") {
+                    ("200 OK", r#"{"transaction":null}"#)
+                } else if first.starts_with("GET /api/sql/transactions/active?connectionId=2 ") {
+                    (
+                        "200 OK",
+                        r#"{"transaction":{"id":"11111111-2222-3333-4444-555555555555","connectionId":2,"startedAt":"2026-01-01T00:00:00Z","lastUsedAt":"2026-01-01T00:00:00Z","statementCount":0,"idleTimeoutSeconds":300}}"#,
+                    )
+                } else if first.starts_with(&format!("POST /api/sql/transactions/{tx_id}/execute ")) {
+                    let payload: Value = serde_json::from_str(body_str).unwrap();
+                    *cap.lock().unwrap() = payload["sql"].as_str().map(ToOwned::to_owned);
+                    (
+                        "200 OK",
+                        r#"{"status":"SUCCESS","elapsedMs":1,"executedCount":1,"results":[{"index":1,"status":"SUCCESS","result":{"columns":[],"rows":[],"affectedRows":1,"elapsedMs":1,"resultSet":false}}]}"#,
+                    )
+                } else {
+                    ("404 Not Found", r#"{"code":"NOT_FOUND","message":"unknown"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let client = ApiClient::new(
+        ResolvedInstance {
+            label: "mock".into(),
+            url: format!("http://{addr}"),
+            token: None,
+            headers: BTreeMap::new(),
+            basic_auth: None,
+            ca_file: None,
+            cert_file: None,
+            key_file: None,
+            source: InstanceSource::Flag,
+        },
+        Duration::from_secs(5),
+        true,
+        HashMap::new(),
+    )
+    .unwrap();
+    let ctx = CommandContext {
+        client,
+        format: OutputFormat::Json,
+        quiet: true,
+        profiles_path: PathBuf::from("/tmp/unused-profiles.json"),
+        env: HashMap::new(),
+    };
+
+    handle_tx_command(
+        &ctx,
+        &TxCommand::Exec {
+            id: tx_id.into(),
+            connection: None,
+            sql: Some("INSERT INTO t(p) VALUES (:path)".into()),
+            file: None,
+            params: vec![r"path=C:\data\file.txt".into()],
+            max_rows: None,
+            confirm_unscoped: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        captured_sql.lock().unwrap().as_deref(),
+        Some(r"INSERT INTO t(p) VALUES ('C:\data\file.txt')")
+    );
+    server_task.abort();
+}
+
+#[test]
+fn p12_repl_write_detection_and_bracket_identifier_completion() {
+    // Never exempt EXEC/EXECUTE/CALL on followed_by_lparen (aligned with Wave 1 classifier.rs)
+    assert!(!is_readonly_sql_statement("SELECT 1 EXEC('DROP TABLE users')"));
+    assert!(!is_readonly_sql_statement("SELECT 1 EXECUTE('DELETE FROM users')"));
+    assert!(!is_readonly_sql_statement("SELECT 1 CALL(do_write())"));
+    assert!(!is_readonly_sql_statement("SELECT 1; EXEC('DROP TABLE users')"));
+    assert!(!is_readonly_sql_statement("SELECT 1 /*!50000 DROP TABLE users */"));
+    assert!(!is_readonly_sql_statement("EXPLAIN PLAN FOR SELECT * FROM users"));
+    assert!(!is_readonly_sql_statement("EXPLAIN (ANALYSE true) DELETE FROM users"));
+    assert!(!is_readonly_sql_statement("PRAGMA foreign_keys = OFF"));
+    assert!(!is_readonly_sql_statement("SELECT * FROM users LOCK IN SHARE MODE"));
+    assert!(!is_readonly_sql_statement("SELECT 1 SHUTDOWN"));
+
+    // Scalar string functions REPLACE(...) and INSERT(...) plus dotted column names remain readonly
+    assert!(is_readonly_sql_statement(
+        "SELECT REPLACE(name, 'a', 'b'), INSERT(name, 1, 2, 'x'), t.delete FROM users t"
+    ));
+
+    // Bracket identifiers & Oracle q'[...]' quoting in sql_statement_complete / bind_sql_params_for_db
+    assert!(!sql_statement_complete("SELECT [col;name] FROM [tbl]"));
+    assert!(sql_statement_complete("SELECT [col;name] FROM [tbl];"));
+    assert!(!sql_statement_complete("SELECT q'[it's ; incomplete"));
+    assert!(sql_statement_complete("SELECT q'[it's ; complete]' FROM dual;"));
+    assert!(is_readonly_sql_statement("SELECT q'[DELETE FROM users]' FROM dual"));
+
+    let q_params = parse_sql_params(&["x=42".into()]).unwrap();
+    assert_eq!(
+        bind_sql_params_for_db("SELECT q'[keep :x]', :x FROM dual", &q_params, Some("oracle")),
+        "SELECT q'[keep :x]', 42 FROM dual"
+    );
+}
+
+#[tokio::test]
+async fn p2_6_repl_prod_and_unscoped_confirmations_interactive_and_noninteractive() {
+    use std::collections::VecDeque;
+    use zql_cli::repl::{ReplPrompter, dispatch_repl_command_with_prompter};
+
+    struct MockPrompter {
+        interactive: bool,
+        answers: VecDeque<Option<String>>,
+        prompts: Vec<String>,
+    }
+    impl ReplPrompter for MockPrompter {
+        fn is_interactive(&self) -> bool {
+            self.interactive
+        }
+        fn prompt_line(&mut self, prompt: &str) -> Result<Option<String>, CliError> {
+            self.prompts.push(prompt.to_string());
+            Ok(self.answers.pop_front().unwrap_or(None))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let has_prod_hdr = req
+                    .lines()
+                    .any(|l| l.eq_ignore_ascii_case("x-production-confirmation: prod-orders"));
+
+                let (status, resp_body) = if first.starts_with("GET /api/system/info ") {
+                    (
+                        "200 OK",
+                        r#"{"product":"ZQL","version":"1.0.3","apiVersion":1,"mode":"web","authMode":"DISABLED"}"#,
+                    )
+                } else if first.starts_with("GET /api/connections/9 ") {
+                    (
+                        "200 OK",
+                        r#"{"id":9,"name":"prod-orders","dbType":"postgresql","environment":"prod","jdbcUrl":"jdbc:postgresql://localhost/orders","readonly":false}"#,
+                    )
+                } else if first.starts_with("GET /api/connections ") {
+                    (
+                        "200 OK",
+                        r#"[{"id":9,"name":"prod-orders","dbType":"postgresql","environment":"prod","jdbcUrl":"jdbc:postgresql://localhost/orders","readonly":false}]"#,
+                    )
+                } else if first.starts_with("POST /api/sql/query ") {
+                    if !has_prod_hdr {
+                        (
+                            "409 Conflict",
+                            r#"{"code":"PRODUCTION_CONFIRMATION_REQUIRED","message":"Prod confirmation required","confirmationText":"prod-orders"}"#,
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"columns":[{"name":"ok"}],"rows":[[1]],"affectedRows":0,"elapsedMs":1,"resultSet":true}"#,
+                        )
+                    }
+                } else if first.starts_with("POST /api/sql/execute ") {
+                    let payload: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                    let unscoped_ok = payload["unscopedMutationConfirmed"].as_bool().unwrap_or(false);
+                    if !has_prod_hdr {
+                        (
+                            "409 Conflict",
+                            r#"{"code":"PRODUCTION_CONFIRMATION_REQUIRED","message":"Prod confirmation required","confirmationText":"prod-orders"}"#,
+                        )
+                    } else if !unscoped_ok {
+                        (
+                            "409 Conflict",
+                            r#"{"code":"UNSCOPED_MUTATION_CONFIRMATION_REQUIRED","message":"No WHERE","statements":["DELETE FROM orders"]}"#,
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"columns":[],"rows":[],"affectedRows":5,"elapsedMs":2,"resultSet":false}"#,
+                        )
+                    }
+                } else if first.starts_with("POST /api/sql/transactions ") {
+                    if !has_prod_hdr {
+                        (
+                            "409 Conflict",
+                            r#"{"code":"PRODUCTION_CONFIRMATION_REQUIRED","message":"Prod confirmation required","confirmationText":"prod-orders"}"#,
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","connectionId":9,"startedAt":"2026-01-01T00:00:00Z","lastUsedAt":"2026-01-01T00:00:00Z","statementCount":0,"idleTimeoutSeconds":300}"#,
+                        )
+                    }
+                } else if first.starts_with("POST /api/sql/transactions/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/execute ") {
+                    let payload: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                    if !payload["unscopedMutationConfirmed"].as_bool().unwrap_or(false) {
+                        (
+                            "409 Conflict",
+                            r#"{"code":"UNSCOPED_MUTATION_CONFIRMATION_REQUIRED","message":"No WHERE","statements":["DELETE FROM orders"]}"#,
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"status":"SUCCESS","elapsedMs":1,"executedCount":1,"results":[{"index":1,"status":"SUCCESS","result":{"columns":[],"rows":[],"affectedRows":1,"elapsedMs":1,"resultSet":false}}]}"#,
+                        )
+                    }
+                } else {
+                    ("404 Not Found", r#"{"code":"NOT_FOUND","message":"unknown"}"#)
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let client = ApiClient::new_with_locale(
+        ResolvedInstance {
+            label: "mock".into(),
+            url: format!("http://{addr}"),
+            token: None,
+            headers: BTreeMap::new(),
+            basic_auth: None,
+            ca_file: None,
+            cert_file: None,
+            key_file: None,
+            source: InstanceSource::Flag,
+        },
+        Duration::from_secs(5),
+        true,
+        HashMap::new(),
+        zql_core::i18n::Locale::En,
+    )
+    .unwrap();
+    let mut ctx = CommandContext {
+        client,
+        format: OutputFormat::Json,
+        quiet: true,
+        profiles_path: PathBuf::from("/tmp/unused-profiles.json"),
+        env: HashMap::new(),
+    };
+    let mut state = ReplState::new("mock", OutputFormat::Json);
+    state.connection = Some(ConnectionDto {
+        id: 9,
+        name: "prod-orders".into(),
+        db_type: "postgresql".into(),
+        environment: "prod".into(),
+        jdbc_url: "jdbc:postgresql://localhost/orders".into(),
+        username: None,
+        readonly: false,
+        default_schema: None,
+        description: None,
+    });
+
+    // 1. Non-interactive REPL on prod gives clear non-interactive error guidance
+    let mut non_interactive = MockPrompter {
+        interactive: false,
+        answers: VecDeque::new(),
+        prompts: Vec::new(),
+    };
+    let err = dispatch_repl_command_with_prompter(
+        &mut ctx,
+        &mut state,
+        ReplCommand::RawSql("SELECT 1;".into()),
+        &mut non_interactive,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "PRODUCTION_CONFIRMATION_REQUIRED");
+    assert!(err.message.contains("--confirm-prod prod-orders"), "{}", err.message);
+    assert!(err.message.contains("non-interactive REPL"), "{}", err.message);
+
+    // 2. Interactive REPL with wrong prod connection name rejects with mismatch
+    let mut wrong_prod = MockPrompter {
+        interactive: true,
+        answers: VecDeque::from([Some("wrong-name".into())]),
+        prompts: Vec::new(),
+    };
+    let err = dispatch_repl_command_with_prompter(
+        &mut ctx,
+        &mut state,
+        ReplCommand::RawSql("SELECT 1;".into()),
+        &mut wrong_prod,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "PRODUCTION_CONFIRMATION_MISMATCH");
+
+    // 3. Interactive REPL with exact prod connection name succeeds
+    let mut ok_prod = MockPrompter {
+        interactive: true,
+        answers: VecDeque::from([Some("prod-orders".into())]),
+        prompts: Vec::new(),
+    };
+    assert!(
+        dispatch_repl_command_with_prompter(
+            &mut ctx,
+            &mut state,
+            ReplCommand::RawSql("SELECT 1;".into()),
+            &mut ok_prod,
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(ok_prod.prompts.len(), 1);
+
+    // 4. Interactive REPL: prod + unscoped DELETE prompts BOTH exact prod name AND `yes`
+    let mut both_ok = MockPrompter {
+        interactive: true,
+        answers: VecDeque::from([Some("prod-orders".into()), Some("yes".into())]),
+        prompts: Vec::new(),
+    };
+    assert!(
+        dispatch_repl_command_with_prompter(
+            &mut ctx,
+            &mut state,
+            ReplCommand::RawSql("DELETE FROM orders;".into()),
+            &mut both_ok,
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(both_ok.prompts.len(), 2);
+
+    // 5. Interactive REPL: prod confirmed, unscoped answered `no` -> cancelled
+    let mut cancel_unscoped = MockPrompter {
+        interactive: true,
+        answers: VecDeque::from([Some("prod-orders".into()), Some("no".into())]),
+        prompts: Vec::new(),
+    };
+    let err = dispatch_repl_command_with_prompter(
+        &mut ctx,
+        &mut state,
+        ReplCommand::SqlExec("DELETE FROM orders".into()),
+        &mut cancel_unscoped,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "CONFIRMATION_CANCELLED");
+
+    // 6. Interactive REPL: `\tx begin` on prod confirms exact name, then unscoped inside tx confirms `yes`
+    let mut tx_prod = MockPrompter {
+        interactive: true,
+        answers: VecDeque::from([Some("prod-orders".into())]),
+        prompts: Vec::new(),
+    };
+    dispatch_repl_command_with_prompter(&mut ctx, &mut state, ReplCommand::TxBegin, &mut tx_prod)
+        .await
+        .unwrap();
+    assert!(state.active_tx.is_some());
+
+    let mut tx_unscoped_non_interactive = MockPrompter {
+        interactive: false,
+        answers: VecDeque::new(),
+        prompts: Vec::new(),
+    };
+    let err = dispatch_repl_command_with_prompter(
+        &mut ctx,
+        &mut state,
+        ReplCommand::RawSql("DELETE FROM orders;".into()),
+        &mut tx_unscoped_non_interactive,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "UNSCOPED_MUTATION_CONFIRMATION_REQUIRED");
+    assert!(err.message.contains("non-interactive REPL"), "{}", err.message);
+
+    let mut tx_unscoped_ok = MockPrompter {
+        interactive: true,
+        answers: VecDeque::from([Some("yes".into())]),
+        prompts: Vec::new(),
+    };
+    dispatch_repl_command_with_prompter(
+        &mut ctx,
+        &mut state,
+        ReplCommand::RawSql("DELETE FROM orders;".into()),
+        &mut tx_unscoped_ok,
+    )
+    .await
+    .unwrap();
+
+    server_task.abort();
+}
+
+#[test]
+fn p12_profiles_concurrent_file_locking_prevents_lost_updates() {
+    use zql_cli::config::profiles::update_profiles;
+
+    let dir = temp_dir("profiles-lock");
+    let path = dir.join("profiles.json");
+    let workers = 12usize;
+
+    let mut handles = Vec::with_capacity(workers);
+    for idx in 0..workers {
+        let p = path.clone();
+        handles.push(std::thread::spawn(move || {
+            update_profiles(&p, |cfg| {
+                cfg.profiles.insert(
+                    format!("worker-{idx}"),
+                    ProfileConfig {
+                        url: format!("https://worker-{idx}.example.com"),
+                        token: Some(format!("zql_pat_worker_{idx}")),
+                        headers: None,
+                        basic_auth: None,
+                        ca_file: None,
+                        cert_file: None,
+                        key_file: None,
+                        auth_mode: Some("LOCAL".into()),
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let final_cfg = load_profiles(&path).unwrap();
+    assert_eq!(
+        final_cfg.profiles.len(),
+        workers,
+        "concurrent updates lost profiles: {:?}",
+        final_cfg.profiles.keys().collect::<Vec<_>>()
+    );
+    for idx in 0..workers {
+        assert!(final_cfg.profiles.contains_key(&format!("worker-{idx}")));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "profiles.json must remain 0600, got {mode:o}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn p12_export_preserves_symlinks_permissions_and_quiet_truncation_warnings() {
+    use std::process::Command as ProcessCommand;
+    use zql_cli::commands::export::{resolve_export_target_path, write_export_stream_to_path};
+    use zql_core::i18n::Locale;
+
+    let dir = temp_dir("export-symlink");
+
+    // 1. New regular file gets restrictive 0600 on Unix
+    let fresh = dir.join("fresh.csv");
+    let mut s1 = futures::stream::iter(vec![Ok::<bytes::Bytes, reqwest::Error>(bytes::Bytes::from_static(
+        b"id\n1\n",
+    ))]);
+    write_export_stream_to_path(&fresh, &mut s1, false, Locale::En)
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(&fresh).unwrap(), "id\n1\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "new export file should default to 0600, got {mode:o}");
+    }
+
+    // 2. Replacing existing symlink updates target, preserves symlink & target permissions
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let real_dir = dir.join("targets");
+        fs::create_dir_all(&real_dir).unwrap();
+        let target_file = real_dir.join("report.csv");
+        fs::write(&target_file, "old\n").unwrap();
+        fs::set_permissions(&target_file, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let link_path = dir.join("latest.csv");
+        symlink(&target_file, &link_path).unwrap();
+
+        let mut s2 = futures::stream::iter(vec![Ok::<bytes::Bytes, reqwest::Error>(
+            bytes::Bytes::from_static(b"id\n2\n"),
+        )]);
+        write_export_stream_to_path(&link_path, &mut s2, false, Locale::En)
+            .await
+            .unwrap();
+
+        assert!(
+            fs::symlink_metadata(&link_path).unwrap().file_type().is_symlink(),
+            "symlink at out_path must be preserved"
+        );
+        assert_eq!(fs::read_to_string(&target_file).unwrap(), "id\n2\n");
+        let mode = fs::metadata(&target_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "existing target permissions must be preserved, got {mode:o}");
+
+        // 3. Dangling symlink creates target file and preserves symlink
+        let dangling_target = dir.join("nested").join("future.csv");
+        let dangling_link = dir.join("dangling.csv");
+        symlink(&dangling_target, &dangling_link).unwrap();
+        let mut s3 = futures::stream::iter(vec![Ok::<bytes::Bytes, reqwest::Error>(
+            bytes::Bytes::from_static(b"id\n3\n"),
+        )]);
+        write_export_stream_to_path(&dangling_link, &mut s3, false, Locale::En)
+            .await
+            .unwrap();
+        assert!(fs::symlink_metadata(&dangling_link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&dangling_target).unwrap(), "id\n3\n");
+
+        // 4. Symlink loop fails cleanly
+        let loop_a = dir.join("loop_a");
+        let loop_b = dir.join("loop_b");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+        let loop_err = resolve_export_target_path(&loop_a, Locale::En).unwrap_err();
+        assert_eq!(loop_err.code, "EXPORT_WRITE_FAILED");
+    }
+
+    // 5. Subprocess verification: `--quiet` MUST NOT swallow truncation warnings for `sql query` or `export`
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let resp = if first.starts_with("GET /api/system/info ") {
+                    let body = r#"{"product":"ZQL","version":"1.0.3","apiVersion":1,"mode":"web","authMode":"DISABLED"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if first.starts_with("GET /api/connections ") {
+                    let body = r#"[{"id":1,"name":"dev-pg","dbType":"postgresql","environment":"dev","jdbcUrl":"jdbc:postgresql://localhost/dev"}]"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if first.starts_with("POST /api/sql/query ") {
+                    let body = r#"{"columns":[{"name":"id"}],"rows":[[1]],"affectedRows":0,"elapsedMs":1,"resultSet":true,"truncated":true,"hasMore":true}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if first.starts_with("POST /api/sql/export ") {
+                    let body = "id\n1\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nX-Export-Truncated: true\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let body = r#"{"code":"NOT_FOUND","message":"unknown"}"#;
+                    format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let bin = env!("CARGO_BIN_EXE_zql");
+    let server_url = format!("http://{addr}");
+    let out_csv = dir.join("quiet-export.csv");
+
+    let sql_out = tokio::task::spawn_blocking({
+        let server_url = server_url.clone();
+        move || {
+            ProcessCommand::new(bin)
+                .args([
+                    "--lang",
+                    "en",
+                    "--quiet",
+                    "--server",
+                    &server_url,
+                    "--format",
+                    "table",
+                    "sql",
+                    "query",
+                    "dev-pg",
+                    "-c",
+                    "SELECT 1",
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(sql_out.status.success());
+    let sql_stderr = String::from_utf8_lossy(&sql_out.stderr);
+    assert!(
+        sql_stderr.contains("truncated"),
+        "expected truncation warning in --quiet sql query stderr, got: {sql_stderr:?}"
+    );
+
+    let exp_out = tokio::task::spawn_blocking({
+        let server_url = server_url.clone();
+        let out_csv = out_csv.clone();
+        move || {
+            ProcessCommand::new(bin)
+                .args([
+                    "--lang",
+                    "en",
+                    "--quiet",
+                    "--server",
+                    &server_url,
+                    "export",
+                    "dev-pg",
+                    "-c",
+                    "SELECT 1",
+                    "--max-rows",
+                    "10",
+                    "-o",
+                    out_csv.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(exp_out.status.success());
+    let exp_stderr = String::from_utf8_lossy(&exp_out.stderr);
+    assert!(
+        exp_stderr.contains("truncated"),
+        "expected truncation warning in --quiet export stderr, got: {exp_stderr:?}"
+    );
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue10_desktop_is_process_alive_checks_real_pid() {
+    use zql_cli::config::desktop::is_process_alive;
+
+    assert!(is_process_alive(std::process::id()));
+    assert!(!is_process_alive(0));
+    assert!(!is_process_alive(u32::MAX));
+}
+
+#[test]
+fn issue54_save_history_v2_roundtrip_and_no_umask_race() {
+    let dir = temp_dir("history-v2-race");
+    let hist_path = dir.join("cfg").join("history.txt");
+
+    // 1. #V2 format round-trip with multiline, backslash, and Unicode entries
+    let entries = vec![
+        "SELECT 1;".to_string(),
+        "SELECT *\nFROM users\nWHERE path = 'C:\\\\temp\\\\a';".to_string(),
+        "SELECT '中文测试' AS label;".to_string(),
+    ];
+    let mut editor = rustyline::DefaultEditor::new().unwrap();
+    for e in &entries {
+        let _ = editor.add_history_entry(e.as_str());
+    }
+    save_history_secure(&mut editor, &hist_path);
+
+    let raw = fs::read_to_string(&hist_path).unwrap();
+    assert!(raw.starts_with("#V2\n"), "must start with rustyline #V2 header: {raw:?}");
+
+    let mut reloaded = rustyline::DefaultEditor::new().unwrap();
+    reloaded.load_history(&hist_path).unwrap();
+    let loaded_entries: Vec<String> = reloaded.history().iter().cloned().collect();
+    assert_eq!(loaded_entries, entries);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&hist_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 2. Concurrent stress: saving history in parallel with `create_dir_all` must NEVER
+    // mutate process umask or produce 0600 (non-traversable) directories!
+    let mut handles = Vec::new();
+    for t in 0..6 {
+        let hp = dir.join(format!("hist-thread-{t}")).join("history.txt");
+        handles.push(std::thread::spawn(move || {
+            let mut ed = rustyline::DefaultEditor::new().unwrap();
+            let _ = ed.add_history_entry("SELECT 1;");
+            for _ in 0..25 {
+                save_history_secure(&mut ed, &hp);
+            }
+        }));
+    }
+    for t in 0..6 {
+        let base = dir.join(format!("mkdir-thread-{t}"));
+        handles.push(std::thread::spawn(move || {
+            for step in 0..40 {
+                let d = base.join(format!("sub-{step}"));
+                fs::create_dir_all(&d).unwrap();
+                let f = d.join("probe.txt");
+                fs::write(&f, b"ok").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let m = fs::metadata(&d).unwrap().permissions().mode() & 0o777;
+                    assert!(
+                        m & 0o100 != 0,
+                        "concurrent save_history_secure stripped execute bit from {}: {:o}",
+                        d.display(),
+                        m
+                    );
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn deep_dive_api_path_control_chars_and_script_wait_ctrl_c() {
+    use zql_cli::commands::sql::poll_script_until_done_with_signal;
+    use zql_cli::types::SqlFileTaskDto;
+
+    // Leading/trailing whitespace & CRLF must be rejected before trimming
+    for bad in [" /api/connections", "/api/connections ", "/api/connections\r\n"] {
+        assert_eq!(
+            validate_relative_api_path(bad).unwrap_err().code,
+            "INVALID_API_PATH",
+            "expected rejection for {bad:?}"
+        );
+    }
+
+    // Script wait polling honors Ctrl-C and exits with ExitCode::Interrupted (130)
+    let client = ApiClient::new_with_locale(
+        ResolvedInstance {
+            label: "mock".into(),
+            url: "http://127.0.0.1:9".into(),
+            token: None,
+            headers: BTreeMap::new(),
+            basic_auth: None,
+            ca_file: None,
+            cert_file: None,
+            key_file: None,
+            source: InstanceSource::Flag,
+        },
+        Duration::from_secs(5),
+        true,
+        HashMap::new(),
+        zql_core::i18n::Locale::En,
+    )
+    .unwrap();
+    let ctx = CommandContext {
+        client,
+        format: OutputFormat::Table,
+        quiet: true,
+        profiles_path: PathBuf::from("/tmp/unused.json"),
+        env: HashMap::new(),
+    };
+    let running: SqlFileTaskDto = serde_json::from_value(json!({
+        "id": 77,
+        "status": "RUNNING",
+        "statementCurrent": 1,
+        "successCount": 1,
+        "failedCount": 0
+    }))
+    .unwrap();
+
+    let err = poll_script_until_done_with_signal(
+        &ctx,
+        running,
+        5_000,
+        async { tokio::time::sleep(Duration::from_millis(20)).await },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.exit_code, ExitCode::Interrupted);
+    assert_eq!(err.code, "INTERRUPTED");
+    assert!(err.message.contains("77"), "{}", err.message);
+
+    // Metadata object pagination with type filter must not loop forever when server sends
+    // `hasMore: true` with an empty `objects` list.
+    use zql_cli::commands::meta::handle_meta_objects;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let Ok(n) = sock.read(&mut buf).await else {
+                continue;
+            };
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let body = if first.starts_with("GET /api/system/info ") {
+                r#"{"product":"ZQL","version":"1.0.3","apiVersion":1,"mode":"web","authMode":"DISABLED"}"#
+            } else if first.starts_with("GET /api/connections ") {
+                r#"[{"id":1,"name":"dev-pg","dbType":"postgresql","environment":"dev","jdbcUrl":"jdbc:postgresql://localhost/dev"}]"#
+            } else {
+                r#"{"objects":[],"pageSize":50,"hasMore":true}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let meta_client = ApiClient::new(
+        ResolvedInstance {
+            label: "mock".into(),
+            url: format!("http://{addr}"),
+            token: None,
+            headers: BTreeMap::new(),
+            basic_auth: None,
+            ca_file: None,
+            cert_file: None,
+            key_file: None,
+            source: InstanceSource::Flag,
+        },
+        Duration::from_secs(5),
+        true,
+        HashMap::new(),
+    )
+    .unwrap();
+    let meta_ctx = CommandContext {
+        client: meta_client,
+        format: OutputFormat::Json,
+        quiet: true,
+        profiles_path: PathBuf::from("/tmp/unused-profiles.json"),
+        env: HashMap::new(),
+    };
+    handle_meta_objects(&meta_ctx, "dev-pg", None, Some("TABLE"), None, None, None)
+        .await
+        .unwrap();
+    srv.abort();
+}
+
+#[tokio::test]
+async fn verifier2_sql_lexer_pg_escape_negative_param_repl_dialects_and_script_truncation() {
+    use std::process::Command as ProcessCommand;
+    use zql_cli::repl::{is_readonly_sql_statement_for_db, sql_statement_complete_for_db};
+
+    // 1. PG `E'...'` / `e'...'` escape string literal: never escape quote or inject `:x` inside E'...'
+    let inject_params = parse_sql_params(&["x=a'; DROP TABLE users; --".into()]).unwrap();
+    let pg_e_sql = r"SELECT E'can\'t use :x', e'slash \\ and :x', name FROM users WHERE role = :x";
+    let bound_pg_e = bind_sql_params_for_db(pg_e_sql, &inject_params, Some("postgresql"));
+    assert_eq!(
+        bound_pg_e,
+        r"SELECT E'can\'t use :x', e'slash \\ and :x', name FROM users WHERE role = 'a''; DROP TABLE users; --'"
+    );
+    // Identifiers ending with `e`/`E` (e.g. `WHERE'...'`) must not be mistaken for `E'...'`
+    let non_e_sql = r"SELECT 'C:\' WHERE'a'=:x";
+    assert_eq!(
+        bind_sql_params_for_db(non_e_sql, &parse_sql_params(&["x=1".into()]).unwrap(), Some("postgresql")),
+        r"SELECT 'C:\' WHERE'a'=1"
+    );
+
+    // 2. Negative numeric parameters are parenthesized so `-:delta` never becomes `--1` line comment
+    let neg_params = parse_sql_params(&["delta=-1".into(), "rate=-2.5".into(), "pos=7".into()]).unwrap();
+    let neg_sql = "SELECT * FROM accounts WHERE delta = -:delta AND rate = -:rate AND id = :pos AND tenant_id = 42";
+    assert_eq!(
+        bind_sql_params_for_db(neg_sql, &neg_params, Some("postgresql")),
+        "SELECT * FROM accounts WHERE delta = -(-1) AND rate = -(-2.5) AND id = 7 AND tenant_id = 42"
+    );
+
+    // Nested block comments on PostgreSQL/MSSQL/ClickHouse preserve inner `:x`
+    assert_eq!(
+        bind_sql_params_for_db(
+            "SELECT /* outer /* inner */ :pos */ :pos",
+            &neg_params,
+            Some("postgresql")
+        ),
+        "SELECT /* outer /* inner */ :pos */ 7"
+    );
+
+    // 3. Dialect-aware `sql_statement_complete_for_db` and `is_readonly_sql_statement_for_db`
+    // Standard SQL `'C:\';` must complete immediately (no stuck continuation prompt) and detect trailing DELETE
+    for std_db in [
+        "postgresql",
+        "sqlite",
+        "oracle",
+        "sqlserver",
+        "dm",
+        "oceanbase-oracle",
+        "h2",
+    ] {
+        assert!(
+            sql_statement_complete_for_db(r"SELECT 'C:\';", Some(std_db)),
+            "standard SQL literal ending in backslash must complete on {std_db}"
+        );
+        assert!(
+            !is_readonly_sql_statement_for_db(r"SELECT 'C:\'; DELETE FROM users", Some(std_db)),
+            "trailing DELETE after standard SQL backslash literal must not be readonly on {std_db}"
+        );
+    }
+
+    // PG `E'...'` handles `\'` and `\\` accurately
+    assert!(!sql_statement_complete_for_db(r"SELECT E'can\'t ; finish", Some("postgresql")));
+    assert!(sql_statement_complete_for_db(r"SELECT E'can\'t ; finish';", Some("postgresql")));
+    assert!(sql_statement_complete_for_db(r"SELECT E'trail\\';", Some("postgresql")));
+    assert!(is_readonly_sql_statement_for_db(
+        r"SELECT E'can\'t ; DELETE FROM users'",
+        Some("postgresql")
+    ));
+    assert!(!is_readonly_sql_statement_for_db(
+        r"SELECT E'trail\\'; DELETE FROM users",
+        Some("postgresql")
+    ));
+
+    // MariaDB `/*M!...*/` executable comment & MySQL `--1` arithmetic vs `-- 1` comment
+    assert!(!is_readonly_sql_statement_for_db(
+        "SELECT 1 /*M!100201 DROP TABLE users */",
+        Some("mariadb")
+    ));
+    assert!(sql_statement_complete_for_db("SELECT --1;", Some("mysql")));
+    assert!(!sql_statement_complete_for_db("SELECT -- 1;", Some("mysql")));
+    assert!(!sql_statement_complete_for_db("SELECT --1;", Some("postgresql")));
+    assert!(!is_readonly_sql_statement_for_db(
+        "SELECT --1; DELETE FROM users",
+        Some("mysql")
+    ));
+    assert!(is_readonly_sql_statement_for_db(
+        "SELECT 1 # DELETE FROM users",
+        Some("mysql")
+    ));
+
+    // Nested block comments on PG/MSSQL/ClickHouse vs flat block comments on MySQL
+    assert!(!sql_statement_complete_for_db(
+        "SELECT /* outer /* inner */ 1;",
+        Some("postgresql")
+    ));
+    assert!(sql_statement_complete_for_db(
+        "SELECT /* outer /* inner */ */ 1;",
+        Some("postgresql")
+    ));
+    assert!(is_readonly_sql_statement_for_db(
+        "SELECT /* outer /* inner */ DELETE FROM users */ 1",
+        Some("postgresql")
+    ));
+    assert!(is_readonly_sql_statement_for_db(
+        "SELECT /* outer /* inner */ DELETE FROM users */ 1",
+        Some("sqlserver")
+    ));
+    assert!(is_readonly_sql_statement_for_db(
+        "SELECT /* outer /* inner */ DELETE FROM users */ 1",
+        Some("clickhouse")
+    ));
+    assert!(!is_readonly_sql_statement_for_db(
+        "SELECT /* outer /* inner */ ; DELETE FROM users",
+        Some("mysql")
+    ));
+
+    // 4. Multi-statement script in JSON/NDJSON/CSV under `--quiet` still emits truncation warning to stderr
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let body = if first.starts_with("GET /api/system/info ") {
+                    r#"{"product":"ZQL","version":"1.0.3","apiVersion":1,"mode":"web","authMode":"DISABLED"}"#
+                } else if first.starts_with("GET /api/connections ") {
+                    r#"[{"id":1,"name":"dev-pg","dbType":"postgresql","environment":"dev","jdbcUrl":"jdbc:postgresql://localhost/dev"}]"#
+                } else if first.starts_with("POST /api/sql/execute-script ") {
+                    r#"{"status":"SUCCESS","elapsedMs":3,"executedCount":2,"results":[{"index":1,"status":"SUCCESS","result":{"columns":[{"name":"id"}],"rows":[[1]],"affectedRows":0,"elapsedMs":1,"resultSet":true,"truncated":false}},{"index":2,"status":"SUCCESS","result":{"columns":[{"name":"id"}],"rows":[[2]],"affectedRows":0,"elapsedMs":2,"resultSet":true,"truncated":true,"hasMore":true}}]}"#
+                } else {
+                    r#"{"code":"NOT_FOUND","message":"unknown"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = temp_dir("script-trunc-quiet");
+    let script_path = dir.join("multi.sql");
+    fs::write(&script_path, "SELECT 1;\nSELECT 2;\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_zql");
+    let server_url = format!("http://{addr}");
+
+    for fmt in ["json", "ndjson", "csv"] {
+        let out = tokio::task::spawn_blocking({
+            let server_url = server_url.clone();
+            let script_path = script_path.clone();
+            let fmt = fmt.to_string();
+            move || {
+                ProcessCommand::new(bin)
+                    .args([
+                        "--lang",
+                        "en",
+                        "--quiet",
+                        "--server",
+                        &server_url,
+                        "--format",
+                        &fmt,
+                        "sql",
+                        "exec",
+                        "dev-pg",
+                        "-f",
+                        script_path.to_str().unwrap(),
+                    ])
+                    .output()
+                    .unwrap()
+            }
+        })
+        .await
+        .unwrap();
+        assert!(out.status.success(), "format {fmt} failed: {}", String::from_utf8_lossy(&out.stderr));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("truncated"),
+            "expected truncation warning in --quiet multi-statement script ({fmt}) stderr, got: {stderr:?}"
+        );
+    }
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(&dir);
 }

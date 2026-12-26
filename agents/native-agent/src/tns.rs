@@ -5,6 +5,7 @@
 //! listener reachability, version, redirects, and error messages even without OCI Instant Client.
 
 use crate::i18n::{self, Locale};
+use crate::sql_util::format_host_port;
 use bytes::{BufMut, BytesMut};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -14,6 +15,7 @@ pub const TNS_HEADER_LEN: usize = 8;
 pub const TNS_VERSION: u16 = 315; // Oracle 11g/12c/19c/21c compatible TNS version
 pub const TNS_VERSION_MIN: u16 = 300;
 pub const TNS_CONNECT_HEADER_LEN: usize = 58; // 8-byte packet header + 50-byte connect fixed fields
+pub const MAX_TNS_CONNECT_DATA_LEN: usize = u16::MAX as usize - TNS_CONNECT_HEADER_LEN;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -71,11 +73,26 @@ pub enum TnsHandshakeOutcome {
 }
 
 /// Encode a TNS CONNECT packet carrying an Oracle connect descriptor.
-pub fn encode_connect_packet(connect_data: &str) -> Vec<u8> {
+///
+/// Rejects oversized descriptors whose total frame exceeds `u16::MAX` instead of silently
+/// clamping the TNS packet header length and producing a corrupted frame.
+pub fn encode_connect_packet(connect_data: &str) -> Result<Vec<u8>, String> {
+    encode_connect_packet_for(connect_data, i18n::current_locale())
+}
+
+/// Encode a TNS CONNECT packet with localized error messages.
+pub fn encode_connect_packet_for(connect_data: &str, locale: Locale) -> Result<Vec<u8>, String> {
     let data_bytes = connect_data.as_bytes();
+    if data_bytes.len() > MAX_TNS_CONNECT_DATA_LEN {
+        return Err(i18n::tns_descriptor_too_long(
+            locale,
+            data_bytes.len(),
+            MAX_TNS_CONNECT_DATA_LEN,
+        ));
+    }
     let total_len = TNS_CONNECT_HEADER_LEN + data_bytes.len();
-    let packet_len = u16::try_from(total_len).unwrap_or(u16::MAX);
-    let data_len = u16::try_from(data_bytes.len()).unwrap_or(u16::MAX);
+    let packet_len = total_len as u16;
+    let data_len = data_bytes.len() as u16;
 
     let mut buf = BytesMut::with_capacity(total_len);
     // 8-byte TNS packet header
@@ -104,7 +121,7 @@ pub fn encode_connect_packet(connect_data: &str) -> Vec<u8> {
 
     // Connect descriptor payload
     buf.put_slice(data_bytes);
-    buf.to_vec()
+    Ok(buf.to_vec())
 }
 
 /// Decode a single TNS response packet from an async stream.
@@ -112,9 +129,15 @@ pub async fn read_tns_packet<R: AsyncReadExt + Unpin>(reader: &mut R) -> std::io
     let mut header = [0u8; TNS_HEADER_LEN];
     reader.read_exact(&mut header).await?;
     let packet_len = u16::from_be_bytes([header[0], header[1]]) as usize;
+    if packet_len < TNS_HEADER_LEN {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid TNS packet length {packet_len} < header length {TNS_HEADER_LEN}"),
+        ));
+    }
     let packet_type = TnsPacketType::from(header[4]);
     let flags = header[5];
-    let payload_len = packet_len.saturating_sub(TNS_HEADER_LEN);
+    let payload_len = packet_len - TNS_HEADER_LEN;
     let mut payload = vec![0u8; payload_len];
     if payload_len > 0 {
         reader.read_exact(&mut payload).await?;
@@ -192,13 +215,13 @@ pub async fn probe_tns_endpoint_for(
     timeout: Duration,
     locale: Locale,
 ) -> Result<TnsHandshakeOutcome, String> {
-    let addr = format!("{host}:{port}");
-    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(&addr))
+    let addr = format_host_port(host, port);
+    let connect_pkt = encode_connect_packet_for(connect_descriptor, locale)?;
+    let mut stream = tokio::time::timeout(timeout, TcpStream::connect((host, port)))
         .await
         .map_err(|_| i18n::tns_connect_timeout(locale, &addr, timeout.as_secs().max(1)))?
         .map_err(|e| i18n::tns_tcp_connect_failed(locale, &addr, &e))?;
 
-    let connect_pkt = encode_connect_packet(connect_descriptor);
     tokio::time::timeout(timeout, async {
         stream.write_all(&connect_pkt).await?;
         stream.flush().await?;
@@ -238,7 +261,7 @@ mod tests {
     #[test]
     fn encodes_connect_packet_with_exact_header_offsets() {
         let desc = "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=localhost)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=ORCL)))";
-        let pkt = encode_connect_packet(desc);
+        let pkt = encode_connect_packet(desc).unwrap();
         assert_eq!(pkt.len(), TNS_CONNECT_HEADER_LEN + desc.len());
         assert_eq!(u16::from_be_bytes([pkt[0], pkt[1]]) as usize, pkt.len());
         assert_eq!(pkt[4], TnsPacketType::Connect as u8);
@@ -248,6 +271,13 @@ mod tests {
             TNS_CONNECT_HEADER_LEN
         );
         assert_eq!(&pkt[TNS_CONNECT_HEADER_LEN..], desc.as_bytes());
+    }
+
+    #[test]
+    fn rejects_oversized_connect_descriptor_instead_of_clamping_header() {
+        let huge = "A".repeat(MAX_TNS_CONNECT_DATA_LEN + 1);
+        let err = encode_connect_packet_for(&huge, Locale::En).unwrap_err();
+        assert!(err.contains("too long"), "err={err}");
     }
 
     #[tokio::test]

@@ -21,8 +21,24 @@ pub struct CliEndpointFile {
 
 impl CliEndpointFile {
     pub fn new(port: u16) -> Self {
+        Self::with_url(format!("http://127.0.0.1:{port}"), port)
+    }
+
+    pub fn for_addr(addr: std::net::SocketAddr) -> Self {
+        let port = addr.port();
+        let url = if addr.ip().is_unspecified() {
+            format!("http://127.0.0.1:{port}")
+        } else if addr.is_ipv6() {
+            format!("http://[{}]:{port}", addr.ip())
+        } else {
+            format!("http://{}:{port}", addr.ip())
+        };
+        Self::with_url(url, port)
+    }
+
+    fn with_url(url: String, port: u16) -> Self {
         Self {
-            url: format!("http://127.0.0.1:{port}"),
+            url,
             port,
             pid: std::process::id(),
             started_at: Utc::now().to_rfc3339(),
@@ -124,6 +140,16 @@ impl EndpointFileGuard {
             path: Some(path),
             pid: ep.pid,
             port,
+        })
+    }
+
+    pub fn write_for_addr(path: PathBuf, addr: std::net::SocketAddr) -> ZqlResult<Self> {
+        let ep = CliEndpointFile::for_addr(addr);
+        ep.write_atomic(&path)?;
+        Ok(Self {
+            path: Some(path),
+            pid: ep.pid,
+            port: addr.port(),
         })
     }
 

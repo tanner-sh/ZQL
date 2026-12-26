@@ -709,6 +709,7 @@ pub(super) async fn invoke_routine<const BACKGROUND: bool>(
         })
         .collect();
     let exec_id = Uuid::new_v4().to_string();
+    let fg_scoped_exec_id = d.execution_id.as_deref().map(|v| ctx.execution_key(v));
     let req = RoutineInvokeRequest {
         connection_id: id,
         kind: current.kind,
@@ -718,7 +719,7 @@ pub(super) async fn invoke_routine<const BACKGROUND: bool>(
         execution_id: if BACKGROUND {
             Some(exec_id.clone())
         } else {
-            d.execution_id.map(|v| ctx.execution_key(&v))
+            fg_scoped_exec_id.clone()
         },
         // 后台例程调用取消 60s 前台超时限制，使用后台长语句超时（3600s）
         timeout_secs: if BACKGROUND { Some(3600) } else { None },
@@ -726,6 +727,7 @@ pub(super) async fn invoke_routine<const BACKGROUND: bool>(
         actor: Some(actor.clone()),
     };
     if !BACKGROUND {
+        let _exec_guard = s.track_execution(fg_scoped_exec_id.as_deref(), id, &actor);
         let r = s.services.engine.routines.invoke(&req).await?;
         let out: Vec<_> = r
             .out_params

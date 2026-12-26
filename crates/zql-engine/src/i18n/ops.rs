@@ -178,6 +178,11 @@ zql_core::define_messages! {
             "不支援的物件生命週期操作。",
             "Unsupported schema object lifecycle operation."
         ),
+        ObjectLifecycleDdlRequired => (
+            "对象创建或替换仅允许执行 DDL 定义语句，不允许夹带查询、DML 或其他非 DDL 语句。",
+            "物件建立或取代僅允許執行 DDL 定義陳述式，不允許夾帶查詢、DML 或其他非 DDL 陳述式。",
+            "Object create/replace lifecycle only accepts DDL definition statements; queries, DML, or other non-DDL statements are forbidden."
+        ),
     }
 }
 
@@ -614,5 +619,51 @@ pub(crate) fn format_export_json_str_failed(err: impl std::fmt::Display) -> Stri
         Locale::ZhCn => format!("JSON 字符串序列化失败：{err}"),
         Locale::ZhTw => format!("JSON 字串序列化失敗：{err}"),
         Locale::En => format!("Failed to serialize JSON string: {err}"),
+    }
+}
+
+pub(crate) fn format_invalid_mssql_param_name(name: &str) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "无效的 SQL Server 存储过程参数名「{name}」：仅允许可选前导 @ 后接 ASCII 字母、数字或下划线。"
+        ),
+        Locale::ZhTw => format!(
+            "無效的 SQL Server 預存程序參數名稱「{name}」：僅允許選用前導 @ 後接 ASCII 字母、數字或底線。"
+        ),
+        Locale::En => format!(
+            "Invalid SQL Server routine parameter name \"{name}\": only an optional leading @ followed by ASCII letters, digits, or underscores is allowed."
+        ),
+    }
+}
+
+pub(crate) fn format_invalid_routine_identifier(detail: &str) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("无效的例程或 Schema 标识符：{detail}"),
+        Locale::ZhTw => format!("無效的常式或 Schema 識別碼：{detail}"),
+        Locale::En => format!("Invalid routine or schema identifier: {detail}"),
+    }
+}
+
+pub(crate) fn format_table_design_unsupported(db_type: DbType) -> String {
+    let loc = current_locale();
+    let db = db_type.label_for(loc);
+    match loc {
+        Locale::ZhCn => format!("{db} 暂不支持可视化表结构设计与修改。"),
+        Locale::ZhTw => format!("{db} 暫不支援視覺化資料表結構設計與修改。"),
+        Locale::En => format!("{db} does not support visual table design operations."),
+    }
+}
+
+pub(crate) fn format_empty_string_non_char_column(col_name: &str, type_name: &str) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "列「{col_name}」（类型 {type_name}）为非字符类型，不能写入空字符串，请改用 NULL 或填写有效值。"
+        ),
+        Locale::ZhTw => format!(
+            "欄位「{col_name}」（類型 {type_name}）為非字元類型，不能寫入空字串，請改用 NULL 或填寫有效值。"
+        ),
+        Locale::En => format!(
+            "Column \"{col_name}\" (type {type_name}) is a non-character column and cannot accept an empty string; use NULL or a valid value."
+        ),
     }
 }

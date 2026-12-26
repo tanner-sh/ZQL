@@ -124,7 +124,9 @@ pub(super) async fn get_scheduled_query_runs(
 
 fn public_run(run: &zql_store::ScheduledQueryRunRecord) -> Value {
     let mut value = json!(run);
-    value.as_object_mut().unwrap().remove("filePath");
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("filePath");
+    }
     value
 }
 

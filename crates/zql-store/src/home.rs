@@ -175,6 +175,53 @@ impl AppHome {
                 )
             })?;
         }
+        // Explicitly tighten Unix permissions on sensitive subdirectories so other local users
+        // cannot traverse or list secrets, SQLite metadata DB, or runtime endpoint files.
+        for sensitive in [self.secrets_dir(), self.data_dir(), self.runtime_dir()] {
+            restrict_dir_permissions(&sensitive)?;
+        }
         Ok(())
     }
+}
+
+/// Restrict directory permissions to owner-only (`0700`) on Unix platforms.
+pub(crate) fn restrict_dir_permissions(path: &Path) -> ZqlResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+            ZqlError::new(
+                500,
+                ErrorCode::InternalError,
+                format!(
+                    "Failed to set 0700 permissions on directory {}: {e}",
+                    path.display()
+                ),
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Restrict file permissions to owner read/write only (`0600`) on Unix platforms.
+pub(crate) fn restrict_file_permissions(path: &Path) -> ZqlResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+            ZqlError::new(
+                500,
+                ErrorCode::InternalError,
+                format!(
+                    "Failed to set 0600 permissions on file {}: {e}",
+                    path.display()
+                ),
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }

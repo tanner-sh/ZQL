@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [features]
 default = ["h2"]
-h2 = ["dep:tokio-postgres"]
+h2 = ["dep:tokio-postgres", "dep:futures-core"]
 oci = ["dep:libloading"]
 dpi = ["dep:libloading"]
 full = ["h2", "oci", "dpi"]
@@ -25,6 +25,7 @@ full = ["h2", "oci", "dpi"]
 [dependencies]
 async-trait = "0.1"
 bytes = "1"
+futures-core = { version = "0.3", optional = true }
 libloading = { version = "0.7", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

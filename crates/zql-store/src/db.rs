@@ -136,6 +136,7 @@ impl Store {
     pub fn open_with_crypto(home: AppHome, crypto: Arc<CryptoService>) -> ZqlResult<Self> {
         home.ensure_dirs()?;
         let db_path = home.db_path();
+        precreate_private_file(&db_path)?;
         let mut conn = Connection::open(&db_path).map_err(|e| {
             ZqlError::new(
                 500,
@@ -146,6 +147,7 @@ impl Store {
         configure_connection(&mut conn, true, false)?;
         migrations::run_migrations(&mut conn)?;
         verify_stored_secrets(&conn, &crypto)?;
+        restrict_sqlite_files(&db_path)?;
         let readers = ReadPool::new(db_path, READER_POOL_SIZE);
 
         Ok(Self {
@@ -447,6 +449,55 @@ pub(crate) fn verify_stored_secrets_count(
 
 pub(crate) fn sqlite_err(err: rusqlite::Error) -> ZqlError {
     ZqlError::new(500, ErrorCode::InternalError, format!("SQLite error: {err}"))
+}
+
+pub(crate) fn clamp_sqlite_limit(limit: usize, max_limit: usize) -> i64 {
+    limit.min(max_limit).min(i64::MAX as usize) as i64
+}
+
+pub(crate) fn clamp_sqlite_offset(offset: usize) -> i64 {
+    offset.min(i64::MAX as usize) as i64
+}
+
+fn precreate_private_file(path: &std::path::Path) -> ZqlResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(ZqlError::new(
+                    500,
+                    ErrorCode::InternalError,
+                    format!("Failed to create private SQLite DB {}: {e}", path.display()),
+                ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn restrict_sqlite_files(db_path: &std::path::Path) -> ZqlResult<()> {
+    crate::home::restrict_file_permissions(db_path)?;
+    // Tighten WAL/SHM sidecar files if SQLite created them under process umask.
+    let base = db_path.as_os_str();
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = base.to_os_string();
+        sidecar.push(suffix);
+        let sidecar_path = std::path::PathBuf::from(sidecar);
+        if sidecar_path.is_file() {
+            let _ = crate::home::restrict_file_permissions(&sidecar_path);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn bool_to_int(v: bool) -> i64 {

@@ -6,7 +6,7 @@ use crate::i18n::ops::{
     format_kill_session_title, format_programmable_matrix_header, format_session_killed,
 };
 use crate::runtime::{
-    ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak,
+    ensure_production_confirmation, request_confirmation, run_on_tokio_result, update_weak,
 };
 use gpui_kit::{
     AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -16,6 +16,7 @@ use gpui_kit::{
         Sizable as _,
         button::{Button, ButtonVariants as _},
         scroll::ScrollableElement as _,
+        switch::Switch,
     },
     div,
     prelude::FluentBuilder as _,
@@ -23,18 +24,19 @@ use gpui_kit::{
 };
 use std::ops::Range;
 use std::sync::Arc;
-use zql_core::DatabaseSession;
+use std::time::Duration;
 use zql_core::blocking_chain::{
     BlockingNode, is_long_running, order_sessions, session_duration_label_for,
 };
 use zql_core::i18n::Locale;
+use zql_core::{DatabaseSession, ManagementSection};
 use zql_engine::{CapabilityReport, SessionOverview};
 use zql_ops::AppServices;
 use zql_ui_shell::{
-    AppState, ConfirmationPrompt, ErrorBanner, FONT_MD, FONT_SM, MGMT_CONTENT_MAX_W, PanelEmpty,
-    PanelLoading, ROW_LIST_TWO_LINE, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
-    ThemeTokens, active_mono_font, callout_row, centered_content, control_well_bg,
-    db_type_badge_for, flat_row, form_cell, form_row, form_section, group_header,
+    AppState, ConfirmationPrompt, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, MGMT_CONTENT_MAX_W,
+    PanelEmpty, PanelLoading, ROW_LIST_TWO_LINE, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
+    ThemeTokens, WorkspaceToolKind, active_mono_font, callout_row, centered_content,
+    control_well_bg, db_type_badge_for, flat_row, form_cell, form_row, form_section, group_header,
     inline_feedback_banner, mono_code_badge, neutral_badge, panel_toolbar, section_card,
     tinted_badge,
 };
@@ -80,6 +82,30 @@ fn session_state_badge(state: Option<&str>, tokens: &ThemeTokens) -> gpui_kit::D
     }
 }
 
+/// 按「只看执行中」过滤会话列表：开启时隐藏空闲 (`Idle`) 会话，保留执行中、阻塞与未提交事务会话。
+pub(crate) fn filter_sessions(
+    sessions: &[DatabaseSession],
+    active_only: bool,
+) -> Vec<DatabaseSession> {
+    if !active_only {
+        return sessions.to_vec();
+    }
+    sessions
+        .iter()
+        .filter(|s| classify_session_state(s.state.as_deref()).1 != SessionStateTone::Idle)
+        .cloned()
+        .collect()
+}
+
+const SESSIONS_AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// 仅当工作区当前停留在「会话与诊断 -> 活动会话」可见视图时才允许自动刷新轮询，
+/// 防止切换至 SQL 或 ServerInfo 标签后仍在后台持续查库。
+pub(crate) fn is_sessions_panel_visible(state: &AppState) -> bool {
+    state.active_tab_id == Some(DocumentTabId::Tool(WorkspaceToolKind::Diagnostics))
+        && state.active_tool_section(WorkspaceToolKind::Diagnostics) == ManagementSection::Sessions
+}
+
 // ---------------------------------------------------------------------------
 // 1. Sessions & Blocking Chain Panel (`ManagementSection::Sessions`)
 // ---------------------------------------------------------------------------
@@ -87,8 +113,14 @@ fn session_state_badge(state: Option<&str>, tokens: &ThemeTokens) -> gpui_kit::D
 pub struct SessionsPanelView {
     services: Arc<AppServices>,
     app_state: Entity<AppState>,
+    last_connection_id: Option<i64>,
     overview: Option<SessionOverview>,
     ordered_sessions: Vec<DatabaseSession>,
+    visible_sessions: Vec<DatabaseSession>,
+    active_only: bool,
+    auto_refresh: bool,
+    auto_refresh_gen: u64,
+    reload_gen: u64,
     sessions_scroll_handle: UniformListScrollHandle,
     loading: bool,
     error: Option<String>,
@@ -103,12 +135,27 @@ impl SessionsPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let initial_conn_id = app_state.read(cx).active_connection_id;
+        let _app_state_sub = cx.observe_in(&app_state, window, |this, state, window, cx| {
+            let cid = state.read(cx).active_connection_id;
+            if cid != this.last_connection_id {
+                this.last_connection_id = cid;
+                this.reload(window, cx);
+            } else {
+                cx.notify();
+            }
+        });
         let mut view = Self {
             services,
             app_state,
+            last_connection_id: initial_conn_id,
             overview: None,
             ordered_sessions: Vec::new(),
+            visible_sessions: Vec::new(),
+            active_only: false,
+            auto_refresh: false,
+            auto_refresh_gen: 0,
+            reload_gen: 0,
             sessions_scroll_handle: UniformListScrollHandle::new(),
             loading: false,
             error: None,
@@ -119,10 +166,62 @@ impl SessionsPanelView {
         view
     }
 
+    fn rebuild_visible_sessions(&mut self) {
+        self.visible_sessions = filter_sessions(&self.ordered_sessions, self.active_only);
+    }
+
+    fn set_active_only(&mut self, active_only: bool, cx: &mut Context<Self>) {
+        if self.active_only != active_only {
+            self.active_only = active_only;
+            self.rebuild_visible_sessions();
+            cx.notify();
+        }
+    }
+
+    fn set_auto_refresh(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.auto_refresh == enabled {
+            return;
+        }
+        self.auto_refresh = enabled;
+        self.auto_refresh_gen = self.auto_refresh_gen.wrapping_add(1);
+        let refresh_gen = self.auto_refresh_gen;
+        cx.notify();
+
+        if !enabled {
+            return;
+        }
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(SESSIONS_AUTO_REFRESH_INTERVAL)
+                    .await;
+                let mut keep_going = false;
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    if this.auto_refresh && this.auto_refresh_gen == refresh_gen {
+                        keep_going = true;
+                        let visible = is_sessions_panel_visible(this.app_state.read(cx));
+                        if !this.loading && visible {
+                            this.reload(window, cx);
+                        }
+                    }
+                });
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_gen = self.reload_gen.wrapping_add(1);
+        let reload_rev = self.reload_gen;
         let Some(conn_id) = self.app_state.read(cx).active_connection_id else {
             self.overview = None;
             self.ordered_sessions.clear();
+            self.visible_sessions.clear();
+            self.loading = false;
             cx.notify();
             return;
         };
@@ -133,15 +232,19 @@ impl SessionsPanelView {
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 services.engine.sessions.inspect_sessions(conn_id).await
             })
             .await;
             update_weak(&weak, cx, |this, _, cx| {
+                if this.reload_gen != reload_rev {
+                    return;
+                }
                 this.loading = false;
                 match res {
                     Ok(ov) => {
                         this.ordered_sessions = order_sessions(&ov.page.sessions);
+                        this.rebuild_visible_sessions();
                         this.overview = Some(ov);
                     }
                     Err(err) => this.error = Some(err.message),
@@ -192,7 +295,7 @@ impl SessionsPanelView {
             };
 
             let sid_exec = session_id.clone();
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 services
                     .engine
                     .sessions
@@ -370,13 +473,36 @@ impl Render for SessionsPanelView {
             .border_color(ThemeTokens::color(tokens.border_subtle))
             .child(toolbar_left)
             .child(
-                Button::new("sess-refresh")
-                    .secondary()
-                    .small()
-                    .icon(IconName::RefreshCw)
-                    .label(OpsMsg::SessionsRefreshBtn.get(locale))
-                    .loading(self.loading)
-                    .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_MD))
+                    .flex_shrink_0()
+                    .child(
+                        Switch::new("sess-active-only")
+                            .checked(self.active_only)
+                            .label(OpsMsg::SessionsActiveOnlyToggle.get(locale))
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                this.set_active_only(*checked, cx);
+                            })),
+                    )
+                    .child(
+                        Switch::new("sess-auto-refresh")
+                            .checked(self.auto_refresh)
+                            .label(OpsMsg::SessionsAutoRefreshToggle.get(locale))
+                            .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                                this.set_auto_refresh(*checked, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("sess-refresh")
+                            .secondary()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label(OpsMsg::SessionsRefreshBtn.get(locale))
+                            .loading(self.loading)
+                            .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
+                    ),
             );
 
         let body = if self.loading {
@@ -403,17 +529,23 @@ impl Render for SessionsPanelView {
                 )
                 .into_any_element()
             } else {
-                let session_count = self.ordered_sessions.len();
+                let session_count = self.visible_sessions.len();
+                let total_sessions = self.ordered_sessions.len();
                 let can_kill = ov.page.can_kill;
                 let blocking = ov.blocking.clone();
                 let blocking_msg = ov.page.blocking_message.clone();
 
                 let sessions_body: AnyElement = if session_count == 0 {
+                    let empty_msg = if self.active_only && total_sessions > 0 {
+                        OpsMsg::SessionsFilteredEmpty.get(locale)
+                    } else {
+                        OpsMsg::SessionsEmpty.get(locale)
+                    };
                     div()
                         .py(px(SPACE_LG))
                         .child(PanelEmpty::render(
                             IconName::Server,
-                            OpsMsg::SessionsEmpty.get(locale),
+                            empty_msg,
                             None,
                             &tokens,
                         ))
@@ -429,7 +561,7 @@ impl Render for SessionsPanelView {
                             };
                             let mut rows = Vec::with_capacity(visible_range.len());
                             for i in visible_range {
-                                let Some(s) = this.ordered_sessions.get(i) else {
+                                let Some(s) = this.visible_sessions.get(i) else {
                                     continue;
                                 };
                                 let sid = s.session_id.clone().unwrap_or_default();
@@ -681,6 +813,8 @@ impl Render for SessionsPanelView {
 pub struct ServerInfoPanelView {
     services: Arc<AppServices>,
     app_state: Entity<AppState>,
+    last_connection_id: Option<i64>,
+    reload_gen: u64,
     report: Option<CapabilityReport>,
     loading: bool,
     error: Option<String>,
@@ -694,10 +828,21 @@ impl ServerInfoPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let initial_conn_id = app_state.read(cx).active_connection_id;
+        let _app_state_sub = cx.observe_in(&app_state, window, |this, state, window, cx| {
+            let cid = state.read(cx).active_connection_id;
+            if cid != this.last_connection_id {
+                this.last_connection_id = cid;
+                this.reload(window, cx);
+            } else {
+                cx.notify();
+            }
+        });
         let mut view = Self {
             services,
             app_state,
+            last_connection_id: initial_conn_id,
+            reload_gen: 0,
             report: None,
             loading: false,
             error: None,
@@ -708,8 +853,11 @@ impl ServerInfoPanelView {
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_gen = self.reload_gen.wrapping_add(1);
+        let reload_rev = self.reload_gen;
         let Some(conn_id) = self.app_state.read(cx).active_connection_id else {
             self.report = None;
+            self.loading = false;
             cx.notify();
             return;
         };
@@ -720,8 +868,12 @@ impl ServerInfoPanelView {
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let res =
-                run_on_tokio(async move { services.engine.capability_report(conn_id).await }).await;
+                run_on_tokio_result(async move { services.engine.capability_report(conn_id).await })
+                    .await;
             update_weak(&weak, cx, |this, _, cx| {
+                if this.reload_gen != reload_rev {
+                    return;
+                }
                 this.loading = false;
                 match res {
                     Ok(rep) => this.report = Some(rep),
@@ -1074,5 +1226,58 @@ mod tests {
             ("Sleep", SessionStateTone::Idle)
         );
         assert_eq!(classify_session_state(None), ("-", SessionStateTone::Idle));
+    }
+
+    #[test]
+    fn active_only_filter_hides_idle_and_retains_running_blocked_and_idle_in_tx() {
+        let mk = |id: &str, state: Option<&str>| DatabaseSession {
+            session_id: Some(id.into()),
+            user: Some("alice".into()),
+            host: Some("127.0.0.1".into()),
+            database: Some("app".into()),
+            command: None,
+            state: state.map(Into::into),
+            duration_seconds: Some(2),
+            sql: Some("SELECT 1".into()),
+        };
+        let all = vec![
+            mk("1", Some("active")),
+            mk("2", Some("Sleep")),
+            mk("3", Some("idle in transaction")),
+            mk("4", Some("LockWait / Blocked")),
+            mk("5", None),
+        ];
+        assert_eq!(filter_sessions(&all, false).len(), 5);
+        let filtered = filter_sessions(&all, true);
+        let ids: Vec<_> = filtered
+            .iter()
+            .filter_map(|s| s.session_id.as_deref())
+            .collect();
+        assert_eq!(ids, vec!["1", "3", "4"]);
+    }
+
+    #[test]
+    fn sessions_auto_refresh_polls_only_when_diagnostics_sessions_tab_is_visible() {
+        let mut state = AppState::new(None);
+        assert!(!is_sessions_panel_visible(&state));
+
+        state.active_tab_id = Some(DocumentTabId::Tool(WorkspaceToolKind::Diagnostics));
+        state
+            .tool_sections
+            .insert(WorkspaceToolKind::Diagnostics, ManagementSection::Sessions);
+        assert!(is_sessions_panel_visible(&state));
+
+        // Switching sub-section to ServerInfo pauses background polling.
+        state
+            .tool_sections
+            .insert(WorkspaceToolKind::Diagnostics, ManagementSection::ServerInfo);
+        assert!(!is_sessions_panel_visible(&state));
+
+        // Switching away to another tab pauses background polling.
+        state
+            .tool_sections
+            .insert(WorkspaceToolKind::Diagnostics, ManagementSection::Sessions);
+        state.active_tab_id = Some(DocumentTabId::Tool(WorkspaceToolKind::Backups));
+        assert!(!is_sessions_panel_visible(&state));
     }
 }

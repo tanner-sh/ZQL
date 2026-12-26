@@ -33,6 +33,115 @@ zql_core::define_messages! {
             "Agent 識別碼不能為空。",
             "Agent ID cannot be empty."
         ),
+        ErrReadonlyConnWriteDenied => (
+            "目标连接已设置为只读，禁止授予 MCP 写入或完全权限。",
+            "目標連線已設為唯讀，禁止授予 MCP 寫入或完整權限。",
+            "Target connection is read-only; DataWrite and Full MCP grants are forbidden."
+        ),
+        ErrProdGrantRequiresAllowProd => (
+            "授予生产连接写入或完全权限前，必须先为该 Agent 开启「允许生产连接」特权。",
+            "授予正式環境連線寫入或完整權限前，必須先為該 Agent 開啟「允許正式環境連線」特權。",
+            "Enable \"Allow Production\" on this Agent before granting DataWrite or Full access to a Production connection."
+        ),
+        GrantReadonlyDisabledSub => (
+            "只读连接不可写",
+            "唯讀連線不可寫入",
+            "Read-only conn"
+        ),
+        ConfirmRotateKeyTitle => (
+            "确认轮换 Agent 访问密钥",
+            "確認輪替 Agent 存取金鑰",
+            "Confirm Rotate Agent API Key"
+        ),
+        ConfirmRotateKeyBtn => ("确认轮换", "確認輪替", "Rotate Key"),
+        ConfirmDeleteAgentTitle => (
+            "确认删除 MCP Agent",
+            "確認刪除 MCP Agent",
+            "Confirm Delete MCP Agent"
+        ),
+        ConfirmEnableProdTitle => (
+            "确认开启生产连接权限",
+            "確認開啟正式環境連線權限",
+            "Confirm Enable Production Access"
+        ),
+        ConfirmEnableConnMgmtTitle => (
+            "确认开启连接管理权限",
+            "確認開啟連線管理權限",
+            "Confirm Enable Connection Management"
+        ),
+        ConfirmRemoveOriginTitle => (
+            "确认移除允许来源 (Origin)",
+            "確認移除允許來源 (Origin)",
+            "Confirm Remove Allowed Origin"
+        ),
+        ConfirmUninstallClientTitle => (
+            "确认移除客户端 MCP 配置",
+            "確認移除用戶端 MCP 設定",
+            "Confirm Remove Client MCP Config"
+        ),
+        BtnConfirmAction => ("确认执行", "確認執行", "Confirm"),
+        BtnConfirmDelete => ("确认删除", "確認刪除", "Delete"),
+        DetectingClientsLoading => (
+            "正在后台检测本机已安装的 MCP 客户端…",
+            "正在背景偵測本機已安裝的 MCP 用戶端…",
+            "Detecting installed MCP clients in background..."
+        ),
+        GuideEnvVarTitle => (
+            "推荐安全接入方式：持久化环境变量（避免明文写入配置文件）",
+            "建議安全接入方式：持久化環境變數（避免明文寫入設定檔）",
+            "Recommended Secure Setup: Environment Variable (Avoid Inline Plaintext Keys)"
+        ),
+        GuideEnvVarDesc => (
+            "建议在 shell 启动脚本（~/.zshrc / ~/.bashrc）或系统凭据管理器中导出 ZQL_MCP_API_KEY，并在客户端配置中引用环境变量，避免将明文密钥提交至版本控制或同步目录。",
+            "建議在 shell 啟動指令碼（~/.zshrc / ~/.bashrc）或系統憑證管理員中匯出 ZQL_MCP_API_KEY，並在用戶端設定中參照環境變數，避免將明文金鑰提交至版本控制或同步目錄。",
+            "Export ZQL_MCP_API_KEY in your shell profile (~/.zshrc / ~/.bashrc) or OS keychain and reference it from client configs instead of storing plaintext tokens in dotfiles."
+        ),
+        BtnCopyEnvGuide => ("复制环境变量示例", "複製環境變數範例", "Copy Env Snippet"),
+        GuideToolTiersTitle => (
+            "MCP 工具权限档位矩阵（20 个标准工具）",
+            "MCP 工具權限檔位矩陣（20 個標準工具）",
+            "MCP Tool Access Tier Matrix (20 Standard Tools)"
+        ),
+        GuideTierReadOnlyTools => (
+            "db_list_connections, db_list_schemas, db_list_objects, db_describe_table, db_get_ddl, db_query, db_explain, db_search_objects, db_list_sessions, db_get_server_info, db_export_query, db_schema_diff, db_data_diff",
+            "db_list_connections, db_list_schemas, db_list_objects, db_describe_table, db_get_ddl, db_query, db_explain, db_search_objects, db_list_sessions, db_get_server_info, db_export_query, db_schema_diff, db_data_diff",
+            "db_list_connections, db_list_schemas, db_list_objects, db_describe_table, db_get_ddl, db_query, db_explain, db_search_objects, db_list_sessions, db_get_server_info, db_export_query, db_schema_diff, db_data_diff"
+        ),
+        GuideTierDataWriteTools => (
+            "db_execute (INSERT / UPDATE / DELETE DML，不含 DDL)",
+            "db_execute (INSERT / UPDATE / DELETE DML，不含 DDL)",
+            "db_execute (INSERT / UPDATE / DELETE DML only; no DDL)"
+        ),
+        GuideTierFullTools => (
+            "db_execute (含 DDL / 事务脚本)、db_run_script、db_backup_now、db_restore_preflight",
+            "db_execute (含 DDL / 交易指令碼)、db_run_script、db_backup_now、db_restore_preflight",
+            "db_execute (DDL & scripts), db_run_script, db_backup_now, db_restore_preflight"
+        ),
+        GuideTierConnAdminTools => (
+            "db_create_connection, db_update_connection, db_delete_connection（需单独开启「允许连接管理」）",
+            "db_create_connection, db_update_connection, db_delete_connection（須單獨開啟「允許連線管理」）",
+            "db_create_connection, db_update_connection, db_delete_connection (requires Allow Connection Mgmt)"
+        ),
+        GuideSafetyGatesTitle => (
+            "db_execute 三道不可绕过安全门禁（ExecutionGuard）",
+            "db_execute 三道不可繞過安全門禁（ExecutionGuard）",
+            "db_execute Three Unbypassable Safety Gates (ExecutionGuard)"
+        ),
+        GuideSafetyGate1 => (
+            "1. 只读硬拦截：目标连接开启只读（readonly=true）时，任何写操作、DML 或 DDL 均由核心层直接拒绝。",
+            "1. 唯讀硬攔截：目標連線開啟唯讀（readonly=true）時，任何寫入操作、DML 或 DDL 均由核心層直接拒絕。",
+            "1. Read-only hard block: Any write, DML, or DDL against a readonly connection is rejected unconditionally in Rust core."
+        ),
+        GuideSafetyGate2 => (
+            "2. 生产双确认：目标为生产连接（PROD）时，Agent 必须开启 allow_production 且调用方须显式传入精确连接名 confirmation。",
+            "2. 正式環境雙確認：目標為正式環境連線（PROD）時，Agent 必須開啟 allow_production 且呼叫端須明確傳入精確連線名稱 confirmation。",
+            "2. Production confirmation: Target PROD connections require Agent allow_production=true plus exact connection name confirmation."
+        ),
+        GuideSafetyGate3 => (
+            "3. 无顶层 WHERE 拦截：不含顶层 WHERE 子句的 UPDATE / DELETE 将强制拦截，必须显式二次确认方可放行并写入防篡改审计链。",
+            "3. 無頂層 WHERE 攔截：不含頂層 WHERE 子句的 UPDATE / DELETE 將強制攔截，必須明確二次確認方可放行並寫入防竄改稽核鏈。",
+            "3. Unscoped mutation block: UPDATE/DELETE without a top-level WHERE clause is intercepted and requires explicit confirmation, logged to the tamper-evident audit chain."
+        ),
 
         // Input placeholders
         OriginInputPlaceholder => (
@@ -555,6 +664,94 @@ pub fn format_sub_tab_agents(count: usize, locale: Locale) -> String {
     }
 }
 
+pub fn format_err_invalid_limit_field(field: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("「{field}」必须为有效的正整数。"),
+        Locale::ZhTw => format!("「{field}」必須為有效的正整數。"),
+        Locale::En => format!("\"{field}\" must be a valid positive integer."),
+    }
+}
+
+pub fn format_err_limit_bounds_conflict(lower: &str, upper: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("参数冲突：「{lower}」不能大于「{upper}」。"),
+        Locale::ZhTw => format!("參數衝突：「{lower}」不可大於「{upper}」。"),
+        Locale::En => format!("Invalid bounds: \"{lower}\" cannot exceed \"{upper}\"."),
+    }
+}
+
+pub fn format_confirm_rotate_key_desc(agent_id: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("轮换「{agent_id}」密钥后，旧密钥立即失效，正在使用该密钥的 IDE/CLI 客户端将断开连接。确认继续？"),
+        Locale::ZhTw => format!("輪替「{agent_id}」金鑰後，舊金鑰立即失效，正在使用該金鑰的 IDE/CLI 用戶端將中斷連線。確認繼續？"),
+        Locale::En => format!("Rotating the key for \"{agent_id}\" immediately invalidates the old key and disconnects active IDE/CLI clients. Continue?"),
+    }
+}
+
+pub fn format_confirm_delete_agent_desc(agent_id: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("确定要永久删除 MCP Agent「{agent_id}」及其全部连接授权吗？请输入 Agent 标识确认。"),
+        Locale::ZhTw => format!("確定要永久刪除 MCP Agent「{agent_id}」及其全部連線授權嗎？請輸入 Agent 識別碼確認。"),
+        Locale::En => format!("Permanently delete MCP Agent \"{agent_id}\" and all its connection grants? Type the Agent ID to confirm."),
+    }
+}
+
+pub fn format_confirm_enable_prod_desc(agent_id: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("高危操作：开启后，Agent「{agent_id}」将具备申请访问生产环境 (PROD) 连接的能力。确认开启？"),
+        Locale::ZhTw => format!("高風險操作：開啟後，Agent「{agent_id}」將具備申請存取正式環境 (PROD) 連線的能力。確認開啟？"),
+        Locale::En => format!("High-risk action: enabling this allows Agent \"{agent_id}\" to access Production (PROD) connections. Continue?"),
+    }
+}
+
+pub fn format_confirm_enable_conn_mgmt_desc(agent_id: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("高危操作：开启后，Agent「{agent_id}」可通过 MCP 创建、修改或删除数据库连接配置。确认开启？"),
+        Locale::ZhTw => format!("高風險操作：開啟後，Agent「{agent_id}」可透過 MCP 建立、修改或刪除資料庫連線設定。確認開啟？"),
+        Locale::En => format!("High-risk action: enabling this allows Agent \"{agent_id}\" to create, modify, or delete database connections via MCP. Continue?"),
+    }
+}
+
+pub fn format_confirm_remove_origin_desc(origin: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("确定要从允许来源白名单中移除「{origin}」吗？"),
+        Locale::ZhTw => format!("確定要從允許來源白名單中移除「{origin}」嗎？"),
+        Locale::En => format!("Remove \"{origin}\" from the allowed CORS origins list?"),
+    }
+}
+
+pub fn format_confirm_uninstall_client_desc(client_label: &str, path: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("确定要从 {client_label} 配置文件（{path}）中移除 ZQL MCP 节点吗？原文件会备份为 .zql.bak。"),
+        Locale::ZhTw => format!("確定要從 {client_label} 設定檔（{path}）中移除 ZQL MCP 節點嗎？原檔案會備份為 .zql.bak。"),
+        Locale::En => format!("Remove the ZQL MCP entry from {client_label} config ({path})? The existing file will be backed up to .zql.bak."),
+    }
+}
+
+pub fn format_prod_grant_confirm_action(agent_id: &str, level_label: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("授予 MCP Agent「{agent_id}」生产连接「{level_label}」权限"),
+        Locale::ZhTw => format!("授予 MCP Agent「{agent_id}」正式環境連線「{level_label}」權限"),
+        Locale::En => format!("Grant MCP Agent \"{agent_id}\" {level_label} access on Production connection"),
+    }
+}
+
+pub fn format_agent_deleted(agent_id: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("已删除 MCP Agent「{agent_id}」"),
+        Locale::ZhTw => format!("已刪除 MCP Agent「{agent_id}」"),
+        Locale::En => format!("Deleted MCP Agent \"{agent_id}\""),
+    }
+}
+
+pub fn format_origin_removed(origin: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("已移除允许来源「{origin}」"),
+        Locale::ZhTw => format!("已移除允許來源「{origin}」"),
+        Locale::En => format!("Removed allowed origin \"{origin}\""),
+    }
+}
+
 #[cfg(test)]
 pub fn assert_all_valid() {
     use zql_core::i18n::{assert_messages_valid, contains_cjk};
@@ -616,6 +813,17 @@ pub fn assert_all_valid() {
             format_active_endpoint_hint("http://127.0.0.1:15173/mcp", loc),
             format_sub_tab_agents(0, loc),
             format_sub_tab_agents(3, loc),
+            format_err_invalid_limit_field("defaultQueryRows", loc),
+            format_err_limit_bounds_conflict("defaultQueryRows", "maxQueryRows", loc),
+            format_confirm_rotate_key_desc("codex", loc),
+            format_confirm_delete_agent_desc("codex", loc),
+            format_confirm_enable_prod_desc("codex", loc),
+            format_confirm_enable_conn_mgmt_desc("codex", loc),
+            format_confirm_remove_origin_desc("http://localhost:3000", loc),
+            format_confirm_uninstall_client_desc("Cursor", "~/.cursor/mcp.json", loc),
+            format_prod_grant_confirm_action("codex", "DataWrite", loc),
+            format_agent_deleted("codex", loc),
+            format_origin_removed("http://localhost:3000", loc),
         ];
         for s in samples {
             assert!(!s.trim().is_empty(), "empty formatted output for {loc:?}");

@@ -58,9 +58,11 @@ impl SchemaExportService {
 
         let mut nodes = Vec::with_capacity(objects.len());
         let mut name_to_key: HashMap<String, String> = HashMap::new();
+        let mut key_to_schema: HashMap<String, Option<String>> = HashMap::new();
         for o in &objects {
             let key = format!("{}:{}", o.object_type.to_ascii_uppercase(), o.name.to_lowercase());
             name_to_key.insert(o.name.to_lowercase(), key.clone());
+            key_to_schema.insert(key.clone(), o.schema_name.clone());
             nodes.push(ExportOrderNode {
                 key,
                 kind: o.object_type.to_ascii_uppercase(),
@@ -79,7 +81,9 @@ impl SchemaExportService {
                 .object_detail(connection_id, o.schema_name.as_deref().or(schema), &o.name)
                 .await
             {
-                let dep_key = name_to_key[&o.name.to_lowercase()].clone();
+                let Some(dep_key) = name_to_key.get(&o.name.to_lowercase()).cloned() else {
+                    continue;
+                };
                 for fk in &detail.foreign_keys {
                     if let Some(target_key) = name_to_key.get(&fk.referenced_table.to_lowercase()) {
                         edges.push(ExportOrderEdge {
@@ -109,10 +113,14 @@ impl SchemaExportService {
                 name: node.name.clone(),
                 depends_on: deps,
             });
+            let node_schema = key_to_schema
+                .get(&node.key)
+                .and_then(|s| s.as_deref())
+                .or(schema);
             match self
                 .engine
                 .metadata
-                .object_ddl(connection_id, schema, &node.name)
+                .object_ddl(connection_id, node_schema, &node.name)
                 .await
             {
                 Ok(ddl) => {

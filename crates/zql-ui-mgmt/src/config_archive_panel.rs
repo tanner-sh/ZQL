@@ -7,7 +7,7 @@ use crate::i18n::settings::{
     format_archive_invalid_format, format_archive_read_failed, format_archive_selected_count,
     format_archive_write_failed,
 };
-use crate::runtime::{run_on_tokio, update_weak};
+use crate::runtime::{request_confirmation, run_on_tokio_result, update_weak};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     PathPromptOptions, Render, Styled as _, Subscription, Window,
@@ -36,11 +36,16 @@ use zql_ops::{
 };
 use zql_store::{ConfigArchiveImportSummary, EncryptedConfigArchive};
 use zql_ui_shell::{
-    AppState, CONTROL_MD, NotificationKind, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SelectTone,
-    ThemeTokens, ToneSelectItem, WorkbenchEvent, action_bar, centered_content, control_well_bg,
-    form_row, form_section, inline_feedback_banner, labeled_field, labeled_field_with_action,
-    styled_form_select,
+    AppState, CONTROL_MD, ConfirmationPrompt, NotificationKind, SPACE_LG, SPACE_MD, SPACE_SM,
+    SPACE_XL, SelectTone, ThemeTokens, ToneSelectItem, WorkbenchEvent, action_bar,
+    centered_content, control_well_bg, form_row, form_section, inline_feedback_banner,
+    labeled_field, labeled_field_with_action, styled_form_select,
 };
+
+/// 校验归档加密口令长度（按 Unicode 字符数计，与后端 `zql_store::crypto` 规则一致，至少 12 个字符）。
+pub fn is_archive_passphrase_valid(pass: &str) -> bool {
+    pass.chars().count() >= 12
+}
 
 fn build_archive_conflict_items(
     locale: Locale,
@@ -218,9 +223,12 @@ impl ConfigArchivePanelView {
     }
 
     fn export_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let locale = self.app_state.read(cx).locale();
         let pass = self.passphrase_input.read(cx).value().to_string();
-        if pass.len() < 12 {
+        if !is_archive_passphrase_valid(&pass) {
             self.status_msg = Some((
                 false,
                 SettingsMsg::ArchivePassphraseTooShort.get(locale).into(),
@@ -273,7 +281,7 @@ impl ConfigArchivePanelView {
                 this.status_msg = None;
                 cx.notify();
             });
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 let opts = ConfigArchiveExportOptions {
                     connection_ids: ids,
                     include_mcp,
@@ -283,7 +291,12 @@ impl ConfigArchivePanelView {
                 let json = serde_json::to_vec_pretty(&archive)
                     .map_err(|e| zql_core::ZqlError::internal(e.to_string()))?;
                 if let Some(parent) = chosen_path.parent() {
-                    let _ = tokio::fs::create_dir_all(parent).await;
+                    tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                        zql_core::ZqlError::internal(format_archive_write_failed(
+                            &e.to_string(),
+                            locale,
+                        ))
+                    })?;
                 }
                 tokio::fs::write(&chosen_path, json).await.map_err(|e| {
                     zql_core::ZqlError::internal(format_archive_write_failed(
@@ -323,10 +336,13 @@ impl ConfigArchivePanelView {
     }
 
     fn import_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let locale = self.app_state.read(cx).locale();
         let pass = self.passphrase_input.read(cx).value().to_string();
         let path = self.path_input.read(cx).value().trim().to_string();
-        if pass.len() < 12 || path.is_empty() {
+        if !is_archive_passphrase_valid(&pass) || path.is_empty() {
             self.status_msg = Some((
                 false,
                 SettingsMsg::ArchiveImportInvalidInput.get(locale).into(),
@@ -341,9 +357,30 @@ impl ConfigArchivePanelView {
         cx.notify();
 
         let services = self.services.clone();
+        let app_state = self.app_state.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
+            if conflict_strategy == ConfigArchiveConflictStrategy::Overwrite {
+                let confirmed = request_confirmation(
+                    app_state,
+                    ConfirmationPrompt::NoticeConfirm {
+                        title: SettingsMsg::ArchiveOverwriteConfirmTitle.get(locale).into(),
+                        description: SettingsMsg::ArchiveOverwriteConfirmDesc.get(locale).into(),
+                        confirm_label: SettingsMsg::ArchiveOverwriteConfirmBtn.get(locale).into(),
+                        danger: true,
+                    },
+                    cx,
+                )
+                .await;
+                if confirmed.is_none() {
+                    update_weak(&weak, cx, |this, _, cx| {
+                        this.busy = false;
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+            let res = run_on_tokio_result(async move {
                 let bytes = tokio::fs::read(&path).await.map_err(|e| {
                     zql_core::ZqlError::bad_request(format_archive_read_failed(
                         &e.to_string(),
@@ -485,7 +522,9 @@ impl Render for ConfigArchivePanelView {
                                         ))
                                         .child(labeled_field(
                                             SettingsMsg::ArchivePassphraseLabel.get(locale),
-                                            Input::new(&self.passphrase_input).into_any_element(),
+                                            Input::new(&self.passphrase_input)
+                                                .mask_toggle()
+                                                .into_any_element(),
                                             None,
                                             &tokens,
                                         )),
@@ -658,6 +697,15 @@ mod tests {
         assert!(mcp_en.contains("agents +3/~1/=0"));
         assert!(mcp_en.contains("5 grants remapped"));
         assert!(!contains_cjk(&mcp_en));
+    }
+
+    #[test]
+    fn archive_passphrase_validation_counts_unicode_chars_not_bytes() {
+        // 4 Chinese characters = 12 UTF-8 bytes, but only 4 Unicode scalar values -> must fail.
+        assert!(!is_archive_passphrase_valid("密码口令"));
+        assert!(!is_archive_passphrase_valid("short123456"));
+        assert!(is_archive_passphrase_valid("valid1234567"));
+        assert!(is_archive_passphrase_valid("安全配置归档口令十二个字"));
     }
 
     #[test]

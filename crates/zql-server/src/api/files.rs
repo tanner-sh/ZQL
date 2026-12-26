@@ -325,7 +325,24 @@ pub(super) async fn upload_sql_file(
             return Err(e.into());
         }
     };
-    Ok((StatusCode::ACCEPTED, Json(file_view(&rec))))
+    let uploaded_schema = q
+        .schema_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref schema_ns) = uploaded_schema {
+        let mut schemas = s
+            .sql_file_schemas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        schemas.insert(rec.id, schema_ns.clone());
+    }
+    let mut view = file_view(&rec);
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert("schemaName".into(), json!(uploaded_schema));
+    }
+    Ok((StatusCode::ACCEPTED, Json(view)))
 }
 
 /// Upload CSV (`FORMAT == 1`) or XLSX (`FORMAT == 2`) import payload and generate target-dialect
@@ -420,6 +437,7 @@ pub(super) struct Start {
     transaction_mode: ScriptTransactionMode,
     end_of_file_action: ScriptEofAction,
     unscoped_mutation_confirmed: bool,
+    schema_name: Option<String>,
 }
 
 struct ClaimGuard {
@@ -465,6 +483,7 @@ pub(super) async fn start_file(
     body: Option<Json<Start>>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let ctx = resolve_auth_context(&s, &h, true)?;
+    ctx.require_authenticated()?;
     let req = body.map(|b| b.0).unwrap_or_default();
     let store = &s.services.store;
     let rec = store.get_sql_file_execution(id)?;
@@ -577,19 +596,50 @@ pub(super) async fn start_file(
     preview.end_of_file_action = eof_str;
     preview.started_at = Some(Utc::now().to_rfc3339());
 
+    let effective_schema = req
+        .schema_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            s.sql_file_schemas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&id)
+                .cloned()
+        });
+
     let state_bg = s.clone();
     let actor = ctx.actor.clone();
     let unscoped_confirmed = req.unscoped_mutation_confirmed;
     let file_path_bg = path;
     let delim_bg = rec.statement_delimiter.clone();
+    let tx_mode_bg = req.transaction_mode;
+    let eof_action_bg = req.end_of_file_action;
+    let schema_bg = effective_schema.clone();
 
     tokio::spawn(with_locale_async(req_locale, async move {
-        let result = state_bg
-            .services
-            .ops
-            .sql_file
-            .execute_existing(id, prod_confirm.as_deref(), unscoped_confirmed, Some(&actor))
-            .await;
+        let result = if let Some(schema_ns) = schema_bg.as_deref() {
+            execute_claimed_file_with_schema(
+                &state_bg,
+                id,
+                schema_ns,
+                tx_mode_bg,
+                eof_action_bg,
+                prod_confirm.as_deref(),
+                unscoped_confirmed,
+                &actor,
+            )
+            .await
+        } else {
+            state_bg
+                .services
+                .ops
+                .sql_file
+                .execute_existing(id, prod_confirm.as_deref(), unscoped_confirmed, Some(&actor))
+                .await
+        };
 
         // Populate per-statement `sql_command_log` entries via streaming reader so command-log API
         // remains consistent with streaming execution without buffering the SQL file in memory.
@@ -626,6 +676,13 @@ pub(super) async fn start_file(
         }
 
         {
+            let mut schemas = state_bg
+                .sql_file_schemas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            schemas.remove(&id);
+        }
+        {
             let mut fin = state_bg
                 .finalizing_sql_files
                 .lock()
@@ -641,7 +698,362 @@ pub(super) async fn start_file(
         }
     }));
 
-    Ok((StatusCode::ACCEPTED, Json(file_view(&preview))))
+    let mut preview_val = file_view(&preview);
+    if let Some(obj) = preview_val.as_object_mut() {
+        obj.insert("schemaName".into(), json!(effective_schema));
+    }
+    Ok((StatusCode::ACCEPTED, Json(preview_val)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_claimed_file_with_schema(
+    state: &ServerState,
+    execution_id: i64,
+    schema_name: &str,
+    tx_mode: ScriptTransactionMode,
+    eof_action: ScriptEofAction,
+    production_confirmation: Option<&str>,
+    unscoped_confirmed: bool,
+    actor: &str,
+) -> ZqlResult<SqlFileExecutionRecord> {
+    let store = &state.services.store;
+    let mut rec = store.get_sql_file_execution(execution_id)?;
+    let profile = store.get_connection(rec.connection_id)?;
+    ExecutionGuard::check_execution(
+        &profile,
+        StatementKind::Ddl,
+        production_confirmation,
+        &[],
+        true,
+    )?;
+
+    let path = std::path::PathBuf::from(&rec.file_path);
+    let file_size = std::fs::metadata(&path)
+        .map_err(|_| ZqlError::bad_request(ApiMsg::SqlFileNotFound.text()))?
+        .len() as i64;
+
+    rec.started_at = Some(Utc::now().to_rfc3339());
+    rec.status = "RUNNING".into();
+    rec.phase = Some("EXECUTING".into());
+    store.claim_sql_file_execution(&rec)?;
+
+    let op_id = format!("sqlfile:{}", rec.id);
+    let op_guard = match state
+        .services
+        .ops
+        .coordinator
+        .register_guarded(
+            &op_id,
+            OperationKind::SqlFile,
+            Some(profile.id),
+            &rec.file_name,
+            file_size.max(1) as u64,
+        )
+        .await
+    {
+        Ok(g) => g,
+        Err(err) => {
+            rec.status = "FAILED".into();
+            rec.phase = Some("FINISHED".into());
+            rec.finished_at = Some(Utc::now().to_rfc3339());
+            rec.message = Some(err.message.clone());
+            let _ = store.update_sql_file_execution_checked(&rec);
+            return Err(err);
+        }
+    };
+    let cancel = op_guard.cancel_token();
+    let dialect = state
+        .services
+        .engine
+        .dialects
+        .dialect_for(profile.db_type, &profile.jdbc_url);
+    let use_tx = tx_mode == ScriptTransactionMode::Script;
+
+    let setup_res: ZqlResult<(_, _, StreamingSqlFileReader)> = async {
+        let (session, tunnel) = state.services.engine.pools.open_dedicated(profile.id).await?;
+        state.services.engine.pools.ensure_current(&profile)?;
+        session.activate_namespace(schema_name).await?;
+        if use_tx {
+            session.begin_transaction().await?;
+        }
+        let (stream_reader, _) = StreamingSqlFileReader::open(
+            &path,
+            profile.db_type,
+            rec.statement_delimiter.as_deref(),
+        )?;
+        Ok((session, tunnel, stream_reader))
+    }
+    .await;
+
+    let (session, _tunnel, mut stream_reader) = match setup_res {
+        Ok(v) => v,
+        Err(err) => {
+            rec.status = "FAILED".into();
+            rec.phase = Some("FINISHED".into());
+            rec.finished_at = Some(Utc::now().to_rfc3339());
+            rec.message = Some(err.message.clone());
+            let _ = store.update_sql_file_execution_checked(&rec);
+            op_guard.finish();
+            return Err(err);
+        }
+    };
+
+    let mut processed_bytes: i64 = 0;
+    let mut stmt_done: i64 = 0;
+    let mut failed = false;
+    let mut logged_count: i64 = 0;
+    let mut failed_count: i64 = 0;
+    let mut first_failed_index: Option<i64> = None;
+    let mut compile_errors_by_object: std::collections::BTreeMap<
+        (String, String, String),
+        Vec<zql_core::CompilationError>,
+    > = std::collections::BTreeMap::new();
+
+    loop {
+        let next_stmt = match stream_reader.next_statement() {
+            Ok(opt) => opt,
+            Err(err) => {
+                failed = true;
+                rec.message = Some(err.message);
+                break;
+            }
+        };
+        let Some(stmt) = next_stmt else {
+            break;
+        };
+        if cancel.is_cancelled() {
+            rec.cancel_requested = true;
+            break;
+        }
+        processed_bytes = stmt.processed_bytes;
+
+        if use_tx
+            && let Err(err) = zql_engine::validate_managed_statement(&stmt.sql, profile.db_type)
+        {
+            failed = true;
+            failed_count += 1;
+            first_failed_index.get_or_insert(stmt_done + 1);
+            rec.failed_start_line = Some(stmt.start_line);
+            rec.failed_end_line = Some(stmt.end_line);
+            rec.failed_sql = Some(stmt.sql.chars().take(2000).collect());
+            rec.message = Some(err.message.clone());
+            let _ = store.append_sql_command_log(
+                rec.id,
+                "ERROR",
+                Some(stmt_done + 1),
+                Some(stmt.start_line),
+                Some(stmt.end_line),
+                None,
+                &err.message,
+            );
+            logged_count += 1;
+            break;
+        }
+
+        let classified = SqlClassifier::classify(&stmt.sql, profile.db_type);
+        let unscoped_offender = if !unscoped_confirmed {
+            if classified.is_unscoped_mutation {
+                Some(stmt.sql.clone())
+            } else if profile.db_type == DbType::SqlServer {
+                SqlSplitter::split(&stmt.sql, profile.db_type, Some(";"))
+                    .into_iter()
+                    .find(|sub| SqlClassifier::classify(&sub.sql, profile.db_type).is_unscoped_mutation)
+                    .map(|sub| sub.sql)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(offending_sql) = unscoped_offender {
+            let err =
+                ExecutionGuard::check_unscoped_mutations(std::slice::from_ref(&offending_sql), false)
+                    .err()
+                    .unwrap_or_else(|| ZqlError::bad_request(ApiMsg::ExecutionFailed.text()));
+            failed = true;
+            failed_count += 1;
+            first_failed_index.get_or_insert(stmt_done + 1);
+            rec.failed_start_line = Some(stmt.start_line);
+            rec.failed_end_line = Some(stmt.end_line);
+            rec.failed_sql = Some(stmt.sql.chars().take(2000).collect());
+            rec.message = Some(err.message.clone());
+            let _ = store.append_sql_command_log(
+                rec.id,
+                "ERROR",
+                Some(stmt_done + 1),
+                Some(stmt.start_line),
+                Some(stmt.end_line),
+                None,
+                &err.message,
+            );
+            logged_count += 1;
+            break;
+        }
+        let is_tx_ctrl = classified.detailed_kind == DetailedStatementKind::TransactionControl;
+        if is_tx_ctrl {
+            rec.transaction_control_count += 1;
+        }
+        if classified.detailed_kind == DetailedStatementKind::Other {
+            rec.opaque_count += 1;
+        }
+
+        let started = std::time::Instant::now();
+        let exec_res = if statement_returns_rows(&stmt.sql, profile.db_type) {
+            session
+                .execute_query(&stmt.sql, &[], 500, 300, cancel.clone())
+                .await
+                .map(|_| ())
+        } else {
+            session
+                .execute_update(&stmt.sql, &[], 300, cancel.clone())
+                .await
+                .map(|_| ())
+        };
+        let elapsed_ms = started.elapsed().as_millis() as i64;
+        if cancel.is_cancelled() {
+            rec.cancel_requested = true;
+            break;
+        }
+        match exec_res {
+            Ok(()) => {
+                stmt_done += 1;
+                let _ = store.append_sql_command_log(
+                    rec.id,
+                    "SUCCESS",
+                    Some(stmt_done),
+                    Some(stmt.start_line),
+                    Some(stmt.end_line),
+                    Some(elapsed_ms),
+                    ApiMsg::ExecutionSucceeded.text(),
+                );
+                logged_count += 1;
+                if is_tx_ctrl && !use_tx {
+                    let lead = leading_sql_keyword(&stmt.sql);
+                    if lead == "COMMIT" {
+                        rec.commit_count += 1;
+                        rec.last_commit_index = Some(stmt_done);
+                    } else if lead == "ROLLBACK" && !is_rollback_to_savepoint(&stmt.sql) {
+                        rec.rollback_count += 1;
+                    }
+                }
+                if let Some(err_sql) = dialect.compilation_errors_sql()
+                    && classified.kind == StatementKind::Ddl
+                    && let Some((key, errs)) = collect_oracle_compilation_errors(
+                        &session,
+                        err_sql,
+                        &stmt.sql,
+                        profile.db_type,
+                    )
+                    .await
+                {
+                    apply_compilation_errors_snapshot(&mut compile_errors_by_object, key, errs);
+                }
+            }
+            Err(err) => {
+                failed = true;
+                failed_count += 1;
+                first_failed_index.get_or_insert(stmt_done + 1);
+                rec.failed_start_line = Some(stmt.start_line);
+                rec.failed_end_line = Some(stmt.end_line);
+                rec.failed_sql = Some(stmt.sql.chars().take(2000).collect());
+                rec.message = Some(err.message.clone());
+                let _ = store.append_sql_command_log(
+                    rec.id,
+                    "ERROR",
+                    Some(stmt_done + 1),
+                    Some(stmt.start_line),
+                    Some(stmt.end_line),
+                    Some(elapsed_ms),
+                    &err.message,
+                );
+                logged_count += 1;
+                break;
+            }
+        }
+        op_guard
+            .update_progress(
+                Some("EXECUTING"),
+                processed_bytes.max(0) as u64,
+                Some(file_size.max(1) as u64),
+            )
+            .await;
+    }
+
+    if use_tx {
+        if failed || cancel.is_cancelled() || eof_action == ScriptEofAction::Rollback {
+            if let Err(err) = zql_ops::sql_file::rollback_script(session.as_ref(), &mut rec).await {
+                failed = true;
+                rec.message = Some(err.message);
+            }
+        } else if let Err(err) = session.commit_transaction().await {
+            failed = true;
+            rec.message = Some(err.message);
+            rec.transaction_outcome = Some("COMMIT_FAILED".into());
+        } else {
+            rec.commit_count += 1;
+            rec.last_commit_index = Some(stmt_done);
+            rec.transaction_outcome = Some("COMMITTED".into());
+        }
+    }
+
+    let collected_compile_errors: Vec<zql_core::CompilationError> =
+        compile_errors_by_object.into_values().flatten().collect();
+    rec.compilation_errors = if collected_compile_errors.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&collected_compile_errors).ok()
+    };
+    rec.processed_bytes = processed_bytes.min(file_size);
+    rec.statement_total = stmt_done + i64::from(failed);
+    rec.statement_done = stmt_done;
+    rec.status = if (cancel.is_cancelled() || rec.cancel_requested)
+        && !matches!(
+            rec.transaction_outcome.as_deref(),
+            Some("ROLLBACK_FAILED" | "COMMIT_FAILED")
+        )
+    {
+        rec.cancel_requested = true;
+        "CANCELLED".into()
+    } else if failed {
+        "FAILED".into()
+    } else {
+        "SUCCESS".into()
+    };
+    rec.phase = Some("FINISHED".into());
+    rec.finished_at = Some(Utc::now().to_rfc3339());
+    let _ = store.update_sql_file_execution_checked(&rec);
+    let _ = store.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sql_command_job SET failed_count = ?1, first_failed_index = COALESCE(?2, first_failed_index), log_count = MAX(log_count, ?3) WHERE job_id = ?4",
+            (failed_count, first_failed_index, logged_count, rec.id),
+        )
+        .map_err(|e| ZqlError::internal(e.to_string()))?;
+        Ok(())
+    });
+    let audit_action = match rec.status.as_str() {
+        "SUCCESS" => "SQL_FILE_SUCCESS",
+        "CANCELLED" => "SQL_FILE_CANCELLED",
+        _ => "SQL_FILE_FAILED",
+    };
+    let _ = crate::security::append_audit_with_context(
+        store,
+        zql_store::NewAuditEvent {
+            actor: actor.into(),
+            action: audit_action.into(),
+            connection_id: Some(profile.id),
+            target: Some(format!("connection:{} file:{}", profile.id, rec.file_name)),
+            detail: Some(format!("schema={}, status={}", schema_name, rec.status)),
+            ..Default::default()
+        },
+    );
+    state
+        .services
+        .engine
+        .metadata
+        .invalidate_connection(profile.id)
+        .await;
+    op_guard.finish();
+    Ok(rec)
 }
 
 fn sync_command_logs_for_streamed_file(
@@ -804,6 +1216,7 @@ pub(super) async fn command_log(
     Query(q): Query<FileQuery>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&s, &h, false)?;
+    ctx.require_authenticated()?;
     let store = &s.services.store;
     let mut rec = store.get_sql_file_execution(id)?;
     check_file(&s, &ctx, &rec)?;

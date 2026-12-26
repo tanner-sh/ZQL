@@ -63,6 +63,44 @@ zql_core::define_messages! {
         AuditWebhookUrlLabel => ("告警 Webhook URL", "警示 Webhook URL", "Alert Webhook URL"),
         AuditWebhookSecretLabel => ("HMAC Secret（可选）", "HMAC Secret（選填）", "HMAC Secret (Optional)"),
         AuditWebhookSendPingButton => ("发送测试 Ping", "傳送測試 Ping", "Send Test Ping"),
+        AuditWebhookTestOnlyNotice => (
+            "仅用于一次性连通性测试 Ping（不会持久化为服务端告警规则）；如需持久化开启审计告警，请通过环境变量 ZQL_AUDIT_WEBHOOK_URL / ZQL_AUDIT_WEBHOOK_SECRET 配置。",
+            "僅用於一次性連線測試 Ping（不會持久化為伺服器端警示規則）；如需持久化啟用稽核警示，請透過環境變數 ZQL_AUDIT_WEBHOOK_URL / ZQL_AUDIT_WEBHOOK_SECRET 設定。",
+            "One-off connectivity ping test only (not persisted as a server alert rule). For persistent audit alerting, configure ZQL_AUDIT_WEBHOOK_URL / ZQL_AUDIT_WEBHOOK_SECRET."
+        ),
+        AuditInvalidDateFilter => (
+            "日期筛选格式无效，请使用 YYYY-MM-DD（例如 2026-01-15）。",
+            "日期篩選格式無效，請使用 YYYY-MM-DD（例如 2026-01-15）。",
+            "Invalid date filter format; please use YYYY-MM-DD (e.g. 2026-01-15)."
+        ),
+        AuditInvalidDateRange => (
+            "起始日期不能晚于截止日期。",
+            "起始日期不可晚於截止日期。",
+            "Start date cannot be later than end date."
+        ),
+        AuditInvalidConnId => (
+            "连接 ID 筛选必须为有效整数。",
+            "連線 ID 篩選必須為有效整數。",
+            "Connection ID filter must be a valid integer."
+        ),
+        AuditPrevPageButton => ("上一页", "上一頁", "Prev"),
+        AuditNextPageButton => ("下一页", "下一頁", "Next"),
+        PatInvalidExpiryDays => (
+            "有效天数必须为 1–3650 之间的正整数（留空表示永不过期）。",
+            "有效天數必須為 1–3650 之間的正整數（留空表示永不過期）。",
+            "Expiry days must be a positive integer between 1 and 3650 (leave blank for never expires)."
+        ),
+        PatRevokedNotice => (
+            "已吊销个人访问令牌",
+            "已撤銷個人存取權杖",
+            "Personal Access Token revoked"
+        ),
+        ConfirmDeleteGroupTitle => (
+            "确认删除用户组",
+            "確認刪除使用者群組",
+            "Confirm Delete User Group"
+        ),
+        BtnConfirmDelete => ("确认删除", "確認刪除", "Delete"),
 
         // AuditLogPanelView — SHA-256 verification status & entry detail
         AuditChainVerified => (
@@ -95,11 +133,11 @@ zql_core::define_messages! {
         // UserManagementPanelView — placeholders, labels & actions
         UserUsernamePlaceholder => ("登录用户名", "登入使用者名稱", "Login username"),
         UserDisplayNamePlaceholder => ("显示名称（可选）", "顯示名稱（選填）", "Display name (optional)"),
-        UserPasswordPlaceholder => ("初始密码（至少 8 位）", "初始密碼（至少 8 碼）", "Initial password (min. 8 chars)"),
+        UserPasswordPlaceholder => ("初始密码（至少 12 位）", "初始密碼（至少 12 碼）", "Initial password (min. 12 chars)"),
         UserResetPasswordPlaceholder => (
-            "输入新密码（至少 8 位）后点击用户行「重置密码」",
-            "輸入新密碼（至少 8 碼）後點擊使用者列「重設密碼」",
-            "Enter new password (min. 8 chars), then click Reset Password on a user row"
+            "输入新密码（至少 12 位）后点击用户行「重置密码」",
+            "輸入新密碼（至少 12 碼）後點擊使用者列「重設密碼」",
+            "Enter new password (min. 12 chars), then click Reset Password on a user row"
         ),
         UserCreateButton => ("新建本地用户", "新增本機使用者", "New Local User"),
         UserCreateSectionTitle => ("新建用户配置", "新增使用者設定", "Create Local User"),
@@ -438,6 +476,97 @@ pub fn format_access_mode_badge(mode: &str, locale: Locale) -> String {
     }
 }
 
+pub fn format_audit_page_range(offset: usize, count: usize, locale: Locale) -> String {
+    if count == 0 {
+        return match locale {
+            Locale::ZhCn => "第 0 条".into(),
+            Locale::ZhTw => "第 0 筆".into(),
+            Locale::En => "0 entries".into(),
+        };
+    }
+    let start = offset + 1;
+    let end = offset + count;
+    match locale {
+        Locale::ZhCn => format!("第 {start}–{end} 条"),
+        Locale::ZhTw => format!("第 {start}–{end} 筆"),
+        Locale::En => format!("Entries {start}–{end}"),
+    }
+}
+
+pub fn format_audit_csv_exported_capped(path: &str, row_count: usize, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!(
+            "审计日志 CSV 已导出至 {path}（共 {row_count} 行；结果已达单次导出上限并截断，建议缩小时间/条件范围分批导出）"
+        ),
+        Locale::ZhTw => format!(
+            "稽核日誌 CSV 已匯出至 {path}（共 {row_count} 列；結果已達單次匯出上限並截斷，建議縮小時間/條件範圍分批匯出）"
+        ),
+        Locale::En => format!(
+            "Audit CSV exported to {path} ({row_count} {}; export hit the single-file row cap and was truncated—narrow filters to export in batches)",
+            en_plural(row_count, "row", "rows")
+        ),
+    }
+}
+
+pub fn format_audit_loaded_invalid_entry(id: i64, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("已加载并定位至异常审计记录 #{id}"),
+        Locale::ZhTw => format!("已載入並定位至異常稽核記錄 #{id}"),
+        Locale::En => format!("Loaded and focused tampered audit entry #{id}"),
+    }
+}
+
+pub fn format_audit_invalid_entry_missing(id: i64, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("未找到审计记录 #{id}"),
+        Locale::ZhTw => format!("找不到稽核記錄 #{id}"),
+        Locale::En => format!("Audit entry #{id} not found"),
+    }
+}
+
+pub fn format_confirm_delete_group_desc(name: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("确定要删除用户组「{name}」吗？该组关联的连接授权将一并清理并记录审计日志。"),
+        Locale::ZhTw => format!("確定要刪除使用者群組「{name}」嗎？該群組關聯的連線授權將一併清理並記錄稽核日誌。"),
+        Locale::En => format!("Delete user group \"{name}\"? Associated connection grants will be cascaded and audited."),
+    }
+}
+
+pub fn format_group_deleted(name: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("已删除用户组「{name}」"),
+        Locale::ZhTw => format!("已刪除使用者群組「{name}」"),
+        Locale::En => format!("Deleted user group \"{name}\""),
+    }
+}
+
+pub fn format_user_role_updated(username: &str, role: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("已将用户 {username} 的角色更新为 {role}（旧会话与 PAT 已失效）"),
+        Locale::ZhTw => format!("已將使用者 {username} 的角色更新為 {role}（舊工作階段與 PAT 已失效）"),
+        Locale::En => format!("Updated {username} role to {role} (existing sessions and PATs invalidated)"),
+    }
+}
+
+pub fn format_user_enabled_updated(username: &str, enabled: bool, locale: Locale) -> String {
+    match (enabled, locale) {
+        (true, Locale::ZhCn) => format!("已启用用户 {username}"),
+        (true, Locale::ZhTw) => format!("已啟用使用者 {username}"),
+        (true, Locale::En) => format!("Enabled user {username}"),
+        (false, Locale::ZhCn) => format!("已禁用用户 {username}（旧会话与 PAT 已失效）"),
+        (false, Locale::ZhTw) => format!("已停用使用者 {username}（舊工作階段與 PAT 已失效）"),
+        (false, Locale::En) => format!("Disabled user {username} (existing sessions and PATs invalidated)"),
+    }
+}
+
+pub fn format_access_mode_updated(mode: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("已更新连接访问模式为 {mode}"),
+        Locale::ZhTw => format!("已更新連線存取模式為 {mode}"),
+        Locale::En => format!("Updated connection access mode to {mode}"),
+    }
+}
+
 #[cfg(test)]
 pub fn assert_all_valid() {
     use zql_core::i18n::{assert_messages_valid, contains_cjk};
@@ -477,6 +606,18 @@ pub fn assert_all_valid() {
             format_group_member_header("dba-team", 1, loc),
             format_group_member_header("dba-team", 4, loc),
             format_access_mode_badge("RESTRICTED", loc),
+            format_audit_page_range(0, 0, loc),
+            format_audit_page_range(0, 200, loc),
+            format_audit_page_range(200, 45, loc),
+            format_audit_csv_exported_capped("/tmp/audit.csv", 10_000, loc),
+            format_audit_loaded_invalid_entry(512, loc),
+            format_audit_invalid_entry_missing(512, loc),
+            format_confirm_delete_group_desc("ops", loc),
+            format_group_deleted("ops", loc),
+            format_user_role_updated("alice", "VIEWER", loc),
+            format_user_enabled_updated("alice", true, loc),
+            format_user_enabled_updated("alice", false, loc),
+            format_access_mode_updated("RESTRICTED", loc),
         ];
         for s in samples {
             assert!(!s.trim().is_empty(), "empty formatted output for {loc:?}");

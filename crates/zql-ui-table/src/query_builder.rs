@@ -12,15 +12,17 @@ use gpui_kit::{
     component::{
         Disableable as _, IndexPath,
         button::{Button, ButtonVariants as _},
-        input::{Input, InputState},
+        input::{Input, InputEvent, InputState},
         scroll::ScrollableElement as _,
         searchable_list::{SearchableListItem, SearchableVec},
         select::{Select, SelectEvent, SelectState},
     },
     div, px,
 };
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use uuid::Uuid;
 use zql_core::{
     ColumnInfo, FilterLogic, FilterOperator, SortDirection, TableFilterRule, TableQuery,
     TableSortRule,
@@ -65,46 +67,125 @@ impl QueryClauseKind {
     }
 }
 
-fn quote_sql_preview_literal(raw: &str) -> String {
+/// Return `true` only for canonical finite decimal/integer numbers without leading zeros
+/// (so zip/code strings like `"00123"` and special float tokens `"NaN"`/`"inf"`/`"-inf"`
+/// are properly single-quoted in SQL previews — P2-12).
+fn is_unquoted_preview_number(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    let body = trimmed.strip_prefix('-').unwrap_or(trimmed);
+    if body.is_empty() {
+        return false;
+    }
+    let (int_part, frac_part) = match body.split_once('.') {
+        Some((a, b)) => {
+            if b.is_empty() || !b.bytes().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            (a, Some(b))
+        }
+        None => (body, None),
+    };
+    if int_part.is_empty() || !int_part.bytes().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if int_part.len() > 1 && int_part.starts_with('0') {
+        return false;
+    }
+    let _ = frac_part;
+    trimmed.parse::<f64>().is_ok_and(|f| f.is_finite())
+}
+
+fn is_column_type_explicitly_textual(col_type: Option<&str>) -> bool {
+    let Some(ty) = col_type else {
+        return false;
+    };
+    let up = ty.trim().to_ascii_uppercase();
+    let base = up.split('(').next().unwrap_or(&up).trim();
+    base.contains("CHAR")
+        || base.contains("TEXT")
+        || base.contains("CLOB")
+        || base.contains("STRING")
+        || base == "UUID"
+        || base == "JSON"
+        || base == "JSONB"
+        || base == "XML"
+}
+
+fn quote_sql_preview_literal_for_type(raw: &str, col_type: Option<&str>) -> String {
+    if is_column_type_explicitly_textual(col_type) {
+        format!("'{}'", raw.replace('\'', "''"))
+    } else {
+        quote_sql_preview_literal(raw)
+    }
+}
+
+pub fn quote_sql_preview_literal(raw: &str) -> String {
     let trimmed = raw.trim();
-    if !trimmed.is_empty() && (trimmed.parse::<i64>().is_ok() || trimmed.parse::<f64>().is_ok()) {
+    if is_unquoted_preview_number(trimmed) {
         trimmed.to_string()
     } else {
         format!("'{}'", raw.replace('\'', "''"))
     }
 }
 
-/// Format a single `TableFilterRule` into a readable SQL predicate preview fragment.
-pub fn format_filter_rule_sql(rule: &TableFilterRule) -> String {
+/// Format a single `TableFilterRule` into a readable SQL predicate preview fragment,
+/// optionally consulting column metadata so textual columns are always quoted.
+pub fn format_filter_rule_sql_with_type(
+    rule: &TableFilterRule,
+    col_type: Option<&str>,
+) -> String {
     let col = rule.column.trim();
     if col.is_empty() {
         return String::new();
     }
     let val = rule.value.as_deref().unwrap_or("");
     match rule.operator {
-        FilterOperator::Eq => format!("{col} = {}", quote_sql_preview_literal(val)),
-        FilterOperator::Ne => format!("{col} != {}", quote_sql_preview_literal(val)),
+        FilterOperator::Eq => {
+            format!("{col} = {}", quote_sql_preview_literal_for_type(val, col_type))
+        }
+        FilterOperator::Ne => {
+            format!(
+                "{col} != {}",
+                quote_sql_preview_literal_for_type(val, col_type)
+            )
+        }
         FilterOperator::Contains => format!("{col} LIKE '%{}%'", val.replace('\'', "''")),
         FilterOperator::NotContains => format!("{col} NOT LIKE '%{}%'", val.replace('\'', "''")),
         FilterOperator::StartsWith => format!("{col} LIKE '{}%'", val.replace('\'', "''")),
         FilterOperator::EndsWith => format!("{col} LIKE '%{}'", val.replace('\'', "''")),
-        FilterOperator::Gt => format!("{col} > {}", quote_sql_preview_literal(val)),
-        FilterOperator::Gte => format!("{col} >= {}", quote_sql_preview_literal(val)),
-        FilterOperator::Lt => format!("{col} < {}", quote_sql_preview_literal(val)),
-        FilterOperator::Lte => format!("{col} <= {}", quote_sql_preview_literal(val)),
+        FilterOperator::Gt => {
+            format!("{col} > {}", quote_sql_preview_literal_for_type(val, col_type))
+        }
+        FilterOperator::Gte => {
+            format!(
+                "{col} >= {}",
+                quote_sql_preview_literal_for_type(val, col_type)
+            )
+        }
+        FilterOperator::Lt => {
+            format!("{col} < {}", quote_sql_preview_literal_for_type(val, col_type))
+        }
+        FilterOperator::Lte => {
+            format!(
+                "{col} <= {}",
+                quote_sql_preview_literal_for_type(val, col_type)
+            )
+        }
         FilterOperator::Between => {
             let second = rule.second_value.as_deref().unwrap_or("");
             format!(
                 "{col} BETWEEN {} AND {}",
-                quote_sql_preview_literal(val),
-                quote_sql_preview_literal(second)
+                quote_sql_preview_literal_for_type(val, col_type),
+                quote_sql_preview_literal_for_type(second, col_type)
             )
         }
         FilterOperator::In => {
             let items = rule
                 .values
                 .iter()
-                .map(|v| quote_sql_preview_literal(v))
+                .map(|v| quote_sql_preview_literal_for_type(v, col_type))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("{col} IN ({items})")
@@ -114,12 +195,25 @@ pub fn format_filter_rule_sql(rule: &TableFilterRule) -> String {
     }
 }
 
-/// Build a live SQL `WHERE ... ORDER BY ...` clause preview string from `TableQuery`.
-pub fn format_query_sql_preview(query: &TableQuery) -> String {
+/// Format a single `TableFilterRule` into a readable SQL predicate preview fragment.
+pub fn format_filter_rule_sql(rule: &TableFilterRule) -> String {
+    format_filter_rule_sql_with_type(rule, None)
+}
+
+/// Build a live SQL `WHERE ... ORDER BY ...` clause preview string using optional column types.
+pub fn format_query_sql_preview_with_types(
+    query: &TableQuery,
+    col_types: &HashMap<String, String>,
+) -> String {
     let predicates: Vec<String> = query
         .filters
         .iter()
-        .map(format_filter_rule_sql)
+        .map(|rule| {
+            let ty = col_types
+                .get(&rule.column.to_ascii_lowercase())
+                .map(String::as_str);
+            format_filter_rule_sql_with_type(rule, ty)
+        })
         .filter(|s| !s.is_empty())
         .collect();
     let joiner = match query.filter_logic {
@@ -147,6 +241,11 @@ pub fn format_query_sql_preview(query: &TableQuery) -> String {
         lines.push(format!("ORDER BY {}", sorts.join(", ")));
     }
     lines.join("\n")
+}
+
+/// Build a live SQL `WHERE ... ORDER BY ...` clause preview string from `TableQuery`.
+pub fn format_query_sql_preview(query: &TableQuery) -> String {
+    format_query_sql_preview_with_types(query, &HashMap::new())
 }
 
 /// All 14 `FilterOperator` variants in ZQL UI display order.
@@ -324,10 +423,12 @@ pub type OnCloseDrawer = Arc<dyn Fn(&mut Window, &mut gpui_kit::App) + 'static>;
 /// and multi-column `ASC`/`DESC` sorting.
 pub struct TableQueryBuilderDrawer {
     app_state: Entity<AppState>,
+    instance_id: String,
     focus_handle: Option<FocusHandle>,
     was_open: bool,
     open: bool,
     columns: Vec<String>,
+    column_types: HashMap<String, String>,
     filter_logic: FilterLogic,
     filters: Vec<DraftFilterRow>,
     sorts: Vec<DraftSortRow>,
@@ -342,10 +443,12 @@ impl TableQueryBuilderDrawer {
     pub fn new(app_state: Entity<AppState>) -> Self {
         Self {
             app_state,
+            instance_id: Uuid::new_v4().simple().to_string(),
             focus_handle: None,
             was_open: false,
             open: false,
             columns: Vec::new(),
+            column_types: HashMap::new(),
             filter_logic: FilterLogic::And,
             filters: Vec::new(),
             sorts: Vec::new(),
@@ -355,6 +458,19 @@ impl TableQueryBuilderDrawer {
             _app_state_sub: None,
             _lang_sub: None,
         }
+    }
+
+    fn sync_local_modal_guard(&self, cx: &mut Context<Self>) {
+        let key = format!("table-qb:{}", self.instance_id);
+        let active = self.open;
+        self.app_state.update(cx, |s, _| {
+            s.set_local_modal_active(key, active);
+        });
+    }
+
+    pub(crate) fn clear_local_modal_guard(&mut self, cx: &mut Context<Self>) {
+        self.open = false;
+        self.sync_local_modal_guard(cx);
     }
 
     pub(crate) fn ensure_app_state_observed(&mut self, cx: &mut Context<Self>) {
@@ -431,6 +547,10 @@ impl TableQueryBuilderDrawer {
         self.ensure_lang_subscribed(window, cx);
         let locale = self.app_state.read(cx).locale();
         self.columns = columns.iter().map(|c| c.name.clone()).collect();
+        self.column_types = columns
+            .iter()
+            .map(|c| (c.name.to_ascii_lowercase(), c.type_name.clone()))
+            .collect();
         self.filter_logic = query.filter_logic;
         self.filters.clear();
         self.sorts.clear();
@@ -463,11 +583,13 @@ impl TableQueryBuilderDrawer {
         }
 
         self.open = true;
+        self.sync_local_modal_guard(cx);
         cx.notify();
     }
 
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open = false;
+        self.sync_local_modal_guard(cx);
         if let Some(cb) = self.on_close.clone() {
             cb(window, cx);
         }
@@ -548,6 +670,21 @@ impl TableQueryBuilderDrawer {
             }
             st
         });
+        // P2-12: Live-refresh SQL preview as the user types in filter value inputs.
+        let sub_val = cx.subscribe_in(&value_input, window, |_, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let sub_val2 = cx.subscribe_in(
+            &second_value_input,
+            window,
+            |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
         DraftFilterRow {
             id,
             column,
@@ -556,7 +693,7 @@ impl TableQueryBuilderDrawer {
             op_select,
             value_input,
             second_value_input,
-            _subs: vec![sub_col, sub_op],
+            _subs: vec![sub_col, sub_op, sub_val, sub_val2],
         }
     }
 
@@ -715,6 +852,7 @@ impl TableQueryBuilderDrawer {
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.build_query(cx);
         self.open = false;
+        self.sync_local_modal_guard(cx);
         if let Some(cb) = self.on_apply.clone() {
             cb(query, window, cx);
         }
@@ -1045,7 +1183,7 @@ impl Render for TableQueryBuilderDrawer {
         });
 
         let draft_query = self.build_query(cx);
-        let sql_preview = format_query_sql_preview(&draft_query);
+        let sql_preview = format_query_sql_preview_with_types(&draft_query, &self.column_types);
         let has_sql_preview = !sql_preview.is_empty();
         let sql_for_copy = sql_preview.clone();
         let filter_list_el = if filter_len >= 2 {
@@ -1371,6 +1509,30 @@ mod tests {
         assert_eq!(
             sql,
             "WHERE status = 'active' OR amount >= 100\nORDER BY created_at DESC"
+        );
+    }
+
+    #[test]
+    fn p2_12_quote_sql_preview_literal_quotes_leading_zeros_and_special_floats() {
+        assert_eq!(quote_sql_preview_literal("00123"), "'00123'");
+        assert_eq!(quote_sql_preview_literal("-007"), "'-007'");
+        assert_eq!(quote_sql_preview_literal("01.5"), "'01.5'");
+        assert_eq!(quote_sql_preview_literal("NaN"), "'NaN'");
+        assert_eq!(quote_sql_preview_literal("inf"), "'inf'");
+        assert_eq!(quote_sql_preview_literal("-inf"), "'-inf'");
+        assert_eq!(quote_sql_preview_literal("infinity"), "'infinity'");
+        assert_eq!(quote_sql_preview_literal("0"), "0");
+        assert_eq!(quote_sql_preview_literal("0.5"), "0.5");
+        assert_eq!(quote_sql_preview_literal("-42.25"), "-42.25");
+        assert_eq!(quote_sql_preview_literal("100"), "100");
+        // Explicitly textual column always quotes numeric-looking strings
+        assert_eq!(
+            quote_sql_preview_literal_for_type("123", Some("VARCHAR(32)")),
+            "'123'"
+        );
+        assert_eq!(
+            quote_sql_preview_literal_for_type("123", Some("INTEGER")),
+            "123"
         );
     }
 }

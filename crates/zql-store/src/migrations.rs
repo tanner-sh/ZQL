@@ -29,8 +29,8 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 4,
-        name: "auth_hash_indexes",
-        sql: AUTH_HASH_INDEXES_SQL,
+        name: "rbac_and_token_indexes",
+        sql: RBAC_AND_TOKEN_INDEXES_SQL,
     },
 ];
 
@@ -669,7 +669,8 @@ const CONNECTION_DRIVER_MODE_SQL: &str = r#"
 ALTER TABLE db_connection ADD COLUMN driver_mode TEXT NOT NULL DEFAULT 'auto';
 "#;
 
-const AUTH_HASH_INDEXES_SQL: &str = r#"
+const RBAC_AND_TOKEN_INDEXES_SQL: &str = r#"
+CREATE UNIQUE INDEX IF NOT EXISTS idx_app_user_username_nocase ON app_user(LOWER(username));
 CREATE UNIQUE INDEX IF NOT EXISTS idx_app_access_token_secret_hash ON app_access_token(secret_hash);
 CREATE INDEX IF NOT EXISTS idx_mcp_agent_key_hash ON mcp_agent(key_hash);
 "#;

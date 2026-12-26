@@ -8,7 +8,9 @@ use crate::{
             format_prod_drop_action, format_prod_rename_action, format_rename_title,
         },
     },
-    runtime::{ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak},
+    runtime::{
+        ensure_production_confirmation, request_confirmation, run_on_tokio_result, update_weak,
+    },
     style::constraint_toggle_pill,
     table_designer::{TableDesignDraft, supports_column_comments},
 };
@@ -18,7 +20,7 @@ use gpui_kit::{
     Subscription, Window,
     assets::IconName,
     component::{
-        Icon, Sizable as _,
+        Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputState},
         scroll::ScrollableElement as _,
@@ -29,6 +31,7 @@ use gpui_kit::{
 };
 use std::rc::Rc;
 use std::sync::Arc;
+use uuid::Uuid;
 use zql_core::{DbType, StatusKind, WorkspaceStatus, i18n::Locale};
 use zql_engine::{EngineHub, TableLifecycleAction};
 use zql_ui_shell::{
@@ -74,6 +77,7 @@ struct CreateIdxInputs {
 pub struct TableLifecyclePanel {
     engine: Arc<EngineHub>,
     app_state: Entity<AppState>,
+    instance_id: String,
     focus_handle: FocusHandle,
     was_open: bool,
     connection_id: i64,
@@ -92,11 +96,22 @@ pub struct TableLifecyclePanel {
     rename_input: Entity<InputState>,
 
     // Shared preview & status
+    preview_revision: u64,
     preview_editor: Option<Entity<EditorState>>,
     preview_statements: Vec<String>,
     busy: bool,
     error_message: Option<String>,
     _subs: Vec<Subscription>,
+}
+
+/// Pure helper checking whether a lifecycle preview callback still matches `(revision, mode)` (P2-10).
+fn is_lifecycle_preview_current(
+    current_rev: u64,
+    req_rev: u64,
+    current_mode: TableLifecycleMode,
+    req_mode: TableLifecycleMode,
+) -> bool {
+    current_rev == req_rev && current_mode == req_mode
 }
 
 pub type TableLifecycleView = TableLifecyclePanel;
@@ -157,6 +172,7 @@ impl TableLifecyclePanel {
         let mut panel = Self {
             engine,
             app_state,
+            instance_id: Uuid::new_v4().simple().to_string(),
             focus_handle: cx.focus_handle(),
             was_open: false,
             connection_id,
@@ -169,14 +185,29 @@ impl TableLifecyclePanel {
             col_inputs: Vec::new(),
             idx_inputs: Vec::new(),
             rename_input,
+            preview_revision: 0,
             preview_editor: None,
             preview_statements: Vec::new(),
             busy: false,
             error_message: None,
             _subs: vec![app_state_sub, lang_sub],
         };
+        panel.sync_local_modal_guard(cx);
         panel.rebuild_create_inputs(window, cx);
         panel
+    }
+
+    fn sync_local_modal_guard(&self, cx: &mut Context<Self>) {
+        let key = format!("table-lifecycle:{}", self.instance_id);
+        let active = self.open;
+        self.app_state.update(cx, |s, _| {
+            s.set_local_modal_active(key, active);
+        });
+    }
+
+    pub(crate) fn clear_local_modal_guard(&mut self, cx: &mut Context<Self>) {
+        self.open = false;
+        self.sync_local_modal_guard(cx);
     }
 
     fn refresh_input_placeholders(
@@ -226,6 +257,10 @@ impl TableLifecyclePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
+        self.preview_revision = self.preview_revision.wrapping_add(1);
         self.mode = mode;
         self.table_name = table_name.clone();
         self.open = true;
@@ -250,11 +285,17 @@ impl TableLifecyclePanel {
             });
             self.rebuild_create_inputs(window, cx);
         }
+        self.sync_local_modal_guard(cx);
         cx.notify();
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.preview_revision = self.preview_revision.wrapping_add(1);
         self.open = false;
+        self.sync_local_modal_guard(cx);
         cx.emit(TableLifecycleEvent::Closed);
         cx.notify();
     }
@@ -383,6 +424,9 @@ impl TableLifecyclePanel {
     }
 
     fn preview_ddl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let (action, _) = match self.build_action(cx) {
             Ok(a) => a,
             Err(e) => {
@@ -391,6 +435,9 @@ impl TableLifecyclePanel {
                 return;
             }
         };
+        self.preview_revision = self.preview_revision.wrapping_add(1);
+        let rev = self.preview_revision;
+        let req_mode = self.mode;
         self.busy = true;
         self.error_message = None;
         cx.notify();
@@ -400,10 +447,14 @@ impl TableLifecyclePanel {
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let res =
-                run_on_tokio(async move { engine.design.preview_lifecycle(conn_id, &action).await })
-                    .await;
+            let res = run_on_tokio_result(async move {
+                engine.design.preview_lifecycle(conn_id, &action).await
+            })
+            .await;
             update_weak(&weak, cx, |this, window, cx| {
+                if !is_lifecycle_preview_current(this.preview_revision, rev, this.mode, req_mode) {
+                    return;
+                }
                 this.busy = false;
                 match res {
                     Ok(resp) => {
@@ -435,6 +486,9 @@ impl TableLifecyclePanel {
     }
 
     fn execute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let (action, target_name) = match self.build_action(cx) {
             Ok(a) => a,
             Err(e) => {
@@ -444,8 +498,13 @@ impl TableLifecyclePanel {
             }
         };
         let mode = self.mode;
+        self.preview_revision = self.preview_revision.wrapping_add(1);
         self.busy = true;
         self.error_message = None;
+        let guard_key = format!("table-lifecycle-exec:{}", self.instance_id);
+        self.app_state.update(cx, |s, _| {
+            s.set_global_running_guard(guard_key.clone(), true);
+        });
         cx.notify();
 
         let locale = self.app_state.read(cx).locale();
@@ -456,6 +515,7 @@ impl TableLifecyclePanel {
             .cloned();
         let engine = self.engine.clone();
         let app_state = self.app_state.clone();
+        let app_state_guard = self.app_state.clone();
         let conn_id = self.connection_id;
         let schema = self.schema_name.clone();
         let weak = cx.entity().downgrade();
@@ -474,6 +534,9 @@ impl TableLifecyclePanel {
                 )
                 .await;
                 if confirmed.is_none() {
+                    app_state_guard.update(cx, |s, _| {
+                        s.set_global_running_guard(guard_key, false);
+                    });
                     update_weak(&weak, cx, |this, _, cx| {
                         this.busy = false;
                         cx.notify();
@@ -498,6 +561,9 @@ impl TableLifecyclePanel {
             {
                 Ok(c) => c,
                 Err(_) => {
+                    app_state_guard.update(cx, |s, _| {
+                        s.set_global_running_guard(guard_key, false);
+                    });
                     update_weak(&weak, cx, |this, _, cx| {
                         this.busy = false;
                         cx.notify();
@@ -506,7 +572,7 @@ impl TableLifecyclePanel {
                 }
             };
 
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 engine
                     .design
                     .execute_lifecycle(conn_id, &action, prod_confirm.as_deref(), "desktop")
@@ -514,11 +580,15 @@ impl TableLifecyclePanel {
             })
             .await;
 
+            app_state_guard.update(cx, |s, _| {
+                s.set_global_running_guard(guard_key, false);
+            });
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
                 match res {
                     Ok(_) => {
                         this.open = false;
+                        this.sync_local_modal_guard(cx);
                         let status_locale = this.app_state.read(cx).locale();
                         this.app_state.update(cx, |s, cx| {
                             s.set_status(
@@ -565,6 +635,7 @@ impl Render for TableLifecyclePanel {
             (state.tokens(), state.locale())
         };
         let show_comments = supports_column_comments(self.draft.db_type);
+        let is_busy = self.busy;
 
         let title = match self.mode {
             TableLifecycleMode::Create => LifecycleMsg::TitleCreate.get(locale).to_string(),
@@ -584,6 +655,7 @@ impl Render for TableLifecyclePanel {
                 DropdownSelect::new("lc-mode-select")
                     .md()
                     .full_width()
+                    .disabled(self.busy)
                     .locale(locale)
                     .item(
                         DropdownOption::new("lc-tab-create", LifecycleMsg::TabCreate.get(locale))
@@ -717,11 +789,14 @@ impl Render for TableLifecyclePanel {
                                         Some(IconName::Key),
                                         "PK",
                                         is_pk,
-                                        false,
+                                        is_busy,
                                         tokens.warning,
                                         &tokens,
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.busy {
+                                            return;
+                                        }
                                         this.sync_create_inputs(cx);
                                         if let Some(c) =
                                             this.draft.columns.iter_mut().find(|c| c.id == id)
@@ -746,12 +821,12 @@ impl Render for TableLifecyclePanel {
                                             LifecycleMsg::ToggleNotNull.get(locale)
                                         },
                                         !is_null || is_pk,
-                                        is_pk,
+                                        is_pk || is_busy,
                                         tokens.danger,
                                         &tokens,
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if is_pk {
+                                        if is_pk || this.busy {
                                             return;
                                         }
                                         this.sync_create_inputs(cx);
@@ -784,7 +859,11 @@ impl Render for TableLifecyclePanel {
                             div().w(px(28.0)).flex_shrink_0().child(
                                 zql_icon_button(("lc-del-col", id), IconName::Trash)
                                     .tooltip(LifecycleMsg::RemoveColumnTooltip.get(locale))
+                                    .disabled(is_busy)
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.busy {
+                                            return;
+                                        }
                                         this.sync_create_inputs(cx);
                                         this.draft.drop_column(id);
                                         this.col_inputs.retain(|x| x.id != id);
@@ -825,6 +904,7 @@ impl Render for TableLifecyclePanel {
                                     DropdownSelect::new(("lc-idx-type-select", id))
                                         .sm()
                                         .full_width()
+                                        .disabled(is_busy)
                                         .locale(locale)
                                         .item(
                                             DropdownOption::new(
@@ -834,6 +914,9 @@ impl Render for TableLifecyclePanel {
                                             .selected(!is_u)
                                             .on_select(move |_, cx| {
                                                 let _ = w_norm.update(cx, |this, cx| {
+                                                    if this.busy {
+                                                        return;
+                                                    }
                                                     this.sync_create_inputs(cx);
                                                     if let Some(i) = this
                                                         .draft
@@ -856,6 +939,9 @@ impl Render for TableLifecyclePanel {
                                             .tone(DropdownTone::Tinted(tokens.object_routine))
                                             .on_select(move |_, cx| {
                                                 let _ = w_uniq.update(cx, |this, cx| {
+                                                    if this.busy {
+                                                        return;
+                                                    }
                                                     this.sync_create_inputs(cx);
                                                     if let Some(i) = this
                                                         .draft
@@ -880,7 +966,11 @@ impl Render for TableLifecyclePanel {
                             .child(
                                 zql_icon_button(("lc-del-idx", id), IconName::Trash)
                                     .tooltip(LifecycleMsg::RemoveIndexTooltip.get(locale))
+                                    .disabled(is_busy)
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.busy {
+                                            return;
+                                        }
                                         this.sync_create_inputs(cx);
                                         this.draft.drop_index(id);
                                         this.idx_inputs.retain(|x| x.id != id);
@@ -929,7 +1019,11 @@ impl Render for TableLifecyclePanel {
                                         IconName::Plus,
                                         Some(LifecycleMsg::BtnAddColumn.get(locale).into()),
                                     )
+                                    .disabled(is_busy)
                                     .on_click(cx.listener(|this, _, window, cx| {
+                                        if this.busy {
+                                            return;
+                                        }
                                         this.sync_create_inputs(cx);
                                         this.draft.add_column();
                                         this.rebuild_create_inputs(window, cx);
@@ -939,8 +1033,22 @@ impl Render for TableLifecyclePanel {
                                 ),
                                 &tokens,
                             ))
-                            .child(col_head)
-                            .children(col_rows),
+                            .child(
+                                div()
+                                    .id("lc-cols-xscroll")
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_x_scrollbar()
+                                    .child(
+                                        div()
+                                            .min_w(px(if show_comments { 720.0 } else { 580.0 }))
+                                            .w_full()
+                                            .flex()
+                                            .flex_col()
+                                            .child(col_head)
+                                            .children(col_rows),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
@@ -955,7 +1063,11 @@ impl Render for TableLifecyclePanel {
                                         IconName::Plus,
                                         Some(LifecycleMsg::BtnAddIndex.get(locale).into()),
                                     )
+                                    .disabled(is_busy)
                                     .on_click(cx.listener(|this, _, window, cx| {
+                                        if this.busy {
+                                            return;
+                                        }
                                         this.sync_create_inputs(cx);
                                         this.draft.add_index();
                                         this.rebuild_create_inputs(window, cx);
@@ -1159,6 +1271,7 @@ impl Render for TableLifecyclePanel {
             .icon(IconName::Eye)
             .label(LifecycleMsg::BtnPreviewDdl.get(locale))
             .loading(self.busy)
+            .disabled(self.busy)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.preview_ddl(window, cx);
             }))
@@ -1172,6 +1285,7 @@ impl Render for TableLifecyclePanel {
                 Button::new("lc-cancel-btn")
                     .ghost()
                     .label(CommonMsg::Cancel.get(locale))
+                    .disabled(self.busy)
                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
             )
             .child(
@@ -1189,6 +1303,7 @@ impl Render for TableLifecyclePanel {
                         TableLifecycleMode::Drop => LifecycleMsg::BtnExecDrop.get(locale),
                     })
                     .loading(self.busy)
+                    .disabled(self.busy)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.execute(window, cx);
                     })),
@@ -1212,5 +1327,32 @@ impl Render for TableLifecyclePanel {
             }))
             .render(window, &tokens)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p2_10_lifecycle_preview_guard_requires_matching_revision_and_mode() {
+        assert!(is_lifecycle_preview_current(
+            1,
+            1,
+            TableLifecycleMode::Create,
+            TableLifecycleMode::Create
+        ));
+        assert!(!is_lifecycle_preview_current(
+            2,
+            1,
+            TableLifecycleMode::Create,
+            TableLifecycleMode::Create
+        ));
+        assert!(!is_lifecycle_preview_current(
+            1,
+            1,
+            TableLifecycleMode::Drop,
+            TableLifecycleMode::Create
+        ));
     }
 }

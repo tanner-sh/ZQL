@@ -29,21 +29,20 @@ use zql_core::{
     CellRows, CellValue, DbType, ErrorCode, FilterLogic, FilterOperator, MultiSqlResult,
     ResultColumn, SortDirection, SqlResult, StatusKind, TableFilterRule, TableQuery, TableSortRule,
     WorkspaceStatus,
-    sql_export::{
-        format_csv, format_json, format_markdown, format_sql_inserts, format_sql_inserts_for_db,
-    },
+    sql_export::{format_csv, format_json, format_markdown, format_sql_inserts_quoted},
 };
 use zql_engine::{
     DataChangeBatch, EngineHub, ExplainResponse, RowUpdateChange, SqlStatementResult,
 };
 use zql_ui_shell::{
     AppState, BADGE_HEIGHT, CONTROL_SM, CellViewerRequest, ConflictCellDisplay, ConflictColumnRow,
-    ConflictModalSpec, ConfirmationPrompt, DropdownOption, DropdownSelect, DropdownTone,
-    ErrorBanner, FONT_GRID, FONT_LG, FONT_SM, FONT_XS, ICON_LG, ICON_SM, ICON_XS,
-    OverlayCloseCallback, PanelLoading, ROW_GRID, ROW_LIST, SPACE_2XL, SPACE_2XS, SPACE_LG,
-    SPACE_MD, SPACE_SM, SPACE_XS, SegmentedControl, SegmentedOption, SegmentedTone, ThemeTokens,
-    WorkbenchEvent, classify_conflict_column, hairline_v, null_pill, render_conflict_modal_for,
-    status_dot, sub_toolbar, tinted_badge, workspace_footer_bar, zql_icon_button,
+    ConflictModalSpec, ConfirmationPrompt, DocumentTabId, DropdownOption, DropdownSelect,
+    DropdownTone, ErrorBanner, FONT_GRID, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_LG, ICON_SM,
+    ICON_XS, MODAL_FORM_WIDTH, ModalShell, OverlayCloseCallback, PanelLoading, ROW_GRID, ROW_LIST,
+    SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl,
+    SegmentedOption, SegmentedTone, ThemeTokens, WorkbenchEvent, classify_conflict_column,
+    hairline_v, inline_feedback_banner, null_pill, render_conflict_modal_for, status_dot,
+    sub_toolbar, tinted_badge, workspace_footer_bar, zql_icon_button,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -62,6 +61,24 @@ pub type ToggleRowCallback = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
 pub type ToggleAllRowsCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type CellMouseDownCallback =
     Rc<dyn Fn(usize, usize, bool, usize, Point<Pixels>, &mut Window, &mut App)>;
+pub type StageCellCallback = Rc<dyn Fn(usize, usize, CellValue, &mut Window, &mut App)>;
+pub type BatchSetNullCallback = Rc<dyn Fn(Vec<usize>, usize, &mut Window, &mut App)>;
+pub type UndoCellEditCallback = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
+
+/// Outcome of staging a single inline cell edit on [`SqlResultTableDelegate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageEditOutcome {
+    Staged,
+    RevertedToOriginal,
+    BlockedNotNull,
+    BlockedOracleEmptyOnNotNull,
+    BlockedNotEditable,
+    StagedOracleEmptyHint,
+}
+
+fn is_oracle_empty_as_null(db_type: Option<DbType>) -> bool {
+    db_type.is_some_and(|dt| dt.is_oracle_family())
+}
 
 pub const SQL_PAGE_SIZE_PRESETS: &[usize] = &[100, 200, 500, 1000, 2000, 5000];
 const RESULT_LEAD_COL_WIDTH: f32 = 52.0;
@@ -177,11 +194,9 @@ pub fn format_selection_for_copy(
             .trim_end_matches('\n')
             .to_string(),
         ResultCopyFormat::InsertSql => {
-            let sql = match db_type {
-                Some(db) => format_sql_inserts_for_db(db, target_table, columns, rows),
-                None => format_sql_inserts(target_table, columns, rows),
-            };
-            sql.trim_end_matches('\n').to_string()
+            format_sql_inserts_quoted(db_type, target_table, columns, rows)
+                .trim_end_matches('\n')
+                .to_string()
         }
         ResultCopyFormat::Csv => String::from_utf8_lossy(&format_csv(columns, rows, false))
             .trim_end_matches(['\r', '\n'])
@@ -645,8 +660,10 @@ pub fn parse_edited_cell_value(raw: &str, original: Option<&CellValue>) -> CellV
         Some(CellValue::Float(_)) => raw
             .trim()
             .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
             .map(CellValue::Float)
-            .unwrap_or_else(|_| CellValue::from_string(raw)),
+            .unwrap_or_else(|| CellValue::from_string(raw)),
         Some(CellValue::Bool(_)) => match raw.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => CellValue::Bool(true),
             "false" | "0" | "no" | "off" => CellValue::Bool(false),
@@ -760,6 +777,8 @@ pub struct SqlResultTableDelegate {
     pub backing: Option<Arc<SqlResult>>,
     pub visible_indices: Vec<usize>,
     pub edit_table: Option<String>,
+    pub db_type: Option<DbType>,
+    pub committing: bool,
     pub pageable: bool,
     pub editable: bool,
     pub pending_edits: HashMap<(usize, usize), CellValue>,
@@ -784,6 +803,9 @@ pub struct SqlResultTableDelegate {
     pub on_toggle_row: Option<ToggleRowCallback>,
     pub on_toggle_all_rows: Option<ToggleAllRowsCallback>,
     pub on_cell_mouse_down: Option<CellMouseDownCallback>,
+    pub on_stage_cell: Option<StageCellCallback>,
+    pub on_batch_set_null: Option<BatchSetNullCallback>,
+    pub on_undo_cell_edit: Option<UndoCellEditCallback>,
     pub tokens: ThemeTokens,
     pub locale: Locale,
 }
@@ -817,6 +839,8 @@ impl SqlResultTableDelegate {
             backing: None,
             visible_indices: Vec::new(),
             edit_table: None,
+            db_type: None,
+            committing: false,
             pageable: false,
             editable: false,
             pending_edits: HashMap::new(),
@@ -837,9 +861,33 @@ impl SqlResultTableDelegate {
             on_toggle_row: None,
             on_toggle_all_rows: None,
             on_cell_mouse_down: None,
+            on_stage_cell: None,
+            on_batch_set_null: None,
+            on_undo_cell_edit: None,
             tokens,
             locale: current_locale(),
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.columns.clear();
+        self.col_initial_widths.clear();
+        self.backing = None;
+        self.visible_indices.clear();
+        self.edit_table = None;
+        self.pageable = false;
+        self.editable = false;
+        self.pending_edits.clear();
+        self.editing_row = None;
+        self.editing_focus_col = None;
+        self.row_edit_inputs.clear();
+        self.filter_text.clear();
+        self.column_filters.clear();
+        self.sort_col = None;
+        self.active_cell = None;
+        self.cell_range = None;
+        self.selected_raw_rows.clear();
+        self.selection_anchor = None;
     }
 
     #[inline]
@@ -971,15 +1019,50 @@ impl SqlResultTableDelegate {
     }
 
     pub fn can_edit_cell(&self, raw_row: usize, data_col: usize) -> bool {
-        self.editable
+        !self.committing
+            && self.editable
             && self.row_has_locator(raw_row)
             && self.columns.get(data_col).is_some_and(|c| c.editable)
     }
 
     pub fn can_edit_row(&self, raw_row: usize) -> bool {
-        self.editable
+        !self.committing
+            && self.editable
             && self.row_has_locator(raw_row)
             && self.columns.iter().any(|c| c.editable)
+    }
+
+    /// Stage a cell edit while enforcing `committing`, `NOT NULL`, Oracle empty-string semantics,
+    /// and revert-to-original deduplication (`P2-8`, `P-10`).
+    pub fn stage_edit(
+        &mut self,
+        raw_row: usize,
+        data_col: usize,
+        val: CellValue,
+    ) -> StageEditOutcome {
+        if !self.can_edit_cell(raw_row, data_col) {
+            return StageEditOutcome::BlockedNotEditable;
+        }
+        let col_nullable = self.columns.get(data_col).is_none_or(|c| c.nullable);
+        if val.is_null() && !col_nullable {
+            return StageEditOutcome::BlockedNotNull;
+        }
+        let oracle_empty = matches!(&val, CellValue::String(s) if s.is_empty())
+            && is_oracle_empty_as_null(self.db_type);
+        if oracle_empty && !col_nullable {
+            return StageEditOutcome::BlockedOracleEmptyOnNotNull;
+        }
+        let orig = self.rows().get(raw_row).and_then(|r| r.get(data_col));
+        if orig == Some(&val) {
+            self.pending_edits.remove(&(raw_row, data_col));
+            return StageEditOutcome::RevertedToOriginal;
+        }
+        self.pending_edits.insert((raw_row, data_col), val);
+        if oracle_empty {
+            StageEditOutcome::StagedOracleEmptyHint
+        } else {
+            StageEditOutcome::Staged
+        }
     }
 
     pub fn rebuild_visible(&mut self) {
@@ -1902,6 +1985,12 @@ impl TableDelegate for SqlResultTableDelegate {
                     .filter(|&(rc, cc)| rc > 1 || cc > 1);
                 let on_view = del.on_request_view_cell.clone();
                 let on_edit = del.on_request_edit_cell.clone();
+                let on_stage = del.on_stage_cell.clone();
+                let on_batch_null = del.on_batch_set_null.clone();
+                let on_undo = del.on_undo_cell_edit.clone();
+                let db_type = del.db_type;
+                let col_nullable = del.columns.get(data_col).is_none_or(|c| c.nullable);
+                let oracle_empty_blocked = is_oracle_empty_as_null(db_type) && !col_nullable;
                 let can_edit_row = del.can_edit_row(raw_row);
                 let can_edit_cell = del.can_edit_cell(raw_row, data_col);
                 let has_pending_cell = del.pending_edits.contains_key(&(raw_row, data_col));
@@ -2015,7 +2104,7 @@ impl TableDelegate for SqlResultTableDelegate {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     format_selection_for_copy(
                                         ResultCopyFormat::InsertSql,
-                                        None,
+                                        db_type,
                                         &sel_tbl,
                                         &c4,
                                         &r4,
@@ -2049,7 +2138,8 @@ impl TableDelegate for SqlResultTableDelegate {
                         PopupMenuItem::new(ResultGridMsg::CtxCopyRowInsert.get(locale))
                             .icon(IconName::FileCode)
                             .on_click(move |_, _, cx| {
-                                let sql = format_sql_inserts(
+                                let sql = format_sql_inserts_quoted(
+                                    db_type,
                                     &tbl_row_ins,
                                     &cols_row_ins,
                                     std::slice::from_ref(&t_row_ins),
@@ -2128,7 +2218,12 @@ impl TableDelegate for SqlResultTableDelegate {
                                     })
                                     .collect();
                                 cx.write_to_clipboard(ClipboardItem::new_string(
-                                    format_sql_inserts(&tbl_sel_ins, &cols_sel_ins, &vals),
+                                    format_sql_inserts_quoted(
+                                        db_type,
+                                        &tbl_sel_ins,
+                                        &cols_sel_ins,
+                                        &vals,
+                                    ),
                                 ));
                             }),
                         );
@@ -2170,22 +2265,28 @@ impl TableDelegate for SqlResultTableDelegate {
 
                 if can_edit_cell {
                     let t_null = table_ent.clone();
+                    let on_stage_null = on_stage.clone();
                     menu = menu.item(
                         PopupMenuItem::new(ResultGridMsg::CtxSetNull.get(locale))
                             .icon(IconName::CircleSlash)
-                            .on_click(move |_, _, cx| {
-                                t_null.update(cx, |st, cx| {
-                                    st.delegate_mut()
-                                        .pending_edits
-                                        .insert((raw_row, data_col), CellValue::Null);
-                                    st.refresh(cx);
-                                });
+                            .disabled(!col_nullable)
+                            .on_click(move |_, window, cx| {
+                                if let Some(ref cb) = on_stage_null {
+                                    cb(raw_row, data_col, CellValue::Null, window, cx);
+                                } else {
+                                    t_null.update(cx, |st, cx| {
+                                        st.delegate_mut()
+                                            .stage_edit(raw_row, data_col, CellValue::Null);
+                                        st.refresh(cx);
+                                    });
+                                }
                             }),
                     );
 
                     if selected_count > 1 && row_in_selection {
                         let t_batch_null = table_ent.clone();
                         let batch_rows = selected_raw.clone();
+                        let on_batch_cb = on_batch_null.clone();
                         menu = menu.item(
                             PopupMenuItem::new(i18n_grid::format_ctx_batch_set_null(
                                 selected_count,
@@ -2193,48 +2294,70 @@ impl TableDelegate for SqlResultTableDelegate {
                                 locale,
                             ))
                             .icon(IconName::CircleSlash)
-                            .on_click(move |_, _, cx| {
-                                t_batch_null.update(cx, |st, cx| {
-                                    for &r in &batch_rows {
-                                        if st.delegate().can_edit_cell(r, data_col) {
+                            .disabled(!col_nullable)
+                            .on_click(move |_, window, cx| {
+                                if let Some(ref cb) = on_batch_cb {
+                                    cb(batch_rows.clone(), data_col, window, cx);
+                                } else {
+                                    t_batch_null.update(cx, |st, cx| {
+                                        for &r in &batch_rows {
                                             st.delegate_mut()
-                                                .pending_edits
-                                                .insert((r, data_col), CellValue::Null);
+                                                .stage_edit(r, data_col, CellValue::Null);
                                         }
-                                    }
-                                    st.refresh(cx);
-                                });
+                                        st.refresh(cx);
+                                    });
+                                }
                             }),
                         );
                     }
 
                     let t_empty = table_ent.clone();
+                    let on_stage_empty = on_stage.clone();
                     menu = menu.item(
                         PopupMenuItem::new(ResultGridMsg::CtxSetEmptyString.get(locale))
                             .icon(IconName::Minus)
-                            .on_click(move |_, _, cx| {
-                                t_empty.update(cx, |st, cx| {
-                                    st.delegate_mut().pending_edits.insert(
-                                        (raw_row, data_col),
+                            .disabled(oracle_empty_blocked)
+                            .on_click(move |_, window, cx| {
+                                if let Some(ref cb) = on_stage_empty {
+                                    cb(
+                                        raw_row,
+                                        data_col,
                                         CellValue::from_string(""),
+                                        window,
+                                        cx,
                                     );
-                                    st.refresh(cx);
-                                });
+                                } else {
+                                    t_empty.update(cx, |st, cx| {
+                                        st.delegate_mut().stage_edit(
+                                            raw_row,
+                                            data_col,
+                                            CellValue::from_string(""),
+                                        );
+                                        st.refresh(cx);
+                                    });
+                                }
                             }),
                     );
 
                     if has_pending_cell {
                         let t_undo = table_ent.clone();
+                        let on_undo_cb = on_undo.clone();
                         menu = menu.item(
                             PopupMenuItem::new(ResultGridMsg::CtxUndoCellEdit.get(locale))
                                 .icon(IconName::Undo2)
-                                .on_click(move |_, _, cx| {
-                                    t_undo.update(cx, |st, cx| {
-                                        st.delegate_mut()
-                                            .pending_edits
-                                            .remove(&(raw_row, data_col));
-                                        st.refresh(cx);
-                                    });
+                                .on_click(move |_, window, cx| {
+                                    if let Some(ref cb) = on_undo_cb {
+                                        cb(raw_row, data_col, window, cx);
+                                    } else {
+                                        t_undo.update(cx, |st, cx| {
+                                            if !st.delegate().committing {
+                                                st.delegate_mut()
+                                                    .pending_edits
+                                                    .remove(&(raw_row, data_col));
+                                                st.refresh(cx);
+                                            }
+                                        });
+                                    }
                                 }),
                         );
                     }
@@ -2338,6 +2461,23 @@ impl SearchableListItem for FilterOpSelectItem {
     }
 }
 
+struct PreparedCommitBatch {
+    batch: DataChangeBatch,
+    pending: InlineEdits,
+    edit_schema: Option<String>,
+    table_name: String,
+    col_names: Vec<String>,
+}
+
+/// State for the inline result-grid pre-commit SQL preview & confirmation modal (`P-10`).
+#[derive(Clone, Debug)]
+pub struct ResultCommitPreviewState {
+    pub statements: Vec<String>,
+    pub update_count: usize,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
 /// State for the inline result-grid concurrent edit conflict comparison modal.
 #[derive(Clone, Debug)]
 pub struct ResultConflictState {
@@ -2352,8 +2492,11 @@ pub struct ResultConflictState {
 /// pushdown/local paging, per-column independent operator filters, top-level cell viewer trigger,
 /// inline cell editing & commit, stale-result Retry banner, and on-demand `ExplainInsightsView`.
 pub struct ResultGridView {
+    tab_id: Option<DocumentTabId>,
     engine: Arc<EngineHub>,
     app_state: Entity<AppState>,
+    conflict_overlay_key: String,
+    preview_overlay_key: String,
     table_state: Entity<TableState<SqlResultTableDelegate>>,
     filter_input: Entity<InputState>,
     // Per-column independent filter builder state
@@ -2367,6 +2510,14 @@ pub struct ResultGridView {
     conflict_focus: FocusHandle,
     conflict_focused: bool,
     pub conflict_modal: Option<ResultConflictState>,
+    preview_focus: FocusHandle,
+    preview_focused: bool,
+    preview_generation: u64,
+    pub preview_modal: Option<ResultCommitPreviewState>,
+    /// Monotonic version counter + cached `(data_version, active_result_idx, data_col, num_count, num_sum)`
+    /// avoiding O(N) `res.rows` scans on every render frame (`P2-4`).
+    data_version: u64,
+    col_stats_cache: Option<(u64, usize, usize, usize, f64)>,
     /// Currently open inline row editor target (`raw_row`), editable columns, inputs and snapshots.
     pub editing_row: Option<usize>,
     row_edit_cols: Vec<usize>,
@@ -2397,6 +2548,9 @@ pub struct ResultGridView {
     autoscroll_loop_running: bool,
     last_drag_pos: Option<Point<Pixels>>,
     pub on_retry: Option<RetryCallback>,
+    /// Safe reload callback for conflict modal "Discard & Reload Latest" — reloads the original
+    /// query bound to the active result rather than running arbitrary SQL under the editor cursor (`P2-8`).
+    pub on_reload_result: Option<RetryCallback>,
     pub on_page: Option<PageCallback>,
     pub on_page_size_change: Option<PageSizeCallback>,
     pub on_export: Option<ExportCallback>,
@@ -2416,6 +2570,8 @@ impl ResultGridView {
             let s = app_state.read(cx);
             (s.tokens(), s.locale(), s.sql_page_size.clamp(1, 10_000))
         };
+        let conflict_overlay_key = format!("sql-conflict:{:?}", cx.entity_id());
+        let preview_overlay_key = format!("sql-preview:{:?}", cx.entity_id());
         let this_weak = cx.weak_entity();
         let table_state = cx.new(|cx| {
             let mut delegate = SqlResultTableDelegate::empty(tokens);
@@ -2471,6 +2627,33 @@ impl ResultGridView {
                     });
                 },
             ));
+            let w_stage = this_weak.clone();
+            delegate.on_stage_cell = Some(Rc::new(move |raw_row, data_col, val, window, cx| {
+                let grid = w_stage.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = grid.update(cx, |this, cx| {
+                        this.stage_cell_value(raw_row, data_col, val, cx);
+                    });
+                });
+            }));
+            let w_batch_null = this_weak.clone();
+            delegate.on_batch_set_null = Some(Rc::new(move |rows, data_col, window, cx| {
+                let grid = w_batch_null.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = grid.update(cx, |this, cx| {
+                        this.stage_batch_set_null(rows, data_col, cx);
+                    });
+                });
+            }));
+            let w_undo = this_weak.clone();
+            delegate.on_undo_cell_edit = Some(Rc::new(move |raw_row, data_col, window, cx| {
+                let grid = w_undo.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = grid.update(cx, |this, cx| {
+                        this.undo_cell_edit(raw_row, data_col, cx);
+                    });
+                });
+            }));
             TableState::new(delegate, window, cx)
                 .col_resizable(true)
                 .sortable(true)
@@ -2660,26 +2843,34 @@ impl ResultGridView {
         );
         let mut last_observed = {
             let s = app_state.read(cx);
-            (s.theme_mode, s.locale(), s.sql_page_size)
+            (s.theme_mode, s.locale(), s.sql_page_size, None::<DbType>)
         };
         let app_obs = cx.observe(&app_state, move |this, state, cx| {
-            let (theme_mode, tokens, locale, pref_psz) = {
+            let (theme_mode, tokens, locale, pref_psz, db_type) = {
                 let s = state.read(cx);
-                (s.theme_mode, s.tokens(), s.locale(), s.sql_page_size)
+                (
+                    s.theme_mode,
+                    s.tokens(),
+                    s.locale(),
+                    s.sql_page_size,
+                    s.connection_by_id(this.connection_id).map(|c| c.db_type),
+                )
             };
-            let next_obs = (theme_mode, locale, pref_psz);
+            let next_obs = (theme_mode, locale, pref_psz, db_type);
             if next_obs == last_observed {
                 return;
             }
-            let appearance_changed =
-                theme_mode != last_observed.0 || locale != last_observed.1;
+            let delegate_changed = theme_mode != last_observed.0
+                || locale != last_observed.1
+                || db_type != last_observed.3;
             last_observed = next_obs;
             this.configured_page_size = pref_psz;
-            if appearance_changed {
+            if delegate_changed {
                 this.table_state.update(cx, |st, cx| {
                     let del = st.delegate_mut();
                     del.tokens = tokens;
                     del.locale = locale;
+                    del.db_type = db_type;
                     cx.notify();
                 });
             }
@@ -2687,8 +2878,11 @@ impl ResultGridView {
         });
 
         Self {
+            tab_id: None,
             engine,
             app_state,
+            conflict_overlay_key,
+            preview_overlay_key,
             table_state,
             filter_input,
             show_filter_builder: false,
@@ -2701,6 +2895,12 @@ impl ResultGridView {
             conflict_focus: cx.focus_handle(),
             conflict_focused: false,
             conflict_modal: None,
+            preview_focus: cx.focus_handle(),
+            preview_focused: false,
+            preview_generation: 0,
+            preview_modal: None,
+            data_version: 0,
+            col_stats_cache: None,
             editing_row: None,
             row_edit_cols: Vec::new(),
             row_edit_inputs: HashMap::new(),
@@ -2729,6 +2929,7 @@ impl ResultGridView {
             autoscroll_loop_running: false,
             last_drag_pos: None,
             on_retry: None,
+            on_reload_result: None,
             on_page: None,
             on_page_size_change: None,
             on_export: None,
@@ -2745,6 +2946,131 @@ impl ResultGridView {
                 app_obs,
             ],
         }
+    }
+
+    pub fn with_tab_id(mut self, tab_id: DocumentTabId) -> Self {
+        self.tab_id = Some(tab_id);
+        self
+    }
+
+    pub fn set_tab_id(&mut self, tab_id: DocumentTabId) {
+        self.tab_id = Some(tab_id);
+    }
+
+    pub fn has_open_modal(&self) -> bool {
+        self.conflict_modal.is_some() || self.preview_modal.is_some()
+    }
+
+    pub fn close_modals(&mut self, cx: &mut Context<Self>) {
+        self.set_conflict_modal(None, cx);
+        self.set_preview_modal(None, cx);
+    }
+
+    fn set_conflict_modal(
+        &mut self,
+        next: Option<ResultConflictState>,
+        cx: &mut Context<Self>,
+    ) {
+        let active = next.is_some();
+        self.conflict_modal = next;
+        if !active {
+            self.conflict_focused = false;
+        }
+        let key = self.conflict_overlay_key.clone();
+        self.app_state.update(cx, |s, _| {
+            s.set_local_modal_active(key, active);
+        });
+    }
+
+    fn set_preview_modal(
+        &mut self,
+        next: Option<ResultCommitPreviewState>,
+        cx: &mut Context<Self>,
+    ) {
+        let active = next.is_some();
+        self.preview_modal = next;
+        if !active {
+            self.preview_focused = false;
+            self.preview_generation = self.preview_generation.wrapping_add(1);
+        }
+        let key = self.preview_overlay_key.clone();
+        self.app_state.update(cx, |s, _| {
+            s.set_local_modal_active(key, active);
+        });
+    }
+
+    fn set_committing(&mut self, committing: bool, cx: &mut Context<Self>) {
+        self.committing = committing;
+        self.table_state.update(cx, |st, _| {
+            st.delegate_mut().committing = committing;
+        });
+    }
+
+    fn bump_data_version(&mut self) {
+        self.data_version = self.data_version.wrapping_add(1);
+        self.col_stats_cache = None;
+    }
+
+    /// Cached per-column numeric statistics `(count, sum)` keyed by `(data_version, active_result_idx, data_col)`
+    /// so `Render::render` never rescans all `res.rows` on every frame (`P2-4`).
+    fn cached_col_numeric_stats(&mut self, data_col: usize, res: &SqlResult) -> (usize, f64) {
+        if let Some((ver, ridx, col, cnt, sum)) = self.col_stats_cache
+            && ver == self.data_version
+            && ridx == self.active_result_idx
+            && col == data_col
+        {
+            return (cnt, sum);
+        }
+        let mut num_count = 0usize;
+        let mut num_sum = 0.0f64;
+        for row in &res.rows {
+            if let Some(cell) = row.get(data_col) {
+                match cell {
+                    CellValue::Int(n) => {
+                        num_count += 1;
+                        num_sum += *n as f64;
+                    }
+                    CellValue::Float(f) if f.is_finite() => {
+                        num_count += 1;
+                        num_sum += *f;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.col_stats_cache = Some((
+            self.data_version,
+            self.active_result_idx,
+            data_col,
+            num_count,
+            num_sum,
+        ));
+        (num_count, num_sum)
+    }
+
+    /// Clear all results, script logs, EXPLAIN output, stale errors, and inline edit state
+    /// (called when the owning SQL tab switches to a different connection, `P1-4` / `UI-06`).
+    pub fn clear_results(&mut self, cx: &mut Context<Self>) {
+        self.stale_error = None;
+        self.loading = false;
+        self.explain_loading = false;
+        self.clear_row_edit_state(cx);
+        self.set_conflict_modal(None, cx);
+        self.set_preview_modal(None, cx);
+        self.results.clear();
+        self.result_labels.clear();
+        self.result_sqls.clear();
+        self.result_shared_elapsed.clear();
+        self.script_log.clear();
+        self.active_result_idx = 0;
+        self.sub_tab = ResultSubTab::Grid;
+        self.explain_view.update(cx, |v, cx| v.set_response(None, cx));
+        self.table_state.update(cx, |st, cx| {
+            st.delegate_mut().clear();
+            st.refresh(cx);
+        });
+        self.bump_data_version();
+        cx.notify();
     }
 
     pub fn has_pending_edits(&self, cx: &App) -> bool {
@@ -3416,13 +3742,11 @@ impl ResultGridView {
             return;
         }
         let count = rows.len();
+        let db_type = self.connection_db_type(cx);
         let sql = {
             let del = self.table_state.read(cx).delegate();
-            format_sql_inserts(
-                del.edit_table.as_deref().unwrap_or("query_result"),
-                &del.columns,
-                &rows,
-            )
+            let target_table = resolve_copy_insert_table(del.edit_table.as_deref(), &del.columns);
+            format_sql_inserts_quoted(db_type, &target_table, &del.columns, &rows)
         };
         cx.write_to_clipboard(ClipboardItem::new_string(sql));
         self.app_state.update(cx, |s, cx| {
@@ -3599,6 +3923,9 @@ impl ResultGridView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.committing || self.loading {
+            return;
+        }
         if self.editing_row == Some(raw_row) {
             if let Some(inp) = self.row_edit_inputs.get(&target_col).cloned() {
                 self.editing_focus_col = Some(target_col);
@@ -3746,8 +4073,15 @@ impl ResultGridView {
     }
 
     pub fn apply_inline_row_edit(&mut self, cx: &mut Context<Self>) {
+        let _ = self.apply_inline_row_edit_checked(cx);
+    }
+
+    /// Flush active inline row edit inputs into `pending_edits`. Returns `false` if any modified
+    /// cell was rejected by `NOT NULL` or Oracle-family empty-string rules (so callers such as
+    /// `request_commit_preview` abort instead of opening a misleading preview).
+    fn apply_inline_row_edit_checked(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(raw_row) = self.editing_row else {
-            return;
+            return true;
         };
         let mut staged: Vec<(usize, CellValue)> = Vec::new();
         for &col_ix in &self.row_edit_cols {
@@ -3772,25 +4106,44 @@ impl ResultGridView {
             let parsed = parse_edited_cell_value(&raw_text, orig.as_ref());
             staged.push((col_ix, parsed));
         }
-        self.clear_row_edit_state(cx);
+        let mut rejected = false;
         if !staged.is_empty() {
+            let mut oracle_hint = false;
+            let mut oracle_not_null_err = false;
+            let mut not_null_err = false;
             self.table_state.update(cx, |st, cx| {
                 let del = st.delegate_mut();
                 for (col_ix, parsed) in staged {
-                    let orig = del
-                        .rows()
-                        .get(raw_row)
-                        .and_then(|r| r.get(col_ix));
-                    if orig == Some(&parsed) {
-                        del.pending_edits.remove(&(raw_row, col_ix));
-                    } else {
-                        del.pending_edits.insert((raw_row, col_ix), parsed);
+                    match del.stage_edit(raw_row, col_ix, parsed) {
+                        StageEditOutcome::StagedOracleEmptyHint => oracle_hint = true,
+                        StageEditOutcome::BlockedOracleEmptyOnNotNull => {
+                            oracle_not_null_err = true;
+                        }
+                        StageEditOutcome::BlockedNotNull => not_null_err = true,
+                        _ => {}
                     }
                 }
                 st.refresh(cx);
             });
+            rejected = oracle_not_null_err || not_null_err;
+            self.report_stage_outcome_status(
+                if oracle_not_null_err {
+                    StageEditOutcome::BlockedOracleEmptyOnNotNull
+                } else if not_null_err {
+                    StageEditOutcome::BlockedNotNull
+                } else if oracle_hint {
+                    StageEditOutcome::StagedOracleEmptyHint
+                } else {
+                    StageEditOutcome::Staged
+                },
+                cx,
+            );
+        }
+        if !rejected {
+            self.clear_row_edit_state(cx);
         }
         cx.notify();
+        !rejected
     }
 
     pub fn cancel_inline_row_edit(&mut self, cx: &mut Context<Self>) {
@@ -3832,6 +4185,37 @@ impl ResultGridView {
         cx.notify();
     }
 
+    fn report_stage_outcome_status(&self, outcome: StageEditOutcome, cx: &mut Context<Self>) {
+        let msg = match outcome {
+            StageEditOutcome::BlockedNotNull => Some((
+                StatusKind::Error,
+                ResultGridMsg::NotNullCannotSetNull,
+            )),
+            StageEditOutcome::BlockedOracleEmptyOnNotNull => Some((
+                StatusKind::Error,
+                ResultGridMsg::OracleEmptyStringNotNullError,
+            )),
+            StageEditOutcome::StagedOracleEmptyHint => Some((
+                StatusKind::Info,
+                ResultGridMsg::OracleEmptyStringHint,
+            )),
+            _ => None,
+        };
+        if let Some((kind, msg_key)) = msg {
+            self.app_state.update(cx, |s, cx| {
+                let locale = s.locale();
+                s.set_status(
+                    WorkspaceStatus {
+                        kind,
+                        text: msg_key.get(locale).into(),
+                        detail: None,
+                    },
+                    cx,
+                );
+            });
+        }
+    }
+
     pub fn stage_cell_value(
         &mut self,
         raw_row: usize,
@@ -3839,11 +4223,61 @@ impl ResultGridView {
         val: CellValue,
         cx: &mut Context<Self>,
     ) {
+        if self.committing || self.loading {
+            return;
+        }
+        self.clear_row_edit_state(cx);
+        let outcome = self.table_state.update(cx, |st, cx| {
+            let res = st.delegate_mut().stage_edit(raw_row, data_col, val);
+            st.refresh(cx);
+            res
+        });
+        self.report_stage_outcome_status(outcome, cx);
+        cx.notify();
+    }
+
+    pub fn stage_batch_set_null(
+        &mut self,
+        rows: Vec<usize>,
+        data_col: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.committing || self.loading {
+            return;
+        }
+        self.clear_row_edit_state(cx);
+        let mut blocked_not_null = false;
+        self.table_state.update(cx, |st, cx| {
+            for r in rows {
+                if st.delegate_mut().stage_edit(r, data_col, CellValue::Null)
+                    == StageEditOutcome::BlockedNotNull
+                {
+                    blocked_not_null = true;
+                    break;
+                }
+            }
+            st.refresh(cx);
+        });
+        if blocked_not_null {
+            self.report_stage_outcome_status(StageEditOutcome::BlockedNotNull, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn undo_cell_edit(
+        &mut self,
+        raw_row: usize,
+        data_col: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.committing || self.loading {
+            return;
+        }
         self.clear_row_edit_state(cx);
         self.table_state.update(cx, |st, cx| {
             st.delegate_mut()
                 .pending_edits
-                .insert((raw_row, data_col), val);
+                .remove(&(raw_row, data_col));
             st.refresh(cx);
         });
         cx.notify();
@@ -4009,39 +4443,61 @@ impl ResultGridView {
     }
 
     fn sync_active_result_to_views(&mut self, preserve_query: bool, cx: &mut Context<Self>) {
-        let tokens = self.app_state.read(cx).tokens();
+        let (tokens, db_type) = {
+            let s = self.app_state.read(cx);
+            (
+                s.tokens(),
+                s.connection_by_id(self.connection_id).map(|c| c.db_type),
+            )
+        };
+        self.bump_data_version();
         if let Some(res) = self.active_result_arc() {
             self.table_state.update(cx, |st, cx| {
-                st.delegate_mut()
-                    .load_shared(res, tokens, preserve_query);
+                let del = st.delegate_mut();
+                del.db_type = db_type;
+                del.committing = self.committing;
+                del.load_shared(res, tokens, preserve_query);
                 st.refresh(cx);
             });
         }
     }
 
-    fn commit_inline_edits(&mut self, cx: &mut Context<Self>) {
-        self.commit_inline_edits_with_confirm(None, cx);
+    fn sync_active_result_tab_status(&self, cx: &mut Context<Self>) {
+        let Some(ref tid) = self.tab_id else {
+            return;
+        };
+        let Some(res) = self.active_result() else {
+            return;
+        };
+        let rows = res.rows.len();
+        let elapsed_ms = res.elapsed_ms;
+        let tid = tid.clone();
+        self.app_state.update(cx, |s, cx| {
+            let locale = s.locale();
+            s.set_tab_status(
+                &tid,
+                WorkspaceStatus {
+                    kind: StatusKind::Success,
+                    text: i18n_grid::format_tab_result_status(rows, elapsed_ms, locale),
+                    detail: None,
+                },
+                cx,
+            );
+        });
     }
 
-    fn commit_inline_edits_with_confirm(
+    fn build_pending_change_batch(
         &mut self,
         prod_confirm: Option<String>,
         cx: &mut Context<Self>,
-    ) {
-        if self.committing || self.loading {
-            return;
-        }
-        let Some(res) = self.active_result_arc() else {
-            return;
-        };
-        let Some(table_name) = res.edit_table.clone() else {
-            return;
-        };
+    ) -> Option<PreparedCommitBatch> {
+        let res = self.active_result_arc()?;
+        let table_name = res.edit_table.clone()?;
         let edit_schema = res.edit_schema.clone().or_else(|| self.schema_name.clone());
         let conn_id = self.connection_id;
         let pending = self.table_state.read(cx).delegate().pending_edits.clone();
         if pending.is_empty() {
-            return;
+            return None;
         }
         let resolve_locator = |rix: usize| -> Option<String> {
             if let Some(Some(loc)) = res.row_locators.get(rix) {
@@ -4059,16 +4515,18 @@ impl ResultGridView {
         let locale = self.app_state.read(cx).locale();
         let mut by_row: HashMap<usize, HashMap<String, CellValue>> = HashMap::new();
         for (&(row_ix, col_ix), val) in &pending {
-            let Some(name) = res.columns.get(col_ix)
+            let Some(name) = res
+                .columns
+                .get(col_ix)
                 .filter(|col| col.editable)
                 .and_then(|col| col.source_column.clone())
             else {
                 self.set_error(ResultGridMsg::UnknownColSourceError.get(locale).into(), cx);
-                return;
+                return None;
             };
             if resolve_locator(row_ix).is_none() {
                 self.set_error(ResultGridMsg::MissingRowLocatorError.get(locale).into(), cx);
-                return;
+                return None;
             }
             by_row.entry(row_ix).or_default().insert(name, val.clone());
         }
@@ -4094,27 +4552,145 @@ impl ResultGridView {
             })
             .collect();
         if updates.is_empty() {
-            return;
+            return None;
         }
-
-        let conn_name = self
-            .app_state
-            .read(cx)
-            .connection_by_id(conn_id)
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| format!("conn#{conn_id}"));
         let col_names: Vec<String> = res
             .columns
             .iter()
             .filter(|c| c.editable)
             .filter_map(|c| c.source_column.clone())
             .collect();
+        let batch = DataChangeBatch {
+            connection_id: conn_id,
+            schema_name: edit_schema.clone(),
+            table_name: table_name.clone(),
+            inserts: Vec::new(),
+            updates,
+            deletes: Vec::new(),
+            production_confirmation: prod_confirm,
+            actor: Some("desktop".to_string()),
+        };
+        Some(PreparedCommitBatch {
+            batch,
+            pending,
+            edit_schema,
+            table_name,
+            col_names,
+        })
+    }
+
+    /// Generate and show dialect SQL preview via `DataEditService::preview_changes` before
+    /// committing pending inline edits (`P-10`). Flushes any open inline row editor first.
+    pub fn request_commit_preview(&mut self, cx: &mut Context<Self>) {
+        if self.committing || self.loading {
+            return;
+        }
+        if self.editing_row.is_some() && !self.apply_inline_row_edit_checked(cx) {
+            return;
+        }
+        let Some(prepared) = self.build_pending_change_batch(None, cx) else {
+            return;
+        };
+        let batch = prepared.batch;
+        let update_count = batch.updates.len();
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        let generation = self.preview_generation;
+        self.set_preview_modal(
+            Some(ResultCommitPreviewState {
+                statements: Vec::new(),
+                update_count,
+                loading: true,
+                error: None,
+            }),
+            cx,
+        );
+        cx.notify();
+
+        let engine = self.engine.clone();
+        let app_state = self.app_state.clone();
+        let Ok(rt_handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let outcome = rt_handle
+                .spawn(async move { engine.data_edit.preview_changes(&batch).await })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.preview_generation != generation || this.preview_modal.is_none() {
+                    return;
+                }
+                let locale = app_state.read(cx).locale();
+                match outcome {
+                    Ok(Ok(resp)) => {
+                        this.preview_modal = Some(ResultCommitPreviewState {
+                            statements: resp.statements,
+                            update_count: resp.update_count,
+                            loading: false,
+                            error: None,
+                        });
+                    }
+                    Ok(Err(e)) => {
+                        this.preview_modal = Some(ResultCommitPreviewState {
+                            statements: Vec::new(),
+                            update_count,
+                            loading: false,
+                            error: Some(format!("[{}] {}", e.code, e.message)),
+                        });
+                    }
+                    Err(e) => {
+                        this.preview_modal = Some(ResultCommitPreviewState {
+                            statements: Vec::new(),
+                            update_count,
+                            loading: false,
+                            error: Some(i18n_grid::format_commit_preview_failed(
+                                &e.to_string(),
+                                locale,
+                            )),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn commit_inline_edits(&mut self, cx: &mut Context<Self>) {
+        self.commit_inline_edits_with_confirm(None, cx);
+    }
+
+    fn commit_inline_edits_with_confirm(
+        &mut self,
+        prod_confirm: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.committing || self.loading {
+            return;
+        }
+        let Some(PreparedCommitBatch {
+            batch,
+            pending,
+            edit_schema,
+            table_name,
+            col_names,
+        }) = self.build_pending_change_batch(prod_confirm, cx)
+        else {
+            return;
+        };
+        let conn_id = batch.connection_id;
+        let conn_name = self
+            .app_state
+            .read(cx)
+            .connection_by_id(conn_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| format!("conn#{conn_id}"));
         struct ConflictCandidate {
             locator: String,
             original: HashMap<String, CellValue>,
             mine: HashMap<String, CellValue>,
         }
-        let conflict_candidates: Vec<ConflictCandidate> = updates
+        let conflict_candidates: Vec<ConflictCandidate> = batch
+            .updates
             .iter()
             .map(|u| {
                 let mut mine = u.original_values.clone();
@@ -4128,19 +4704,12 @@ impl ResultGridView {
                 }
             })
             .collect();
-        let batch = DataChangeBatch {
-            connection_id: conn_id,
-            schema_name: edit_schema.clone(),
-            table_name: table_name.clone(),
-            inserts: Vec::new(),
-            updates,
-            deletes: Vec::new(),
-            production_confirmation: prod_confirm,
-            actor: Some("desktop".to_string()),
-        };
+        let commit_data_version = self.data_version;
+        let commit_result_idx = self.active_result_idx;
         let engine = self.engine.clone();
         let app_state = self.app_state.clone();
-        self.committing = true;
+        self.set_preview_modal(None, cx);
+        self.set_committing(true, cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let eng_commit = engine.clone();
@@ -4148,27 +4717,32 @@ impl ResultGridView {
                 .spawn(async move { eng_commit.data_edit.commit_changes(&batch).await })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.committing = false;
+                this.set_committing(false, cx);
                 cx.notify();
             });
             match outcome {
                 Ok(Ok(resp)) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.conflict_modal = None;
-                        let result_slot = &mut this.results[this.active_result_idx];
-                        this.table_state.update(cx, |st, cx| {
-                            let delegate = st.delegate_mut();
-                            // 释放委托持有的共享引用，使 Arc::make_mut 在唯一持有时原地更新零拷贝。
-                            delegate.backing = None;
-                            let result_mut = Arc::make_mut(result_slot);
-                            acknowledge_inline_rows(
-                                &mut result_mut.rows,
-                                &mut delegate.pending_edits,
-                                pending,
-                            );
-                            delegate.backing = Some(Arc::clone(result_slot));
-                            st.refresh(cx);
-                        });
+                        this.set_conflict_modal(None, cx);
+                        if this.data_version == commit_data_version
+                            && this.active_result_idx == commit_result_idx
+                            && let Some(result_slot) = this.results.get_mut(commit_result_idx)
+                        {
+                            this.table_state.update(cx, |st, cx| {
+                                let delegate = st.delegate_mut();
+                                // 释放委托持有的共享引用，使 Arc::make_mut 在唯一持有时原地更新零拷贝。
+                                delegate.backing = None;
+                                let result_mut = Arc::make_mut(result_slot);
+                                acknowledge_inline_rows(
+                                    &mut result_mut.rows,
+                                    &mut delegate.pending_edits,
+                                    pending,
+                                );
+                                delegate.backing = Some(Arc::clone(result_slot));
+                                st.refresh(cx);
+                            });
+                            this.bump_data_version();
+                        }
                         app_state.update(cx, |s, cx| {
                             let cur_locale = s.locale();
                             s.set_status(
@@ -4288,13 +4862,16 @@ impl ResultGridView {
                     let _ = this.update(cx, |this, cx| {
                         this.conflict_focused = false;
                         if let Some((original, mine, latest)) = probed {
-                            this.conflict_modal = Some(ResultConflictState {
-                                message: e.message.clone(),
-                                columns: col_names,
-                                original,
-                                mine,
-                                latest,
-                            });
+                            this.set_conflict_modal(
+                                Some(ResultConflictState {
+                                    message: e.message.clone(),
+                                    columns: col_names,
+                                    original,
+                                    mine,
+                                    latest,
+                                }),
+                                cx,
+                            );
                         } else {
                             this.set_error(format!("[{}] {}", e.code, e.message), cx);
                         }
@@ -4529,6 +5106,7 @@ impl Render for ResultGridView {
                                         }
                                         this.active_result_idx = idx;
                                         this.sync_active_result_to_views(false, cx);
+                                        this.sync_active_result_tab_status(cx);
                                     }
                                     this.sub_tab = ResultSubTab::Grid;
                                     this.clear_row_edit_state(cx);
@@ -4748,7 +5326,9 @@ impl Render for ResultGridView {
                                 locale,
                             ))
                             .disabled(self.committing || self.loading)
-                            .on_click(cx.listener(|this, _, _, cx| this.commit_inline_edits(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request_commit_preview(cx);
+                            })),
                     );
             }
 
@@ -4774,6 +5354,18 @@ impl Render for ResultGridView {
 
         right_tools = right_tools.child(pane_mode_controls);
         tab_row = tab_row.child(left_tabs).child(right_tools);
+
+        // Pre-compute cached column numeric stats before borrowing `self.results` immutably (`P2-4`).
+        let cached_selected_stats = if self.sub_tab == ResultSubTab::Grid
+            && let Some((_, data_col)) = selected_any_cell
+            && let Some(res_arc) = self.active_result_arc()
+            && !res_arc.columns.is_empty()
+        {
+            Some(self.cached_col_numeric_stats(data_col, &res_arc))
+        } else {
+            None
+        };
+        let active_res = self.active_result();
 
         // Dedicated 34px bottom `.result-grid-pagination` bar when a tabular result is active
         let pagination_bar = active_res.and_then(|res| {
@@ -4854,27 +5446,11 @@ impl Render for ResultGridView {
                     &tokens,
                 ));
             }
-            // Live selected cell / column quick numeric stats in footer
+            // Live selected cell / column quick numeric stats in footer (cached O(1) per frame, P2-4)
             if let Some((raw_row, data_col)) = selected_any_cell
                 && let Some(col_info) = res.columns.get(data_col)
             {
-                let mut num_count = 0usize;
-                let mut num_sum = 0.0f64;
-                for row in &res.rows {
-                    if let Some(cell) = row.get(data_col) {
-                        match cell {
-                            CellValue::Int(n) => {
-                                num_count += 1;
-                                num_sum += *n as f64;
-                            }
-                            CellValue::Float(f) if f.is_finite() => {
-                                num_count += 1;
-                                num_sum += *f;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+                let (num_count, num_sum) = cached_selected_stats.unwrap_or((0, 0.0));
                 let mut stat_pill = div()
                     .h(px(BADGE_HEIGHT))
                     .px(px(SPACE_SM))
@@ -4964,14 +5540,18 @@ impl Render for ResultGridView {
             let focus_col = self
                 .editing_focus_col
                 .or_else(|| self.row_edit_cols.first().copied());
-            let col_hint = focus_col.and_then(|c| {
-                self.table_state
-                    .read(cx)
-                    .delegate()
-                    .columns
-                    .get(c)
-                    .map(|col| col.label.clone())
-            });
+            let (col_hint, focus_col_nullable) = focus_col
+                .and_then(|c| {
+                    self.table_state
+                        .read(cx)
+                        .delegate()
+                        .columns
+                        .get(c)
+                        .map(|col| (Some(col.label.clone()), col.nullable))
+                })
+                .unwrap_or((None, true));
+            let is_oracle = is_oracle_empty_as_null(self.connection_db_type(cx));
+            let oracle_empty_blocked = is_oracle && !focus_col_nullable;
             let heading = i18n_grid::format_edit_bar_heading(
                 raw_row + 1,
                 col_hint.as_deref(),
@@ -4999,29 +5579,34 @@ impl Render for ResultGridView {
                 .gap(px(SPACE_XS))
                 .flex_shrink_0()
                 .children(focus_col.map(|dc| {
-                    Button::new("res-row-edit-null")
+                    let mut btn = Button::new("res-row-edit-null")
                         .ghost()
                         .small()
                         .label(ResultGridMsg::EditBarSetNull.get(locale))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.apply_inline_row_edit(cx);
-                            this.stage_cell_value(raw_row, dc, CellValue::Null, cx);
-                        }))
+                        .disabled(!focus_col_nullable);
+                    if !focus_col_nullable {
+                        btn = btn.tooltip(ResultGridMsg::NotNullCannotSetNull.get(locale));
+                    }
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_inline_row_edit(cx);
+                        this.stage_cell_value(raw_row, dc, CellValue::Null, cx);
+                    }))
                 }))
                 .children(focus_col.map(|dc| {
-                    Button::new("res-row-edit-empty")
+                    let mut btn = Button::new("res-row-edit-empty")
                         .ghost()
                         .small()
                         .label(ResultGridMsg::EditBarEmptyStr.get(locale))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.apply_inline_row_edit(cx);
-                            this.stage_cell_value(
-                                raw_row,
-                                dc,
-                                CellValue::from_string(""),
-                                cx,
-                            );
-                        }))
+                        .disabled(oracle_empty_blocked);
+                    if oracle_empty_blocked {
+                        btn = btn.tooltip(ResultGridMsg::OracleEmptyStringNotNullError.get(locale));
+                    } else if is_oracle {
+                        btn = btn.tooltip(ResultGridMsg::OracleEmptyStringHint.get(locale));
+                    }
+                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_inline_row_edit(cx);
+                        this.stage_cell_value(raw_row, dc, CellValue::from_string(""), cx);
+                    }))
                 }))
                 .child(
                     Button::new("res-row-edit-cancel")
@@ -5313,6 +5898,7 @@ impl Render for ResultGridView {
             }
         };
 
+        let current_offset = active_res.map(|r| r.offset).unwrap_or(0);
         let conflict_overlay = if let Some(ref conflict) = self.conflict_modal {
             if !self.conflict_focused {
                 self.conflict_focused = true;
@@ -5351,28 +5937,32 @@ impl Render for ResultGridView {
             let close_weak = cx.weak_entity();
             let on_cancel: OverlayCloseCallback = Rc::new(move |_, cx| {
                 let _ = close_weak.update(cx, |this, cx| {
-                    this.conflict_modal = None;
-                    this.conflict_focused = false;
+                    this.set_conflict_modal(None, cx);
                     cx.notify();
                 });
             });
 
-            let retry_cb = self.on_retry.clone();
+            // P2-8: Reload the original query bound to the active result rather than invoking
+            // `on_retry` (which executes arbitrary SQL under the editor cursor).
+            let reload_cb = self.on_reload_result.clone();
+            let page_cb = self.on_page.clone();
             let footer_actions = vec![
                 Button::new("res-conflict-refresh")
                     .primary()
                     .icon(IconName::RefreshCw)
                     .label(ResultGridMsg::ConflictDiscardAndRefresh.get(locale))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.conflict_modal = None;
-                        this.conflict_focused = false;
+                        this.set_conflict_modal(None, cx);
                         this.clear_row_edit_state(cx);
                         this.table_state.update(cx, |st, cx| {
                             st.delegate_mut().pending_edits.clear();
                             st.refresh(cx);
                         });
-                        if let Some(ref cb) = retry_cb {
+                        if let Some(ref cb) = reload_cb {
                             cb(window, cx);
+                        } else if let Some(ref cb) = page_cb {
+                            let q = this.current_pushdown_query(cx);
+                            cb(current_offset, q, window, cx);
                         }
                         cx.notify();
                     }))
@@ -5396,6 +5986,111 @@ impl Render for ResultGridView {
             ))
         } else {
             self.conflict_focused = false;
+            None
+        };
+
+        let preview_overlay = if let Some(ref preview) = self.preview_modal {
+            if !self.preview_focused {
+                self.preview_focused = true;
+                window.focus(&self.preview_focus, cx);
+            }
+            let preview_loading = preview.loading;
+            let preview_has_error = preview.error.is_some();
+            let can_confirm = !preview_loading && !preview_has_error && !preview.statements.is_empty();
+            let body = if preview_loading {
+                div()
+                    .p(px(SPACE_XL))
+                    .child(PanelLoading::render(
+                        ResultGridMsg::CommitPreviewLoading.get(locale),
+                        &tokens,
+                    ))
+                    .into_any_element()
+            } else if let Some(ref err) = preview.error {
+                div()
+                    .p(px(SPACE_XL))
+                    .child(inline_feedback_banner(false, err.clone(), &tokens))
+                    .into_any_element()
+            } else {
+                let sql_preview_text = preview.statements.join("\n");
+                div()
+                    .p(px(SPACE_XL))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_MD))
+                    .child(
+                        div()
+                            .text_size(px(FONT_MD))
+                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                            .child(i18n_grid::format_commit_preview_summary(
+                                preview.update_count,
+                                locale,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("res-commit-preview-sql")
+                            .max_h(px(280.0))
+                            .overflow_y_scrollbar()
+                            .p(px(SPACE_MD))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(ThemeTokens::color(tokens.surface_inset))
+                            .border_1()
+                            .border_color(ThemeTokens::color(tokens.border_subtle))
+                            .font_family(mono_font.clone())
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child(sql_preview_text),
+                    )
+                    .into_any_element()
+            };
+            let close_weak = cx.weak_entity();
+            let on_close: OverlayCloseCallback = Rc::new(move |_, cx| {
+                let _ = close_weak.update(cx, |this, cx| {
+                    this.set_preview_modal(None, cx);
+                    cx.notify();
+                });
+            });
+            let footer_right = div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_MD))
+                .child(
+                    Button::new("res-preview-cancel")
+                        .ghost()
+                        .label(ResultGridMsg::CommitPreviewCancel.get(locale))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_preview_modal(None, cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("res-preview-confirm")
+                        .primary()
+                        .icon(IconName::Save)
+                        .label(ResultGridMsg::CommitPreviewConfirm.get(locale))
+                        .disabled(!can_confirm || self.committing)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.commit_inline_edits(cx);
+                        })),
+                )
+                .into_any_element();
+
+            Some(
+                ModalShell::new(
+                    "res-commit-preview",
+                    IconName::FileCode,
+                    ResultGridMsg::CommitPreviewTitle.get(locale),
+                )
+                .locale(locale)
+                .width(MODAL_FORM_WIDTH)
+                .focus_handle(self.preview_focus.clone())
+                .body(body)
+                .footer(None, Some(footer_right))
+                .on_close(on_close)
+                .render(window, &tokens),
+            )
+        } else {
+            self.preview_focused = false;
             None
         };
 
@@ -5652,6 +6347,7 @@ impl Render for ResultGridView {
                 if this.editing_row.is_none()
                     || this.app_state.read(cx).cell_viewer.is_some()
                     || this.conflict_modal.is_some()
+                    || this.preview_modal.is_some()
                 {
                     return;
                 }
@@ -5747,6 +6443,7 @@ impl Render for ResultGridView {
             .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(content))
             .children(footer_bar)
             .children(conflict_overlay)
+            .children(preview_overlay)
     }
 }
 
@@ -6168,8 +6865,31 @@ mod multi_result_tests {
         );
         assert_eq!(
             insert_out,
-            "INSERT INTO bill_record (`customer_name`, `pay_amount`) VALUES ('张三', 88.5);\n\
-             INSERT INTO bill_record (`customer_name`, `pay_amount`) VALUES ('李四', NULL);"
+            "INSERT INTO `bill_record` (`customer_name`, `pay_amount`) VALUES ('张三', 88.5);\n\
+             INSERT INTO `bill_record` (`customer_name`, `pay_amount`) VALUES ('李四', NULL);"
+        );
+
+        let pg_insert = format_selection_for_copy(
+            ResultCopyFormat::InsertSql,
+            Some(DbType::PostgreSql),
+            "public.bill_record",
+            &sel_cols,
+            &sel_rows[..1],
+        );
+        assert_eq!(
+            pg_insert,
+            "INSERT INTO \"public\".\"bill_record\" (\"customer_name\", \"pay_amount\") VALUES ('张三', 88.5);"
+        );
+        let mssql_insert = format_selection_for_copy(
+            ResultCopyFormat::InsertSql,
+            Some(DbType::SqlServer),
+            "dbo.bill_record",
+            &sel_cols,
+            &sel_rows[..1],
+        );
+        assert_eq!(
+            mssql_insert,
+            "INSERT INTO [dbo].[bill_record] ([customer_name], [pay_amount]) VALUES (N'张三', 88.5);"
         );
 
         let pipe_out = format_selection_for_copy(
@@ -6193,7 +6913,7 @@ mod multi_result_tests {
         );
         assert_eq!(
             single_insert,
-            "INSERT INTO bill_record (`customer_name`) VALUES ('王五');"
+            "INSERT INTO `bill_record` (`customer_name`) VALUES ('王五');"
         );
         let single_md = format_selection_for_copy(
             ResultCopyFormat::Markdown,
@@ -6347,5 +7067,346 @@ mod multi_result_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn p10_p2_8_stage_edit_dedups_revert_blocks_not_null_committing_and_oracle_empty_string() {
+        let cols = vec![
+            ResultColumn {
+                key: "id".into(),
+                label: "id".into(),
+                type_name: Some("INT".into()),
+                nullable: false,
+                source_table: Some("users".into()),
+                source_column: Some("id".into()),
+                editable: false,
+                remarks: None,
+            },
+            ResultColumn {
+                key: "name".into(),
+                label: "name".into(),
+                type_name: Some("VARCHAR2".into()),
+                nullable: false,
+                source_table: Some("users".into()),
+                source_column: Some("name".into()),
+                editable: true,
+                remarks: None,
+            },
+            ResultColumn {
+                key: "note".into(),
+                label: "note".into(),
+                type_name: Some("VARCHAR2".into()),
+                nullable: true,
+                source_table: Some("users".into()),
+                source_column: Some("note".into()),
+                editable: true,
+                remarks: None,
+            },
+        ];
+        let mut del = SqlResultTableDelegate::empty(ThemeTokens::dark());
+        del.db_type = Some(DbType::Oracle);
+        del.load_shared(
+            Arc::new(SqlResult {
+                columns: cols,
+                rows: CellRows::from(vec![vec![
+                    CellValue::Int(1),
+                    CellValue::String("alice".into()),
+                    CellValue::String("hello".into()),
+                ]]),
+                row_locators: vec![Some("loc-1".into())],
+                edit_pk_columns: Vec::new(),
+                affected_rows: 0,
+                elapsed_ms: 1,
+                has_more: false,
+                offset: 0,
+                page_size: 100,
+                pageable: false,
+                editable: true,
+                edit_schema: None,
+                edit_table: Some("users".into()),
+                warnings: Vec::new(),
+                compilation_errors: Vec::new(),
+            }),
+            ThemeTokens::dark(),
+            false,
+        );
+
+        // 1. NOT NULL column blocks setting NULL
+        assert_eq!(
+            del.stage_edit(0, 1, CellValue::Null),
+            StageEditOutcome::BlockedNotNull
+        );
+        assert!(del.pending_edits.is_empty());
+
+        // 2. Oracle empty string "" on NOT NULL column is blocked, and on nullable column returns Oracle hint
+        assert_eq!(
+            del.stage_edit(0, 1, CellValue::from_string("")),
+            StageEditOutcome::BlockedOracleEmptyOnNotNull
+        );
+        assert_eq!(
+            del.stage_edit(0, 2, CellValue::from_string("")),
+            StageEditOutcome::StagedOracleEmptyHint
+        );
+        assert_eq!(del.pending_edits.len(), 1);
+
+        // 3. Reverting back to original value removes the pending edit (deduplication!)
+        assert_eq!(
+            del.stage_edit(0, 2, CellValue::String("hello".into())),
+            StageEditOutcome::RevertedToOriginal
+        );
+        assert!(del.pending_edits.is_empty());
+
+        // 4. P2-8: committing flag blocks all cell edits
+        del.committing = true;
+        assert_eq!(
+            del.stage_edit(0, 2, CellValue::String("blocked".into())),
+            StageEditOutcome::BlockedNotEditable
+        );
+        assert!(del.pending_edits.is_empty());
+
+        // 5. Dameng shares Oracle empty-string-as-NULL semantics via DbType::is_oracle_family()
+        del.committing = false;
+        del.db_type = Some(DbType::Dameng);
+        assert_eq!(
+            del.stage_edit(0, 1, CellValue::from_string("")),
+            StageEditOutcome::BlockedOracleEmptyOnNotNull
+        );
+        assert_eq!(
+            del.stage_edit(0, 2, CellValue::from_string("")),
+            StageEditOutcome::StagedOracleEmptyHint
+        );
+
+        // 6. parse_edited_cell_value never emits non-finite CellValue::Float for NaN/inf/-inf
+        for non_finite in ["NaN", "inf", "-inf", "infinity", "-Infinity"] {
+            assert_eq!(
+                parse_edited_cell_value(non_finite, Some(&CellValue::Float(1.0))),
+                CellValue::from_string(non_finite),
+                "{non_finite} must not parse as non-finite Float"
+            );
+        }
+        assert_eq!(
+            parse_edited_cell_value("3.25", Some(&CellValue::Float(1.0))),
+            CellValue::Float(3.25)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn p2_4_p2_8_p10_result_grid_caches_stats_guards_committing_previews_sql_and_reloads_safely(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{base::Root, px, size, test::TestWindowExt as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zql_core::{ConnectionRequest, DriverMode, Environment};
+        use zql_dialects::DialectRegistry;
+        use zql_store::Store;
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_kit::init);
+        cx.update(zql_ui_shell::register_keybindings);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _rt_guard = rt.enter();
+
+        let dir = std::env::temp_dir().join(format!(
+            "zql-ui-sql-grid-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_url = format!("jdbc:sqlite:{}", dir.join("grid.sqlite").display());
+        let store = Arc::new(Store::open_in_memory("result-grid-regression-test").unwrap());
+        let conn = store
+            .create_connection(&ConnectionRequest {
+                name: "grid-sqlite".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: db_url,
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: DriverMode::Auto,
+                group_name: None,
+                tags: None,
+                default_schema: Some("main".into()),
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+        let engine = Arc::new(EngineHub::new(store, Arc::new(DialectRegistry::default())));
+
+        let res = rt.block_on(async {
+            engine
+                .sql
+                .execute(
+                    &zql_engine::SqlExecuteRequest {
+                        connection_id: conn.id,
+                        sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, price REAL);".into(),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            engine
+                .sql
+                .execute(
+                    &zql_engine::SqlExecuteRequest {
+                        connection_id: conn.id,
+                        sql: "INSERT INTO items VALUES (1, 10.5), (2, 20.0);".into(),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            engine
+                .sql
+                .execute(
+                    &zql_engine::SqlExecuteRequest {
+                        connection_id: conn.id,
+                        schema_name: Some("main".into()),
+                        sql: "SELECT id, price FROM items ORDER BY id".into(),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .await
+                .unwrap()
+        });
+
+        let retry_calls = Arc::new(AtomicUsize::new(0));
+        let reload_calls = Arc::new(AtomicUsize::new(0));
+        let retry_cb_cnt = retry_calls.clone();
+        let reload_cb_cnt = reload_calls.clone();
+
+        let mut grid_slot = None;
+        let mut state_slot = None;
+        let window = cx.open_window(size(px(1080.), px(640.)), |window, cx| {
+            let state = cx.new(|_| {
+                let mut s = AppState::new(None);
+                s.connections = vec![conn.clone()];
+                s
+            });
+            let grid = cx.new(|cx| {
+                let mut g = ResultGridView::new(engine.clone(), state.clone(), window, cx);
+                g.on_retry = Some(Arc::new(move |_, _| {
+                    retry_cb_cnt.fetch_add(1, Ordering::SeqCst);
+                }));
+                g.on_reload_result = Some(Arc::new(move |_, _| {
+                    reload_cb_cnt.fetch_add(1, Ordering::SeqCst);
+                }));
+                g
+            });
+            grid_slot = Some(grid.clone());
+            state_slot = Some(state);
+            Root::new(grid, window, cx)
+        });
+        let grid = grid_slot.unwrap();
+        let state = state_slot.unwrap();
+
+        cx.update(|cx| {
+            grid.update(cx, |g, cx| {
+                g.set_single_result(conn.id, Some("main".into()), res.clone(), cx);
+                // P2-4: cached_col_numeric_stats computes and caches sum/count keyed by data_version
+                let active = g.active_result_arc().unwrap();
+                let (cnt, sum) = g.cached_col_numeric_stats(1, &active);
+                assert_eq!(cnt, 2);
+                assert!((sum - 30.5).abs() < 1e-6);
+                assert!(g.col_stats_cache.is_some());
+                let cached_ver = g.col_stats_cache.unwrap().0;
+                assert_eq!(cached_ver, g.data_version);
+
+                // P2-8: committing guard blocks stage_cell_value
+                g.set_committing(true, cx);
+                g.stage_cell_value(0, 1, CellValue::Float(99.0), cx);
+                assert!(g.table_state.read(cx).delegate().pending_edits.is_empty());
+                g.set_committing(false, cx);
+
+                // Stage a valid edit and trigger P-10 pre-commit SQL preview modal
+                g.stage_cell_value(0, 1, CellValue::Float(42.5), cx);
+                assert!(g.has_pending_edits(cx));
+                g.request_commit_preview(cx);
+                assert!(g.has_open_modal());
+            });
+            assert!(state.read(cx).has_blocking_overlay());
+        });
+
+        let wait_start = std::time::Instant::now();
+        while wait_start.elapsed() < std::time::Duration::from_secs(5) {
+            cx.run_until_parked();
+            let loaded = cx.update(|cx| {
+                grid.read(cx)
+                    .preview_modal
+                    .as_ref()
+                    .is_some_and(|p| !p.loading)
+            });
+            if loaded {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        cx.update_window(window.into(), |_, window, cx| {
+            let preview = grid.read(cx).preview_modal.as_ref().unwrap();
+            assert!(preview.error.is_none(), "preview error: {:?}", preview.error);
+            assert_eq!(preview.update_count, 1);
+            assert!(
+                preview.statements.iter().any(|s| s.to_ascii_uppercase().contains("UPDATE")),
+                "preview must contain generated UPDATE SQL, got {:?}",
+                preview.statements
+            );
+            window.activate_window();
+            window.render_frame(cx);
+            // Flush open inline row edit automatically when clicking Commit Preview without pressing Enter
+            grid.update(cx, |g, cx| {
+                g.close_modals(cx);
+                g.table_state.update(cx, |st, cx| {
+                    st.delegate_mut().pending_edits.clear();
+                    st.refresh(cx);
+                });
+                g.begin_row_edit(1, 1, window, cx);
+                assert_eq!(g.editing_row, Some(1));
+                if let Some(inp) = g.row_edit_inputs.get(&1).cloned() {
+                    inp.update(cx, |i, cx| i.set_value("55.5", window, cx));
+                }
+                g.request_commit_preview(cx);
+                assert!(g.editing_row.is_none(), "request_commit_preview must flush active inline edit");
+                assert!(g.has_open_modal(), "flushed inline edit must open preview modal");
+                assert_eq!(
+                    g.table_state.read(cx).delegate().pending_edits.get(&(1, 1)),
+                    Some(&CellValue::Float(55.5))
+                );
+                g.close_modals(cx);
+
+                // If active inline edit is rejected (e.g., Dameng empty string on NOT NULL col),
+                // request_commit_preview must abort without opening preview_modal or clearing editing_row!
+                g.table_state.update(cx, |st, cx| {
+                    let del = st.delegate_mut();
+                    del.pending_edits.clear();
+                    del.db_type = Some(DbType::Dameng);
+                    if let Some(col) = del.columns.get_mut(1) {
+                        col.nullable = false;
+                    }
+                    st.refresh(cx);
+                });
+                g.begin_row_edit(1, 1, window, cx);
+                if let Some(inp) = g.row_edit_inputs.get(&1).cloned() {
+                    inp.update(cx, |i, cx| i.set_value("", window, cx));
+                }
+                g.request_commit_preview(cx);
+                assert!(!g.has_open_modal(), "rejected inline edit must abort commit preview");
+                assert_eq!(g.editing_row, Some(1), "rejected inline edit must preserve editor state");
+                g.cancel_inline_row_edit(cx);
+            });
+            assert!(!state.read(cx).has_blocking_overlay());
+            assert_eq!(retry_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(reload_calls.load(Ordering::SeqCst), 0);
+            window.remove_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

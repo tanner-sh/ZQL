@@ -1150,6 +1150,8 @@ impl Render for AppearanceSettingsPanelView {
 // 3. Shortcuts Settings (`SettingsSection::Shortcuts`)
 // ---------------------------------------------------------------------------
 
+const SHORTCUT_RECORDING_OVERLAY_KEY: &str = "settings-shortcut-recording";
+
 pub struct ShortcutsSettingsPanelView {
     app_state: Entity<AppState>,
     focus_handle: FocusHandle,
@@ -1192,7 +1194,17 @@ impl ShortcutsSettingsPanelView {
                 }
             },
         );
-        let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
+        let app_obs = cx.observe(&app_state, |this, state, cx| {
+            let st = state.read(cx);
+            if this.recording_id.is_some()
+                && (!st.management_open
+                    || st.settings_section != zql_ui_shell::SettingsSection::Shortcuts)
+            {
+                this.set_recording(None, cx);
+                return;
+            }
+            cx.notify();
+        });
         Self {
             app_state,
             focus_handle: cx.focus_handle(),
@@ -1203,13 +1215,22 @@ impl ShortcutsSettingsPanelView {
         }
     }
 
+    fn set_recording(&mut self, id: Option<&'static str>, cx: &mut Context<Self>) {
+        self.recording_id = id;
+        self.app_state.update(cx, |s, cx| {
+            if s.set_local_modal_active(SHORTCUT_RECORDING_OVERLAY_KEY, id.is_some()) {
+                cx.notify();
+            }
+        });
+    }
+
     fn begin_recording(
         &mut self,
         id: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.recording_id = Some(id);
+        self.set_recording(Some(id), cx);
         self.feedback = None;
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -1221,7 +1242,7 @@ impl ShortcutsSettingsPanelView {
         };
         cx.stop_propagation();
         if ev.keystroke.key.eq_ignore_ascii_case("escape") {
-            self.recording_id = None;
+            self.set_recording(None, cx);
             self.feedback = None;
             cx.notify();
             return;
@@ -1250,7 +1271,7 @@ impl ShortcutsSettingsPanelView {
                 self.app_state.update(cx, |s, cx| {
                     s.set_custom_shortcut(target_id, binding, cx);
                 });
-                self.recording_id = None;
+                self.set_recording(None, cx);
                 self.feedback = Some((true, format_shortcut_updated(&display, locale)));
                 cx.notify();
             }
@@ -1302,7 +1323,7 @@ impl Render for ShortcutsSettingsPanelView {
                             .disabled(custom_count == 0)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let loc = this.app_state.read(cx).locale();
-                                this.recording_id = None;
+                                this.set_recording(None, cx);
                                 this.app_state
                                     .update(cx, |s, cx| s.reset_all_custom_shortcuts(cx));
                                 this.feedback =
@@ -1371,7 +1392,7 @@ impl Render for ShortcutsSettingsPanelView {
                                     .small()
                                     .label(SettingsMsg::ShortcutsCancel.get(locale))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.recording_id = None;
+                                        this.set_recording(None, cx);
                                         this.feedback = None;
                                         cx.notify();
                                     })),
@@ -1477,7 +1498,7 @@ impl Render for ShortcutsSettingsPanelView {
             .size_full()
             .min_h_0()
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 this.handle_record_key_down(ev, cx);
             }))
             .overflow_y_scrollbar()

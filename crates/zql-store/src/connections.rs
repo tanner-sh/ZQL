@@ -2,7 +2,10 @@ use crate::{
     audit::{NewAuditEvent, append_audit_log_in_tx},
     crypto::{ConfigArchiveCrypto, EncryptedConfigArchive},
     db::{Store, bool_to_int, int_to_bool, sqlite_err},
-    mcp_repo::{McpSettings, mcp_level_to_str, str_to_mcp_level},
+    mcp_repo::{
+        McpSettings, mcp_level_to_str, str_to_mcp_level, validate_mcp_agent_grants_in_tx,
+        validate_mcp_settings,
+    },
 };
 use chrono::Utc;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
@@ -15,12 +18,32 @@ use zql_core::{
 };
 
 /// Decrypted credentials for opening a real database connection or SSH tunnel.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ConnectionSecrets {
     pub password: Option<String>,
     pub ssh_password: Option<String>,
     pub ssh_private_key: Option<String>,
     pub ssh_passphrase: Option<String>,
+}
+
+impl std::fmt::Debug for ConnectionSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionSecrets")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field(
+                "ssh_password",
+                &self.ssh_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "ssh_private_key",
+                &self.ssh_private_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "ssh_passphrase",
+                &self.ssh_passphrase.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -30,7 +53,7 @@ pub struct RemotePoolSettings {
     pub updated_at: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct ExportedConnectionPayload {
     name: String,
@@ -50,6 +73,21 @@ struct ExportedConnectionPayload {
     ssh: Option<SshTunnelConfig>,
 }
 
+impl std::fmt::Debug for ExportedConnectionPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportedConnectionPayload")
+            .field("name", &self.name)
+            .field("db_type", &self.db_type)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("environment", &self.environment)
+            .field("readonly", &self.readonly)
+            .field("driver_mode", &self.driver_mode)
+            .field("ssh", &self.ssh.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 struct ExportedMcpAgentConnectionPayload {
@@ -57,7 +95,7 @@ struct ExportedMcpAgentConnectionPayload {
     access_level: McpAccessLevel,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct ExportedMcpAgentPayload {
     agent_id: String,
@@ -69,11 +107,26 @@ struct ExportedMcpAgentPayload {
     connections: Vec<ExportedMcpAgentConnectionPayload>,
 }
 
+impl std::fmt::Debug for ExportedMcpAgentPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportedMcpAgentPayload")
+            .field("agent_id", &self.agent_id)
+            .field("key_hash", &"<redacted>")
+            .field("enabled", &self.enabled)
+            .field("allow_production", &self.allow_production)
+            .field("allow_connection_management", &self.allow_connection_management)
+            .field("connections", &self.connections)
+            .finish()
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 struct ExportedMcpPayload {
     settings: McpSettings,
-    #[serde(default)]
+    /// Legacy v1/v2 field retained only for deserializing older archives; never exported or imported
+    /// to prevent untrusted archives from expanding the local MCP CORS/Origin allowlist.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     allowed_origins: Vec<String>,
     #[serde(default)]
     agents: Vec<ExportedMcpAgentPayload>,
@@ -271,9 +324,14 @@ impl Store {
     }
 
     pub fn create_connection(&self, req: &ConnectionRequest) -> ZqlResult<ConnectionProfile> {
-        let id = self.insert_connection(&*self.lock_conn()?, req)?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let id = self.insert_connection(&tx, req)?;
+        let profile = query_connection_by_id(&tx, id)?;
+        tx.commit().map_err(sqlite_err)?;
+        drop(conn);
         self.bump_connections_version();
-        self.get_connection(id)
+        Ok(profile)
     }
 
     fn insert_connection(&self,conn:&rusqlite::Connection,req:&ConnectionRequest)->ZqlResult<i64>{
@@ -347,9 +405,13 @@ impl Store {
             return Err(ZqlError::bad_request("Connection URL cannot be empty"));
         }
 
-        let existing_secrets: (Option<String>, Option<String>, Option<String>, Option<String>) = {
-            let conn = self.lock_conn()?;
-            conn.query_row(
+        // Perform read-existing-secrets -> merge/encrypt -> UPDATE -> read-back atomically in one
+        // SQLite transaction so concurrent metadata updates and password rotations cannot clobber each other.
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+
+        let existing_secrets: (Option<String>, Option<String>, Option<String>, Option<String>) = tx
+            .query_row(
                 "SELECT encrypted_password, ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase
                  FROM db_connection WHERE id = ?1",
                 params![id],
@@ -359,10 +421,10 @@ impl Store {
             .map_err(sqlite_err)?
             .ok_or_else(|| {
                 ZqlError::not_found(ErrorCode::NotFound, format!("Connection {id} not found"))
-            })?
-        };
+            })?;
 
-        let enc_pw = resolve_secret_update(self.crypto(), req.password.as_deref(), existing_secrets.0)?;
+        let enc_pw =
+            resolve_secret_update(self.crypto(), req.password.as_deref(), existing_secrets.0)?;
         let now = Utc::now().to_rfc3339();
 
         if let Some(ssh) = req.ssh.as_ref() {
@@ -379,8 +441,7 @@ impl Store {
                 existing_secrets.3,
             )?;
 
-            let conn = self.lock_conn()?;
-            conn.execute(
+            tx.execute(
                 "UPDATE db_connection SET
                     name = ?1, db_type = ?2, jdbc_url = ?3, username = ?4, encrypted_password = ?5,
                     environment = ?6, readonly = ?7, driver_mode = ?8, group_name = ?9, tags = ?10,
@@ -421,8 +482,7 @@ impl Store {
             .map_err(|e| map_unique_conn_err(e, name))?;
         } else {
             // Preserve existing SSH configuration & secrets when req.ssh is None
-            let conn = self.lock_conn()?;
-            conn.execute(
+            tx.execute(
                 "UPDATE db_connection SET
                     name = ?1, db_type = ?2, jdbc_url = ?3, username = ?4, encrypted_password = ?5,
                     environment = ?6, readonly = ?7, driver_mode = ?8, group_name = ?9, tags = ?10,
@@ -450,19 +510,24 @@ impl Store {
             .map_err(|e| map_unique_conn_err(e, name))?;
         }
 
+        let updated = query_connection_by_id(&tx, id)?;
+        tx.commit().map_err(sqlite_err)?;
+        drop(conn);
         self.bump_connections_version();
-        self.get_connection(id)
+        Ok(updated)
     }
 
     pub fn clone_connection(&self, id: i64, new_name: Option<&str>) -> ZqlResult<ConnectionProfile> {
-        let orig = self.get_connection(id)?;
-        let secrets = self.get_connection_secrets(id)?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let orig = query_connection_by_id(&tx, id)?;
+        let secrets = query_connection_secrets(&tx, self.crypto(), id)?;
         let candidate = match new_name.and_then(|s| {
             let t = s.trim();
             (!t.is_empty()).then_some(t.to_string())
         }) {
             Some(n) => n,
-            None => self.next_clone_name(&orig.name)?,
+            None => next_clone_name_in_tx(&tx, &orig.name)?,
         };
         let req = ConnectionRequest {
             name: candidate,
@@ -495,7 +560,12 @@ impl Store {
                 skip_host_key_check: orig.ssh.skip_host_key_check,
             }),
         };
-        self.create_connection(&req)
+        let new_id = self.insert_connection(&tx, &req)?;
+        let cloned = query_connection_by_id(&tx, new_id)?;
+        tx.commit().map_err(sqlite_err)?;
+        drop(conn);
+        self.bump_connections_version();
+        Ok(cloned)
     }
 
     pub fn delete_connection(&self, id: i64, force: bool) -> ZqlResult<()> {
@@ -526,20 +596,6 @@ impl Store {
         }
         self.bump_connections_version();
         Ok(())
-    }
-
-    fn next_clone_name(&self, base: &str) -> ZqlResult<String> {
-        for i in 1..=1000 {
-            let candidate = if i == 1 {
-                format!("{base} (Copy)")
-            } else {
-                format!("{base} (Copy {i})")
-            };
-            if self.get_connection_by_name(&candidate)?.is_none() {
-                return Ok(candidate);
-            }
-        }
-        Ok(format!("{base}-{}", uuid::Uuid::new_v4()))
     }
 
     pub fn get_remote_pool_settings(&self) -> ZqlResult<RemotePoolSettings> {
@@ -646,23 +702,46 @@ impl Store {
         &self,
         connection_ids: Option<&[i64]>,
     ) -> ZqlResult<(Vec<ExportedConnectionPayload>, Vec<i64>)> {
-        let all = self.list_connections()?;
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, db_type, jdbc_url, username, environment, readonly,
+                        group_name, tags, default_schema, init_sql, description,
+                        ssh_enabled, ssh_host, ssh_port, ssh_username, ssh_auth_mode,
+                        ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase,
+                        ssh_server_fingerprint, ssh_skip_host_key_check, created_at, updated_at,
+                        driver_mode, encrypted_password
+                 FROM db_connection
+                 ORDER BY id ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let profile = map_connection_row(row)?;
+                let enc_pw: Option<String> = row.get(25)?;
+                let ssh_enc_pw: Option<String> = row.get(17)?;
+                let ssh_enc_pk: Option<String> = row.get(18)?;
+                let ssh_enc_pp: Option<String> = row.get(19)?;
+                Ok((profile, enc_pw, ssh_enc_pw, ssh_enc_pk, ssh_enc_pp))
+            })
+            .map_err(sqlite_err)?;
+
         let mut exported = Vec::new();
         let mut exported_ids = Vec::new();
-        for profile in all {
+        for r in rows {
+            let (profile, enc_pw, ssh_enc_pw, ssh_enc_pk, ssh_enc_pp) = r.map_err(sqlite_err)?;
             if let Some(ids) = connection_ids
                 && !ids.contains(&profile.id)
             {
                 continue;
             }
-            let secrets = self.get_connection_secrets(profile.id)?;
             exported_ids.push(profile.id);
             exported.push(ExportedConnectionPayload {
                 name: profile.name,
                 db_type: profile.db_type,
                 jdbc_url: profile.jdbc_url,
                 username: profile.username,
-                password: secrets.password,
+                password: self.crypto().decrypt_opt(enc_pw.as_deref())?,
                 environment: profile.environment,
                 readonly: profile.readonly,
                 driver_mode: profile.driver_mode,
@@ -681,9 +760,9 @@ impl Store {
                     port: profile.ssh.port,
                     username: profile.ssh.username,
                     auth_mode: profile.ssh.auth_mode,
-                    password: secrets.ssh_password,
-                    private_key: secrets.ssh_private_key,
-                    passphrase: secrets.ssh_passphrase,
+                    password: self.crypto().decrypt_opt(ssh_enc_pw.as_deref())?,
+                    private_key: self.crypto().decrypt_opt(ssh_enc_pk.as_deref())?,
+                    passphrase: self.crypto().decrypt_opt(ssh_enc_pp.as_deref())?,
                     server_fingerprint: profile.ssh.server_fingerprint,
                     skip_host_key_check: profile.ssh.skip_host_key_check,
                 }),
@@ -697,7 +776,9 @@ impl Store {
         connection_ids: Option<&[i64]>,
     ) -> ZqlResult<ExportedMcpPayload> {
         let settings = self.get_mcp_settings()?;
-        let allowed_origins = self.list_mcp_allowed_origins()?;
+        // Security boundary (R-15): never export `mcp_allowed_origin` so CORS/Origin allowlists
+        // remain strictly host-local and cannot propagate across environments via config archives.
+        let allowed_origins = Vec::new();
         let conn = self.lock_conn()?;
         let mut agent_stmt = conn
             .prepare(
@@ -835,6 +916,7 @@ impl Store {
         if options.include_mcp
             && let Some(ref mcp) = payload.mcp
         {
+            validate_mcp_settings(&mcp.settings)?;
             for agent in &mcp.agents {
                 if agent.agent_id.trim().is_empty() {
                     return Err(ZqlError::bad_request("MCP agent_id cannot be empty"));
@@ -852,6 +934,9 @@ impl Store {
         let strategy = options.conflict_strategy;
         let now = Utc::now().to_rfc3339();
         let mut summary = ConfigArchiveImportSummary::default();
+        // Maps archived connection names ONLY to connections created/overwritten/renamed by THIS
+        // import. Skipped local connections are intentionally omitted so external MCP agent grants
+        // can never silently bind to pre-existing local connections with the same name.
         let mut connection_name_to_id: HashMap<String, i64> = HashMap::new();
         let mut emitted_audits = Vec::new();
 
@@ -861,119 +946,70 @@ impl Store {
 
             for item in payload.connections {
                 let orig_name = item.name.trim().to_string();
-                type ExistingRow = (
-                    i64,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                );
-                let existing: Option<ExistingRow> = tx
+                let existing_id: Option<i64> = tx
                     .query_row(
-                        "SELECT id, encrypted_password, ssh_encrypted_password,
-                                ssh_encrypted_private_key, ssh_encrypted_passphrase
-                         FROM db_connection WHERE name = ?1",
+                        "SELECT id FROM db_connection WHERE name = ?1",
                         params![&orig_name],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                        |r| r.get(0),
                     )
                     .optional()
                     .map_err(sqlite_err)?;
 
-                if let Some((id, ex_pw, ex_ssh_pw, ex_ssh_pk, ex_ssh_pp)) = existing {
+                if let Some(id) = existing_id {
                     match strategy {
                         ConfigArchiveConflictStrategy::Skip => {
                             summary.skipped += 1;
-                            connection_name_to_id.insert(orig_name, id);
                         }
                         ConfigArchiveConflictStrategy::Overwrite => {
-                            let enc_pw = resolve_secret_update(
-                                self.crypto(),
-                                item.password.as_deref(),
-                                ex_pw,
-                            )?;
-                            if let Some(ssh) = item.ssh.as_ref() {
-                                let ssh_enc_pw = resolve_secret_update(
-                                    self.crypto(),
-                                    ssh.password.as_deref(),
-                                    ex_ssh_pw,
-                                )?;
-                                let ssh_enc_pk = resolve_secret_update(
-                                    self.crypto(),
-                                    ssh.private_key.as_deref(),
-                                    ex_ssh_pk,
-                                )?;
-                                let ssh_enc_pp = resolve_secret_update(
-                                    self.crypto(),
-                                    ssh.passphrase.as_deref(),
-                                    ex_ssh_pp,
-                                )?;
-                                tx.execute(
-                                    "UPDATE db_connection SET
-                                        name = ?1, db_type = ?2, jdbc_url = ?3, username = ?4, encrypted_password = ?5,
-                                        environment = ?6, readonly = ?7, driver_mode = ?8, group_name = ?9, tags = ?10,
-                                        default_schema = ?11, init_sql = ?12, description = ?13,
-                                        ssh_enabled = ?14, ssh_host = ?15, ssh_port = ?16, ssh_username = ?17,
-                                        ssh_auth_mode = ?18, ssh_encrypted_password = ?19, ssh_encrypted_private_key = ?20,
-                                        ssh_encrypted_passphrase = ?21, ssh_server_fingerprint = ?22,
-                                        ssh_skip_host_key_check = ?23, updated_at = ?24
-                                     WHERE id = ?25",
-                                    params![
-                                        &orig_name,
-                                        item.db_type.code(),
-                                        item.jdbc_url.trim(),
-                                        item.username.trim(),
-                                        enc_pw,
-                                        env_to_str(item.environment),
-                                        bool_to_int(item.readonly),
-                                        item.driver_mode.code(),
-                                        opt_trimmed(item.group_name.as_deref()),
-                                        opt_trimmed(item.tags.as_deref()),
-                                        opt_trimmed(item.default_schema.as_deref()),
-                                        opt_trimmed(item.init_sql.as_deref()),
-                                        opt_trimmed(item.description.as_deref()),
-                                        bool_to_int(ssh.enabled),
-                                        opt_trimmed(Some(ssh.host.as_str())),
-                                        i64::from(if ssh.port == 0 { 22 } else { ssh.port }),
-                                        opt_trimmed(Some(ssh.username.as_str())),
-                                        ssh_auth_to_str(ssh.auth_mode),
-                                        ssh_enc_pw,
-                                        ssh_enc_pk,
-                                        ssh_enc_pp,
-                                        opt_trimmed(ssh.server_fingerprint.as_deref()),
-                                        bool_to_int(ssh.skip_host_key_check),
-                                        &now,
-                                        id,
-                                    ],
-                                )
-                                .map_err(|e| map_unique_conn_err(e, &orig_name))?;
-                            } else {
-                                tx.execute(
-                                    "UPDATE db_connection SET
-                                        name = ?1, db_type = ?2, jdbc_url = ?3, username = ?4, encrypted_password = ?5,
-                                        environment = ?6, readonly = ?7, driver_mode = ?8, group_name = ?9, tags = ?10,
-                                        default_schema = ?11, init_sql = ?12, description = ?13,
-                                        updated_at = ?14
-                                     WHERE id = ?15",
-                                    params![
-                                        &orig_name,
-                                        item.db_type.code(),
-                                        item.jdbc_url.trim(),
-                                        item.username.trim(),
-                                        enc_pw,
-                                        env_to_str(item.environment),
-                                        bool_to_int(item.readonly),
-                                        item.driver_mode.code(),
-                                        opt_trimmed(item.group_name.as_deref()),
-                                        opt_trimmed(item.tags.as_deref()),
-                                        opt_trimmed(item.default_schema.as_deref()),
-                                        opt_trimmed(item.init_sql.as_deref()),
-                                        opt_trimmed(item.description.as_deref()),
-                                        &now,
-                                        id,
-                                    ],
-                                )
-                                .map_err(|e| map_unique_conn_err(e, &orig_name))?;
-                            }
+                            // Archive Overwrite MUST replace credentials unconditionally (never
+                            // retain stale secrets via `resolve_secret_update` when archive has `None`).
+                            let enc_pw = encrypt_new_secret(self.crypto(), item.password.as_deref())?;
+                            let ssh = item.ssh.clone().unwrap_or_default();
+                            let ssh_enc_pw =
+                                encrypt_new_secret(self.crypto(), ssh.password.as_deref())?;
+                            let ssh_enc_pk =
+                                encrypt_new_secret(self.crypto(), ssh.private_key.as_deref())?;
+                            let ssh_enc_pp =
+                                encrypt_new_secret(self.crypto(), ssh.passphrase.as_deref())?;
+                            tx.execute(
+                                "UPDATE db_connection SET
+                                    name = ?1, db_type = ?2, jdbc_url = ?3, username = ?4, encrypted_password = ?5,
+                                    environment = ?6, readonly = ?7, driver_mode = ?8, group_name = ?9, tags = ?10,
+                                    default_schema = ?11, init_sql = ?12, description = ?13,
+                                    ssh_enabled = ?14, ssh_host = ?15, ssh_port = ?16, ssh_username = ?17,
+                                    ssh_auth_mode = ?18, ssh_encrypted_password = ?19, ssh_encrypted_private_key = ?20,
+                                    ssh_encrypted_passphrase = ?21, ssh_server_fingerprint = ?22,
+                                    ssh_skip_host_key_check = ?23, updated_at = ?24
+                                 WHERE id = ?25",
+                                params![
+                                    &orig_name,
+                                    item.db_type.code(),
+                                    item.jdbc_url.trim(),
+                                    item.username.trim(),
+                                    enc_pw,
+                                    env_to_str(item.environment),
+                                    bool_to_int(item.readonly),
+                                    item.driver_mode.code(),
+                                    opt_trimmed(item.group_name.as_deref()),
+                                    opt_trimmed(item.tags.as_deref()),
+                                    opt_trimmed(item.default_schema.as_deref()),
+                                    opt_trimmed(item.init_sql.as_deref()),
+                                    opt_trimmed(item.description.as_deref()),
+                                    bool_to_int(ssh.enabled),
+                                    opt_trimmed(Some(ssh.host.as_str())),
+                                    i64::from(if ssh.port == 0 { 22 } else { ssh.port }),
+                                    opt_trimmed(Some(ssh.username.as_str())),
+                                    ssh_auth_to_str(ssh.auth_mode),
+                                    ssh_enc_pw,
+                                    ssh_enc_pk,
+                                    ssh_enc_pp,
+                                    opt_trimmed(ssh.server_fingerprint.as_deref()),
+                                    bool_to_int(ssh.skip_host_key_check),
+                                    &now,
+                                    id,
+                                ],
+                            )
+                            .map_err(|e| map_unique_conn_err(e, &orig_name))?;
                             summary.updated += 1;
                             overwritten.push(id);
                             connection_name_to_id.insert(orig_name.clone(), id);
@@ -1070,19 +1106,9 @@ impl Store {
                 .map_err(sqlite_err)?;
                 summary.mcp_settings_imported = true;
 
-                for origin in mcp.allowed_origins {
-                    let trimmed = origin.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let inserted = tx
-                        .execute(
-                            "INSERT OR IGNORE INTO mcp_allowed_origin (origin) VALUES (?1)",
-                            params![trimmed],
-                        )
-                        .map_err(sqlite_err)?;
-                    summary.mcp_origins_imported += inserted;
-                }
+                // Security boundary (R-15): deliberately ignore any `allowed_origins` present in
+                // legacy archives so imported archives cannot expand local MCP Origin allowlists.
+                let _ = mcp.allowed_origins;
 
                 for agent in mcp.agents {
                     let orig_agent_id = agent.agent_id.trim().to_string();
@@ -1166,32 +1192,25 @@ impl Store {
                         orig_agent_id
                     };
 
+                    let mut resolved_grants = Vec::new();
                     for grant in agent.connections {
                         let conn_name = grant.connection_name.trim();
-                        let resolved_conn_id = match connection_name_to_id.get(conn_name).copied() {
-                            Some(id) => Some(id),
-                            None => tx
-                                .query_row(
-                                    "SELECT id FROM db_connection WHERE name = ?1",
-                                    params![conn_name],
-                                    |r| r.get::<_, i64>(0),
-                                )
-                                .optional()
-                                .map_err(sqlite_err)?,
-                        };
-                        if let Some(conn_id) = resolved_conn_id {
-                            tx.execute(
-                                "INSERT OR REPLACE INTO mcp_agent_connection (agent_id, connection_id, access_level)
-                                 VALUES (?1, ?2, ?3)",
-                                params![
-                                    &target_agent_id,
-                                    conn_id,
-                                    mcp_level_to_str(grant.access_level)
-                                ],
-                            )
-                            .map_err(sqlite_err)?;
-                            summary.mcp_agent_grants_remapped += 1;
+                        // Security boundary (R-15): only remap to connections actually imported or
+                        // overwritten in this archive; never fall back to `WHERE name = ?1` on
+                        // pre-existing local connections.
+                        if let Some(conn_id) = connection_name_to_id.get(conn_name).copied() {
+                            resolved_grants.push((conn_id, grant.access_level));
                         }
+                    }
+                    validate_mcp_agent_grants_in_tx(&tx, &resolved_grants)?;
+                    for (conn_id, access_level) in resolved_grants {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO mcp_agent_connection (agent_id, connection_id, access_level)
+                             VALUES (?1, ?2, ?3)",
+                            params![&target_agent_id, conn_id, mcp_level_to_str(access_level)],
+                        )
+                        .map_err(sqlite_err)?;
+                        summary.mcp_agent_grants_remapped += 1;
                     }
                 }
             }
@@ -1231,6 +1250,73 @@ impl Store {
         }
         Ok((summary, overwritten))
     }
+}
+
+fn query_connection_by_id(
+    conn: &rusqlite::Connection,
+    id: i64,
+) -> ZqlResult<ConnectionProfile> {
+    conn.query_row(
+        "SELECT id, name, db_type, jdbc_url, username, environment, readonly,
+                group_name, tags, default_schema, init_sql, description,
+                ssh_enabled, ssh_host, ssh_port, ssh_username, ssh_auth_mode,
+                ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase,
+                ssh_server_fingerprint, ssh_skip_host_key_check, created_at, updated_at,
+                driver_mode
+         FROM db_connection WHERE id = ?1",
+        params![id],
+        map_connection_row,
+    )
+    .optional()
+    .map_err(sqlite_err)?
+    .ok_or_else(|| ZqlError::not_found(ErrorCode::NotFound, format!("Connection {id} not found")))
+}
+
+fn query_connection_secrets(
+    conn: &rusqlite::Connection,
+    crypto: &crate::crypto::CryptoService,
+    id: i64,
+) -> ZqlResult<ConnectionSecrets> {
+    type EncryptedSecretRow = (Option<String>, Option<String>, Option<String>, Option<String>);
+    let row: Option<EncryptedSecretRow> = conn
+        .query_row(
+            "SELECT encrypted_password, ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase
+             FROM db_connection WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+    let (pw, ssh_pw, ssh_pk, ssh_pp) = row.ok_or_else(|| {
+        ZqlError::not_found(ErrorCode::NotFound, format!("Connection {id} not found"))
+    })?;
+    Ok(ConnectionSecrets {
+        password: crypto.decrypt_opt(pw.as_deref())?,
+        ssh_password: crypto.decrypt_opt(ssh_pw.as_deref())?,
+        ssh_private_key: crypto.decrypt_opt(ssh_pk.as_deref())?,
+        ssh_passphrase: crypto.decrypt_opt(ssh_pp.as_deref())?,
+    })
+}
+
+fn next_clone_name_in_tx(tx: &Transaction<'_>, base: &str) -> ZqlResult<String> {
+    for i in 1..=1000 {
+        let candidate = if i == 1 {
+            format!("{base} (Copy)")
+        } else {
+            format!("{base} (Copy {i})")
+        };
+        let exists: i64 = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM db_connection WHERE name = ?1)",
+                params![&candidate],
+                |r| r.get(0),
+            )
+            .map_err(sqlite_err)?;
+        if exists == 0 {
+            return Ok(candidate);
+        }
+    }
+    Ok(format!("{base}-{}", uuid::Uuid::new_v4()))
 }
 
 fn normalize_archive_actor(actor: Option<&str>) -> &str {

@@ -22,7 +22,8 @@ use zql_ui_shell::{
     ICON_XS, PaneResizer, SHELL_INSET, SHELL_VERTICAL_CHROME, SPACE_LG, SPACE_MD, SPACE_SM,
     SPACE_XS, TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
     connection_avatar, connection_env_badge, db_type_badge_for, hairline_v, readonly_badge_for,
-    status_beacon, tinted_badge, workspace_toolbar, zql_tool_button,
+    shortcuts::{ExecuteScript, ExecuteSql},
+    status_beacon, tinted_badge, workspace_toolbar, zql_icon_button, zql_tool_button,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -62,8 +63,10 @@ pub struct CommandConsoleView {
     connection_id: i64,
     schema_name: Option<String>,
     editor_state: Entity<EditorState>,
+    soft_wrap: bool,
     on_error: CommandOnError,
     running: bool,
+    run_id: u64,
     active_exec_id: Option<String>,
     active_stmt_exec_id: Arc<Mutex<Option<String>>>,
     logs: VecDeque<ConsoleLogEntry>,
@@ -107,6 +110,15 @@ impl CommandConsoleView {
                 this.sync_header_dock(cx);
                 cx.notify();
             }
+            WorkbenchEvent::CloseTab(id) if id == &tid_for_sub => {
+                if this.running {
+                    this.cancel_script(cx);
+                }
+                let tid = this.tab_id.clone();
+                this.app_state.update(cx, |s, _| {
+                    s.clear_tab_running_guards(&tid);
+                });
+            }
             WorkbenchEvent::LanguageChanged(_) => {
                 this.sync_header_dock(cx);
                 cx.notify();
@@ -130,6 +142,20 @@ impl CommandConsoleView {
             }
             _ => {}
         });
+        let tid_for_content = tab_id.clone();
+        let state_for_content = app_state.clone();
+        let last_synced_sql = std::cell::RefCell::new(
+            editor_state.read(cx).value().to_string(),
+        );
+        let editor_obs = cx.observe(&editor_state, move |_, ed, cx| {
+            let cur = ed.read(cx).value().to_string();
+            if *last_synced_sql.borrow() != cur {
+                *last_synced_sql.borrow_mut() = cur.clone();
+                state_for_content.update(cx, |s, cx| {
+                    s.update_sql_tab_content(&tid_for_content, cur, cx);
+                });
+            }
+        });
         let obs = cx.observe(&app_state, |_, _, cx| cx.notify());
         let view = Self {
             tab_id,
@@ -138,8 +164,10 @@ impl CommandConsoleView {
             connection_id,
             schema_name,
             editor_state,
+            soft_wrap: false,
             on_error: CommandOnError::Stop,
             running: false,
+            run_id: 0,
             active_exec_id: None,
             active_stmt_exec_id: Arc::new(Mutex::new(None)),
             logs: VecDeque::new(),
@@ -148,7 +176,7 @@ impl CommandConsoleView {
             editor_split_ratio: 0.45,
             resizing_split: false,
             user_resized_empty: false,
-            _subscriptions: vec![app_sub, obs],
+            _subscriptions: vec![app_sub, editor_obs, obs],
         };
         view.sync_header_dock(cx);
         view
@@ -156,6 +184,43 @@ impl CommandConsoleView {
 
     pub fn sql_text(&self, cx: &gpui_kit::App) -> String {
         self.editor_state.read(cx).value().to_string()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    pub fn soft_wrap(&self) -> bool {
+        self.soft_wrap
+    }
+
+    pub fn set_soft_wrap(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.soft_wrap != enabled {
+            self.soft_wrap = enabled;
+            self.editor_state.update(cx, |st, cx| {
+                st.set_soft_wrap(enabled, window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_soft_wrap(!self.soft_wrap, window, cx);
+    }
+
+    pub fn trigger_execute(&mut self, cx: &mut Context<Self>) {
+        self.run_script(cx);
+    }
+
+    pub fn cancel_for_close(&mut self, cx: &mut Context<Self>) {
+        if self.running {
+            self.cancel_script(cx);
+        } else {
+            let tid = self.tab_id.clone();
+            self.app_state.update(cx, |s, _| {
+                s.set_tab_running_guard(&tid, "command_console", false);
+            });
+        }
     }
 
     pub fn on_error(&self) -> CommandOnError {
@@ -252,10 +317,22 @@ impl CommandConsoleView {
     }
 
     fn run_script(&mut self, cx: &mut Context<Self>) {
-        if self.running {
+        if self.running || self.app_state.read(cx).has_blocking_overlay() {
             return;
         }
-        let script = self.editor_state.read(cx).value().to_string();
+        let (script, line_offset) = {
+            let st = self.editor_state.read(cx);
+            let sel = st.selected_text().to_string();
+            if !sel.trim().is_empty() {
+                let full = st.value().to_string();
+                let range = st.selected_range();
+                let start = full.floor_char_boundary(range.start.min(range.end).min(full.len()));
+                let offset_lines = full[..start].bytes().filter(|&b| b == b'\n').count();
+                (sel, offset_lines)
+            } else {
+                (st.value().to_string(), 0usize)
+            }
+        };
         if script.trim().is_empty() {
             return;
         }
@@ -271,35 +348,47 @@ impl CommandConsoleView {
         }
 
         let exec_id = format!("cmd-{}", uuid::Uuid::new_v4().simple());
+        self.run_id = self.run_id.wrapping_add(1);
+        let current_run_id = self.run_id;
         self.running = true;
         self.active_exec_id = None;
-        if let Ok(mut g) = self.active_stmt_exec_id.lock() {
-            *g = None;
-        }
+        // Allocate a fresh per-run statement slot so a cancelled/stale run can never clobber a new run's slot.
+        let active_stmt_slot = Arc::new(Mutex::new(None));
+        self.active_stmt_exec_id = active_stmt_slot.clone();
         self.logs.clear();
+        let tab_id = self.tab_id.clone();
+        self.app_state.update(cx, |s, _| {
+            s.set_tab_running_guard(&tab_id, "command_console", true);
+        });
         self.sync_header_dock(cx);
         cx.notify();
 
         let engine = self.engine.clone();
         let app_state = self.app_state.clone();
+        let tid_for_drop = self.tab_id.clone();
         let conn_id = self.connection_id;
         let schema = self.schema_name.clone();
         let on_error = self.on_error;
-        let active_stmt_slot = self.active_stmt_exec_id.clone();
 
         cx.spawn(async move |this, cx| {
             let mut ok_count = 0usize;
             let mut fail_count = 0usize;
+            let mut cancelled = false;
             let mut prod_confirm: Option<String> = None;
             let mut last_ui_flush = Instant::now();
 
             for (idx, span) in spans.into_iter().enumerate() {
                 let mut stmt_unscoped_confirmed = false;
                 let mut attempt = 0usize;
+                let abs_start_line = span.start_line + line_offset;
+                let abs_end_line = span.end_line + line_offset;
 
                 let entry = loop {
-                    let still_running = this.update(cx, |this, _| this.running).unwrap_or(false);
-                    if !still_running {
+                    let still_current = this
+                        .update(cx, |this, _| this.running && this.run_id == current_run_id)
+                        .unwrap_or(false);
+                    if !still_current {
+                        cancelled = true;
                         break None;
                     }
 
@@ -312,7 +401,9 @@ impl CommandConsoleView {
                         *g = Some(stmt_exec_id.clone());
                     }
                     let _ = this.update(cx, |this, _| {
-                        this.active_exec_id = Some(stmt_exec_id.clone());
+                        if this.run_id == current_run_id {
+                            this.active_exec_id = Some(stmt_exec_id.clone());
+                        }
                     });
 
                     let t0 = Instant::now();
@@ -341,10 +432,27 @@ impl CommandConsoleView {
                     match res {
                         Ok(Ok(sql_res)) => {
                             ok_count += 1;
+                            if crate::workspace::sql_contains_ddl(&span.sql, db_type, None) {
+                                let sc_inv = schema.clone();
+                                let _ = this.update(cx, |this, cx| {
+                                    if this.run_id == current_run_id {
+                                        app_state.update(cx, |s, cx| {
+                                            s.apply_invalidate_schema_catalog(
+                                                conn_id,
+                                                sc_inv.as_deref(),
+                                            );
+                                            cx.emit(WorkbenchEvent::MetadataInvalidated {
+                                                connection_id: conn_id,
+                                                schema: sc_inv,
+                                            });
+                                        });
+                                    }
+                                });
+                            }
                             break Some(ConsoleLogEntry {
                                 seq: idx + 1,
-                                start_line: span.start_line,
-                                end_line: span.end_line,
+                                start_line: abs_start_line,
+                                end_line: abs_end_line,
                                 elapsed_ms,
                                 ok: true,
                                 summary: i18n_console::format_stmt_success_summary(
@@ -355,6 +463,10 @@ impl CommandConsoleView {
                                 sql_preview: preview,
                                 compilation_errors: sql_res.compilation_errors,
                             });
+                        }
+                        Ok(Err(err)) if err.code == ErrorCode::SqlCancelled => {
+                            cancelled = true;
+                            break None;
                         }
                         Ok(Err(err))
                             if err.code == ErrorCode::ProductionConfirmationRequired
@@ -383,9 +495,21 @@ impl CommandConsoleView {
                                 }
                             };
                             let (tx, rx) = tokio::sync::oneshot::channel();
-                            let _ = this.update(cx, |_, cx| {
-                                app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
-                            });
+                            let still_current = this
+                                .update(cx, |this, cx| {
+                                    if this.run_id != current_run_id {
+                                        return false;
+                                    }
+                                    app_state.update(cx, |s, cx| {
+                                        s.open_confirmation(prompt, tx, cx);
+                                    });
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !still_current {
+                                cancelled = true;
+                                break None;
+                            }
                             if let Ok(Some(confirmed)) = rx.await {
                                 if err.code == ErrorCode::ProductionConfirmationRequired {
                                     prod_confirm = Some(confirmed.typed_text);
@@ -400,8 +524,8 @@ impl CommandConsoleView {
                             let cancel_locale = app_state.read_with(cx, |s, _| s.locale());
                             break Some(ConsoleLogEntry {
                                 seq: idx + 1,
-                                start_line: span.start_line,
-                                end_line: span.end_line,
+                                start_line: abs_start_line,
+                                end_line: abs_end_line,
                                 elapsed_ms,
                                 ok: false,
                                 summary: ConsoleMsg::ConfirmCancelledSummary
@@ -415,8 +539,8 @@ impl CommandConsoleView {
                             fail_count += 1;
                             break Some(ConsoleLogEntry {
                                 seq: idx + 1,
-                                start_line: span.start_line,
-                                end_line: span.end_line,
+                                start_line: abs_start_line,
+                                end_line: abs_end_line,
                                 elapsed_ms,
                                 ok: false,
                                 summary: format!("[{}] {}", err.code, err.message),
@@ -428,8 +552,8 @@ impl CommandConsoleView {
                             fail_count += 1;
                             break Some(ConsoleLogEntry {
                                 seq: idx + 1,
-                                start_line: span.start_line,
-                                end_line: span.end_line,
+                                start_line: abs_start_line,
+                                end_line: abs_end_line,
                                 elapsed_ms,
                                 ok: false,
                                 summary: i18n_console::format_task_exception(
@@ -451,6 +575,9 @@ impl CommandConsoleView {
                     failed || last_ui_flush.elapsed() >= CONSOLE_LOG_BATCH_FLUSH;
                 let keep_going = this
                     .update(cx, |this, cx| {
+                        if this.run_id != current_run_id {
+                            return false;
+                        }
                         if this.logs.len() >= MAX_CONSOLE_LOG_ENTRIES {
                             this.logs.pop_front();
                         }
@@ -472,13 +599,26 @@ impl CommandConsoleView {
             if let Ok(mut g) = active_stmt_slot.lock() {
                 *g = None;
             }
-            let _ = this.update(cx, |this, cx| {
+            let updated = this.update(cx, |this, cx| {
+                // Guard cleanup by monotonic run_id so a cancelled/stale task never touches a new run.
+                if this.run_id != current_run_id {
+                    return;
+                }
                 let done_locale = app_state.read(cx).locale();
                 this.running = false;
                 this.active_exec_id = None;
-                this.sync_header_dock(cx);
+                let tid = this.tab_id.clone();
                 app_state.update(cx, |s, cx| {
-                    s.set_status(
+                    s.set_tab_running_guard(&tid, "command_console", false);
+                    let status = if cancelled {
+                        WorkspaceStatus {
+                            kind: StatusKind::Info,
+                            text: ConsoleMsg::ConsoleCancelledStatus
+                                .get(done_locale)
+                                .to_string(),
+                            detail: None,
+                        }
+                    } else {
                         WorkspaceStatus {
                             kind: if fail_count == 0 {
                                 StatusKind::Success
@@ -491,17 +631,27 @@ impl CommandConsoleView {
                                 done_locale,
                             ),
                             detail: None,
-                        },
-                        cx,
-                    );
+                        }
+                    };
+                    s.set_tab_status(&tid, status, cx);
                 });
+                this.sync_header_dock(cx);
                 cx.notify();
             });
+            if updated.is_err() {
+                // Fallback: if the CommandConsoleView entity was dropped before the task finished,
+                // ensure the running guard does not leak in AppState.
+                app_state.update(cx, |s, _| {
+                    s.set_tab_running_guard(&tid_for_drop, "command_console", false);
+                });
+            }
         })
         .detach();
     }
 
     fn cancel_script(&mut self, cx: &mut Context<Self>) {
+        // Advance monotonic run_id so the cancelled async loop can never append to logs or clobber a new run.
+        self.run_id = self.run_id.wrapping_add(1);
         self.running = false;
         let stmt_id = self
             .active_stmt_exec_id
@@ -510,12 +660,34 @@ impl CommandConsoleView {
             .and_then(|mut g| g.take())
             .or_else(|| self.active_exec_id.take());
         self.active_exec_id = None;
-        if let Some(eid) = stmt_id {
+        if let Some(eid) = stmt_id
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
             let engine = self.engine.clone();
-            tokio::runtime::Handle::current().spawn(async move {
-                let _ = engine.sql.cancel(&eid).await;
+            handle.spawn(async move {
+                // Retry briefly in case the user clicked cancel before the driver registered `eid`.
+                for _ in 0..10 {
+                    if engine.sql.cancel(&eid).await {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                }
             });
         }
+        let tid = self.tab_id.clone();
+        self.app_state.update(cx, |s, cx| {
+            let locale = s.locale();
+            s.set_tab_running_guard(&tid, "command_console", false);
+            s.set_tab_status(
+                &tid,
+                WorkspaceStatus {
+                    kind: StatusKind::Info,
+                    text: ConsoleMsg::ConsoleCancelledStatus.get(locale).to_string(),
+                    detail: None,
+                },
+                cx,
+            );
+        });
         self.sync_header_dock(cx);
         cx.notify();
     }
@@ -732,6 +904,28 @@ impl Render for CommandConsoleView {
                 &tokens,
             ));
         }
+        let wrap_on = self.soft_wrap;
+        crumb_right = crumb_right.child(
+            zql_icon_button("cmd-ed-soft-wrap", IconName::TextWrap)
+                .tooltip(if wrap_on {
+                    ConsoleMsg::SoftWrapOnTooltip.get(locale)
+                } else {
+                    ConsoleMsg::SoftWrapOffTooltip.get(locale)
+                })
+                .bg(if wrap_on {
+                    ThemeTokens::color(tokens.surface_active)
+                } else {
+                    ThemeTokens::transparent()
+                })
+                .text_color(ThemeTokens::color(if wrap_on {
+                    tokens.primary
+                } else {
+                    tokens.text_secondary
+                }))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_soft_wrap(window, cx);
+                })),
+        );
 
         let breadcrumb = div()
             .w_full()
@@ -1026,10 +1220,18 @@ impl Render for CommandConsoleView {
             .flex()
             .flex_col()
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                if this.resizing_split {
-                    let y: f32 = ev.position.y.into();
-                    let rel = (y - top_chrome_h) / available_h;
-                    this.editor_split_ratio = rel.clamp(0.20, 0.85);
+                if !this.resizing_split {
+                    return;
+                }
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.resizing_split = false;
+                    cx.notify();
+                    return;
+                }
+                let y: f32 = ev.position.y.into();
+                let rel = ((y - top_chrome_h) / available_h).clamp(0.20, 0.85);
+                if (this.editor_split_ratio - rel).abs() > 0.001 || !this.user_resized_empty {
+                    this.editor_split_ratio = rel;
                     this.user_resized_empty = true;
                     cx.notify();
                 }
@@ -1042,7 +1244,22 @@ impl Render for CommandConsoleView {
                         cx.notify();
                     }
                 }),
-            );
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.resizing_split {
+                        this.resizing_split = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ExecuteSql, _, cx| {
+                this.trigger_execute(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExecuteScript, _, cx| {
+                this.trigger_execute(cx);
+            }));
         if !is_wide {
             root = root.child(toolbar);
         }
@@ -1206,5 +1423,224 @@ mod tests {
             assert!(items[0].checked);
             assert!(!items[1].checked);
         });
+    }
+
+    #[gpui_kit::test]
+    fn p1_7_ui09_ui13_run_id_guard_ddl_invalidation_selection_soft_wrap_and_running_guard(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::Mutex;
+        use zql_core::{ConnectionRequest, DbType, DriverMode, Environment};
+
+        cx.background_executor.allow_parking();
+        cx.update(gpui_kit::init);
+        cx.update(zql_ui_shell::register_keybindings);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _rt_guard = rt.enter();
+
+        let dir = std::env::temp_dir().join(format!(
+            "zql-ui-sql-console-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_url = format!("jdbc:sqlite:{}", dir.join("console.sqlite").display());
+        let store = Arc::new(Store::open_in_memory("cmd-console-p1-7-test").unwrap());
+        let conn = store
+            .create_connection(&ConnectionRequest {
+                name: "console-db".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: db_url,
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: DriverMode::Auto,
+                group_name: None,
+                tags: None,
+                default_schema: Some("main".into()),
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+        let engine = Arc::new(EngineHub::new(store, Arc::new(DialectRegistry::default())));
+
+        let tab_id = DocumentTabId::CommandWindow("cmd-p1-7".into());
+        let invalidated: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
+        let inv_for_sub = invalidated.clone();
+        let mut cmd_slot = None;
+        let mut state_slot = None;
+
+        let window = cx.open_window(size(px(1200.), px(700.)), |window, cx| {
+            let state = cx.new(|_| {
+                let mut s = AppState::new(None);
+                s.connections = vec![conn.clone()];
+                s.tabs.push(zql_ui_shell::DocumentTab {
+                    id: tab_id.clone(),
+                    title: "Console".into(),
+                    connection_id: conn.id,
+                    execution_schema: Some("main".into()),
+                    dirty: false,
+                    initial_sql: None,
+                });
+                s.active_tab_id = Some(tab_id.clone());
+                s
+            });
+            let inv = inv_for_sub.clone();
+            let cmd = cx.new(|cx| {
+                cx.subscribe(&state, move |_, _, ev: &WorkbenchEvent, _| {
+                    if let WorkbenchEvent::MetadataInvalidated { connection_id, .. } = ev {
+                        inv.lock().unwrap().push(*connection_id);
+                    }
+                })
+                .detach();
+                CommandConsoleView::new(
+                    tab_id.clone(),
+                    conn.id,
+                    Some("main".into()),
+                    Some("SELECT 1;\nCREATE TABLE console_ddl_tbl (id INT);".into()),
+                    engine.clone(),
+                    state.clone(),
+                    window,
+                    cx,
+                )
+            });
+            cmd_slot = Some(cmd.clone());
+            state_slot = Some(state);
+            Root::new(cmd, window, cx)
+        });
+        let cmd = cmd_slot.unwrap();
+        let state = state_slot.unwrap();
+
+        // 1. UI-09: soft_wrap toggles cleanly
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(!cmd.read(cx).soft_wrap());
+            cmd.update(cx, |c, cx| c.toggle_soft_wrap(window, cx));
+            assert!(cmd.read(cx).soft_wrap());
+            cmd.update(cx, |c, cx| c.set_soft_wrap(false, window, cx));
+            assert!(!cmd.read(cx).soft_wrap());
+        })
+        .unwrap();
+
+        // 2. UI-13 + P1-7: Select only line 2 (`CREATE TABLE console_ddl_tbl (id INT);`), execute via trigger_execute
+        cx.update_window(window.into(), |_, _window, cx| {
+            cmd.update(cx, |c, cx| {
+                let text = c.editor_state.read(cx).value().to_string();
+                let line2_start = text.find("CREATE TABLE").unwrap();
+                c.editor_state.update(cx, |ed, cx| {
+                    ed.set_selected_range(line2_start..text.len(), cx);
+                });
+                c.trigger_execute(cx);
+                // Running guard must be registered while executing!
+                assert!(c.is_running());
+            });
+            assert!(state.read(cx).is_tab_running_guarded(&tab_id));
+        })
+        .unwrap();
+
+        let wait_start = std::time::Instant::now();
+        while wait_start.elapsed() < std::time::Duration::from_secs(5) {
+            cx.run_until_parked();
+            if cx.update(|cx| !cmd.read(cx).is_running()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        cx.update(|cx| {
+            let c = cmd.read(cx);
+            assert!(!c.is_running());
+            assert!(
+                !state.read(cx).is_tab_running_guarded(&tab_id),
+                "running guard must be cleared after completion"
+            );
+            assert_eq!(c.logs.len(), 1, "selection execution must run only selected statement");
+            assert!(c.logs[0].ok);
+            assert_eq!(
+                c.logs[0].start_line, 2,
+                "selection execution must preserve absolute line number offset"
+            );
+            assert!(state.read(cx).tab_status(&tab_id).is_some());
+        });
+        assert!(
+            invalidated.lock().unwrap().contains(&conn.id),
+            "P1-7: DDL in command console must emit MetadataInvalidated"
+        );
+
+        // 3. P1-7: Cancelling and immediately re-running advances monotonic run_id so stale run cannot corrupt new run
+        cx.update_window(window.into(), |_, window, cx| {
+            cmd.update(cx, |c, cx| {
+                c.editor_state.update(cx, |ed, cx| {
+                    ed.set_value("SELECT 10;\nSELECT 20;", window, cx);
+                });
+                let before_id = c.run_id;
+                c.trigger_execute(cx);
+                let first_run_id = c.run_id;
+                assert!(first_run_id > before_id);
+                c.cancel_for_close(cx);
+                let after_cancel_id = c.run_id;
+                assert!(after_cancel_id > first_run_id);
+                assert!(!c.is_running());
+                assert!(!state.read(cx).is_tab_running_guarded(&tab_id));
+
+                // Immediately restart with a different single query
+                c.editor_state.update(cx, |ed, cx| {
+                    ed.set_value("SELECT 999;", window, cx);
+                });
+                c.trigger_execute(cx);
+                assert!(c.run_id > after_cancel_id);
+            });
+        })
+        .unwrap();
+
+        let wait_start = std::time::Instant::now();
+        while wait_start.elapsed() < std::time::Duration::from_secs(5) {
+            cx.run_until_parked();
+            if cx.update(|cx| !cmd.read(cx).is_running()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        cx.update(|cx| {
+            let c = cmd.read(cx);
+            assert_eq!(
+                c.logs.len(),
+                1,
+                "stale cancelled run must never leak logs into the restarted run"
+            );
+            assert!(c.logs[0].sql_preview.contains("999"));
+        });
+
+        // 4. Direct CloseTab event while running MUST cancel the script and clear running guard!
+        cx.update_window(window.into(), |_, window, cx| {
+            cmd.update(cx, |c, cx| {
+                c.editor_state.update(cx, |ed, cx| {
+                    ed.set_value("SELECT 1;\nSELECT 2;", window, cx);
+                });
+                c.trigger_execute(cx);
+                assert!(c.is_running());
+            });
+            assert!(state.read(cx).is_tab_running_guarded(&tab_id));
+            state.update(cx, |_, cx| {
+                cx.emit(WorkbenchEvent::CloseTab(tab_id.clone()));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(!cmd.read(cx).is_running(), "CloseTab must cancel running script");
+            assert!(
+                !state.read(cx).is_tab_running_guarded(&tab_id),
+                "CloseTab must clear command_console running guard"
+            );
+        });
+
+        cx.update_window(window.into(), |_, window, _| window.remove_window())
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

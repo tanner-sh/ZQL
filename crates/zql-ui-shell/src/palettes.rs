@@ -7,13 +7,15 @@ use crate::{
             palette_command_keywords,
         },
     },
-    overlays::guard_overlay_backdrop,
+    overlays::{clamp_modal_height, clamp_modal_width, guard_overlay_backdrop},
     primitives::{
         OVERLAY_ROOT_PRIORITY, PanelEmpty, animate_modal_card, connection_avatar, kbd_chip,
         matched_text, object_type_badge, tinted_badge, window_overlay,
     },
     select::{DropdownOption, DropdownSelect, DropdownTone},
-    shortcuts::ALL_SHORTCUT_DESCRIPTORS,
+    shortcuts::{
+        ALL_SHORTCUT_DESCRIPTORS, ExecuteSql, OpenCommandPalette, OpenObjectSearch,
+    },
     state::{
         AppState, CatalogObjectItem, DocumentTab, DocumentTabId, SchemaCatalog, WorkbenchEvent,
     },
@@ -38,8 +40,22 @@ use gpui_kit::{
 };
 use std::rc::Rc;
 use zql_core::command_palette::{
-    PaletteCommand, ScoredCommand, filter_commands, group_commands, move_command_selection,
+    CommandGroup, PaletteCommand, ScoredCommand, filter_commands, group_commands,
+    move_command_selection,
 };
+
+/// Group scored commands by section and return both the visual section groups and the exact
+/// top-to-bottom flat visual order used by ↑/↓ keyboard navigation and Enter execution.
+pub(crate) fn grouped_display_commands(
+    scored: &[ScoredCommand],
+) -> (Vec<CommandGroup>, Vec<ScoredCommand>) {
+    let groups = group_commands(scored);
+    let mut visual_flat = Vec::with_capacity(scored.len());
+    for grp in &groups {
+        visual_flat.extend(grp.commands.iter().cloned());
+    }
+    (groups, visual_flat)
+}
 use zql_core::i18n::{Locale, current_locale};
 use zql_core::{ManagementSection, SchemaObjectKind};
 use zql_store::ObjectRef;
@@ -307,7 +323,8 @@ impl CommandPaletteModal {
         let input_sub = cx.subscribe_in(&query_input, window, |this, _, ev: &InputEvent, window, cx| {
             match ev {
                 InputEvent::Change => {
-                    this.selected_idx = Some(0);
+                    let (_, visual_flat) = this.filtered_grouped(cx);
+                    this.selected_idx = move_command_selection(None, 1, &visual_flat);
                     this.scroll_handle.scroll_to_item(0);
                     cx.notify();
                 }
@@ -370,20 +387,25 @@ impl CommandPaletteModal {
         cmds
     }
 
-    fn filtered(&self, cx: &Context<Self>) -> Vec<ScoredCommand> {
+    fn filtered_grouped(&self, cx: &Context<Self>) -> (Vec<CommandGroup>, Vec<ScoredCommand>) {
         let state = self.app_state.read(cx);
         let cmds = self.all_commands(cx);
         let q = self.query_input.read(cx).value();
-        filter_commands(&cmds, q.as_ref(), &state.recent_commands)
+        let scored = filter_commands(&cmds, q.as_ref(), &state.recent_commands);
+        grouped_display_commands(&scored)
     }
 
     fn execute_selected(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if !self.app_state.read(cx).command_palette_open || self.show_shortcuts_guide {
             return;
         }
-        let items = self.filtered(cx);
-        let idx = self.selected_idx.unwrap_or(0);
-        if let Some(sc) = items.get(idx)
+        let (_, visual_flat) = self.filtered_grouped(cx);
+        let idx = self
+            .selected_idx
+            .filter(|&i| visual_flat.get(i).is_some_and(|s| s.command.disabled_reason.is_none()))
+            .or_else(|| move_command_selection(None, 1, &visual_flat));
+        if let Some(idx) = idx
+            && let Some(sc) = visual_flat.get(idx)
             && sc.command.disabled_reason.is_none()
         {
             self.run_command(&sc.command.id, cx);
@@ -596,25 +618,32 @@ impl Render for CommandPaletteModal {
         if !self.was_open {
             self.was_open = true;
             self.show_shortcuts_guide = false;
-            self.selected_idx = Some(0);
             self.query_input.update(cx, |i, cx| {
                 i.set_value("", window, cx);
                 i.focus(window, cx);
             });
+            let (_, visual_flat) = self.filtered_grouped(cx);
+            self.selected_idx = move_command_selection(None, 1, &visual_flat);
+            self.scroll_handle.scroll_to_item(0);
         }
 
         let query_str = self.query_input.read(cx).value().to_string();
         let content_view = if self.show_shortcuts_guide {
             self.render_shortcuts_guide(&tokens, cx)
         } else {
-            let scored = self.filtered(cx);
-            let groups = group_commands(&scored);
-            let selected_id = self
-                .selected_idx
-                .and_then(|ix| scored.get(ix))
-                .map(|s| s.command.id.clone());
+            let (groups, visual_flat) = self.filtered_grouped(cx);
+            // Keep selected_idx synchronized with the grouped visual order (never pointing at
+            // an out-of-bounds or disabled command).
+            let valid_selected = self.selected_idx.filter(|&ix| {
+                visual_flat
+                    .get(ix)
+                    .is_some_and(|s| s.command.disabled_reason.is_none())
+            });
+            let effective_selected =
+                valid_selected.or_else(|| move_command_selection(None, 1, &visual_flat));
+            self.selected_idx = effective_selected;
 
-            if scored.is_empty() {
+            if visual_flat.is_empty() {
                 PanelEmpty::render(
                     IconName::Search,
                     PaletteMsg::NoMatchingCommands.get(locale),
@@ -624,6 +653,7 @@ impl Render for CommandPaletteModal {
                 .into_any_element()
             } else {
                 let mut child_idx: usize = 0;
+                let mut visual_idx: usize = 0;
                 let mut selected_child_idx: Option<usize> = None;
                 let mut body = div()
                     .id("cmd-palette-scroll")
@@ -650,10 +680,11 @@ impl Render for CommandPaletteModal {
                     for sc in grp.commands {
                         let cmd = sc.command;
                         let disabled = cmd.disabled_reason.is_some();
-                        let is_sel = selected_id.as_deref() == Some(cmd.id.as_str());
+                        let is_sel = effective_selected == Some(visual_idx);
                         if is_sel {
                             selected_child_idx = Some(child_idx);
                         }
+                        visual_idx += 1;
                         child_idx += 1;
                         let is_recent = recent_ids.iter().any(|r| r == &cmd.id);
                         let cid = cmd.id.clone();
@@ -788,16 +819,26 @@ impl Render for CommandPaletteModal {
             move |ev: &KeyDownEvent, _window: &mut Window, cx: &mut gpui_kit::App| {
                 match ev.keystroke.key.as_str() {
                     "down" => {
+                        cx.stop_propagation();
                         let _ = view_weak_key.update(cx, |this, cx| {
-                            let items = this.filtered(cx);
-                            this.selected_idx = move_command_selection(this.selected_idx, 1, &items);
+                            if this.show_shortcuts_guide {
+                                return;
+                            }
+                            let (_, visual_flat) = this.filtered_grouped(cx);
+                            this.selected_idx =
+                                move_command_selection(this.selected_idx, 1, &visual_flat);
                             cx.notify();
                         });
                     }
                     "up" => {
+                        cx.stop_propagation();
                         let _ = view_weak_key.update(cx, |this, cx| {
-                            let items = this.filtered(cx);
-                            this.selected_idx = move_command_selection(this.selected_idx, -1, &items);
+                            if this.show_shortcuts_guide {
+                                return;
+                            }
+                            let (_, visual_flat) = this.filtered_grouped(cx);
+                            this.selected_idx =
+                                move_command_selection(this.selected_idx, -1, &visual_flat);
                             cx.notify();
                         });
                     }
@@ -805,6 +846,13 @@ impl Render for CommandPaletteModal {
                 }
             },
         );
+
+        let vp = window.viewport_size();
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let card_w = clamp_modal_width(PALETTE_WIDTH, vp_w);
+        let top_offset = if vp_h >= 400.0 { PALETTE_TOP_OFFSET } else { 16.0 };
+        let card_h = clamp_modal_height(CMD_PALETTE_HEIGHT, (vp_h - top_offset).max(200.0));
 
         let backdrop = guard_overlay_backdrop(
             div()
@@ -814,13 +862,15 @@ impl Render for CommandPaletteModal {
                 .bg(tokens.overlay_scrim())
                 .flex()
                 .justify_center()
-                .pt(px(PALETTE_TOP_OFFSET))
+                .pt(px(top_offset))
                 .child(animate_modal_card(
                     "cmd-palette-anim",
                     div()
                         .id("cmd-palette-card")
-                        .w(px(PALETTE_WIDTH))
-                        .h(px(CMD_PALETTE_HEIGHT))
+                        .w(px(card_w))
+                        .min_w_0()
+                        .max_w_full()
+                        .h(px(card_h))
                         .rounded(ThemeTokens::radius_lg())
                         .bg(ThemeTokens::color(tokens.surface_raised))
                         .border_1()
@@ -829,6 +879,13 @@ impl Render for CommandPaletteModal {
                         .overflow_hidden()
                         .flex()
                         .flex_col()
+                        .on_action(cx.listener(|this, _: &OpenCommandPalette, _, cx| {
+                            this.close(cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &OpenObjectSearch, _, cx| {
+                            this.show_shortcuts_guide = false;
+                            this.app_state.update(cx, |s, cx| s.open_object_search(cx));
+                        }))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(
@@ -1465,10 +1522,12 @@ impl Render for ObjectSearchModal {
                             this.open_selected(true, cx);
                         }
                         "down" if len > 0 => {
+                            cx.stop_propagation();
                             this.selected_idx = (this.selected_idx + 1) % len;
                             cx.notify();
                         }
                         "up" if len > 0 => {
+                            cx.stop_propagation();
                             this.selected_idx = if this.selected_idx == 0 {
                                 len - 1
                             } else {
@@ -1482,6 +1541,13 @@ impl Render for ObjectSearchModal {
             },
         );
 
+        let vp = window.viewport_size();
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let card_w = clamp_modal_width(PALETTE_WIDTH, vp_w);
+        let top_offset = if vp_h >= 400.0 { PALETTE_TOP_OFFSET } else { 16.0 };
+        let card_h = clamp_modal_height(OBJ_SEARCH_HEIGHT, (vp_h - top_offset).max(200.0));
+
         let backdrop = guard_overlay_backdrop(
             div()
                 .id("obj-search-backdrop")
@@ -1490,13 +1556,15 @@ impl Render for ObjectSearchModal {
                 .bg(tokens.overlay_scrim())
                 .flex()
                 .justify_center()
-                .pt(px(PALETTE_TOP_OFFSET))
+                .pt(px(top_offset))
                 .child(animate_modal_card(
                     "obj-search-anim",
                     div()
                         .id("obj-search-card")
-                        .w(px(PALETTE_WIDTH))
-                        .h(px(OBJ_SEARCH_HEIGHT))
+                        .w(px(card_w))
+                        .min_w_0()
+                        .max_w_full()
+                        .h(px(card_h))
                         .rounded(ThemeTokens::radius_lg())
                         .bg(ThemeTokens::color(tokens.surface_raised))
                         .border_1()
@@ -1505,6 +1573,15 @@ impl Render for ObjectSearchModal {
                         .overflow_hidden()
                         .flex()
                         .flex_col()
+                        .on_action(cx.listener(|this, _: &ExecuteSql, _, cx| {
+                            this.open_selected(true, cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &OpenObjectSearch, _, cx| {
+                            this.close(cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &OpenCommandPalette, _, cx| {
+                            this.app_state.update(cx, |s, cx| s.open_command_palette(cx));
+                        }))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(
@@ -1582,6 +1659,25 @@ impl Render for ObjectSearchModal {
         );
 
         window_overlay(window, OVERLAY_ROOT_PRIORITY, backdrop).into_any_element()
+    }
+}
+
+#[cfg(test)]
+impl CommandPaletteModal {
+    pub(crate) fn query_input_for_test(&self) -> Entity<InputState> {
+        self.query_input.clone()
+    }
+
+    pub(crate) fn selected_command_id_for_test(&self, cx: &Context<Self>) -> Option<String> {
+        let (_, visual_flat) = self.filtered_grouped(cx);
+        self.selected_idx
+            .and_then(|i| visual_flat.get(i))
+            .map(|s| s.command.id.clone())
+    }
+
+    pub(crate) fn visual_command_ids_for_test(&self, cx: &Context<Self>) -> Vec<String> {
+        let (_, visual_flat) = self.filtered_grouped(cx);
+        visual_flat.into_iter().map(|s| s.command.id).collect()
     }
 }
 

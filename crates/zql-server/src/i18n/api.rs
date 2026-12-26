@@ -17,6 +17,46 @@ zql_core::define_messages! {
             "JDBC 驅動程式套件超過 128 MiB 匯入限制",
             "JDBC driver archive exceeds the 128 MiB import limit."
         ),
+        DriverImportAlreadyExistsDifferent => (
+            "目标驱动文件已存在且内容不一致，禁止静默覆盖现有驱动包。",
+            "目標驅動程式檔案已存在且內容不一致，禁止靜默覆寫現有驅動程式套件。",
+            "A different driver JAR with the same file name already exists; refusing to overwrite."
+        ),
+        DriverImportQuotaExceeded => (
+            "已导入的 JDBC 驱动数量或总容量已达上限。",
+            "已匯入的 JDBC 驅動程式數量或總容量已達上限。",
+            "Installed JDBC driver count or total storage quota exceeded."
+        ),
+        ConnectionHasActiveTransaction => (
+            "该连接存在未关闭的活跃手动事务，请先提交或回滚后再操作。",
+            "此連線存在未關閉的活躍手動交易，請先提交或回復後再操作。",
+            "Connection has an active manual transaction. Commit or roll it back before proceeding."
+        ),
+        ConnectionHasActiveTasks => (
+            "该连接存在正在运行或排队中的后台任务，请等待完成或取消后再操作。",
+            "此連線存在正在執行或排隊中的背景任務，請等待完成或取消後再操作。",
+            "Connection has active or queued background tasks. Wait for them to finish or cancel them first."
+        ),
+        SseTooManyConnections => (
+            "实时事件流并发连接数已达服务端上限，请关闭闲置标签页后重试。",
+            "即時事件串流並行連線數已達伺服器上限，請關閉閒置分頁後重試。",
+            "Maximum concurrent SSE connections reached. Close idle streams and retry."
+        ),
+        RestoreInvalidSchemaName => (
+            "恢复目标 schemaName 格式不合法。",
+            "還原目標 schemaName 格式無效。",
+            "Invalid restore target schemaName."
+        ),
+        RestoreInvalidNativeConnectName => (
+            "nativeConnectName 格式不合法。",
+            "nativeConnectName 格式無效。",
+            "Invalid nativeConnectName format."
+        ),
+        RestoreNativeConnectMismatch => (
+            "nativeConnectName 指向的主机或端口与目标连接不一致。",
+            "nativeConnectName 指向的主機或連接埠與目標連線不一致。",
+            "nativeConnectName host or port does not match the target connection."
+        ),
         AuthNotEnabled => (
             "当前服务端未启用用户认证。",
             "目前伺服器未啟用使用者驗證。",

@@ -219,6 +219,21 @@ impl OpsHub {
         self.coordinator.has_active_tasks().await
     }
 
+    pub async fn has_active_tasks_for_connection(&self, connection_id: i64) -> bool {
+        self.coordinator
+            .has_active_tasks_for_connection(connection_id)
+            .await
+    }
+
+    pub async fn active_tasks_for_connection(
+        &self,
+        connection_id: i64,
+    ) -> Vec<ActiveOperationItem> {
+        self.coordinator
+            .active_tasks_for_connection(connection_id)
+            .await
+    }
+
     /// Startup recovery phase 1 (lightweight, DB-only):
     /// Recovers lingering `RUNNING`/`QUEUED` records across all 8 background task tables so
     /// database state is immediately consistent before serving UI or HTTP traffic, without
@@ -569,6 +584,19 @@ impl AppServices {
         self.ops.has_active_tasks().await
     }
 
+    pub async fn has_active_tasks_for_connection(&self, connection_id: i64) -> bool {
+        self.ops
+            .has_active_tasks_for_connection(connection_id)
+            .await
+    }
+
+    pub async fn active_tasks_for_connection(
+        &self,
+        connection_id: i64,
+    ) -> Vec<ActiveOperationItem> {
+        self.ops.active_tasks_for_connection(connection_id).await
+    }
+
     pub fn recover_interrupted_jobs_db(&self) -> ZqlResult<InterruptedRecoveryReport> {
         self.ops.recover_interrupted_jobs_db()
     }
@@ -860,5 +888,195 @@ mod startup_recovery_tests {
         drop(services);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Strip synthetic pagination helper columns (such as Oracle / OceanBase-Oracle `DBADMIN_PAGE_RN`)
+/// injected by [`zql_dialects::DatabaseDialect::page_query`] before downstream row processing (P1-7).
+pub(crate) fn strip_pagination_helper_column(
+    qr: &mut zql_engine::RawQueryResult,
+    dialect: &dyn zql_dialects::DatabaseDialect,
+) {
+    let Some(helper_col) = dialect.pagination_helper_column() else {
+        return;
+    };
+    let remove_indices: Vec<usize> = qr
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.label.eq_ignore_ascii_case(helper_col) || c.key.eq_ignore_ascii_case(helper_col)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if remove_indices.is_empty() {
+        return;
+    }
+    for &idx in remove_indices.iter().rev() {
+        qr.columns.remove(idx);
+        qr.rows.remove_column(idx);
+    }
+}
+
+/// Format raw bytes as a dialect-native binary SQL literal, chunking Oracle/Dameng `HEXTORAW(...)`
+/// literals at 2,000 bytes (4,000 hex chars) with ` || ` to avoid `ORA-01704` (P1-6 / P2-12 / R-14).
+pub(crate) fn format_script_binary_literal(
+    dialect: &dyn zql_dialects::DatabaseDialect,
+    db_type: zql_core::DbType,
+    bytes: &[u8],
+) -> String {
+    const ORACLE_HEXTORAW_MAX_BYTES: usize = 2_000;
+    if db_type.is_oracle_family() && bytes.len() > ORACLE_HEXTORAW_MAX_BYTES {
+        return bytes
+            .chunks(ORACLE_HEXTORAW_MAX_BYTES)
+            .map(|chunk| dialect.script_binary_literal(chunk))
+            .collect::<Vec<_>>()
+            .join(" || ");
+    }
+    dialect.script_binary_literal(bytes)
+}
+
+/// Returns `true` if `sql` may yield result rows and should therefore be executed via
+/// `DbSession::execute_query` instead of `execute_update` (preventing SQLite `ExecuteReturnedResults`
+/// on `SELECT` and row-returning `PRAGMA` statements, P2-8).
+pub(crate) fn statement_returns_rows(sql: &str, db_type: zql_core::DbType) -> bool {
+    let classified = zql_dialects::SqlClassifier::classify(sql, db_type);
+    if classified.detailed_kind == zql_dialects::DetailedStatementKind::Query
+        || classified.kind == zql_core::StatementKind::Query
+    {
+        return true;
+    }
+    if db_type == zql_core::DbType::Sqlite {
+        let lead = leading_keyword_skip_comments(sql);
+        if lead.eq_ignore_ascii_case("PRAGMA") {
+            return true;
+        }
+    }
+    false
+}
+
+fn leading_keyword_skip_comments(sql: &str) -> &str {
+    let mut rest = sql;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("--") {
+            match after.find('\n') {
+                Some(nl) => rest = &after[nl + 1..],
+                None => return "",
+            }
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            match after.find("*/") {
+                Some(end) => rest = &after[end + 2..],
+                None => return "",
+            }
+        } else {
+            break;
+        }
+    }
+    let end = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    &rest[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zql_core::{CellValue, DbType, ResultColumn};
+    use zql_dialects::DialectRegistry;
+    use zql_engine::RawQueryResult;
+
+    fn test_col(label: &str, type_name: Option<&str>) -> ResultColumn {
+        ResultColumn {
+            key: label.into(),
+            label: label.into(),
+            type_name: type_name.map(String::from),
+            nullable: true,
+            source_table: None,
+            source_column: None,
+            editable: false,
+            remarks: None,
+        }
+    }
+
+    #[test]
+    fn strip_pagination_helper_column_removes_oracle_page_rn_column() {
+        let registry = DialectRegistry::default();
+        let oracle = registry.dialect_for(DbType::Oracle, "");
+        let ob_oracle = registry.dialect_for(DbType::OceanBaseOracle, "");
+        let pg = registry.dialect_for(DbType::PostgreSql, "");
+
+        let make_res = || RawQueryResult {
+            columns: vec![
+                test_col("ID", Some("NUMBER")),
+                test_col("DBADMIN_PAGE_RN", Some("NUMBER")),
+                test_col("NAME", Some("VARCHAR2")),
+            ],
+            rows: zql_core::CellRows::from(vec![
+                vec![CellValue::Int(1), CellValue::Int(1), CellValue::from("a")],
+                vec![CellValue::Int(2), CellValue::Int(2), CellValue::from("b")],
+            ]),
+            ..Default::default()
+        };
+
+        for dialect in [oracle.as_ref(), ob_oracle.as_ref()] {
+            let mut res = make_res();
+            strip_pagination_helper_column(&mut res, dialect);
+            assert_eq!(res.columns.len(), 2);
+            assert_eq!(res.columns[0].label, "ID");
+            assert_eq!(res.columns[1].label, "NAME");
+            assert_eq!(&res.rows[0], &[CellValue::Int(1), CellValue::from("a")][..]);
+            assert_eq!(&res.rows[1], &[CellValue::Int(2), CellValue::from("b")][..]);
+        }
+
+        // PostgreSQL does not emit a helper column -> untouched
+        let mut pg_res = make_res();
+        strip_pagination_helper_column(&mut pg_res, pg.as_ref());
+        assert_eq!(pg_res.columns.len(), 3);
+    }
+
+    #[test]
+    fn format_script_binary_literal_chunks_large_oracle_hextoraw() {
+        let registry = DialectRegistry::default();
+        let oracle = registry.dialect_for(DbType::Oracle, "");
+        let ch = registry.dialect_for(DbType::ClickHouse, "");
+        let pg = registry.dialect_for(DbType::PostgreSql, "");
+        let mssql = registry.dialect_for(DbType::SqlServer, "");
+
+        let small = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        assert_eq!(
+            format_script_binary_literal(oracle.as_ref(), DbType::Oracle, &small),
+            "HEXTORAW('DEADBEEF')"
+        );
+        assert_eq!(
+            format_script_binary_literal(ch.as_ref(), DbType::ClickHouse, &small),
+            "unhex('DEADBEEF')"
+        );
+        assert_eq!(
+            format_script_binary_literal(pg.as_ref(), DbType::PostgreSql, &small),
+            "E'\\\\xDEADBEEF'::bytea"
+        );
+        assert_eq!(
+            format_script_binary_literal(mssql.as_ref(), DbType::SqlServer, &small),
+            "0xDEADBEEF"
+        );
+
+        let large = vec![0xAB; 4_500];
+        let lit = format_script_binary_literal(oracle.as_ref(), DbType::Oracle, &large);
+        let parts: Vec<&str> = lit.split(" || ").collect();
+        assert_eq!(parts.len(), 3, "4500 bytes must split into 2000 + 2000 + 500 chunks");
+        assert!(parts.iter().all(|p| p.starts_with("HEXTORAW('") && p.ends_with("')")));
+        assert_eq!(parts[0].len(), "HEXTORAW('')".len() + 4_000);
+        assert_eq!(parts[2].len(), "HEXTORAW('')".len() + 1_000);
+    }
+
+    #[test]
+    fn statement_returns_rows_detects_select_and_sqlite_pragma() {
+        assert!(statement_returns_rows("SELECT 1", DbType::Sqlite));
+        assert!(statement_returns_rows("-- comment\nPRAGMA journal_mode = WAL", DbType::Sqlite));
+        assert!(statement_returns_rows("/* c */ pragma foreign_keys = ON", DbType::Sqlite));
+        assert!(!statement_returns_rows("CREATE TABLE t(id INT)", DbType::Sqlite));
+        assert!(!statement_returns_rows("INSERT INTO t VALUES (1)", DbType::Sqlite));
     }
 }

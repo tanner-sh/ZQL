@@ -10,7 +10,10 @@ use crate::{
         },
     },
     routine_invoke::{RoutineInvokeModal, extract_routine_params, routine_param_mode_visual},
-    runtime::{ensure_production_confirmation, request_confirmation, run_on_tokio, update_weak},
+    runtime::{
+        ensure_production_confirmation, request_confirmation, run_on_tokio, run_on_tokio_result,
+        update_weak,
+    },
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
@@ -30,6 +33,7 @@ use gpui_kit::{
 };
 use std::rc::Rc;
 use std::sync::Arc;
+use uuid::Uuid;
 use zql_core::{
     CompilationError, RoutineParameterMeta, RoutineParameterMode, SchemaObjectKind,
     SchemaObjectOperation, StatusKind, WorkspaceStatus,
@@ -115,12 +119,34 @@ enum InspectorSubTab {
 }
 
 struct LifecyclePreviewModal {
-    operation: SchemaObjectOperation,
+    /// Immutable request snapshot frozen at preview time to prevent TOCTOU (P1-03).
+    request: SchemaObjectLifecycleRequest,
     title: String,
     statements: Vec<String>,
     editor: Entity<EditorState>,
     executing: bool,
     error: Option<String>,
+}
+
+/// Pure helper evaluating whether an async detail/list response is still current (P1-03).
+fn is_detail_response_current(
+    current_rev: u64,
+    req_rev: u64,
+    current_kind: SchemaObjectKind,
+    req_kind: SchemaObjectKind,
+    current_selected: &str,
+    req_name: &str,
+) -> bool {
+    current_rev == req_rev && current_kind == req_kind && current_selected == req_name
+}
+
+fn is_list_response_current(
+    current_rev: u64,
+    req_rev: u64,
+    current_kind: SchemaObjectKind,
+    req_kind: SchemaObjectKind,
+) -> bool {
+    current_rev == req_rev && current_kind == req_kind
 }
 
 /// Helper checking whether a capability report allows a given `(kind, operation)`.
@@ -163,6 +189,7 @@ pub fn supported_schema_object_kinds(report: Option<&CapabilityReport>) -> Vec<S
 pub struct SchemaObjectManagerView {
     engine: Arc<EngineHub>,
     app_state: Entity<AppState>,
+    instance_id: String,
     preview_focus: FocusHandle,
     tab_id: DocumentTabId,
     connection_id: i64,
@@ -180,6 +207,11 @@ pub struct SchemaObjectManagerView {
     filtered_indices: Vec<usize>,
     list_scroll_handle: UniformListScrollHandle,
     selected_name: String,
+    selected_status: Option<String>,
+    saved_name: String,
+    saved_source: String,
+    dirty: bool,
+    suppress_dirty_events: bool,
     name_input: Entity<InputState>,
     source_editor: Entity<EditorState>,
     introspected_params: Vec<RoutineParameterMeta>,
@@ -187,6 +219,8 @@ pub struct SchemaObjectManagerView {
     compilation_errors: Vec<CompilationError>,
     sub_tab: InspectorSubTab,
 
+    list_revision: u64,
+    detail_revision: u64,
     loading_list: bool,
     loading_detail: bool,
     error: Option<String>,
@@ -245,6 +279,18 @@ impl SchemaObjectManagerView {
                 cx.notify();
             }
         });
+        let sub_source = cx.subscribe_in(&source_editor, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) && !this.suppress_dirty_events && !this.loading_detail
+            {
+                this.recompute_dirty(cx);
+            }
+        });
+        let sub_name = cx.subscribe_in(&name_input, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) && !this.suppress_dirty_events && !this.loading_detail
+            {
+                this.recompute_dirty(cx);
+            }
+        });
         let sub_app_state = cx.observe(&app_state, |_, _, cx| cx.notify());
         let tab_id = DocumentTabId::SchemaObject {
             connection_id,
@@ -258,6 +304,11 @@ impl SchemaObjectManagerView {
             |this, _, ev: &WorkbenchEvent, window, cx| match ev {
                 WorkbenchEvent::ActivateTab(id) if *id == this.tab_id => {
                     this.sync_header_dock(cx);
+                }
+                WorkbenchEvent::CloseTab(id) if *id == this.tab_id => {
+                    this.preview_modal = None;
+                    this.sync_preview_modal_guard(cx);
+                    this.invoke_modal.update(cx, |m, cx| m.clear_guards(cx));
                 }
                 WorkbenchEvent::LanguageChanged(locale) => {
                     this.keyword_input.update(cx, |inp, cx| {
@@ -282,7 +333,7 @@ impl SchemaObjectManagerView {
                 {
                     let locale = this.app_state.read(cx).locale();
                     match action_id.as_str() {
-                        "so.template" => this.load_starter_template(window, cx),
+                        "so.template" => this.request_load_starter_template(window, cx),
                         "so.run" => this.open_invoke_modal(window, cx),
                         "so.refresh_mv" => this.open_lifecycle_preview(
                             SchemaObjectOperation::Refresh,
@@ -317,7 +368,7 @@ impl SchemaObjectManagerView {
                         "so.refresh_list" => {
                             if this.single_object_mode && !this.selected_name.is_empty() {
                                 let name = this.selected_name.clone();
-                                this.load_detail(name, window, cx);
+                                this.request_load_detail(name, window, cx);
                             } else {
                                 this.load_list(window, cx);
                             }
@@ -333,6 +384,7 @@ impl SchemaObjectManagerView {
         let mut view = Self {
             engine,
             app_state,
+            instance_id: Uuid::new_v4().simple().to_string(),
             preview_focus: cx.focus_handle(),
             tab_id,
             connection_id,
@@ -346,18 +398,25 @@ impl SchemaObjectManagerView {
             filtered_indices: Vec::new(),
             list_scroll_handle: UniformListScrollHandle::new(),
             selected_name: initial_name.clone(),
+            selected_status: None,
+            saved_name: initial_name.clone(),
+            saved_source: String::new(),
+            dirty: false,
+            suppress_dirty_events: false,
             name_input,
             source_editor,
             introspected_params: Vec::new(),
             dependencies: Vec::new(),
             compilation_errors: Vec::new(),
             sub_tab: InspectorSubTab::Source,
+            list_revision: 0,
+            detail_revision: 0,
             loading_list: false,
             loading_detail: false,
             error: None,
             preview_modal: None,
             invoke_modal,
-            _subs: vec![sub_kw, sub_app_state, sub_events],
+            _subs: vec![sub_kw, sub_source, sub_name, sub_app_state, sub_events],
         };
         view.sync_header_dock(cx);
         view.load_capabilities_and_list(window, cx);
@@ -471,12 +530,123 @@ impl SchemaObjectManagerView {
         });
     }
 
+    fn sync_preview_modal_guard(&self, cx: &mut Context<Self>) {
+        let key = format!("schema-obj-preview:{}", self.instance_id);
+        let active = self.preview_modal.is_some();
+        self.app_state.update(cx, |s, _| {
+            s.set_local_modal_active(key, active);
+        });
+    }
+
+    fn sync_dirty_flag(&mut self, dirty: bool, cx: &mut Context<Self>) {
+        if self.dirty != dirty {
+            self.dirty = dirty;
+            let id = self.tab_id.clone();
+            self.app_state.update(cx, |s, cx| s.set_tab_dirty(&id, dirty, cx));
+            cx.notify();
+        }
+    }
+
+    fn recompute_dirty(&mut self, cx: &mut Context<Self>) {
+        let cur_source = self.source_editor.read(cx).value();
+        let cur_name = self.name_input.read(cx).value();
+        if let Some(dirty) = compute_editor_dirty(
+            self.suppress_dirty_events,
+            self.loading_detail,
+            cur_name.as_ref(),
+            &self.saved_name,
+            cur_source.as_ref(),
+            &self.saved_source,
+        ) {
+            self.sync_dirty_flag(dirty, cx);
+        }
+    }
+
+    fn confirm_discard_if_dirty(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        proceed: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if !self.dirty {
+            proceed(self, window, cx);
+            return;
+        }
+        let locale = self.app_state.read(cx).locale();
+        let app_state = self.app_state.clone();
+        let prompt = ConfirmationPrompt::NoticeConfirm {
+            title: SchemaObjectMsg::DiscardSourceTitle.get(locale).into(),
+            description: SchemaObjectMsg::DiscardSourceDesc.get(locale).into(),
+            confirm_label: SchemaObjectMsg::DiscardSourceConfirm.get(locale).into(),
+            danger: false,
+        };
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            if request_confirmation(app_state, prompt, cx).await.is_some() {
+                update_weak(&weak, cx, |this, window, cx| {
+                    proceed(this, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn request_load_detail(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        if name == self.selected_name && !self.dirty {
+            self.load_detail(name, window, cx);
+            return;
+        }
+        self.confirm_discard_if_dirty(window, cx, move |this, window, cx| {
+            this.load_detail(name, window, cx);
+        });
+    }
+
+    fn request_switch_kind(
+        &mut self,
+        kind: SchemaObjectKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_kind == kind {
+            return;
+        }
+        self.confirm_discard_if_dirty(window, cx, move |this, window, cx| {
+            this.detail_revision = this.detail_revision.wrapping_add(1);
+            this.loading_detail = false;
+            this.active_kind = kind;
+            this.selected_name.clear();
+            this.selected_status = None;
+            this.saved_name.clear();
+            this.saved_source.clear();
+            this.suppress_dirty_events = true;
+            this.name_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+            this.source_editor
+                .update(cx, |ed, cx| ed.set_value("", window, cx));
+            this.suppress_dirty_events = false;
+            this.sync_dirty_flag(false, cx);
+            this.introspected_params.clear();
+            this.compilation_errors.clear();
+            this.dependencies.clear();
+            this.load_list(window, cx);
+        });
+    }
+
+    fn request_load_starter_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_discard_if_dirty(window, cx, |this, window, cx| {
+            this.load_starter_template(window, cx);
+        });
+    }
+
     fn load_capabilities_and_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let engine = self.engine.clone();
         let conn_id = self.connection_id;
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let cap = run_on_tokio(async move { engine.capability_report(conn_id).await.ok() }).await;
+            let cap = run_on_tokio(async move { engine.capability_report(conn_id).await.ok() })
+                .await
+                .ok()
+                .flatten();
             update_weak(&weak, cx, |this, window, cx| {
                 this.capabilities = cap;
                 if this.single_object_mode {
@@ -497,6 +667,8 @@ impl SchemaObjectManagerView {
     }
 
     pub fn load_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.list_revision = self.list_revision.wrapping_add(1);
+        let rev = self.list_revision;
         self.loading_list = true;
         self.error = None;
         self.sync_header_dock(cx);
@@ -514,7 +686,7 @@ impl SchemaObjectManagerView {
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 engine
                     .schema_objects
                     .list(
@@ -529,9 +701,17 @@ impl SchemaObjectManagerView {
             .await;
 
             update_weak(&weak, cx, |this, _, cx| {
+                if !is_list_response_current(this.list_revision, rev, this.active_kind, kind) {
+                    return;
+                }
                 this.loading_list = false;
                 match res {
-                    Ok(items) => this.objects = items,
+                    Ok(items) => {
+                        if let Some(found) = items.iter().find(|o| o.name == this.selected_name) {
+                            this.selected_status = Some(found.status.clone());
+                        }
+                        this.objects = items;
+                    }
                     Err(err) => {
                         this.objects.clear();
                         this.error = Some(err.message);
@@ -545,44 +725,98 @@ impl SchemaObjectManagerView {
     }
 
     pub fn load_detail(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.detail_revision = self.detail_revision.wrapping_add(1);
+        let rev = self.detail_revision;
+        self.loading_detail = true;
         self.selected_name = name.clone();
+        self.selected_status = self
+            .objects
+            .iter()
+            .find(|o| o.name == name)
+            .map(|o| o.status.clone());
+        // Keep `saved_name` aligned and clear dirty before updating `name_input`, so deferred
+        // `InputEvent::Change` events emitted during/after async load cannot mark the editor dirty (P1-03).
+        self.saved_name = name.clone();
+        self.sync_dirty_flag(false, cx);
+        self.suppress_dirty_events = true;
         self.name_input
             .update(cx, |inp, cx| inp.set_value(name.clone(), window, cx));
-        self.loading_detail = true;
+        self.suppress_dirty_events = false;
         self.error = None;
+        self.sync_header_dock(cx);
         cx.notify();
 
         let engine = self.engine.clone();
         let conn_id = self.connection_id;
         let kind = self.active_kind;
         let schema = self.schema_name.clone();
+        let fetch_status = self.single_object_mode || self.selected_status.is_none();
+        let expected_name = name.clone();
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
-                engine
+            let res = run_on_tokio_result(async move {
+                let detail = engine
                     .schema_objects
                     .detail(conn_id, kind, schema.as_deref(), &name)
-                    .await
+                    .await?;
+                let status_opt = if fetch_status {
+                    engine
+                        .schema_objects
+                        .list(conn_id, kind, schema.as_deref(), Some(&name), None)
+                        .await
+                        .ok()
+                        .and_then(|items| {
+                            items
+                                .into_iter()
+                                .find(|o| o.name.eq_ignore_ascii_case(&name))
+                                .map(|o| o.status)
+                        })
+                } else {
+                    None
+                };
+                Ok::<_, zql_core::ZqlError>((detail, status_opt))
             })
             .await;
 
             update_weak(&weak, cx, |this, window, cx| {
+                // Guard against slow async detail overwriting a newly selected object (P1-03).
+                if !is_detail_response_current(
+                    this.detail_revision,
+                    rev,
+                    this.active_kind,
+                    kind,
+                    &this.selected_name,
+                    &expected_name,
+                ) {
+                    return;
+                }
                 this.loading_detail = false;
                 match res {
-                    Ok(detail) => {
+                    Ok((detail, status_opt)) => {
                         this.introspected_params = detail.parameters;
                         this.dependencies = detail.dependencies;
                         this.compilation_errors = detail.compilation_errors;
+                        if let Some(st) = status_opt {
+                            this.selected_status = Some(st);
+                        } else if !this.compilation_errors.is_empty() {
+                            this.selected_status = Some("INVALID".into());
+                        }
+                        this.saved_name = expected_name;
+                        this.saved_source = detail.source.clone();
+                        this.suppress_dirty_events = true;
                         this.source_editor.update(cx, |ed, cx| {
                             ed.set_value(detail.source, window, cx);
                         });
+                        this.suppress_dirty_events = false;
+                        this.sync_dirty_flag(false, cx);
                     }
                     Err(err) => {
                         this.introspected_params.clear();
                         this.error = Some(err.message);
                     }
                 }
+                this.sync_header_dock(cx);
                 cx.notify();
             });
         })
@@ -605,14 +839,20 @@ impl SchemaObjectManagerView {
             &name,
         ) {
             Ok(tpl) => {
+                self.detail_revision = self.detail_revision.wrapping_add(1);
+                self.loading_detail = false;
                 self.error = None;
                 self.introspected_params.clear();
                 self.compilation_errors.clear();
+                self.selected_status = None;
+                self.suppress_dirty_events = true;
                 self.name_input
                     .update(cx, |inp, cx| inp.set_value(name.clone(), window, cx));
                 self.selected_name = name;
                 self.source_editor
                     .update(cx, |ed, cx| ed.set_value(tpl, window, cx));
+                self.suppress_dirty_events = false;
+                self.recompute_dirty(cx);
                 self.sub_tab = InspectorSubTab::Source;
             }
             Err(err) => {
@@ -673,13 +913,15 @@ impl SchemaObjectManagerView {
                         .default_value(sql)
                 });
                 self.preview_modal = Some(LifecyclePreviewModal {
-                    operation,
+                    request: req,
                     title: title.into(),
                     statements: resp.statements,
                     editor,
                     executing: false,
                     error: None,
                 });
+                self.sync_preview_modal_guard(cx);
+                window.focus(&self.preview_focus, cx);
             }
             Err(err) => {
                 self.error = Some(err.message);
@@ -689,18 +931,24 @@ impl SchemaObjectManagerView {
     }
 
     fn execute_previewed_operation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ref mut modal) = self.preview_modal else {
-            return;
+        let (mut req, op_title) = {
+            let Some(ref mut modal) = self.preview_modal else {
+                return;
+            };
+            if modal.executing {
+                return;
+            }
+            modal.executing = true;
+            modal.error = None;
+            // Execute the exact frozen request snapshot from preview (eliminates TOCTOU — P1-03).
+            (modal.request.clone(), modal.title.clone())
         };
-        let operation = modal.operation;
-        let op_title = modal.title.clone();
-        modal.executing = true;
-        modal.error = None;
         cx.notify();
 
         let locale = self.app_state.read(cx).locale();
-        let mut req = self.build_lifecycle_request(operation, cx);
+        let operation = req.operation;
         let obj_name = req.name.clone();
+        let saved_ddl = req.ddl.clone();
         let profile = self
             .app_state
             .read(cx)
@@ -757,7 +1005,7 @@ impl SchemaObjectManagerView {
             };
             req.production_confirmation = prod_confirm;
 
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 engine
                     .schema_objects
                     .execute_lifecycle(conn_id, &req, "desktop")
@@ -770,7 +1018,18 @@ impl SchemaObjectManagerView {
                     Ok(resp) => {
                         // Preserve editor open and display ALL_ERRORS compilation diagnostics inline!
                         this.preview_modal = None;
+                        this.sync_preview_modal_guard(cx);
                         this.compilation_errors = resp.compilation_errors;
+                        if matches!(
+                            operation,
+                            SchemaObjectOperation::Create | SchemaObjectOperation::Replace
+                        ) {
+                            this.saved_name = obj_name.clone();
+                            if let Some(ddl) = saved_ddl {
+                                this.saved_source = ddl;
+                            }
+                            this.sync_dirty_flag(false, cx);
+                        }
                         let status_locale = this.app_state.read(cx).locale();
                         let status_text = if this.compilation_errors.is_empty() {
                             format_exec_success_status(&obj_name, status_locale)
@@ -781,8 +1040,10 @@ impl SchemaObjectManagerView {
                                 status_locale,
                             )
                         };
+                        let tab_id = this.tab_id.clone();
                         this.app_state.update(cx, |s, cx| {
-                            s.set_status(
+                            s.set_tab_status(
+                                &tab_id,
                                 WorkspaceStatus {
                                     kind: if this.compilation_errors.is_empty() {
                                         StatusKind::Success
@@ -799,7 +1060,25 @@ impl SchemaObjectManagerView {
                                 schema: schema.clone(),
                             });
                         });
-                        this.load_list(window, cx);
+                        if this.single_object_mode {
+                            if operation == SchemaObjectOperation::Drop {
+                                // P2-11: Drop in single_object_mode closes the object tab cleanly.
+                                this.sync_dirty_flag(false, cx);
+                                this.app_state.update(cx, |s, cx| {
+                                    s.close_tab(&tab_id, cx);
+                                });
+                                return;
+                            }
+                            // P2-11: Replace/Refresh/Enable/Disable reloads detail & status badge.
+                            this.load_detail(obj_name, window, cx);
+                        } else {
+                            if operation == SchemaObjectOperation::Drop
+                                && this.selected_name == obj_name
+                            {
+                                this.sync_dirty_flag(false, cx);
+                            }
+                            this.load_list(window, cx);
+                        }
                     }
                     Err(err) => {
                         if let Some(ref mut m) = this.preview_modal {
@@ -842,7 +1121,7 @@ impl SchemaObjectManagerView {
         let stmt_cnt = modal.statements.len();
         let executing = modal.executing;
         let err = modal.error.clone();
-        let is_drop = modal.operation == SchemaObjectOperation::Drop;
+        let is_drop = modal.request.operation == SchemaObjectOperation::Drop;
         let dismissible = !executing && self.app_state.read(cx).pending_confirmation.is_none();
 
         let body = div()
@@ -869,6 +1148,7 @@ impl SchemaObjectManagerView {
                     .disabled(executing)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.preview_modal = None;
+                        this.sync_preview_modal_guard(cx);
                         cx.notify();
                     })),
             )
@@ -909,6 +1189,7 @@ impl SchemaObjectManagerView {
                     && this.preview_modal.as_ref().is_some_and(|m| !m.executing)
                 {
                     this.preview_modal = None;
+                    this.sync_preview_modal_guard(cx);
                     cx.notify();
                 }
             });
@@ -975,14 +1256,7 @@ impl Render for SchemaObjectManagerView {
                             .tone(DropdownTone::Tinted(k_color))
                             .on_select(move |window, cx| {
                                 let _ = weak.update(cx, |this, cx| {
-                                    if this.active_kind != k {
-                                        this.active_kind = k;
-                                        this.selected_name.clear();
-                                        this.introspected_params.clear();
-                                        this.compilation_errors.clear();
-                                        this.dependencies.clear();
-                                        this.load_list(window, cx);
-                                    }
+                                    this.request_switch_kind(k, window, cx);
                                 });
                             })
                     })),
@@ -1011,7 +1285,9 @@ impl Render for SchemaObjectManagerView {
             .objects
             .iter()
             .find(|o| o.name == self.selected_name)
-            .map(|o| o.status.clone());
+            .map(|o| o.status.clone())
+            .or_else(|| self.selected_status.clone())
+            .or_else(|| (!self.compilation_errors.is_empty()).then(|| "INVALID".to_string()));
 
         let object_list = div()
             .w(px(268.0))
@@ -1142,7 +1418,7 @@ impl Render for SchemaObjectManagerView {
                                         s.bg(if is_sel { sel_item_bg } else { hover_bg })
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.load_detail(name_click.clone(), window, cx);
+                                        this.request_load_detail(name_click.clone(), window, cx);
                                     }))
                                     .flex()
                                     .items_center()
@@ -1604,7 +1880,7 @@ impl Render for SchemaObjectManagerView {
                                         Some(SchemaObjectMsg::ActionLoadTemplate.get(locale).into()),
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.load_starter_template(window, cx);
+                                        this.request_load_starter_template(window, cx);
                                     })),
                                 )
                             }),
@@ -1724,7 +2000,9 @@ impl Render for SchemaObjectManagerView {
                                                     .icon(IconName::FileCode)
                                                     .on_click(move |_, window, cx| {
                                                         e_tpl.update(cx, |this, cx| {
-                                                            this.load_starter_template(window, cx);
+                                                            this.request_load_starter_template(
+                                                                window, cx,
+                                                            );
                                                         });
                                                     }),
                                                 );
@@ -1770,7 +2048,14 @@ impl Render for SchemaObjectManagerView {
                     div().flex_shrink_0().p(px(SPACE_MD)).child(ErrorBanner::render_for(
                         "so-retry",
                         err,
-                        Some(cx.listener(|this, _, window, cx| this.load_list(window, cx))),
+                        Some(cx.listener(|this, _, window, cx| {
+                            if this.single_object_mode && !this.selected_name.is_empty() {
+                                let name = this.selected_name.clone();
+                                this.load_detail(name, window, cx);
+                            } else {
+                                this.load_list(window, cx);
+                            }
+                        })),
                         locale,
                         &tokens,
                     )),
@@ -1830,6 +2115,23 @@ impl Render for SchemaObjectManagerView {
             .when_some(preview_modal, |d, m| d.child(m))
             .child(self.invoke_modal.clone())
     }
+}
+
+/// Compute dirty state from current vs saved object name/source. Returns `None` while
+/// programmatic updates are suppressed or an async `load_detail` is in flight so deferred GPUI
+/// `InputEvent::Change` callbacks never falsely mark the editor dirty (P1-03).
+pub fn compute_editor_dirty(
+    suppress_dirty_events: bool,
+    loading_detail: bool,
+    cur_name: &str,
+    saved_name: &str,
+    cur_source: &str,
+    saved_source: &str,
+) -> Option<bool> {
+    if suppress_dirty_events || loading_detail {
+        return None;
+    }
+    Some(cur_source != saved_source || cur_name.trim() != saved_name)
 }
 
 #[cfg(test)]
@@ -1904,6 +2206,91 @@ mod tests {
         assert_eq!(
             supported_schema_object_kinds(Some(&empty)),
             vec![SchemaObjectKind::View]
+        );
+    }
+
+    #[test]
+    fn p1_03_revision_and_target_guards_reject_stale_async_responses() {
+        assert!(is_detail_response_current(
+            2,
+            2,
+            SchemaObjectKind::Procedure,
+            SchemaObjectKind::Procedure,
+            "proc_b",
+            "proc_b"
+        ));
+        // Stale revision rejected
+        assert!(!is_detail_response_current(
+            3,
+            2,
+            SchemaObjectKind::Procedure,
+            SchemaObjectKind::Procedure,
+            "proc_b",
+            "proc_b"
+        ));
+        // Switched object rejected even if revision somehow matched
+        assert!(!is_detail_response_current(
+            2,
+            2,
+            SchemaObjectKind::Procedure,
+            SchemaObjectKind::Procedure,
+            "proc_b",
+            "proc_a"
+        ));
+        // Switched kind rejected
+        assert!(!is_detail_response_current(
+            2,
+            2,
+            SchemaObjectKind::Function,
+            SchemaObjectKind::Procedure,
+            "proc_b",
+            "proc_b"
+        ));
+        assert!(is_list_response_current(
+            5,
+            5,
+            SchemaObjectKind::View,
+            SchemaObjectKind::View
+        ));
+        assert!(!is_list_response_current(
+            6,
+            5,
+            SchemaObjectKind::View,
+            SchemaObjectKind::View
+        ));
+        assert!(!is_list_response_current(
+            5,
+            5,
+            SchemaObjectKind::Trigger,
+            SchemaObjectKind::View
+        ));
+    }
+
+    #[test]
+    fn p1_03_loading_detail_ignores_deferred_change_events_without_false_dirty() {
+        // Deferred `InputEvent::Change` flushing after `suppress_dirty_events` resets while
+        // `loading_detail == true` must be ignored (never mark dirty on object switch).
+        assert_eq!(
+            compute_editor_dirty(false, true, "proc_b", "proc_a", "CREATE PROC a", "CREATE PROC a"),
+            None
+        );
+        assert_eq!(
+            compute_editor_dirty(true, false, "proc_b", "proc_a", "CREATE PROC a", "CREATE PROC a"),
+            None
+        );
+        // Once detail finishes loading or fails cleanly, matching saved snapshot evaluates clean.
+        assert_eq!(
+            compute_editor_dirty(false, false, "proc_b", "proc_b", "CREATE PROC b", "CREATE PROC b"),
+            Some(false)
+        );
+        // Real user edits mark dirty; reverting clears dirty.
+        assert_eq!(
+            compute_editor_dirty(false, false, "proc_b", "proc_b", "CREATE PROC b -- edited", "CREATE PROC b"),
+            Some(true)
+        );
+        assert_eq!(
+            compute_editor_dirty(false, false, "proc_b_renamed", "proc_b", "CREATE PROC b", "CREATE PROC b"),
+            Some(true)
         );
     }
 }

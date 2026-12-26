@@ -57,7 +57,7 @@ use uuid::Uuid;
 
 use crate::auth::{
     ApiError, ApiResult, AuthContext, AuthMode, SESSION_COOKIE_NAME, ServerState,
-    extract_production_confirmation, resolve_auth_context,
+    extract_production_confirmation, extract_source_production_confirmation, resolve_auth_context,
 };
 use crate::i18n::api::{
     ApiMsg, format_driver_import_invalid_base64, format_driver_overview_probe_failed,
@@ -80,7 +80,11 @@ pub fn api_router() -> Router<ServerState> {
         // System & Auth
         .route("/api/system/info", get(get_system_info))
         .route("/api/system/drivers", get(get_system_drivers))
-        .route("/api/system/drivers/import", post(post_system_driver_import))
+        .route(
+            "/api/system/drivers/import",
+            post(post_system_driver_import)
+                .layer(axum::extract::DefaultBodyLimit::max(180 * 1024 * 1024)),
+        )
         .route("/api/auth/status", get(get_auth_status))
         .route("/api/auth/whoami", get(get_whoami))
         .route("/api/auth/login", post(post_login))
@@ -328,11 +332,70 @@ async fn get_system_info(State(state): State<ServerState>) -> ApiResult<Json<Val
     })))
 }
 
+fn redact_driver_overview_for_non_admin(
+    mut overview: zql_core::DriverRuntimeOverview,
+) -> zql_core::DriverRuntimeOverview {
+    let sensitive_paths: Vec<String> = [
+        Some(overview.drivers_dir.clone()),
+        Some(overview.agents_dir.clone()),
+        Some(overview.jdbc_drivers_dir.clone()),
+        overview.java_bin.clone(),
+        overview.jdbc_agent_jar.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|p| !p.is_empty())
+    .collect();
+
+    let scrub_text = |text: &mut String| {
+        for p in &sensitive_paths {
+            if text.contains(p.as_str()) {
+                *text = text.replace(p.as_str(), "<redacted>");
+            }
+        }
+    };
+
+    overview.drivers_dir = "<redacted>".to_string();
+    overview.agents_dir = "<redacted>".to_string();
+    overview.jdbc_drivers_dir = "<redacted>".to_string();
+    overview.java_bin = overview.java_bin.map(|_| "<redacted>".to_string());
+    overview.jdbc_agent_jar = overview.jdbc_agent_jar.map(|p| {
+        FsPath::new(&p)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "<redacted>".to_string())
+    });
+    for entry in &mut overview.entries {
+        if let Some(ref raw_agent_path) = entry.external_agent_path
+            && !raw_agent_path.is_empty()
+        {
+            entry.summary = entry.summary.replace(raw_agent_path.as_str(), "<redacted>");
+            if let Some(ref mut hint) = entry.action_hint {
+                *hint = hint.replace(raw_agent_path.as_str(), "<redacted>");
+            }
+        }
+        entry.external_agent_path = entry.external_agent_path.take().map(|p| {
+            FsPath::new(&p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| "<redacted>".to_string())
+        });
+        scrub_text(&mut entry.summary);
+        if let Some(ref mut hint) = entry.action_hint {
+            scrub_text(hint);
+        }
+    }
+    overview
+}
+
 async fn get_system_drivers(
     State(state): State<ServerState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    let _ctx = resolve_auth_context(&state, &headers, true)?;
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
     let engine = state.services.engine.clone();
     let req_locale = current_locale();
     let overview = tokio::task::spawn_blocking(move || {
@@ -340,6 +403,11 @@ async fn get_system_drivers(
     })
     .await
     .map_err(|err| ZqlError::internal(format_driver_overview_probe_failed(err)))?;
+    let overview = if ctx.is_admin() {
+        overview
+    } else {
+        redact_driver_overview_for_non_admin(overview)
+    };
     Ok(Json(serde_json::to_value(overview).map_err(|e| {
         ZqlError::internal(format_serialize_driver_overview_failed(e))
     })?))
@@ -354,6 +422,26 @@ struct SystemDriverImportRequest {
     expected_sha256: Option<String>,
 }
 
+fn validate_driver_jar_filename(raw: &str) -> Result<&str, ZqlError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || trimmed.contains(['/', '\\', '\0'])
+        || !trimmed.to_ascii_lowercase().ends_with(".jar")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        || trimmed
+            .to_ascii_lowercase()
+            .starts_with("zql-jdbc-agent")
+    {
+        return Err(ZqlError::bad_request(ApiMsg::DriverImportInvalidJar.text()));
+    }
+    Ok(trimmed)
+}
+
 /// Import a vendor JDBC JAR through the API without requiring the caller to
 /// know or modify `<ZQL_HOME>/drivers/jdbc`.
 async fn post_system_driver_import(
@@ -361,24 +449,30 @@ async fn post_system_driver_import(
     headers: HeaderMap,
     Json(req): Json<SystemDriverImportRequest>,
 ) -> ApiResult<Json<Value>> {
-    let _ctx = resolve_auth_context(&state, &headers, true)?;
-    let file_name = FsPath::new(req.file_name.trim())
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| name.to_ascii_lowercase().ends_with(".jar"))
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| ZqlError::bad_request(ApiMsg::DriverImportInvalidJar.text()))?;
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_authenticated()?;
+    ctx.require_non_pat()?;
+    ctx.require_admin()?;
+
+    let file_name = validate_driver_jar_filename(&req.file_name)?.to_string();
     let drivers_root = state.services.engine.store.home().drivers_dir();
     let content_base64 = req.content_base64;
     let db_type = req.db_type;
     let expected_sha256 = req.expected_sha256;
+    let file_name_for_task = file_name.clone();
 
-    let driver_state = state
+    let (imported, bytes_len, incoming_sha256) = state
         .run_blocking(move || {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(content_base64.trim())
                 .map_err(|err| ZqlError::bad_request(format_driver_import_invalid_base64(err)))?;
             const MAX_IMPORT_BYTES: usize = 128 * 1024 * 1024;
+            const MAX_JDBC_JARS: usize = 64;
+            const MAX_JDBC_DIR_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+
+            if bytes.is_empty() {
+                return Err(ZqlError::bad_request(ApiMsg::DriverImportInvalidJar.text()));
+            }
             if bytes.len() > MAX_IMPORT_BYTES {
                 return Err(ZqlError::new(
                     413,
@@ -386,23 +480,85 @@ async fn post_system_driver_import(
                     ApiMsg::DriverImportTooLarge.text(),
                 ));
             }
+
+            let incoming_sha256 = format!("{:x}", Sha256::digest(&bytes));
+            let jdbc_dir = zql_engine::drivers::components::jdbc_driver_dir(&drivers_root);
+            let existing_dest = jdbc_dir.join(&file_name_for_task);
+
+            // Prevent silent overwrite of a different existing JAR and enforce total directory quota.
+            if existing_dest.is_file() {
+                let existing_sha = zql_engine::drivers::components::sha256_file(&existing_dest)?;
+                if !existing_sha.eq_ignore_ascii_case(&incoming_sha256) {
+                    return Err(ZqlError::conflict(
+                        ErrorCode::AccessDenied,
+                        ApiMsg::DriverImportAlreadyExistsDifferent.text(),
+                    ));
+                }
+            } else if jdbc_dir.is_dir() {
+                let mut jar_count: usize = 0;
+                let mut total_bytes: u64 = 0;
+                if let Ok(entries) = fs::read_dir(&jdbc_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_file() {
+                            jar_count += 1;
+                            total_bytes = total_bytes
+                                .saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+                        }
+                    }
+                }
+                if jar_count >= MAX_JDBC_JARS
+                    || total_bytes.saturating_add(bytes.len() as u64) > MAX_JDBC_DIR_TOTAL_BYTES
+                {
+                    return Err(ZqlError::new(
+                        413,
+                        ErrorCode::AccessDenied,
+                        ApiMsg::DriverImportQuotaExceeded.text(),
+                    ));
+                }
+            }
+
             let staging = zql_engine::drivers::components::staging_dir(&drivers_root);
-            fs::create_dir_all(&staging)
+            let staged_dir = staging.join(Uuid::new_v4().to_string());
+            fs::create_dir_all(&staged_dir)
                 .map_err(|err| ZqlError::internal(format_driver_staging_dir_failed(err)))?;
-            let staged = staging.join(format!("{}.{}", Uuid::new_v4(), file_name));
-            fs::write(&staged, bytes)
-                .map_err(|err| ZqlError::internal(format_driver_staging_write_failed(err)))?;
+            let staged = staged_dir.join(&file_name_for_task);
+            let bytes_len = bytes.len();
+            if let Err(err) = fs::write(&staged, &bytes) {
+                let _ = fs::remove_dir_all(&staged_dir);
+                return Err(ZqlError::internal(format_driver_staging_write_failed(err)));
+            }
             let result = zql_engine::drivers::components::import_jdbc_jar(
                 &staged,
                 &drivers_root,
                 db_type,
                 expected_sha256.as_deref(),
             );
-            let _ = fs::remove_file(&staged);
-            result
+            let _ = fs::remove_dir_all(&staged_dir);
+            let imported = result?;
+            Ok((imported, bytes_len, incoming_sha256))
         })
         .await?;
-    Ok(Json(serde_json::to_value(driver_state).map_err(|err| {
+
+    let _ = crate::security::append_audit_with_context(
+        &state.services.store,
+        zql_store::NewAuditEvent {
+            actor: ctx.actor,
+            action: "DRIVER_JAR_IMPORT".into(),
+            connection_id: None,
+            target: Some(format!("driver:{}:{}", db_type.code(), file_name)),
+            detail: Some(format!(
+                "dbType={}, file={}, bytes={}, sha256={}",
+                db_type.code(),
+                file_name,
+                bytes_len,
+                incoming_sha256
+            )),
+            ..Default::default()
+        },
+    );
+
+    Ok(Json(serde_json::to_value(imported).map_err(|err| {
         ZqlError::internal(format_serialize_driver_state_failed(err))
     })?))
 }
@@ -514,11 +670,18 @@ async fn post_login(
         .and_then(|c| c.remote_address)
         .unwrap_or_else(|| "unknown".to_string());
 
+    let safe_login_actor: String = req
+        .username
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+
     if let Err(retry_after) = state.login_limiter.check(&client_ip, &req.username) {
         let _ = crate::security::append_audit_with_context(
             &state.services.store,
             zql_store::NewAuditEvent {
-                actor: req.username.chars().take(120).collect(),
+                actor: safe_login_actor,
                 action: "AUTH_LOGIN_FAILED".into(),
                 target: Some("auth:login".into()),
                 detail: Some(format!("rate_limited; retryAfter={retry_after}s")),
@@ -548,7 +711,7 @@ async fn post_login(
             let _ = crate::security::append_audit_with_context(
                 &state.services.store,
                 zql_store::NewAuditEvent {
-                    actor: req.username.chars().take(120).collect(),
+                    actor: safe_login_actor.clone(),
                     action: "AUTH_LOGIN_FAILED".into(),
                     target: Some("auth:login".into()),
                     ..Default::default()
@@ -719,6 +882,16 @@ async fn revoke_my_token(
         }
     }
     state.services.store.revoke_access_token(&id)?;
+    let _ = crate::security::append_audit_with_context(
+        &state.services.store,
+        zql_store::NewAuditEvent {
+            actor: ctx.actor,
+            action: "ACCESS_TOKEN_REVOKE".into(),
+            target: Some(id),
+            detail: Some("scope=self".into()),
+            ..Default::default()
+        },
+    );
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1054,6 +1227,15 @@ async fn post_migration_direct(
     if request.options.production_confirmation.is_none() {
         request.options.production_confirmation = extract_production_confirmation(&headers);
     }
+    if request.options.source_production_confirmation.is_none() {
+        request.options.source_production_confirmation =
+            extract_source_production_confirmation(&headers);
+    }
+    let source_conn = state.services.store.get_connection(request.source_connection_id)?;
+    ExecutionGuard::check_production(
+        &source_conn,
+        request.options.source_production_confirmation.as_deref(),
+    )?;
     let summary = state.services.ops.migration.start_direct_migration(request).await?;
     Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
 }
@@ -1066,9 +1248,17 @@ async fn post_migration_export(
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_admin()?;
     ctx.require_permissions(&state.services.store, request.source_connection_id, &[Perm::Query, Perm::Export])?;
-    if request.options.production_confirmation.is_none() {
-        request.options.production_confirmation = extract_production_confirmation(&headers);
+    if request.options.source_production_confirmation.is_none() {
+        request.options.source_production_confirmation =
+            extract_source_production_confirmation(&headers);
     }
+    // Export only reads the source connection: never fall back to `X-Production-Confirmation` (P1-4 / P-01).
+    request.options.production_confirmation = None;
+    let source_conn = state.services.store.get_connection(request.source_connection_id)?;
+    ExecutionGuard::check_production(
+        &source_conn,
+        request.options.source_production_confirmation.as_deref(),
+    )?;
     request.actor = ctx.actor;
     let summary = state.services.ops.migration.export_to_artifact(request).await?;
     Ok(Json(serde_json::to_value(summary).unwrap_or_else(|_| json!({}))))
@@ -1193,9 +1383,16 @@ async fn post_migration_retry(
     let job = state.services.ops.migration.get_job(id)?;
     check_migration_access(&state, &ctx, &job)?;
     let confirmation = |key: &str| {
-        body.as_ref().and_then(|v| v[key].as_str().map(str::to_owned))
+        body.as_ref().and_then(|v| {
+            v[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
     };
-    let source = confirmation("sourceProductionConfirmation");
+    let source = confirmation("sourceProductionConfirmation")
+        .or_else(|| extract_source_production_confirmation(&headers));
     let target = confirmation("targetProductionConfirmation")
         .or_else(|| extract_production_confirmation(&headers));
     let summary = state.services.ops.migration
@@ -1303,7 +1500,17 @@ async fn get_native_tools(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_authenticated()?;
-    let response = state.services.ops.native_tools.detect_all().await;
+    let mut response = state.services.ops.native_tools.detect_all().await;
+    if !ctx.is_admin() {
+        for tool in &mut response.tools {
+            if let Some(ref raw_path) = tool.resolved_path
+                && !raw_path.is_empty()
+            {
+                tool.message = tool.message.replace(raw_path.as_str(), "<redacted>");
+            }
+            tool.resolved_path = tool.resolved_path.take().map(|_| "<redacted>".to_string());
+        }
+    }
     Ok(Json(serde_json::to_value(response).unwrap_or_else(|_| json!({}))))
 }
 
@@ -1380,6 +1587,46 @@ async fn post_schema_snapshot(
 // Connections & Pools Handlers
 // ---------------------------------------------------------------------------
 
+fn sanitize_connection_profile(
+    mut profile: zql_core::ConnectionProfile,
+) -> zql_core::ConnectionProfile {
+    profile.jdbc_url = zql_engine::sanitize_jdbc_url_for_display(&profile.jdbc_url);
+    profile
+}
+
+/// Reject connection update, deletion, or pool eviction while any manual transaction
+/// or background coordinator task is active on `connection_id` (R-11).
+pub(crate) async fn ensure_connection_idle_for_change(
+    state: &ServerState,
+    connection_id: i64,
+) -> zql_core::ZqlResult<()> {
+    if state
+        .services
+        .engine
+        .sql
+        .has_active_transaction_for_connection(connection_id)
+        .await
+    {
+        return Err(ZqlError::conflict(
+            ErrorCode::ConnectionTransactionOpen,
+            ApiMsg::ConnectionHasActiveTransaction.text(),
+        ));
+    }
+    if state
+        .services
+        .ops
+        .coordinator
+        .has_active_tasks_for_connection(connection_id)
+        .await
+    {
+        return Err(ZqlError::conflict(
+            ErrorCode::ConnectionBackgroundBusy,
+            ApiMsg::ConnectionHasActiveTasks.text(),
+        ));
+    }
+    Ok(())
+}
+
 async fn list_connections(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -1390,6 +1637,7 @@ async fn list_connections(
     let filtered: Vec<_> = all
         .into_iter()
         .filter(|c| ctx.allows_connection_with_store(&state.services.store, c.id))
+        .map(sanitize_connection_profile)
         .collect();
     Ok(Json(serde_json::to_value(filtered).unwrap_or_else(|_| json!([]))))
 }
@@ -1401,7 +1649,7 @@ async fn get_connection(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.check_any_connection_permission(&state.services.store, id)?;
-    let conn = state.services.engine.get_connection(id)?;
+    let conn = sanitize_connection_profile(state.services.engine.get_connection(id)?);
     Ok(Json(serde_json::to_value(conn).unwrap_or_else(|_| json!({}))))
 }
 
@@ -1421,6 +1669,7 @@ async fn create_connection(
             .store
             .set_connection_access_policy(created.id, "RESTRICTED", Some(user.id))?;
     }
+    let created = sanitize_connection_profile(created);
     Ok(Json(serde_json::to_value(created).unwrap_or_else(|_| json!({}))))
 }
 
@@ -1432,11 +1681,14 @@ async fn update_connection(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_connection_admin(&state.services.store, Some(id))?;
-    let updated = state
-        .services
-        .engine
-        .update_connection(id, &req, &ctx.actor)
-        .await?;
+    ensure_connection_idle_for_change(&state, id).await?;
+    let updated = sanitize_connection_profile(
+        state
+            .services
+            .engine
+            .update_connection(id, &req, &ctx.actor)
+            .await?,
+    );
     Ok(Json(serde_json::to_value(updated).unwrap_or_else(|_| json!({}))))
 }
 
@@ -1454,6 +1706,7 @@ async fn delete_connection(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_connection_admin(&state.services.store, Some(id))?;
+    ensure_connection_idle_for_change(&state, id).await?;
     state
         .services
         .engine
@@ -1545,7 +1798,8 @@ async fn evict_pool(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_connection_admin(&state.services.store, Some(id))?;
-    let evicted = state.services.engine.close_pool(id, &ctx.actor).await;
+    ensure_connection_idle_for_change(&state, id).await?;
+    let evicted = state.services.engine.close_pool(id, &ctx.actor).await?;
     Ok(Json(json!({ "ok": true, "evicted": evicted })))
 }
 
@@ -1767,6 +2021,8 @@ fn authorize_sql_parsed(
     if ctx.auth_type == "DISABLED" {
         return Ok(None);
     }
+    // Check baseline RBAC authorization BEFORE probing `get_connection` to avoid 404 vs 403 ID enumeration.
+    ctx.check_any_connection_permission(store, connection_id)?;
     let profile = state.services.engine.get_connection(connection_id)?;
     let mut required = HashSet::new();
     let effective_sql = if delimiter.is_none() {
@@ -2218,12 +2474,23 @@ async fn post_tx_execute(
     let ctx = resolve_auth_context(&state, &headers, true)?;
     let cid = enforce_tx_connection_scope(&state, &ctx, &id).await?;
     authorize_sql(&state, &ctx, cid, &req.sql, None)?;
-    let mut resp = state
+    let mut resp = match state
         .services
         .engine
         .sql
         .execute_in_transaction(&id, &req.sql, &ctx.actor, req.unscoped_mutation_confirmed)
-        .await?;
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            if err.code == ErrorCode::TransactionNotFound
+                && let Ok(mut guard) = state.tx_connections.write()
+            {
+                guard.remove(&id);
+            }
+            return Err(err.into());
+        }
+    };
     if let Some(limit) = req.max_rows.filter(|&n| n > 0) {
         for stmt in &mut resp.results {
             if let Some(ref mut r) = stmt.result
@@ -2254,12 +2521,23 @@ async fn post_tx_commit(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     enforce_tx_connection_scope(&state, &ctx, &id).await?;
-    let info = state
+    let info = match state
         .services
         .engine
         .sql
         .finish_transaction(&id, true, &ctx.actor)
-        .await?;
+        .await
+    {
+        Ok(info) => info,
+        Err(err) => {
+            if err.code == ErrorCode::TransactionNotFound
+                && let Ok(mut guard) = state.tx_connections.write()
+            {
+                guard.remove(&id);
+            }
+            return Err(err.into());
+        }
+    };
     if let Ok(mut guard) = state.tx_connections.write() {
         guard.remove(&id);
     }
@@ -2273,12 +2551,23 @@ async fn post_tx_rollback(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     enforce_tx_connection_scope(&state, &ctx, &id).await?;
-    let info = state
+    let info = match state
         .services
         .engine
         .sql
         .finish_transaction(&id, false, &ctx.actor)
-        .await?;
+        .await
+    {
+        Ok(info) => info,
+        Err(err) => {
+            if err.code == ErrorCode::TransactionNotFound
+                && let Ok(mut guard) = state.tx_connections.write()
+            {
+                guard.remove(&id);
+            }
+            return Err(err.into());
+        }
+    };
     if let Ok(mut guard) = state.tx_connections.write() {
         guard.remove(&id);
     }
@@ -2437,6 +2726,7 @@ async fn run_script(
         .await?;
     let cancel = op_guard.cancel_token();
 
+    let created_temp_file = uploaded.is_none();
     let file_path = match &uploaded {
         Some(rec) => std::path::PathBuf::from(&rec.file_path),
         None => persist_script(state,&sql).await?,
@@ -2488,15 +2778,18 @@ async fn run_script(
     } else {
         match store.create_sql_file_execution(&initial) {
             Ok(rec)=>rec,
-            Err(err)=>{let _=tokio::fs::remove_file(file_path).await;return Err(err);}
+            Err(err)=>{let _=tokio::fs::remove_file(&file_path).await;return Err(err);}
         }
     };
     if let Err(err)=store.create_sql_command_job(rec.id,&on_error){
+        if created_temp_file {
+            let _ = tokio::fs::remove_file(&file_path).await;
+        }
         rec.status="FAILED".into();
         rec.phase=Some("FAILED".into());
         rec.finished_at=Some(Utc::now().to_rfc3339());
         rec.message=Some(err.message.clone());
-        store.update_sql_file_execution(&rec)?;
+        let _ = store.update_sql_file_execution(&rec);
         return Err(err);
     }
     if let Ok(mut guard) = state.script_op_ids.write() {
@@ -2513,6 +2806,14 @@ async fn run_script(
     tokio::spawn(with_locale_async(req_locale, async move {
         // Move RAII `OperationGuard` into task so slot is ALWAYS released even on panic
         let op_guard = op_guard;
+        let dialect = services
+            .engine
+            .dialects
+            .dialect_for(profile.db_type, &profile.jdbc_url);
+        let mut compile_errors_by_object: std::collections::BTreeMap<
+            (String, String, String),
+            Vec<zql_core::CompilationError>,
+        > = std::collections::BTreeMap::new();
         let exec_res: Result<(), ZqlError> = async {
             let (session, _tunnel) = services.engine.pools.open_dedicated(profile.id).await?;
             services.engine.pools.ensure_current(&profile)?;
@@ -2535,7 +2836,7 @@ async fn run_script(
                 if c.detailed_kind == DetailedStatementKind::Other {
                     bg_rec.opaque_count += 1;
                 }
-                let res = if c.detailed_kind == DetailedStatementKind::Query {
+                let res = if statement_returns_rows(&span.sql, profile.db_type) {
                     session
                         .execute_query(&span.sql, &[], 500, 300, cancel.clone())
                         .await
@@ -2559,13 +2860,29 @@ async fn run_script(
                         done += 1;
                         bg_rec.statement_done = done;
                         if is_tx_ctrl && !use_tx {
-                            let lead = span.sql.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+                            let lead = leading_sql_keyword(&span.sql);
                             if lead == "COMMIT" {
                                 bg_rec.commit_count += 1;
                                 bg_rec.last_commit_index = Some(done);
-                            } else if lead == "ROLLBACK" {
+                            } else if lead == "ROLLBACK" && !is_rollback_to_savepoint(&span.sql) {
                                 bg_rec.rollback_count += 1;
                             }
+                        }
+                        if let Some(err_sql) = dialect.compilation_errors_sql()
+                            && c.kind == StatementKind::Ddl
+                            && let Some((key, errs)) = collect_oracle_compilation_errors(
+                                &session,
+                                err_sql,
+                                &span.sql,
+                                profile.db_type,
+                            )
+                            .await
+                        {
+                            apply_compilation_errors_snapshot(
+                                &mut compile_errors_by_object,
+                                key,
+                                errs,
+                            );
                         }
                         let _ = services.store.update_sql_file_execution(&bg_rec);
                         op_guard
@@ -2583,6 +2900,13 @@ async fn run_script(
                             if use_tx {
                                 zql_ops::sql_file::rollback_script(session.as_ref(), &mut bg_rec).await?;
                             }
+                            let collected: Vec<zql_core::CompilationError> =
+                                compile_errors_by_object.values().flatten().cloned().collect();
+                            bg_rec.compilation_errors = if collected.is_empty() {
+                                None
+                            } else {
+                                serde_json::to_string(&collected).ok()
+                            };
                             bg_rec.status = "FAILED".into();
                             bg_rec.phase = Some("FAILED".into());
                             bg_rec.finished_at = Some(Utc::now().to_rfc3339());
@@ -2592,6 +2916,13 @@ async fn run_script(
                     }
                 }
             }
+            let collected: Vec<zql_core::CompilationError> =
+                compile_errors_by_object.values().flatten().cloned().collect();
+            bg_rec.compilation_errors = if collected.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&collected).ok()
+            };
             if bg_rec.cancel_requested || cancel.is_cancelled() {
                 bg_rec.cancel_requested = true;
                 if use_tx {
@@ -2627,6 +2958,11 @@ async fn run_script(
         .await;
 
         if let Err(err) = exec_res {
+            let collected: Vec<zql_core::CompilationError> =
+                compile_errors_by_object.values().flatten().cloned().collect();
+            if !collected.is_empty() {
+                bg_rec.compilation_errors = serde_json::to_string(&collected).ok();
+            }
             bg_rec.status = "FAILED".into();
             bg_rec.phase = Some("FAILED".into());
             bg_rec.message = Some(err.message);
@@ -2641,6 +2977,178 @@ async fn run_script(
     }));
 
     Ok(rec)
+}
+
+pub(crate) fn apply_compilation_errors_snapshot(
+    map: &mut std::collections::BTreeMap<(String, String, String), Vec<zql_core::CompilationError>>,
+    key: (String, String, String),
+    errors: Vec<zql_core::CompilationError>,
+) {
+    if errors.is_empty() {
+        map.remove(&key);
+    } else {
+        map.insert(key, errors);
+    }
+}
+
+/// Detect Oracle/OB-Oracle/DM `CREATE`/`ALTER` programmable object or view DDL and query
+/// `ALL_ERRORS` for compilation diagnostics, keyed by `(owner, name, type)` so a clean
+/// recompile later in the same script clears stale errors (R-21).
+pub(crate) async fn collect_oracle_compilation_errors(
+    session: &std::sync::Arc<dyn zql_engine::DbSession>,
+    err_sql: &str,
+    sql: &str,
+    db_type: DbType,
+) -> Option<((String, String, String), Vec<zql_core::CompilationError>)> {
+    let (schema, obj_name, obj_type) = extract_oracle_ddl_object(sql, db_type)?;
+    let owner_upper = schema
+        .as_deref()
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_default();
+    let name_upper = obj_name.to_ascii_uppercase();
+    let type_upper = obj_type.to_ascii_uppercase();
+    let key = (owner_upper, name_upper.clone(), type_upper.clone());
+    let params = [
+        schema
+            .map(|s| CellValue::from(s.to_ascii_uppercase()))
+            .unwrap_or(CellValue::Null),
+        CellValue::from(name_upper),
+        CellValue::from(type_upper),
+    ];
+    let res = session
+        .execute_query(
+            err_sql,
+            &params,
+            200,
+            10,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .ok()?;
+    let errs = res
+        .rows
+        .into_iter()
+        .filter_map(|r| {
+            let line = match r.first()? {
+                CellValue::Int(n) => *n as i32,
+                CellValue::String(s) => s.parse().ok()?,
+                _ => 0,
+            };
+            let position = match r.get(1) {
+                Some(CellValue::Int(n)) => *n as i32,
+                Some(CellValue::String(s)) => s.parse().unwrap_or(0),
+                _ => 0,
+            };
+            let text = r.get(2)?.as_display_string();
+            Some(zql_core::CompilationError {
+                line,
+                position,
+                text,
+            })
+        })
+        .collect();
+    Some((key, errs))
+}
+
+pub(super) fn leading_sql_keyword(sql: &str) -> String {
+    strip_leading_sql_comments_and_ws(sql)
+        .split(|c: char| c.is_whitespace() || c == '(' || c == ';')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase()
+}
+
+pub(super) fn is_rollback_to_savepoint(sql: &str) -> bool {
+    let tokens: Vec<String> = strip_leading_sql_comments_and_ws(sql)
+        .split_whitespace()
+        .take(4)
+        .map(|s| s.to_ascii_uppercase())
+        .collect();
+    tokens.len() >= 3 && tokens[0] == "ROLLBACK" && (tokens[1] == "TO" || tokens[2] == "TO")
+}
+
+/// Returns `true` when executing `sql` on `db_type` may return rows (mirrors `zql_ops::statement_returns_rows`,
+/// including SQLite `PRAGMA` statements that return result sets under `rusqlite`).
+pub(super) fn statement_returns_rows(sql: &str, db_type: DbType) -> bool {
+    let classified = SqlClassifier::classify(sql, db_type);
+    if classified.detailed_kind == DetailedStatementKind::Query
+        || classified.kind == StatementKind::Query
+    {
+        return true;
+    }
+    if db_type == DbType::Sqlite && leading_sql_keyword(sql) == "PRAGMA" {
+        return true;
+    }
+    false
+}
+
+fn strip_leading_sql_comments_and_ws(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--") {
+            s = rest.split_once('\n').map_or("", |(_, tail)| tail);
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = rest.split_once("*/").map_or("", |(_, tail)| tail);
+        } else {
+            return s;
+        }
+    }
+}
+
+fn extract_oracle_ddl_object(sql: &str, db_type: DbType) -> Option<(Option<String>, String, String)> {
+    let classified = SqlClassifier::classify(sql, db_type);
+    if let Some(rh) = classified.routine_header {
+        return Some((rh.schema_name, rh.object_name, rh.object_type));
+    }
+    let cleaned = strip_leading_sql_comments_and_ws(sql);
+    let tokens: Vec<&str> = cleaned
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .filter(|s| !s.is_empty())
+        .take(10)
+        .collect();
+    if tokens.len() < 3 {
+        return None;
+    }
+    if tokens[0].eq_ignore_ascii_case("CREATE") {
+        let mut idx = 1;
+        if tokens.get(idx).is_some_and(|t| t.eq_ignore_ascii_case("OR"))
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|t| t.eq_ignore_ascii_case("REPLACE"))
+        {
+            idx += 2;
+        }
+        if tokens
+            .get(idx)
+            .is_some_and(|t| t.eq_ignore_ascii_case("FORCE") || t.eq_ignore_ascii_case("NOFORCE"))
+        {
+            idx += 1;
+        }
+        let kind = if tokens.get(idx).is_some_and(|t| t.eq_ignore_ascii_case("MATERIALIZED"))
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|t| t.eq_ignore_ascii_case("VIEW"))
+        {
+            idx += 2;
+            "MATERIALIZED VIEW"
+        } else if tokens.get(idx).is_some_and(|t| t.eq_ignore_ascii_case("VIEW")) {
+            idx += 1;
+            "VIEW"
+        } else {
+            return None;
+        };
+        let raw = tokens.get(idx)?;
+        let unq = |s: &str| {
+            s.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'))
+                .to_string()
+        };
+        let (sch, name) = match raw.split_once('.') {
+            Some((s, n)) => (Some(unq(s)), unq(n)),
+            None => (None, unq(raw)),
+        };
+        return Some((sch, name, kind.into()));
+    }
+    None
 }
 
 async fn post_script_submit(
@@ -3000,18 +3508,19 @@ async fn get_metadata_search(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
-    let hits = state
+    let res = state
         .services
         .engine
         .metadata
-        .search_objects(conn_id, q.schema.as_deref(), &q.keyword, q.limit.unwrap_or(50))
+        .search_objects_with_truncation(conn_id, q.schema.as_deref(), &q.keyword, q.limit.unwrap_or(50))
         .await?;
-    let total = hits.len();
+    let total = res.items.len();
     Ok(Json(json!({
-        "hits": hits,
-        "items": hits,
+        "hits": res.items,
+        "items": res.items,
         "total": total,
-        "truncated": false,
+        "totalMatched": res.total_matched,
+        "truncated": res.truncated,
     })))
 }
 
@@ -3019,6 +3528,8 @@ async fn get_metadata_search(
 #[serde(rename_all = "camelCase")]
 struct MetadataSchemaQuery {
     schema_name: Option<String>,
+    #[serde(default)]
+    refresh: bool,
 }
 
 async fn get_metadata_completion_catalog(
@@ -3046,6 +3557,14 @@ async fn get_metadata_schema_diagram(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
+    if q.refresh {
+        state
+            .services
+            .engine
+            .metadata
+            .invalidate_schema(conn_id, q.schema_name.as_deref())
+            .await;
+    }
     let diagram = state
         .services
         .engine
@@ -3373,6 +3892,7 @@ struct SseLoopState {
     deadline: tokio::time::Instant,
     shutdown: tokio_util::sync::CancellationToken,
     terminated: bool,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 async fn stream_active_operations(
@@ -3392,6 +3912,14 @@ async fn stream_active_operations(
         };
         ctx.require_permissions(&state.services.store, cid, required)?;
     }
+
+    let permit = state.sse_permits.clone().try_acquire_owned().map_err(|_| {
+        ZqlError::new(
+            429,
+            ErrorCode::AccessDenied,
+            ApiMsg::SseTooManyConnections.text(),
+        )
+    })?;
 
     let rx = state.services.subscribe_events();
     let initial = state.services.ops.coordinator.snapshot(q.connection_id).await;
@@ -3415,6 +3943,7 @@ async fn stream_active_operations(
         deadline,
         shutdown,
         terminated: false,
+        _permit: permit,
     };
 
     let rest = futures::stream::unfold(loop_state, move |mut st| async move {
@@ -3534,5 +4063,78 @@ mod perf_serializer_tests {
             let zero_copy = serde_json::to_value(HttpSqlResult(&res)).unwrap();
             assert_eq!(zero_copy, legacy);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r21_oracle_compilation_error_extractor_and_snapshot_overwrite() {
+        let extracted = extract_oracle_ddl_object(
+            "-- leading comment\nCREATE OR REPLACE PROCEDURE hr.calc_bonus AS BEGIN NULL; END;",
+            DbType::Oracle,
+        );
+        assert_eq!(
+            extracted,
+            Some((
+                Some("hr".to_string()),
+                "calc_bonus".to_string(),
+                "PROCEDURE".to_string()
+            ))
+        );
+
+        let view = extract_oracle_ddl_object(
+            "/* block */ CREATE OR REPLACE FORCE VIEW hr.v_emp AS SELECT 1 FROM dual",
+            DbType::Dameng,
+        );
+        assert_eq!(
+            view,
+            Some((
+                Some("hr".to_string()),
+                "v_emp".to_string(),
+                "VIEW".to_string()
+            ))
+        );
+
+        let mut map = std::collections::BTreeMap::new();
+        let key = ("HR".to_string(), "CALC_BONUS".to_string(), "PROCEDURE".to_string());
+        apply_compilation_errors_snapshot(
+            &mut map,
+            key.clone(),
+            vec![zql_core::CompilationError {
+                line: 2,
+                position: 5,
+                text: "PLS-00103".to_string(),
+            }],
+        );
+        assert_eq!(map.len(), 1);
+        // Clean recompile of same object removes stale errors
+        apply_compilation_errors_snapshot(&mut map, key, Vec::new());
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn statement_returns_rows_and_savepoint_rollback_helpers_match_ops() {
+        assert!(statement_returns_rows("SELECT 1", DbType::Sqlite));
+        assert!(statement_returns_rows(
+            "-- comment\nPRAGMA journal_mode = WAL",
+            DbType::Sqlite
+        ));
+        assert!(statement_returns_rows(
+            "/* block */ pragma user_version",
+            DbType::Sqlite
+        ));
+        assert!(!statement_returns_rows(
+            "CREATE TABLE t(id INT)",
+            DbType::Sqlite
+        ));
+        assert!(is_rollback_to_savepoint("ROLLBACK TO SAVEPOINT sp1"));
+        assert!(is_rollback_to_savepoint(
+            "-- c\nROLLBACK TRANSACTION TO sp1"
+        ));
+        assert!(!is_rollback_to_savepoint("ROLLBACK"));
+        assert!(!is_rollback_to_savepoint("ROLLBACK WORK"));
     }
 }

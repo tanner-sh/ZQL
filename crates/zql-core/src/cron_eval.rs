@@ -98,6 +98,7 @@ impl CalendarRule {
                 day == match target.weekday() {
                     Sat if n == 1 => 3,
                     Sat => n - 1,
+                    Sun if last().is_some_and(|end| n == end.day()) => n.saturating_sub(2),
                     Sun => n + 1,
                     _ => n,
                 }
@@ -484,7 +485,7 @@ mod tests {
             ("0 0 0 L-2 * ?", [129, 226, 329]),
             ("0 0 0 LW * ?", [130, 227, 331]),
             ("0 0 0 1W * ?", [202, 302, 401]),
-            ("0 0 0 31W * ?", [130, 331, 731]),
+            ("0 0 0 31W * ?", [130, 331, 529]),
             ("0 0 0 ? * THUL", [129, 226, 326]),
             ("0 0 0 ? * MON#2", [112, 209, 309]),
             ("0 0 0 ? * MON#5", [330, 629, 831]),
@@ -574,5 +575,28 @@ mod tests {
         let last_fresh = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
         assert!(sched.is_due(&Utc, Some(last_old), now));
         assert!(!sched.is_due(&Utc, Some(last_fresh), now));
+    }
+
+    #[test]
+    fn p1_12_nearest_workday_falls_back_to_friday_on_month_end_sunday() {
+        // 2026-05-31 is Sunday -> 31W must fire on Friday 2026-05-29 (never skip May)
+        let sched31 = CronSchedule::parse("0 0 0 31W * ?").unwrap();
+        let after_mar = Utc.with_ymd_and_hms(2026, 3, 31, 0, 0, 0).unwrap();
+        let may_run = sched31.next_after(after_mar, &Utc).unwrap();
+        assert_eq!((may_run.year(), may_run.month(), may_run.day()), (2026, 5, 29));
+        let jul_run = sched31.next_after(may_run, &Utc).unwrap();
+        assert_eq!((jul_run.year(), jul_run.month(), jul_run.day()), (2026, 7, 31));
+
+        // 2027-02-28 is Sunday (last day of Feb) -> 28W must fire on Friday 2027-02-26
+        let sched28 = CronSchedule::parse("0 0 0 28W * ?").unwrap();
+        let feb_start = Utc.with_ymd_and_hms(2027, 2, 1, 0, 0, 0).unwrap();
+        let feb_run = sched28.next_after(feb_start, &Utc).unwrap();
+        assert_eq!((feb_run.year(), feb_run.month(), feb_run.day()), (2027, 2, 26));
+
+        // 2025-11-30 is Sunday (last day of Nov) -> 30W must fire on Friday 2025-11-28
+        let sched30 = CronSchedule::parse("0 0 0 30W * ?").unwrap();
+        let nov_start = Utc.with_ymd_and_hms(2025, 11, 1, 0, 0, 0).unwrap();
+        let nov_run = sched30.next_after(nov_start, &Utc).unwrap();
+        assert_eq!((nov_run.year(), nov_run.month(), nov_run.day()), (2025, 11, 28));
     }
 }

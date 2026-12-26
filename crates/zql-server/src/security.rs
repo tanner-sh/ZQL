@@ -2,17 +2,17 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{ACCEPT, ACCEPT_LANGUAGE, AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderName, HeaderValue, Method};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use uuid::Uuid;
-use zql_core::{AuditLogEntry, ZqlError, ZqlResult};
+use zql_core::{AuditLogEntry, ErrorCode, ZqlError, ZqlResult};
 use zql_store::{NewAuditEvent, Store};
 
-use crate::auth::{AuthMode, ServerMode, ServerState};
+use crate::auth::{ApiError, AuthMode, ServerMode, ServerState};
 use crate::i18n::ZQL_LANG_HEADER;
 use crate::i18n::auth::{
     AuthMsg, format_cors_invalid_header_value, format_cors_invalid_origin,
@@ -196,26 +196,26 @@ impl TrustedProxies {
             return (Some(peer.to_string()), None);
         };
 
-        let parsed_chain: Vec<IpAddr> = raw_xff
-            .split(',')
-            .filter_map(|part| {
-                let candidate = part.trim();
-                candidate
-                    .parse::<IpAddr>()
-                    .ok()
-                    .or_else(|| candidate.parse::<SocketAddr>().ok().map(|sa| sa.ip()))
-                    .map(normalize_ip)
-            })
-            .collect();
-
-        // Walk right-to-left skipping trusted proxies to find the real client IP.
-        let effective = parsed_chain
-            .iter()
-            .rev()
-            .copied()
-            .find(|ip| !self.is_trusted(*ip))
-            .or_else(|| parsed_chain.first().copied())
-            .unwrap_or(peer);
+        // Walk right-to-left from our trusted proxy hop; stop immediately and fall back to
+        // `peer_ip` if any segment encountered along the trusted chain is malformed/unparseable
+        // (never skip invalid segments with `.filter_map`, which would allow left-side spoofing).
+        let mut effective = peer;
+        for part in raw_xff.split(',').rev() {
+            let candidate = part.trim();
+            let parsed = candidate
+                .parse::<IpAddr>()
+                .ok()
+                .or_else(|| candidate.parse::<SocketAddr>().ok().map(|sa| sa.ip()))
+                .map(normalize_ip);
+            let Some(ip) = parsed else {
+                effective = peer;
+                break;
+            };
+            effective = ip;
+            if !self.is_trusted(ip) {
+                break;
+            }
+        }
 
         (Some(effective.to_string()), Some(raw_xff))
     }
@@ -299,6 +299,270 @@ pub async fn audit_context_middleware(
             .insert(HeaderName::from_static(REQUEST_ID_HEADER), hv);
     }
     response
+}
+
+/// Configuration for server-side `Host` (DNS Rebinding) and `Origin`/`Sec-Fetch-Site`
+/// (cross-site simple-POST CSRF) guards.
+#[derive(Clone, Debug)]
+pub struct HostOriginGuardConfig {
+    pub mode: ServerMode,
+    pub loopback_only: bool,
+    pub allowed_origins: Arc<Vec<String>>,
+    pub trusted_proxies: Arc<TrustedProxies>,
+}
+
+/// Normalize a list of validated CORS origin strings into lowercase without trailing slashes.
+pub fn normalize_allowed_origins(allowed_origins: &[String]) -> Vec<String> {
+    allowed_origins
+        .iter()
+        .map(|s| s.trim().trim_end_matches('/').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Check whether a raw `Host` header value refers strictly to a loopback host
+/// (`127.0.0.1[:port]`, `localhost[:port]`, or `[::1][:port]`).
+pub fn is_allowed_loopback_host(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b"@/\\?#".contains(&b))
+    {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((addr, after_bracket)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after_bracket.is_empty() {
+            let Some(port_str) = after_bracket.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        return addr
+            .parse::<Ipv6Addr>()
+            .ok()
+            .is_some_and(|ip| ip.is_loopback());
+    }
+    let host = match trimmed.split_once(':') {
+        Some((h, port_str)) => {
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return false;
+            }
+            h
+        }
+        None => trimmed,
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
+fn parse_host_and_port(raw: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b"@/\\?#".contains(&b))
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (addr, after_bracket) = rest.split_once(']')?;
+        let port = if after_bracket.is_empty() {
+            None
+        } else {
+            let port_str = after_bracket.strip_prefix(':')?;
+            Some(port_str.parse::<u16>().ok()?)
+        };
+        return Some((format!("[{}]", addr.to_ascii_lowercase()), port));
+    }
+    match trimmed.split_once(':') {
+        Some((h, p)) => Some((h.to_ascii_lowercase(), Some(p.parse::<u16>().ok()?))),
+        None => Some((trimmed.to_ascii_lowercase(), None)),
+    }
+}
+
+fn origin_matches_host(origin: &str, host_header: &str) -> bool {
+    let Ok(uri) = origin.parse::<axum::http::Uri>() else {
+        return false;
+    };
+    let Some(scheme) = uri.scheme_str() else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https") || uri.path() != "/" || uri.query().is_some() {
+        return false;
+    }
+    let Some(origin_host_raw) = uri.host() else {
+        return false;
+    };
+    let origin_host = origin_host_raw.to_ascii_lowercase();
+    let origin_port = uri
+        .port_u16()
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
+
+    let Some((req_host, req_port_opt)) = parse_host_and_port(host_header) else {
+        return false;
+    };
+    let req_port = req_port_opt.unwrap_or(if scheme == "https" { 443 } else { 80 });
+    origin_host == req_host && origin_port == req_port
+}
+
+/// Axum middleware enforcing:
+/// 1. Loopback-only `Host` validation (DNS Rebinding protection) in desktop / loopback mode;
+/// 2. Server-side `Origin` & `Sec-Fetch-Site` enforcement on non-safe `/api/*` requests to
+///    block cross-site simple `POST` / `PUT` / `PATCH` / `DELETE` attacks (even without CORS
+///    preflight), while preserving CLI/curl/MCP requests without `Origin` and whitelisted frontends.
+pub async fn host_and_origin_guard_middleware(
+    State(cfg): State<HostOriginGuardConfig>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| normalize_ip(ci.0.ip()));
+
+    // Extract single Host header (reject multiple or non-UTF8 Host headers in loopback mode).
+    let mut host_values = req.headers().get_all(axum::http::header::HOST).iter();
+    let host_header = match (host_values.next(), host_values.next()) {
+        (Some(_), Some(_)) => {
+            return ApiError(ZqlError::forbidden(
+                ErrorCode::AccessDenied,
+                AuthMsg::HostNotAllowedLoopback.text(),
+            ))
+            .into_response();
+        }
+        (Some(val), None) => match val.to_str() {
+            Ok(s) => Some(s.trim().to_string()),
+            Err(_) => {
+                return ApiError(ZqlError::forbidden(
+                    ErrorCode::AccessDenied,
+                    AuthMsg::HostNotAllowedLoopback.text(),
+                ))
+                .into_response();
+            }
+        },
+        (None, _) => req
+            .uri()
+            .authority()
+            .map(|a| a.as_str().trim().to_string()),
+    };
+
+    // 1. Loopback Host validation (DNS Rebinding defense)
+    let bypass_for_trusted_proxy = cfg.mode == ServerMode::Web
+        && peer_ip.is_some_and(|ip| cfg.trusted_proxies.is_trusted(ip));
+    if cfg.loopback_only && !bypass_for_trusted_proxy {
+        if let Some(ref host) = host_header {
+            if !is_allowed_loopback_host(host) {
+                return ApiError(ZqlError::forbidden(
+                    ErrorCode::AccessDenied,
+                    AuthMsg::HostNotAllowedLoopback.text(),
+                ))
+                .into_response();
+            }
+        } else if peer_ip.is_some() {
+            // Direct TCP connection with missing Host header in loopback mode is rejected;
+            // in-process Axum `oneshot` tests without ConnectInfo and without Host remain compatible.
+            return ApiError(ZqlError::forbidden(
+                ErrorCode::AccessDenied,
+                AuthMsg::HostNotAllowedLoopback.text(),
+            ))
+            .into_response();
+        }
+    }
+
+    // 2. Server-side Origin / Sec-Fetch-Site enforcement for non-safe `/api/*` requests
+    let path = req.uri().path();
+    let is_api_path = path == "/api" || path.starts_with("/api/");
+    let is_unsafe_method = !matches!(
+        *req.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    );
+    if is_api_path && is_unsafe_method {
+        let mut sfs_values = req.headers().get_all("sec-fetch-site").iter();
+        let sec_fetch_site = match (sfs_values.next(), sfs_values.next()) {
+            (Some(first), None) => match first.to_str() {
+                Ok(v) => Some(v.trim().to_ascii_lowercase()),
+                Err(_) => {
+                    return ApiError(ZqlError::forbidden(
+                        ErrorCode::AccessDenied,
+                        AuthMsg::CrossOriginRequestForbidden.text(),
+                    ))
+                    .into_response();
+                }
+            },
+            (None, _) => None,
+            (Some(_), Some(_)) => {
+                return ApiError(ZqlError::forbidden(
+                    ErrorCode::AccessDenied,
+                    AuthMsg::CrossOriginRequestForbidden.text(),
+                ))
+                .into_response();
+            }
+        };
+        let is_cross_site_fetch = sec_fetch_site.as_deref() == Some("cross-site");
+        let sec_fetch_allows_same_origin =
+            matches!(sec_fetch_site.as_deref(), None | Some("same-origin"));
+
+        let mut origin_values = req.headers().get_all(axum::http::header::ORIGIN).iter();
+        let origin_hv = match (origin_values.next(), origin_values.next()) {
+            (Some(first), None) => Some(first),
+            (None, _) => None,
+            (Some(_), Some(_)) => {
+                return ApiError(ZqlError::forbidden(
+                    ErrorCode::AccessDenied,
+                    AuthMsg::CrossOriginRequestForbidden.text(),
+                ))
+                .into_response();
+            }
+        };
+
+        if let Some(origin_hv) = origin_hv {
+            let Ok(origin_raw) = origin_hv.to_str() else {
+                return ApiError(ZqlError::forbidden(
+                    ErrorCode::AccessDenied,
+                    AuthMsg::CrossOriginRequestForbidden.text(),
+                ))
+                .into_response();
+            };
+            let normalized_origin = origin_raw.trim().trim_end_matches('/').to_ascii_lowercase();
+            if normalized_origin.is_empty() || normalized_origin == "null" {
+                return ApiError(ZqlError::forbidden(
+                    ErrorCode::AccessDenied,
+                    AuthMsg::CrossOriginRequestForbidden.text(),
+                ))
+                .into_response();
+            }
+            let in_allowlist = cfg
+                .allowed_origins
+                .iter()
+                .any(|allowed| allowed == &normalized_origin);
+            let same_origin = sec_fetch_allows_same_origin
+                && host_header
+                    .as_deref()
+                    .is_some_and(|h| origin_matches_host(&normalized_origin, h));
+
+            if !in_allowlist && !same_origin {
+                return ApiError(ZqlError::forbidden(
+                    ErrorCode::AccessDenied,
+                    AuthMsg::CrossOriginRequestForbidden.text(),
+                ))
+                .into_response();
+            }
+        } else if is_cross_site_fetch {
+            // Browser explicitly signaled a cross-site request without an allowlisted Origin.
+            return ApiError(ZqlError::forbidden(
+                ErrorCode::AccessDenied,
+                AuthMsg::CrossOriginRequestForbidden.text(),
+            ))
+            .into_response();
+        }
+    }
+
+    next.run(req).await
 }
 
 // ---------------------------------------------------------------------------
@@ -631,6 +895,43 @@ mod tests {
         let (remote2, xff2) = proxies.resolve_client(Some(untrusted_peer), Some("1.2.3.4"));
         assert_eq!(remote2.as_deref(), Some("203.0.113.5"));
         assert_eq!(xff2, None);
+
+        // R-18: port stripping works AND encountering an invalid token right-to-left immediately
+        // stops traversal and falls back to peer_ip instead of skipping malformed tokens.
+        let (remote_port, _) = proxies.resolve_client(
+            Some(trusted_peer),
+            Some("198.51.100.9:54321, [::1]:8080"),
+        );
+        assert_eq!(remote_port.as_deref(), Some("198.51.100.9"));
+
+        let (remote_invalid, _) = proxies.resolve_client(
+            Some(trusted_peer),
+            Some("198.51.100.7, unknown, 10.0.0.2"),
+        );
+        assert_eq!(remote_invalid.as_deref(), Some("10.1.2.3"));
+    }
+
+    #[test]
+    fn loopback_host_and_origin_match_helpers_reject_spoofing() {
+        assert!(is_allowed_loopback_host("127.0.0.1"));
+        assert!(is_allowed_loopback_host("127.0.0.1:15173"));
+        assert!(is_allowed_loopback_host("localhost"));
+        assert!(is_allowed_loopback_host("LOCALHOST:8080"));
+        assert!(is_allowed_loopback_host("[::1]"));
+        assert!(is_allowed_loopback_host("[::1]:15173"));
+
+        assert!(!is_allowed_loopback_host("rebind.attacker.example:15173"));
+        assert!(!is_allowed_loopback_host("localhost.attacker.example:15173"));
+        assert!(!is_allowed_loopback_host("127.0.0.1.attacker.example"));
+        assert!(!is_allowed_loopback_host("user@127.0.0.1:15173"));
+        assert!(!is_allowed_loopback_host("127.0.0.1:notaport"));
+        assert!(!is_allowed_loopback_host("0.0.0.0:15173"));
+
+        assert!(origin_matches_host("http://127.0.0.1:15173", "127.0.0.1:15173"));
+        assert!(origin_matches_host("http://localhost:8080", "LOCALHOST:8080"));
+        assert!(origin_matches_host("http://[::1]:8080", "[::1]:8080"));
+        assert!(!origin_matches_host("http://127.0.0.1:3000", "127.0.0.1:15173"));
+        assert!(!origin_matches_host("https://evil.example", "127.0.0.1:15173"));
     }
 
     #[test]

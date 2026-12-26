@@ -177,11 +177,14 @@ pub async fn handle_meta_objects(
                     }
                 }
             }
-            if collected.len() >= ps || !meta.has_more {
+            if collected.len() >= ps || !meta.has_more || backend_page >= 1000 {
                 break;
             }
             backend_page += 1;
             meta = fetch_page(backend_page).await?;
+            if meta.objects.is_empty() {
+                break;
+            }
             objects = meta.objects;
         }
         objects = collected;

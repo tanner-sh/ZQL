@@ -151,14 +151,14 @@ impl ZqlbCell {
             CellValue::Int(i) => {
                 if is_boolean_hint && (*i == 0 || *i == 1) {
                     Self::Bool(*i != 0)
-                } else if type_lower.contains("dec") || type_lower.contains("num") || type_lower.contains("money") {
+                } else if is_decimal_or_money_type(&type_lower) {
                     Self::Decimal(i.to_string())
                 } else {
                     Self::Int64(*i)
                 }
             }
             CellValue::Float(f) => {
-                if type_lower.contains("dec") || type_lower.contains("num") || type_lower.contains("money") {
+                if is_decimal_or_money_type(&type_lower) {
                     Self::Decimal(f.to_string())
                 } else {
                     Self::Double(*f)
@@ -185,7 +185,7 @@ impl ZqlbCell {
                     Self::Time(s.to_string())
                 } else if type_lower.contains("timestamp") || type_lower.contains("datetime") {
                     Self::DateTime(s.to_string())
-                } else if type_lower.contains("dec") || type_lower.contains("numeric") {
+                } else if is_decimal_or_money_type(&type_lower) {
                     Self::Decimal(s.to_string())
                 } else if s.len() > INLINE_LOB_CAP_BYTES {
                     Self::StreamClob(s.to_string())
@@ -1319,10 +1319,97 @@ fn json_err(err: serde_json::Error) -> ZqlError {
     )
 }
 
+/// Match explicit decimal / numeric / number / money SQL types without false-matching
+/// `ENUM(...)` or ClickHouse `Enum8(...)` / `Enum16(...)`.
+fn is_decimal_or_money_type(type_lower: &str) -> bool {
+    let mut inner = type_lower.trim();
+    loop {
+        if let Some(rest) = inner.strip_prefix("nullable(").and_then(|s| s.strip_suffix(')')) {
+            inner = rest.trim();
+            continue;
+        }
+        if let Some(rest) = inner
+            .strip_prefix("lowcardinality(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            inner = rest.trim();
+            continue;
+        }
+        break;
+    }
+    let base = inner.split('(').next().unwrap_or(inner).trim();
+    if base.starts_with("enum") {
+        return false;
+    }
+    base.contains("decimal")
+        || base.contains("numeric")
+        || base.contains("number")
+        || base.contains("money")
+        || base == "dec"
+        || base.starts_with("dec ")
+}
+
 fn zip_err(err: zip::result::ZipError) -> ZqlError {
     ZqlError::new(
         500,
         ErrorCode::InternalError,
         i18n::format_package_zip_err(err),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn col_with_type(t: &str) -> ColumnInfo {
+        ColumnInfo {
+            name: "amount".into(),
+            type_name: t.into(),
+            column_size: Some(18),
+            decimal_digits: Some(4),
+            nullable: true,
+            primary_key: false,
+            auto_increment: false,
+            default_value: None,
+            extra: None,
+            remarks: None,
+        }
+    }
+
+    #[test]
+    fn from_cell_value_maps_num_and_money_string_types_to_decimal() {
+        for ty in [
+            "DEC(10,2)",
+            "DEC UNSIGNED",
+            "DECIMAL(18,4)",
+            "Nullable(Decimal(18,4))",
+            "NUMERIC(12,2)",
+            "NUMBER(10,2)",
+            "MONEY",
+            "SMALLMONEY",
+        ] {
+            let col = col_with_type(ty);
+            let cell = ZqlbCell::from_cell_value(&CellValue::String("12345.67".into()), Some(&col));
+            assert_eq!(
+                cell,
+                ZqlbCell::Decimal("12345.67".into()),
+                "type {ty} should preserve exact Decimal cell"
+            );
+        }
+
+        // ENUM / ClickHouse Enum8 / Enum16 must NEVER be misclassified as Decimal via substring "num"
+        for enum_ty in [
+            "ENUM('active','inactive')",
+            "Enum8('a'=1, 'b'=2)",
+            "Nullable(Enum16('x'=1))",
+        ] {
+            let col = col_with_type(enum_ty);
+            let cell = ZqlbCell::from_cell_value(&CellValue::String("active".into()), Some(&col));
+            assert_eq!(
+                cell,
+                ZqlbCell::String("active".into()),
+                "enum type {enum_ty} must remain ZqlbCell::String"
+            );
+        }
+    }
 }

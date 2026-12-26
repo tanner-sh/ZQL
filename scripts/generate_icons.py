@@ -11,7 +11,7 @@
   - 主体：雕塑感三层立体数据库圆柱栈（顶盘高光环 + 左侧层级状态节点），一眼传达数据库工作台定位
   - 徽章：右下角曜石深蓝超椭圆 Z 棱标，强化 ZQL 品牌识别
 
-运行方式（macOS，需已安装 Google Chrome 或通过 --chrome 指定无头浏览器）：
+运行方式（跨平台支持 macOS / Linux / Windows，需已安装 Chrome/Chromium 或通过 --chrome 指定）：
     python3 scripts/generate_icons.py
 """
 
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import shutil
 import struct
 import subprocess
@@ -301,17 +302,31 @@ def build_tray_svg(viewbox: int = 32) -> str:
 
 def find_chrome(explicit: str | None) -> str:
     if explicit:
-        return explicit
+        explicit_path = Path(explicit)
+        if explicit_path.exists():
+            return str(explicit_path)
+        resolved = shutil.which(explicit)
+        if resolved:
+            return resolved
+        raise RuntimeError(f"指定的浏览器路径不存在或不可执行：{explicit}")
     candidates = [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
         shutil.which("google-chrome") or "",
+        shutil.which("google-chrome-stable") or "",
         shutil.which("chromium") or "",
+        shutil.which("chromium-browser") or "",
+        shutil.which("msedge") or "",
+        os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+        os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
     ]
     for path in candidates:
         if path and Path(path).exists():
             return path
-    raise RuntimeError("未找到可用的 Google Chrome / Chromium，无法栅格化 SVG")
+    raise RuntimeError(
+        "未找到可用的 Google Chrome / Chromium / Edge，无法栅格化 SVG；"
+        "请安装上述浏览器或通过 --chrome <path> 指定可执行文件路径。"
+    )
 
 
 def render_svg_to_png(chrome: str, svg_path: Path, png_path: Path, size: int) -> None:
@@ -333,12 +348,52 @@ def render_svg_to_png(chrome: str, svg_path: Path, png_path: Path, size: int) ->
     )
 
 
-def resize_png_sips(src_png: Path, dst_png: Path, size: int) -> None:
-    subprocess.run(
-        ["sips", "-z", str(size), str(size), str(src_png), "--out", str(dst_png)],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+def resize_png(src_png: Path, dst_png: Path, size: int) -> None:
+    """跨平台等比缩放 PNG：优先 macOS sips，回退 Pillow (PIL) 或 ImageMagick。"""
+    if shutil.which("sips"):
+        subprocess.run(
+            ["sips", "-z", str(size), str(size), str(src_png), "--out", str(dst_png)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return
+
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+    except ImportError:
+        Image = None
+
+    if Image is not None:
+        resampling = getattr(Image, "Resampling", Image).LANCZOS
+        with Image.open(src_png) as img:
+            resized = img.resize((size, size), resampling)
+            resized.save(dst_png, format="PNG")
+        return
+
+    magick = shutil.which("magick")
+    if magick:
+        subprocess.run(
+            [magick, str(src_png), "-resize", f"{size}x{size}", str(dst_png)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return
+
+    convert = shutil.which("convert")
+    if convert:
+        subprocess.run(
+            [convert, str(src_png), "-resize", f"{size}x{size}", str(dst_png)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return
+
+    raise RuntimeError(
+        "缺少 PNG 缩放后端（未检测到 macOS sips、Python Pillow 或 ImageMagick）。"
+        "在 Linux/Windows 上请运行 `pip install pillow` 或安装 ImageMagick 后重试。"
     )
 
 
@@ -525,7 +580,7 @@ def build_icns(
     out_icns: Path,
     existing_pngs: dict[int, Path] | None = None,
 ) -> None:
-    """直拼标准 macOS 多分辨率 .icns（绕开 iconutil 对 1024px 帧的反膨胀重编码，全帧无损 PNG 压缩）。"""
+    """直拼标准 macOS 多分辨率 .icns（绕开 iconutil 反膨胀重编码，跨平台全帧无损 PNG 压缩）。"""
     # macOS 10.7+（ZQL 最低要求 macOS 13.0）完整标准 PNG-in-ICNS 槽位
     slots: list[tuple[bytes, int]] = [
         (b"icp4", 16),    # 16x16 @1x
@@ -550,7 +605,7 @@ def build_icns(
                 raw_bytes = existing_pngs[sz].read_bytes()
             else:
                 resized = tmp_path / f"icon-{sz}.png"
-                resize_png_sips(master_1024, resized, sz)
+                resize_png(master_1024, resized, sz)
                 raw_bytes = resized.read_bytes()
             optimized_by_size[sz] = optimize_png_lossless(raw_bytes)
 
@@ -583,7 +638,7 @@ def build_ico(master_1024: Path, out_ico: Path) -> None:
         tmp_path = Path(tmp)
         for sz in sizes:
             p = tmp_path / f"zql-{sz}.png"
-            resize_png_sips(master_1024, p, sz)
+            resize_png(master_1024, p, sz)
             frames.append((sz, p.read_bytes()))
 
     header = struct.pack("<HHH", 0, 1, len(frames))
@@ -651,12 +706,12 @@ def main() -> None:
     render_svg_to_png(chrome, app_svg, master_1024, 1024)
 
     for sz in (512, 256, 128):
-        resize_png_sips(master_1024, OUT_DIR / f"zql-{sz}.png", sz)
+        resize_png(master_1024, OUT_DIR / f"zql-{sz}.png", sz)
 
     with tempfile.TemporaryDirectory(prefix="zql-mark-") as tmp:
         mark_1024 = Path(tmp) / "zql-mark-1024.png"
         render_svg_to_png(chrome, mark_svg, mark_1024, 1024)
-        resize_png_sips(mark_1024, OUT_DIR / "zql-mark-128.png", 128)
+        resize_png(mark_1024, OUT_DIR / "zql-mark-128.png", 128)
 
     existing = {
         512: OUT_DIR / "zql-512.png",

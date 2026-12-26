@@ -274,7 +274,7 @@ pub(super) async fn admin_revoke_token(
 ) -> ApiResult<Json<Value>> {
     let ctx = admin(&state, &headers, true)?;
     state.services.store.revoke_access_token(&id)?;
-    audit(&state, ctx, "TOKEN_REVOKE", id);
+    audit(&state, ctx, "ACCESS_TOKEN_REVOKE", id);
     Ok(Json(json!({"ok":true})))
 }
 pub(super) async fn token_connections(

@@ -12,6 +12,13 @@ zql_core::define_messages! {
             "Live active sessions, long-running queries, and lock-wait topology for the active connection"
         ),
         SessionsRefreshBtn => ("刷新会话", "重新整理工作階段", "Refresh Sessions"),
+        SessionsActiveOnlyToggle => ("只看执行中", "僅看執行中", "Active Only"),
+        SessionsAutoRefreshToggle => ("自动刷新 (5s)", "自動重新整理 (5s)", "Auto-refresh (5s)"),
+        SessionsFilteredEmpty => (
+            "当前无执行中会话（可关闭「只看执行中」查看全部空闲连接）",
+            "目前無執行中工作階段（可關閉「僅看執行中」檢視全部閒置連線）",
+            "No running sessions right now (disable \"Active Only\" to see idle connections)"
+        ),
         SessionsLoading => (
             "正在采集活动会话与锁等待图...",
             "正在擷取活動工作階段與鎖等待圖...",

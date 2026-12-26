@@ -1,3 +1,4 @@
+use crate::lex;
 use zql_core::join_inference::canonical_relation_key;
 use zql_core::MinedTableRelation;
 use std::collections::{HashMap, HashSet};
@@ -478,27 +479,27 @@ fn tokenize(sql: &str) -> Vec<Tok> {
             continue;
         }
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(len);
+            let (end, _) = lex::scan_block_comment(sql, i, true);
+            i = end;
+            continue;
+        }
+        if let Some((end, _)) = lex::scan_pg_escape_string(sql, i) {
+            i = end;
+            continue;
+        }
+        if let Some((end, _)) = lex::scan_oracle_q_string(sql, i) {
+            i = end;
+            continue;
+        }
+        if b == b'$'
+            && let Some((end, _)) = lex::scan_dollar_quoted_string(sql, i)
+        {
+            i = end;
             continue;
         }
         if b == b'\'' {
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\'' {
-                    if i + 1 < len && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
-                i += ch_len;
-            }
+            let (end, _) = lex::scan_single_quoted_string(sql, i, false);
+            i = end;
             continue;
         }
         // 双字符运算符：`||`, `!=`, `<>`, `<=`, `>=`
@@ -522,6 +523,11 @@ fn tokenize(sql: &str) -> Vec<Tok> {
             let mut val = String::new();
             while i < len {
                 if bytes[i] == close {
+                    if i + 1 < len && bytes[i + 1] == close {
+                        val.push(close as char);
+                        i += 2;
+                        continue;
+                    }
                     i += 1;
                     break;
                 }
@@ -648,5 +654,33 @@ mod tests {
             !pairs.iter().any(|p| p.1 == "status" || p.3 == "status"),
             "UPDATE SET assignment leaked: {pairs:?}"
         );
+    }
+
+    #[test]
+    fn handles_escaped_brackets_nested_comments_pg_escape_and_oracle_q_strings() {
+        let stmts = vec![
+            // Nested block comments & PG E'...' / Oracle q'[...]' must not leak fake joins
+            "SELECT * /* outer /* inner */ FROM fake_a fa JOIN fake_b fb ON fa.id = fb.id */ \
+             FROM orders o JOIN customers c ON o.customer_id = c.id \
+             WHERE o.note = E'a\\'b o.bad = c.bad' AND c.tag = q'[o.bad2 = c.bad2']'"
+                .into(),
+            // Escaped `]]` inside SQL Server bracket identifiers
+            "SELECT * FROM [ord]]tbl] o JOIN [cust]]tbl] c ON o.[cust]]id] = c.[id]".into(),
+        ];
+        let mined = SqlJoinMiner::mine(&stmts);
+        let pairs: Vec<(&str, &str, &str, &str)> = mined
+            .iter()
+            .map(|r| {
+                (
+                    r.left_table.as_str(),
+                    r.left_column.as_str(),
+                    r.right_table.as_str(),
+                    r.right_column.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(pairs.len(), 2, "unexpected mined pairs: {pairs:?}");
+        assert!(pairs.contains(&("customers", "id", "orders", "customer_id")));
+        assert!(pairs.contains(&("cust]tbl", "id", "ord]tbl", "cust]id")));
     }
 }

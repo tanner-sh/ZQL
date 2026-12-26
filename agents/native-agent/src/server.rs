@@ -12,9 +12,10 @@ use crate::protocol::{
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, RwLock};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -106,7 +107,22 @@ pub struct AgentDispatcher {
     default_locale: Locale,
     sessions: RwLock<HashMap<String, Arc<dyn AgentSessionHandle>>>,
     session_locales: RwLock<HashMap<String, Locale>>,
-    active_cancels: Mutex<HashMap<(String, String), CancellationToken>>,
+    active_cancels: Arc<StdMutex<HashMap<(String, String), CancellationToken>>>,
+}
+
+/// RAII guard that deterministically removes an in-flight cancel token even on early return,
+/// future cancellation, or panic.
+struct CancelRegistrationGuard {
+    map: Arc<StdMutex<HashMap<(String, String), CancellationToken>>>,
+    key: (String, String),
+}
+
+impl Drop for CancelRegistrationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.key);
+        }
+    }
 }
 
 fn extract_locale_from_params(params: &Value) -> Option<Locale> {
@@ -131,12 +147,19 @@ impl AgentDispatcher {
             default_locale,
             sessions: RwLock::new(HashMap::new()),
             session_locales: RwLock::new(HashMap::new()),
-            active_cancels: Mutex::new(HashMap::new()),
+            active_cancels: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
     pub fn default_locale(&self) -> Locale {
         self.default_locale
+    }
+
+    pub fn active_cancel_count(&self) -> usize {
+        self.active_cancels
+            .lock()
+            .map(|guard| guard.len())
+            .unwrap_or(0)
     }
 
     pub async fn close_all(&self) {
@@ -145,10 +168,11 @@ impl AgentDispatcher {
             guard.drain().map(|(_, s)| s).collect()
         };
         self.session_locales.write().await.clear();
-        let tokens: Vec<CancellationToken> = {
-            let mut guard = self.active_cancels.lock().await;
-            guard.drain().map(|(_, t)| t).collect()
-        };
+        let tokens: Vec<CancellationToken> = self
+            .active_cancels
+            .lock()
+            .map(|mut guard| guard.drain().map(|(_, t)| t).collect())
+            .unwrap_or_default();
         for tok in tokens {
             tok.cancel();
         }
@@ -288,20 +312,19 @@ impl AgentDispatcher {
         Ok((session_id, sess))
     }
 
-    async fn register_cancel(&self, session_id: &str, request_id: &str) -> CancellationToken {
+    fn register_cancel(&self, session_id: &str, request_id: &str) -> (CancellationToken, CancelRegistrationGuard) {
         let token = CancellationToken::new();
-        self.active_cancels
-            .lock()
-            .await
-            .insert((session_id.to_string(), request_id.to_string()), token.clone());
-        token
-    }
-
-    async fn unregister_cancel(&self, session_id: &str, request_id: &str) {
-        self.active_cancels
-            .lock()
-            .await
-            .remove(&(session_id.to_string(), request_id.to_string()));
+        let key = (session_id.to_string(), request_id.to_string());
+        if let Ok(mut guard) = self.active_cancels.lock() {
+            guard.insert(key.clone(), token.clone());
+        }
+        (
+            token,
+            CancelRegistrationGuard {
+                map: self.active_cancels.clone(),
+                key,
+            },
+        )
     }
 
     async fn handle_open(&self, params: Value, locale: Locale) -> RpcResult<Value> {
@@ -326,6 +349,23 @@ impl AgentDispatcher {
     async fn handle_close(&self, params: Value) -> RpcResult<Value> {
         if let Some(session_id) = params.get("sessionId").and_then(Value::as_str) {
             self.session_locales.write().await.remove(session_id);
+            let tokens: Vec<CancellationToken> = self
+                .active_cancels
+                .lock()
+                .map(|mut guard| {
+                    let keys: Vec<(String, String)> = guard
+                        .keys()
+                        .filter(|(sid, _)| sid == session_id)
+                        .cloned()
+                        .collect();
+                    keys.into_iter()
+                        .filter_map(|k| guard.remove(&k))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for tok in tokens {
+                tok.cancel();
+            }
             let removed = self.sessions.write().await.remove(session_id);
             if let Some(sess) = removed {
                 sess.close().await;
@@ -389,13 +429,10 @@ impl AgentDispatcher {
             .map(ToString::to_string)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-        let cancel = self.register_cancel(&session_id, &request_id).await;
-        let result = sess
+        let (cancel, _cancel_guard) = self.register_cancel(&session_id, &request_id);
+        let payload = sess
             .execute_query(&sql, &bind_params, max_rows, timeout_secs, cancel)
-            .await;
-        self.unregister_cancel(&session_id, &request_id).await;
-
-        let payload = result?;
+            .await?;
         serde_json::to_value(payload).map_err(|e| RpcError::sql_error(e.to_string()))
     }
 
@@ -424,13 +461,10 @@ impl AgentDispatcher {
             .map(ToString::to_string)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-        let cancel = self.register_cancel(&session_id, &request_id).await;
-        let result = sess
+        let (cancel, _cancel_guard) = self.register_cancel(&session_id, &request_id);
+        let payload = sess
             .execute_update(&sql, &bind_params, timeout_secs, cancel)
-            .await;
-        self.unregister_cancel(&session_id, &request_id).await;
-
-        let payload = result?;
+            .await?;
         serde_json::to_value(payload).map_err(|e| RpcError::sql_error(e.to_string()))
     }
 
@@ -449,17 +483,18 @@ impl AgentDispatcher {
         let target_req_id = params.get("targetRequestId").and_then(Value::as_str);
 
         let mut cancelled = false;
-        let guard = self.active_cancels.lock().await;
-        if let Some(target_id) = target_req_id {
-            if let Some(tok) = guard.get(&(session_id.to_string(), target_id.to_string())) {
-                tok.cancel();
-                cancelled = true;
-            }
-        } else {
-            for ((sid, _), tok) in guard.iter() {
-                if sid == session_id {
+        if let Ok(guard) = self.active_cancels.lock() {
+            if let Some(target_id) = target_req_id {
+                if let Some(tok) = guard.get(&(session_id.to_string(), target_id.to_string())) {
                     tok.cancel();
                     cancelled = true;
+                }
+            } else {
+                for ((sid, _), tok) in guard.iter() {
+                    if sid == session_id {
+                        tok.cancel();
+                        cancelled = true;
+                    }
                 }
             }
         }
@@ -589,11 +624,8 @@ impl AgentDispatcher {
                 RpcError::bad_gateway(i18n::session_not_found(locale, &req.session_id))
             })?;
 
-        let cancel = self.register_cancel(&req.session_id, &request_id).await;
-        let res = sess.invoke_routine(&req, cancel).await;
-        self.unregister_cancel(&req.session_id, &request_id).await;
-
-        let payload = res?;
+        let (cancel, _cancel_guard) = self.register_cancel(&req.session_id, &request_id);
+        let payload = sess.invoke_routine(&req, cancel).await?;
         serde_json::to_value(payload).map_err(|e| RpcError::sql_error(e.to_string()))
     }
 
@@ -659,9 +691,12 @@ where
     let dispatcher = Arc::new(AgentDispatcher::new(backend));
     let writer = Arc::new(Mutex::new(writer));
     let mut lines = reader.lines();
-    let mut in_flight = Vec::new();
+    let mut in_flight: JoinSet<()> = JoinSet::new();
 
     while let Some(line) = lines.next_line().await? {
+        // Reap finished request tasks so long-lived pooled agent processes never leak handles.
+        while in_flight.try_join_next().is_some() {}
+
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -669,7 +704,7 @@ where
         let frame = trimmed.to_string();
         let disp = dispatcher.clone();
         let out = writer.clone();
-        in_flight.push(tokio::spawn(async move {
+        in_flight.spawn(async move {
             let resp = disp.handle_line(&frame).await;
             if let Ok(mut encoded) = serde_json::to_string(&resp) {
                 encoded.push('\n');
@@ -677,12 +712,10 @@ where
                 let _ = guard.write_all(encoded.as_bytes()).await;
                 let _ = guard.flush().await;
             }
-        }));
+        });
     }
 
-    for handle in in_flight {
-        let _ = handle.await;
-    }
+    while in_flight.join_next().await.is_some() {}
     dispatcher.close_all().await;
     Ok(())
 }

@@ -1,12 +1,14 @@
 use crate::{
     crypto::{CryptoService, hex_encode},
     db::{Store, bool_to_int, int_to_bool, sqlite_err},
+    i18n::StoreMsg,
 };
 use chrono::Utc;
 use zql_core::{ErrorCode, McpAccessLevel, ZqlError, ZqlResult};
 use rand::Rng;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -52,11 +54,87 @@ pub struct McpAgentRecord {
     pub updated_at: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct McpAgentCreated {
     pub agent: McpAgentRecord,
     pub api_key: String,
+}
+
+impl std::fmt::Debug for McpAgentCreated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpAgentCreated")
+            .field("agent", &self.agent)
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Validate all numeric lower/upper bounds and cross-field constraints on [`McpSettings`].
+pub fn validate_mcp_settings(settings: &McpSettings) -> ZqlResult<()> {
+    let limits = [
+        (settings.default_query_rows, settings.max_query_rows),
+        (settings.max_query_rows, 5_000),
+        (settings.max_result_cells, 200_000),
+        (settings.max_result_text_chars, 20_000_000),
+        (
+            settings.max_cell_text_chars,
+            settings.max_result_text_chars.min(100_000),
+        ),
+        (settings.max_sql_chars, 1_000_000),
+        (settings.query_timeout_seconds, 300),
+        (settings.execute_timeout_seconds, 300),
+        (settings.metadata_page_size, settings.max_metadata_page_size),
+        (settings.max_metadata_page_size, 1_000),
+        (settings.table_page_size, settings.max_table_page_size),
+        (settings.max_table_page_size, 1_000),
+        (settings.script_max_concurrent_per_connection, 16),
+        (settings.session_ttl_minutes, 1_440),
+    ];
+    if limits.iter().any(|&(v, max)| v < 1 || v > max)
+        || !(64..=10_240).contains(&settings.export_max_kilobytes)
+    {
+        return Err(ZqlError::bad_request(
+            StoreMsg::McpSettingsOutOfRange.text(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate MCP connection grants inside a transaction: reject duplicate connection IDs,
+/// missing connections, and any non-`ReadOnly` grant targeting a `readonly` connection.
+pub(crate) fn validate_mcp_agent_grants_in_tx(
+    tx: &Transaction<'_>,
+    grants: &[(i64, McpAccessLevel)],
+) -> ZqlResult<()> {
+    let mut seen = HashSet::with_capacity(grants.len());
+    for &(conn_id, level) in grants {
+        if !seen.insert(conn_id) {
+            return Err(ZqlError::bad_request(
+                StoreMsg::McpDuplicateConnectionGrant.text(),
+            ));
+        }
+        let readonly_opt: Option<i64> = tx
+            .query_row(
+                "SELECT readonly FROM db_connection WHERE id = ?1",
+                params![conn_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        let Some(readonly) = readonly_opt else {
+            return Err(ZqlError::not_found(
+                ErrorCode::NotFound,
+                format!("Connection {conn_id} not found"),
+            ));
+        };
+        if int_to_bool(readonly) && level != McpAccessLevel::ReadOnly {
+            return Err(ZqlError::bad_request(
+                StoreMsg::McpReadonlyConnectionWriteDenied.text(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl Store {
@@ -104,6 +182,7 @@ impl Store {
     pub fn save_mcp_configuration(
         &self, settings: &McpSettings, origins: Option<&[String]>,
     ) -> ZqlResult<McpSettings> {
+        validate_mcp_settings(settings)?;
         let now = Utc::now().to_rfc3339();
         {
             let mut guard = self.lock_conn()?;
@@ -160,7 +239,7 @@ impl Store {
     ) -> ZqlResult<McpAgentCreated> {
         let agent_id = agent_id.trim();
         if agent_id.is_empty() {
-            return Err(ZqlError::bad_request("agent_id cannot be empty"));
+            return Err(ZqlError::bad_request(StoreMsg::McpAgentIdEmpty.text()));
         }
         let api_key = generate_mcp_key();
         let key_hash = CryptoService::sha256_hex(api_key.as_bytes());
@@ -168,6 +247,7 @@ impl Store {
         {
             let mut conn = self.lock_conn()?;
             let tx = conn.transaction().map_err(sqlite_err)?;
+            validate_mcp_agent_grants_in_tx(&tx, grants)?;
             tx.execute(
                 "INSERT INTO mcp_agent (agent_id, key_hash, enabled, allow_production, allow_connection_management, created_at, updated_at)
                  VALUES (?1, ?2, 1, ?3, ?4, ?5, ?5)",
@@ -179,7 +259,7 @@ impl Store {
                     &now
                 ],
             )
-            .map_err(sqlite_err)?;
+            .map_err(map_unique_agent_err)?;
             for &(conn_id, level) in grants {
                 tx.execute(
                     "INSERT INTO mcp_agent_connection (agent_id, connection_id, access_level) VALUES (?1, ?2, ?3)",
@@ -294,9 +374,10 @@ impl Store {
     }
 
     pub fn verify_mcp_agent_key(&self, api_key: &str) -> ZqlResult<Option<McpAgentRecord>> {
-        let (expected, secret) = match api_key.trim().split_once('.') {
+        let trimmed = api_key.trim();
+        let (expected, secret) = match trimmed.rsplit_once('.') {
             Some((agent, key)) => (Some(agent), key),
-            None => (None, api_key.trim()),
+            None => (None, trimmed),
         };
         let key_hash = CryptoService::sha256_hex(secret.as_bytes());
         let conn = self.lock_read_conn()?;
@@ -304,10 +385,11 @@ impl Store {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT id, agent_id, enabled, allow_production, allow_connection_management, created_at, updated_at
-                     FROM mcp_agent WHERE key_hash = ?1 AND enabled = 1",
+                     FROM mcp_agent
+                     WHERE key_hash = ?1 AND enabled = 1 AND (?2 IS NULL OR agent_id = ?2)",
                 )
                 .map_err(sqlite_err)?;
-            stmt.query_row(params![&key_hash], |r| {
+            stmt.query_row(params![&key_hash, expected], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
@@ -321,22 +403,20 @@ impl Store {
             .optional()
             .map_err(sqlite_err)?
         };
-        match base {
-            Some(row) if expected.is_none_or(|name| name == row.1) => {
-                let connections = load_agent_connections(&conn, &row.1)?;
-                Ok(Some(McpAgentRecord {
-                    id: row.0,
-                    agent_id: row.1,
-                    enabled: row.2,
-                    allow_production: row.3,
-                    allow_connection_management: row.4,
-                    connections,
-                    created_at: row.5,
-                    updated_at: row.6,
-                }))
-            }
-            _ => Ok(None),
-        }
+        let Some(row) = base else {
+            return Ok(None);
+        };
+        let connections = load_agent_connections(&conn, &row.1)?;
+        Ok(Some(McpAgentRecord {
+            id: row.0,
+            agent_id: row.1,
+            enabled: row.2,
+            allow_production: row.3,
+            allow_connection_management: row.4,
+            connections,
+            created_at: row.5,
+            updated_at: row.6,
+        }))
     }
 
     pub fn set_mcp_agent_connections(
@@ -350,14 +430,44 @@ impl Store {
     pub fn save_mcp_agent(
         &self, agent_id: &str, grants: &[(i64, McpAccessLevel)], flags: Option<(bool, bool, bool)>,
     ) -> ZqlResult<McpAgentRecord> {
+        let now = Utc::now().to_rfc3339();
         {
             let mut conn = self.lock_conn()?;
             let tx = conn.transaction().map_err(sqlite_err)?;
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM mcp_agent WHERE agent_id = ?1)",
+                    params![agent_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(sqlite_err)?
+                != 0;
+            if !exists {
+                return Err(ZqlError::not_found(
+                    ErrorCode::NotFound,
+                    format!("MCP agent '{agent_id}' not found"),
+                ));
+            }
+            validate_mcp_agent_grants_in_tx(&tx, grants)?;
             if let Some((enabled, production, management)) = flags {
-                tx.execute("UPDATE mcp_agent SET enabled=?1, allow_production=?2,
-                    allow_connection_management=?3, updated_at=?4 WHERE agent_id=?5",
-                    params![enabled, production, management, Utc::now().to_rfc3339(), agent_id])
-                    .map_err(sqlite_err)?;
+                tx.execute(
+                    "UPDATE mcp_agent SET enabled=?1, allow_production=?2,
+                     allow_connection_management=?3, updated_at=?4 WHERE agent_id=?5",
+                    params![
+                        bool_to_int(enabled),
+                        bool_to_int(production),
+                        bool_to_int(management),
+                        &now,
+                        agent_id
+                    ],
+                )
+                .map_err(sqlite_err)?;
+            } else {
+                tx.execute(
+                    "UPDATE mcp_agent SET updated_at = ?1 WHERE agent_id = ?2",
+                    params![&now, agent_id],
+                )
+                .map_err(sqlite_err)?;
             }
             tx.execute(
                 "DELETE FROM mcp_agent_connection WHERE agent_id = ?1",
@@ -494,6 +604,15 @@ pub(crate) fn mcp_level_to_str(level: McpAccessLevel) -> &'static str {
         McpAccessLevel::DataWrite => "DATA_WRITE",
         McpAccessLevel::Full => "FULL",
     }
+}
+
+fn map_unique_agent_err(err: rusqlite::Error) -> ZqlError {
+    if let rusqlite::Error::SqliteFailure(ref f, _) = err
+        && f.code == rusqlite::ErrorCode::ConstraintViolation
+    {
+        return ZqlError::conflict(ErrorCode::BadRequest, StoreMsg::McpAgentIdTaken.text());
+    }
+    sqlite_err(err)
 }
 
 pub(crate) fn str_to_mcp_level(s: &str) -> McpAccessLevel {

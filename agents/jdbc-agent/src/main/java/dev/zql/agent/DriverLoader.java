@@ -1,6 +1,8 @@
 package dev.zql.agent;
 
+import java.io.Closeable;
 import java.io.File;
+import java.io.IOException;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
@@ -16,13 +18,14 @@ import java.util.List;
 import java.util.Properties;
 import java.util.ServiceLoader;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Stream;
 
 /**
  * Dynamically scans vendor JDBC driver JARs and opens JDBC connections without relying on
  * DriverManager's caller classloader constraints.
  */
-public final class DriverLoader {
+public final class DriverLoader implements Closeable {
     private static final List<String> KNOWN_DRIVER_CLASSES = List.of(
         "oracle.jdbc.OracleDriver",
         "com.oceanbase.jdbc.Driver",
@@ -41,6 +44,10 @@ public final class DriverLoader {
     private final List<Path> extraJars;
     private final List<Driver> loadedDrivers = new ArrayList<>();
     private final List<String> scannedJarNames = new ArrayList<>();
+    private final List<URLClassLoader> retiredLoaders = new ArrayList<>();
+    private URLClassLoader activeClassLoader;
+    private BooleanSupplier activeSessionsChecker = () -> false;
+    private int inFlightOpens = 0;
     private Set<String> loadedFingerprint = Collections.emptySet();
 
     public DriverLoader(Path driversDir, List<Path> extraJars) {
@@ -49,7 +56,67 @@ public final class DriverLoader {
         reloadIfNeeded(true);
     }
 
+    synchronized void setActiveSessionsChecker(BooleanSupplier checker) {
+        this.activeSessionsChecker = checker != null ? checker : () -> false;
+    }
+
+    private boolean isBusy() {
+        return inFlightOpens > 0 || activeSessionsChecker.getAsBoolean();
+    }
+
+    synchronized AutoCloseable acquireOpenLease() {
+        inFlightOpens++;
+        java.util.concurrent.atomic.AtomicBoolean released = new java.util.concurrent.atomic.AtomicBoolean(false);
+        return () -> {
+            if (released.compareAndSet(false, true)) {
+                releaseOpenLease();
+            }
+        };
+    }
+
+    private synchronized void releaseOpenLease() {
+        inFlightOpens = Math.max(0, inFlightOpens - 1);
+        reclaimRetiredLoadersIfIdle();
+    }
+
+    synchronized void reclaimRetiredLoadersIfIdle() {
+        if (!isBusy()) {
+            closeRetiredLoaders();
+        }
+    }
+
+    private void closeRetiredLoaders() {
+        for (URLClassLoader old : retiredLoaders) {
+            closeQuietly(old);
+        }
+        retiredLoaders.clear();
+    }
+
+    private static void closeQuietly(URLClassLoader loader) {
+        if (loader != null) {
+            try {
+                loader.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    synchronized int getRetiredLoaderCountForTest() {
+        return retiredLoaders.size();
+    }
+
+    @Override
+    public synchronized void close() {
+        loadedDrivers.clear();
+        scannedJarNames.clear();
+        loadedFingerprint = Collections.emptySet();
+        closeRetiredLoaders();
+        closeQuietly(activeClassLoader);
+        activeClassLoader = null;
+    }
+
     public synchronized void reloadIfNeeded(boolean force) {
+        reclaimRetiredLoadersIfIdle();
         List<Path> jarPaths = discoverJars();
         Set<String> fingerprint = new LinkedHashSet<>();
         for (Path p : jarPaths) {
@@ -65,6 +132,15 @@ public final class DriverLoader {
             return;
         }
 
+        if (activeClassLoader != null) {
+            if (!isBusy()) {
+                closeQuietly(activeClassLoader);
+            } else {
+                retiredLoaders.add(activeClassLoader);
+            }
+            activeClassLoader = null;
+        }
+
         loadedDrivers.clear();
         scannedJarNames.clear();
 
@@ -78,9 +154,14 @@ public final class DriverLoader {
         }
 
         ClassLoader parent = DriverLoader.class.getClassLoader();
-        ClassLoader loader = urls.isEmpty()
-            ? parent
-            : new URLClassLoader(urls.toArray(new URL[0]), parent);
+        ClassLoader loader;
+        if (urls.isEmpty()) {
+            loader = parent;
+        } else {
+            URLClassLoader urlLoader = new URLClassLoader(urls.toArray(new URL[0]), parent);
+            activeClassLoader = urlLoader;
+            loader = urlLoader;
+        }
 
         Set<String> seenClasses = new LinkedHashSet<>();
         // 1. Standard SPI discovery
@@ -146,16 +227,25 @@ public final class DriverLoader {
         I18n.Locale locale
     ) throws SQLException {
         I18n.Locale effectiveLocale = locale != null ? locale : I18n.Locale.EN;
-        // Always check for newly added companion JARs (e.g. orai18n.jar added after ojdbc11.jar).
-        reloadIfNeeded(false);
-        Driver driver = findAcceptingDriver(jdbcUrl);
+        Driver driver;
+        String loaded;
+        synchronized (this) {
+            // Always check for newly added companion JARs (e.g. orai18n.jar added after ojdbc11.jar).
+            reloadIfNeeded(false);
+            driver = findAcceptingDriver(jdbcUrl);
+            if (driver == null) {
+                loaded = scannedJarNames.isEmpty()
+                    ? I18n.noneLoaded(effectiveLocale)
+                    : String.join(", ", scannedJarNames);
+            } else {
+                loaded = null;
+                inFlightOpens++;
+            }
+        }
         if (driver == null) {
             String dirHint = driversDir != null
                 ? driversDir.toAbsolutePath().toString()
                 : I18n.unconfiguredDir(effectiveLocale);
-            String loaded = scannedJarNames.isEmpty()
-                ? I18n.noneLoaded(effectiveLocale)
-                : String.join(", ", scannedJarNames);
             String label = I18n.friendlyDbLabel(dbType, effectiveLocale);
             String endpoint = extractEndpointSummary(jdbcUrl, effectiveLocale);
             throw new MissingDriverException(
@@ -170,20 +260,34 @@ public final class DriverLoader {
         if (password != null && !password.isEmpty()) {
             props.setProperty("password", password);
         }
-        // Request column/table remarks reporting from vendor JDBC drivers (Oracle / OceanBase / MySQL / DM)
-        if (dbType != null) {
-            switch (dbType.toLowerCase(java.util.Locale.ROOT)) {
-                case "oracle", "oceanbase-oracle" -> props.setProperty("remarksReporting", "true");
-                case "mysql", "mariadb", "oceanbase-mysql" -> {
-                    props.setProperty("remarks", "true");
-                    props.setProperty("useInformationSchema", "true");
-                }
-                case "dm" -> props.setProperty("remarksReporting", "true");
-                default -> {
-                }
+        // Request column/table remarks reporting and per-connection login/connect timeouts via Properties
+        // (avoids mutating global DriverManager.setLoginTimeout across concurrent session.open calls).
+        int timeoutSecs = Math.max(1, connectTimeoutSecs);
+        String timeoutSecsStr = String.valueOf(timeoutSecs);
+        String timeoutMsStr = String.valueOf(timeoutSecs * 1000L);
+        String normalizedDb = dbType != null ? dbType.toLowerCase(java.util.Locale.ROOT) : "";
+        switch (normalizedDb) {
+            case "oracle", "oceanbase-oracle" -> {
+                props.setProperty("remarksReporting", "true");
+                props.setProperty("oracle.net.CONNECT_TIMEOUT", timeoutMsStr);
+                props.setProperty("connectTimeout", timeoutMsStr);
             }
+            case "mysql", "mariadb", "oceanbase-mysql" -> {
+                props.setProperty("remarks", "true");
+                props.setProperty("useInformationSchema", "true");
+                props.setProperty("connectTimeout", timeoutMsStr);
+            }
+            case "dm" -> {
+                props.setProperty("remarksReporting", "true");
+                props.setProperty("connectTimeout", timeoutMsStr);
+                props.setProperty("loginTimeout", timeoutSecsStr);
+            }
+            case "postgresql" -> props.setProperty("connectTimeout", timeoutSecsStr);
+            case "sqlserver" -> props.setProperty("loginTimeout", timeoutSecsStr);
+            case "clickhouse" -> props.setProperty("connect_timeout", timeoutSecsStr);
+            case "h2" -> props.setProperty("LOGIN_TIMEOUT", timeoutSecsStr);
+            default -> props.setProperty("loginTimeout", timeoutSecsStr);
         }
-        DriverManager.setLoginTimeout(Math.max(1, connectTimeoutSecs));
 
         ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
         ClassLoader driverLoader = driver.getClass().getClassLoader();
@@ -198,6 +302,7 @@ public final class DriverLoader {
             return conn;
         } finally {
             Thread.currentThread().setContextClassLoader(prevTccl);
+            releaseOpenLease();
         }
     }
 
@@ -247,20 +352,39 @@ public final class DriverLoader {
         return paths;
     }
 
-    private static String extractEndpointSummary(String jdbcUrl, I18n.Locale locale) {
+    static String extractEndpointSummary(String jdbcUrl, I18n.Locale locale) {
         if (jdbcUrl == null || jdbcUrl.isBlank()) {
             return "";
         }
-        String sanitized = jdbcUrl;
+        String sanitized = jdbcUrl.trim();
+        // Strip query parameters (?...) and semicolon-delimited connection properties (;password=...)
         int qIdx = sanitized.indexOf('?');
-        if (qIdx >= 0) {
-            sanitized = sanitized.substring(0, qIdx);
+        int semiIdx = sanitized.indexOf(';');
+        int cutIdx = -1;
+        if (qIdx >= 0 && semiIdx >= 0) {
+            cutIdx = Math.min(qIdx, semiIdx);
+        } else if (qIdx >= 0) {
+            cutIdx = qIdx;
+        } else if (semiIdx >= 0) {
+            cutIdx = semiIdx;
         }
-        int atIdx = sanitized.lastIndexOf('@');
-        if (atIdx >= 0 && !sanitized.startsWith("jdbc:oracle:thin:@")) {
-            sanitized = sanitized.substring(atIdx + 1);
-        } else if (sanitized.startsWith("jdbc:oracle:thin:@")) {
-            sanitized = sanitized.substring("jdbc:oracle:thin:@".length());
+        if (cutIdx >= 0) {
+            sanitized = sanitized.substring(0, cutIdx);
+        }
+
+        String lower = sanitized.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("jdbc:oracle:thin:") || lower.startsWith("jdbc:oracle:oci:")) {
+            // Redact TNS (PASSWORD=...) first so '@' inside TNS passwords never skews target lookup.
+            sanitized = sanitized.replaceAll("(?i)\\(\\s*PASSWORD\\s*=[^)]*\\)", "(PASSWORD=***)");
+            // Use the last '@' before any TNS '(' so inline passwords containing '@' are fully stripped.
+            int parenIdx = sanitized.indexOf('(');
+            int searchEnd = parenIdx >= 0 ? parenIdx : sanitized.length();
+            int atIdx = searchEnd > 0 ? sanitized.lastIndexOf('@', searchEnd - 1) : -1;
+            if (atIdx >= 0) {
+                sanitized = sanitized.substring(atIdx + 1);
+            } else {
+                sanitized = sanitized.substring(sanitized.indexOf(':', "jdbc:oracle:".length()) + 1);
+            }
             if (sanitized.startsWith("//")) {
                 sanitized = sanitized.substring(2);
             }
@@ -268,9 +392,22 @@ public final class DriverLoader {
             int schemeIdx = sanitized.indexOf("://");
             if (schemeIdx >= 0) {
                 sanitized = sanitized.substring(schemeIdx + 3);
+                int slashIdx = sanitized.indexOf('/');
+                String authority = slashIdx >= 0 ? sanitized.substring(0, slashIdx) : sanitized;
+                String pathPart = slashIdx >= 0 ? sanitized.substring(slashIdx) : "";
+                int atIdx = authority.lastIndexOf('@');
+                if (atIdx >= 0) {
+                    authority = authority.substring(atIdx + 1);
+                }
+                sanitized = authority + pathPart;
+            } else {
+                int atIdx = sanitized.lastIndexOf('@');
+                if (atIdx >= 0) {
+                    sanitized = sanitized.substring(atIdx + 1);
+                }
             }
         }
-        return I18n.endpointSummary(locale, sanitized);
+        return I18n.endpointSummary(locale, sanitized.trim());
     }
 
     public static final class MissingDriverException extends SQLException {

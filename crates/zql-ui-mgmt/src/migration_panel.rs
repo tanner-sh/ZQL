@@ -1,14 +1,18 @@
 use crate::i18n::migration::{
     MigrationMsg, format_artifact_ref, format_artifact_row_meta, format_artifact_selected_label,
     format_artifacts_section_title, format_assess_completed, format_assessment_result_header,
-    format_conflict_and_verify_summary, format_job_progress, format_jobs_section_title,
-    format_migration_job_summary, format_report_saved, format_retry_completed,
+    format_assessment_showing_summary, format_conflict_and_verify_summary, format_job_cancelled,
+    format_job_progress, format_jobs_section_title, format_migration_job_summary,
+    format_report_save_failed, format_report_saved, format_retry_completed,
     format_sub_tab_artifacts, format_sub_tab_jobs, format_supported_dialects,
     format_table_item_progress, format_table_items_header, format_topological_order,
     format_verified_at, format_verified_diff_tables, format_verified_matched_tables,
     format_verify_completed,
 };
-use crate::runtime::{ensure_production_confirmation, run_on_tokio, update_weak};
+use crate::runtime::{
+    ensure_production_confirmation, request_confirmation, run_on_tokio, run_on_tokio_result,
+    update_weak,
+};
 use crate::select_item::PlainSelectItem;
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
@@ -16,7 +20,7 @@ use gpui_kit::{
     Subscription, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon, IndexPath, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         input::{Editor, EditorState, Input, InputState},
@@ -29,7 +33,6 @@ use gpui_kit::{
     px,
 };
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use zql_core::i18n::Locale;
@@ -41,14 +44,14 @@ use zql_ops::{
 };
 use zql_store::{MigrationArtifactRecord, MigrationItemRecord, MigrationJobRecord};
 use zql_ui_shell::{
-    AppState, ConnectionSelectCallback, ConnectionSelectOptions, FONT_MD, FONT_SM, FONT_XS,
-    ICON_SM, ICON_XS, MGMT_CONTENT_MAX_W, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XS, SegmentedControl, SegmentedOption, SelectTone, ThemeTokens, ToneSelectItem,
-    WorkbenchEvent, action_bar, callout_box, callout_row, centered_content, connection_env_badge,
-    connection_select_trigger, control_well_bg, db_type_badge_for, flat_row, form_cell, form_row,
-    form_section, format_byte_size, group_header, inline_feedback_banner, labeled_field, list_row,
-    mono_code_badge, neutral_badge, panel_toolbar, progress_bar, section_card, segmented_meter,
-    styled_form_select, tinted_badge,
+    AppState, ConfirmationPrompt, ConnectionSelectCallback, ConnectionSelectOptions, FONT_MD,
+    FONT_SM, FONT_XS, ICON_SM, ICON_XS, MGMT_CONTENT_MAX_W, NotificationKind, PanelEmpty,
+    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SegmentedControl, SegmentedOption,
+    SelectTone, ThemeTokens, ToneSelectItem, WorkbenchEvent, action_bar, callout_box, callout_row,
+    centered_content, connection_env_badge, connection_select_trigger, control_well_bg,
+    db_type_badge_for, flat_row, form_cell, form_row, form_section, format_byte_size, group_header,
+    inline_feedback_banner, labeled_field, list_row, mono_code_badge, neutral_badge, panel_toolbar,
+    progress_bar, section_card, segmented_meter, styled_form_select, tinted_badge,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +170,64 @@ pub(crate) fn apply_wizard_mode_transition(
     true
 }
 
+/// Parse migration worker concurrency strictly: blank -> `None` (backend default),
+/// `1..=8` -> `Some(n)`, otherwise localized error (never silently fall back on invalid input).
+pub(crate) fn parse_migration_concurrency_for(
+    raw: &str,
+    locale: Locale,
+) -> Result<Option<usize>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<usize>() {
+        Ok(n) if (1..=8).contains(&n) => Ok(Some(n)),
+        _ => Err(MigrationMsg::ErrInvalidConcurrency.get(locale).into()),
+    }
+}
+
+/// Pre-flight validation for starting migration (runs BEFORE any PROD / destructive confirmation).
+pub(crate) fn validate_migration_start_inputs(
+    mode: MigrationWizardMode,
+    source_conn_id: Option<i64>,
+    target_conn_id: Option<i64>,
+    artifact_id: Option<i64>,
+    concurrency_raw: &str,
+    locale: Locale,
+) -> Result<Option<usize>, String> {
+    match mode {
+        MigrationWizardMode::DirectOnline => {
+            if source_conn_id.is_none() {
+                return Err(MigrationMsg::ErrSelectSourceConn.get(locale).into());
+            }
+            if target_conn_id.is_none() {
+                return Err(MigrationMsg::ErrSelectTargetConn.get(locale).into());
+            }
+        }
+        MigrationWizardMode::ExportArtifact => {
+            if source_conn_id.is_none() {
+                return Err(MigrationMsg::ErrSelectSourceConn.get(locale).into());
+            }
+        }
+        MigrationWizardMode::ImportArtifact => {
+            if artifact_id.is_none() {
+                return Err(MigrationMsg::ErrSelectArtifact.get(locale).into());
+            }
+            if target_conn_id.is_none() {
+                return Err(MigrationMsg::ErrSelectTargetConn.get(locale).into());
+            }
+        }
+    }
+    parse_migration_concurrency_for(concurrency_raw, locale)
+}
+
+fn is_migration_job_cancellable(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_uppercase().as_str(),
+        "RUNNING" | "QUEUED" | "PENDING"
+    )
+}
+
 /// Parse lines of `table.column=TARGET_TYPE` into a `BTreeMap`.
 pub fn parse_column_type_overrides(raw: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
@@ -219,6 +280,7 @@ pub struct MigrationPanelView {
     create_indexes: bool,
 
     assessment: Option<MigrationAssessment>,
+    assessment_show_all: bool,
     jobs: Vec<MigrationJobRecord>,
     selected_job_id: Option<i64>,
     selected_job_items: Vec<MigrationItemRecord>,
@@ -464,6 +526,7 @@ impl MigrationPanelView {
             verify_level_select,
             create_indexes: true,
             assessment: None,
+            assessment_show_all: false,
             jobs: Vec::new(),
             selected_job_id: None,
             selected_job_items: Vec::new(),
@@ -582,14 +645,12 @@ impl MigrationPanelView {
         });
     }
 
-    fn build_options(&self, cx: &Context<Self>, prod_confirmed: bool) -> MigrationOptions {
-        let concurrency = self
-            .concurrency_input
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<usize>()
-            .ok();
+    fn build_options(
+        &self,
+        cx: &Context<Self>,
+        concurrency: Option<usize>,
+        prod_confirmed: bool,
+    ) -> MigrationOptions {
         let overrides = parse_column_type_overrides(&self.overrides_editor.read(cx).value());
         MigrationOptions {
             concurrency,
@@ -619,6 +680,21 @@ impl MigrationPanelView {
     }
 
     fn run_assess(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let locale = self.app_state.read(cx).locale();
+        let concurrency = match parse_migration_concurrency_for(
+            &self.concurrency_input.read(cx).value(),
+            locale,
+        ) {
+            Ok(c) => c,
+            Err(msg) => {
+                self.status_msg = Some((false, msg));
+                cx.notify();
+                return;
+            }
+        };
         self.wizard_step = 2;
         let req = MigrationAssessRequest {
             source_connection_id: if self.mode == MigrationWizardMode::ImportArtifact {
@@ -640,7 +716,7 @@ impl MigrationPanelView {
             target_db_type: None,
             target_schema: Self::opt_input(&self.dst_schema_input, cx),
             tables: self.parsed_tables(cx),
-            options: self.build_options(cx, false),
+            options: self.build_options(cx, concurrency, false),
         };
         self.busy = true;
         self.status_msg = None;
@@ -650,7 +726,7 @@ impl MigrationPanelView {
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let res =
-                run_on_tokio(async move { services.ops.migration.assess(&req).await }).await;
+                run_on_tokio_result(async move { services.ops.migration.assess(&req).await }).await;
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
                 let locale = this.app_state.read(cx).locale();
@@ -666,6 +742,7 @@ impl MigrationPanelView {
                                 locale,
                             ),
                         ));
+                        this.assessment_show_all = false;
                         this.assessment = Some(a);
                     }
                     Err(err) => this.status_msg = Some((false, err.message)),
@@ -677,17 +754,35 @@ impl MigrationPanelView {
     }
 
     fn start_migration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let mode = self.mode;
         let src_cid = self.source_conn_id;
         let dst_cid = self.target_conn_id;
         let art_id = self.selected_artifact_id;
+        let locale = self.app_state.read(cx).locale();
+        let concurrency = match validate_migration_start_inputs(
+            mode,
+            src_cid,
+            dst_cid,
+            art_id,
+            &self.concurrency_input.read(cx).value(),
+            locale,
+        ) {
+            Ok(c) => c,
+            Err(msg) => {
+                self.status_msg = Some((false, msg));
+                cx.notify();
+                return;
+            }
+        };
         let src_sc = Self::opt_input(&self.src_schema_input, cx);
         let dst_sc = Self::opt_input(&self.dst_schema_input, cx);
         let tables = self.parsed_tables(cx);
         let art_name = Self::opt_input(&self.artifact_name_input, cx);
         let conflict_mode = self.conflict_mode;
-        let mut options = self.build_options(cx, false);
-        let locale = self.app_state.read(cx).locale();
+        let mut options = self.build_options(cx, concurrency, false);
 
         let source_profile = match mode {
             MigrationWizardMode::ImportArtifact => None,
@@ -707,6 +802,42 @@ impl MigrationPanelView {
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
+            if mode != MigrationWizardMode::ExportArtifact
+                && matches!(
+                    conflict_mode,
+                    MigrationConflictMode::Truncate | MigrationConflictMode::Recreate
+                )
+            {
+                let desc = match conflict_mode {
+                    MigrationConflictMode::Truncate => {
+                        MigrationMsg::ConfirmDestructiveConflictTruncateDesc.get(locale)
+                    }
+                    _ => MigrationMsg::ConfirmDestructiveConflictRecreateDesc.get(locale),
+                };
+                let confirmed = request_confirmation(
+                    app_state.clone(),
+                    ConfirmationPrompt::NoticeConfirm {
+                        title: MigrationMsg::ConfirmDestructiveConflictTitle
+                            .get(locale)
+                            .into(),
+                        description: desc.into(),
+                        confirm_label: MigrationMsg::ConfirmDestructiveConflictBtn
+                            .get(locale)
+                            .into(),
+                        danger: true,
+                    },
+                    cx,
+                )
+                .await;
+                if confirmed.is_none() {
+                    update_weak(&weak, cx, |this, _, cx| {
+                        this.busy = false;
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+
             let Ok((src, dst)) =
                 confirm_migration(app_state, source_profile, target_profile, locale, cx).await
             else {
@@ -720,7 +851,7 @@ impl MigrationPanelView {
             options.production_confirmation = dst;
             options.source_production_confirmation = src;
 
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 match mode {
                     MigrationWizardMode::DirectOnline => {
                         let s = src_cid.ok_or_else(|| {
@@ -829,7 +960,32 @@ impl MigrationPanelView {
         .detach();
     }
 
+    fn cancel_job(&mut self, job_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let services = self.services.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res =
+                run_on_tokio(async move { services.ops.migration.cancel_job(job_id).await }).await;
+            update_weak(&weak, cx, |this, _, cx| {
+                let locale = this.app_state.read(cx).locale();
+                match res {
+                    Ok(cancelled) => {
+                        this.status_msg =
+                            Some((cancelled, format_job_cancelled(job_id, cancelled, locale)));
+                        this.reload_records(cx);
+                    }
+                    Err(err) => this.status_msg = Some((false, err.message)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn retry_failed(&mut self, job_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(job) = self.jobs.iter().find(|job| job.id == job_id) else {
             return;
         };
@@ -853,7 +1009,7 @@ impl MigrationPanelView {
                 });
                 return;
             };
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 services
                     .ops
                     .migration
@@ -887,12 +1043,15 @@ impl MigrationPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
         self.busy = true;
         cx.notify();
         let services = self.services.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 let rep = services.ops.migration.verify_job(job_id, level).await?;
                 let md = services
                     .ops
@@ -1504,21 +1663,50 @@ impl MigrationPanelView {
                 ),
             )
             .child(if let Some(a) = self.assessment.clone() {
+                let total_tables = a.tables.len();
+                let show_all = self.assessment_show_all;
+                let display_limit = if show_all { total_tables } else { 20 };
+                let shown_tables = total_tables.min(display_limit);
                 let warnings: Vec<String> = a
                     .policy_warnings
                     .into_iter()
                     .chain(a.program_object_warnings)
                     .collect();
+                let header_right = (total_tables > 20).then(|| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_SM))
+                        .child(neutral_badge(
+                            format_assessment_showing_summary(shown_tables, total_tables, locale),
+                            tokens,
+                        ))
+                        .child(
+                            Button::new("mig-assess-toggle-all")
+                                .outline()
+                                .small()
+                                .label(if show_all {
+                                    MigrationMsg::BtnCollapseTables.get(locale)
+                                } else {
+                                    MigrationMsg::BtnShowAllTables.get(locale)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.assessment_show_all = !this.assessment_show_all;
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element()
+                });
                 section_card(tokens)
                     .child(group_header(
-                        format_assessment_result_header(a.tables.len(), locale),
+                        format_assessment_result_header(total_tables, locale),
                         (!a.execution_order.is_empty()).then(|| {
                             SharedString::from(format_topological_order(
                                 &a.execution_order.join(" → "),
                                 locale,
                             ))
                         }),
-                        None,
+                        header_right,
                         tokens,
                     ))
                     .when(!warnings.is_empty(), |d| {
@@ -1531,7 +1719,7 @@ impl MigrationPanelView {
                             })),
                         )
                     })
-                    .children(a.tables.into_iter().take(20).map(|t| {
+                    .children(a.tables.into_iter().take(display_limit).map(|t| {
                         let mono = mono_font.clone();
                         let mapping_preview = t
                             .column_mappings
@@ -1748,6 +1936,7 @@ impl MigrationPanelView {
                                 let jid = j.id;
                                 let is_sel = self.selected_job_id == Some(jid);
                                 let has_failed = j.failed_items > 0;
+                                let can_cancel = is_migration_job_cancellable(&j.status);
                                 let total_f = (j.total_items.max(1)) as f32;
                                 let ok_frac = (j.completed_items.max(0) as f32 / total_f).clamp(0.0, 1.0);
                                 let err_frac = (j.failed_items.max(0) as f32 / total_f).clamp(0.0, 1.0);
@@ -1879,6 +2068,20 @@ impl MigrationPanelView {
                                                         },
                                                     )),
                                             )
+                                            .when(can_cancel, |d| {
+                                                d.child(
+                                                    Button::new(("mig-cancel", jid as usize))
+                                                        .danger()
+                                                        .small()
+                                                        .icon(IconName::X)
+                                                        .label(MigrationMsg::BtnCancelJob.get(locale))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.cancel_job(jid, window, cx);
+                                                            },
+                                                        )),
+                                                )
+                                            })
                                             .when(has_failed, |d| {
                                                 d.child(
                                                     Button::new(("mig-retry", jid as usize))
@@ -1889,6 +2092,7 @@ impl MigrationPanelView {
                                                             MigrationMsg::BtnRetryFailed.get(locale),
                                                         )
                                                         .loading(self.busy)
+                                                        .disabled(self.busy)
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
                                                                 this.retry_failed(jid, window, cx);
@@ -1906,6 +2110,7 @@ impl MigrationPanelView {
                                                             .get(locale),
                                                     )
                                                     .loading(self.busy)
+                                                    .disabled(self.busy)
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             this.verify_job(
@@ -2094,52 +2299,110 @@ impl MigrationPanelView {
                                                     .icon(IconName::Download)
                                                     .label(MigrationMsg::BtnDownloadMd.get(locale))
                                                     .on_click(cx.listener(
-                                                        move |_this, _, window, cx| {
+                                                        move |this, _, window, cx| {
                                                             let data = md_save.clone();
+                                                            let default_dir = this
+                                                                .app_state
+                                                                .read(cx)
+                                                                .default_export_dir();
+                                                            let suggested = this
+                                                                .selected_job_id
+                                                                .map(|id| {
+                                                                    format!(
+                                                                        "migration-report-{id}.md"
+                                                                    )
+                                                                })
+                                                                .unwrap_or_else(|| {
+                                                                    "migration-report.md"
+                                                                        .to_string()
+                                                                });
+                                                            let rx = cx.prompt_for_new_path(
+                                                                &default_dir,
+                                                                Some(&suggested),
+                                                            );
                                                             let weak = cx.entity().downgrade();
                                                             cx.spawn_in(window, async move |_, cx| {
-                                                                let dir = std::env::var("HOME")
-                                                                    .map(|h| {
-                                                                        PathBuf::from(h)
-                                                                            .join("Downloads")
-                                                                    })
-                                                                    .unwrap_or_else(|_| {
-                                                                        std::env::temp_dir()
-                                                                    });
-                                                                let path = dir
-                                                                    .join("migration-report.md");
-                                                                let res =
-                                                                    run_on_tokio(async move {
-                                                                        let _ = tokio::fs::create_dir_all(
-                                                                            &dir,
-                                                                        )
-                                                                        .await;
+                                                                let Ok(Ok(Some(path))) = rx.await
+                                                                else {
+                                                                    return;
+                                                                };
+                                                                let res = run_on_tokio_result(
+                                                                    async move {
+                                                                        if let Some(parent) =
+                                                                            path.parent()
+                                                                        {
+                                                                            tokio::fs::create_dir_all(
+                                                                                parent,
+                                                                            )
+                                                                            .await
+                                                                            .map_err(|e| {
+                                                                                zql_core::ZqlError::internal(
+                                                                                    e.to_string(),
+                                                                                )
+                                                                            })?;
+                                                                        }
                                                                         tokio::fs::write(
                                                                             &path, data,
                                                                         )
                                                                         .await
-                                                                        .map(|_| path)
-                                                                    })
-                                                                    .await;
+                                                                        .map_err(|e| {
+                                                                            zql_core::ZqlError::internal(
+                                                                                e.to_string(),
+                                                                            )
+                                                                        })?;
+                                                                        Ok(path)
+                                                                    },
+                                                                )
+                                                                .await;
                                                                 update_weak(
                                                                     &weak,
                                                                     cx,
                                                                     |this, _, cx| {
-                                                                        if let Ok(p) = res {
-                                                                            let locale = this
-                                                                                .app_state
-                                                                                .read(cx)
-                                                                                .locale();
-                                                                            this.status_msg = Some((
-                                                                                true,
-                                                                                format_report_saved(
-                                                                                    &p.display()
-                                                                                        .to_string(),
-                                                                                    locale,
-                                                                                ),
-                                                                            ));
-                                                                            cx.notify();
+                                                                        let locale = this
+                                                                            .app_state
+                                                                            .read(cx)
+                                                                            .locale();
+                                                                        match res {
+                                                                            Ok(p) => {
+                                                                                let ps = p
+                                                                                    .display()
+                                                                                    .to_string();
+                                                                                let msg =
+                                                                                    format_report_saved(
+                                                                                        &ps, locale,
+                                                                                    );
+                                                                                this.status_msg =
+                                                                                    Some((
+                                                                                        true,
+                                                                                        msg.clone(),
+                                                                                    ));
+                                                                                this.app_state
+                                                                                    .update(
+                                                                                        cx,
+                                                                                        |s, cx| {
+                                                                                            s.remember_export_dir(&p, cx);
+                                                                                            s.push_notification(
+                                                                                                NotificationKind::Success,
+                                                                                                MigrationMsg::ReportNotifTitle.get(locale),
+                                                                                                msg,
+                                                                                                Some(ps),
+                                                                                                cx,
+                                                                                            );
+                                                                                        },
+                                                                                    );
+                                                                            }
+                                                                            Err(err) => {
+                                                                                this.status_msg =
+                                                                                    Some((
+                                                                                        false,
+                                                                                        format_report_save_failed(
+                                                                                            &err.message,
+                                                                                            locale,
+                                                                                        ),
+                                                                                    ));
+                                                                            }
                                                                         }
+                                                                        cx.notify();
                                                                     },
                                                                 );
                                                             })
@@ -2497,5 +2760,63 @@ mod tests {
         assert_eq!(items[1].tone, SelectTone::Normal);
         assert_eq!(items[2].tone, SelectTone::Danger);
         assert_eq!(items[3].tone, SelectTone::Danger);
+    }
+
+    #[test]
+    fn parses_migration_concurrency_strictly_and_validates_required_inputs_preflight() {
+        assert_eq!(parse_migration_concurrency_for("", Locale::En), Ok(None));
+        assert_eq!(parse_migration_concurrency_for("4", Locale::En), Ok(Some(4)));
+        assert_eq!(parse_migration_concurrency_for("8", Locale::En), Ok(Some(8)));
+        assert!(parse_migration_concurrency_for("0", Locale::En).is_err());
+        assert!(parse_migration_concurrency_for("9", Locale::En).is_err());
+        assert!(parse_migration_concurrency_for("abc", Locale::En).is_err());
+
+        assert!(
+            validate_migration_start_inputs(
+                MigrationWizardMode::DirectOnline,
+                None,
+                Some(2),
+                None,
+                "4",
+                Locale::ZhCn
+            )
+            .is_err()
+        );
+        assert!(
+            validate_migration_start_inputs(
+                MigrationWizardMode::DirectOnline,
+                Some(1),
+                None,
+                None,
+                "4",
+                Locale::ZhCn
+            )
+            .is_err()
+        );
+        assert!(
+            validate_migration_start_inputs(
+                MigrationWizardMode::ImportArtifact,
+                None,
+                Some(2),
+                None,
+                "4",
+                Locale::ZhCn
+            )
+            .is_err()
+        );
+        assert_eq!(
+            validate_migration_start_inputs(
+                MigrationWizardMode::DirectOnline,
+                Some(1),
+                Some(2),
+                None,
+                "4",
+                Locale::ZhCn
+            ),
+            Ok(Some(4))
+        );
+        assert!(is_migration_job_cancellable("RUNNING"));
+        assert!(is_migration_job_cancellable("queued"));
+        assert!(!is_migration_job_cancellable("COMPLETED"));
     }
 }

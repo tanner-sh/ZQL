@@ -806,6 +806,54 @@ async function api(path, opts = {}) {
   return resp.text();
 }
 
+function clearSensitiveState() {
+  csrfToken = null;
+  mcpEnabled = false;
+  lastConns = null;
+  lastSqlResult = null;
+  lastSqlHistory = null;
+  lastTokens = null;
+  lastUsers = null;
+  lastAuditItems = null;
+  lastPatPlaintext = null;
+  const clearText = (id, hide) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = '';
+    if (hide) el.classList.add('hidden');
+  };
+  const clearHtml = (id) => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = '';
+  };
+  const clearVal = (id) => {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  };
+  clearText('patCreated', true);
+  clearText('mcpView', false);
+  clearText('auditChainOut', true);
+  clearText('archResult', true);
+  clearHtml('sqlResult');
+  clearHtml('sqlHistory');
+  clearHtml('sqlConn');
+  clearHtml('connList');
+  clearHtml('patList');
+  clearHtml('userList');
+  clearHtml('auditList');
+  clearVal('sqlInput');
+  clearVal('sqlProdConfirm');
+  clearVal('cPass');
+  clearVal('uPass');
+  clearVal('archExpPass');
+  clearVal('archImpPass');
+  clearVal('archPayload');
+  clearVal('patName');
+  const unscoped = document.getElementById('sqlUnscoped');
+  if (unscoped) unscoped.checked = false;
+  clearMsg();
+}
+
 async function bootstrap() {
   const info = await api('/api/system/info');
   document.getElementById('sysVersion').textContent = `v${info.version} · ${info.mode}`;
@@ -813,6 +861,7 @@ async function bootstrap() {
   authState = status;
   csrfToken = status.csrfToken || null;
   if (status.enabled && !status.authenticated) {
+    clearSensitiveState();
     document.getElementById('loginView').classList.remove('hidden');
     document.getElementById('appView').classList.add('hidden');
     document.getElementById('logoutBtn').classList.add('hidden');
@@ -942,7 +991,7 @@ document.getElementById('loginForm').onsubmit = async (ev) => {
 
 document.getElementById('logoutBtn').onclick = async () => {
   try { await api('/api/auth/logout', {method: 'POST'}); } catch {}
-  csrfToken = null;
+  clearSensitiveState();
   await bootstrap();
 };
 

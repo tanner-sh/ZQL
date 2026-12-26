@@ -430,6 +430,11 @@ zql_core::define_messages! {
             "連線設定已變更，請重新連線後再執行。",
             "Connection configuration has changed; reconnect before executing."
         ),
+        MsSqlHandshakeTimeout => (
+            "SQL Server TDS 握手超时。",
+            "SQL Server TDS 交握逾時。",
+            "SQL Server TDS handshake timed out."
+        ),
     }
 }
 
@@ -1549,5 +1554,68 @@ pub(crate) fn format_connection_test_ok(product_name: &str, product_version: &st
         Locale::ZhCn => format!("连接成功：{product_name} {product_version}"),
         Locale::ZhTw => format!("連線成功：{product_name} {product_version}"),
         Locale::En => format!("Connection succeeded: {product_name} {product_version}"),
+    }
+}
+
+pub(crate) fn format_agent_send_timeout(driver_label: &str, timeout_secs: u64) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "向外部驱动代理 {driver_label} 写入请求超时（超过 {timeout_secs} 秒），代理进程已回收。"
+        ),
+        Locale::ZhTw => format!(
+            "向外部驅動程式代理 {driver_label} 寫入請求逾時（超過 {timeout_secs} 秒），代理程序已回收。"
+        ),
+        Locale::En => format!(
+            "Timed out writing request to external driver agent {driver_label} (exceeded {timeout_secs} {}); agent process terminated.",
+            en_plural(timeout_secs, "second", "seconds")
+        ),
+    }
+}
+
+pub(crate) fn format_clickhouse_response_too_large(max_mib: usize) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "ClickHouse 响应体超过单次查询内存安全上限（{max_mib} MiB），请添加 LIMIT 或缩小查询范围。"
+        ),
+        Locale::ZhTw => format!(
+            "ClickHouse 回應主體超過單次查詢記憶體安全上限（{max_mib} MiB），請加上 LIMIT 或縮小查詢範圍。"
+        ),
+        Locale::En => format!(
+            "ClickHouse response body exceeded the {max_mib} MiB safety limit; add a LIMIT clause or narrow the query."
+        ),
+    }
+}
+
+pub(crate) fn format_oceanbase_mode_mismatch(expected: DbType, detected_mode: &str) -> String {
+    let loc = current_locale();
+    let exp_label = expected.label_for(loc);
+    let suggested = match expected {
+        DbType::OceanBaseMySql => DbType::OceanBaseOracle.label_for(loc),
+        _ => DbType::OceanBaseMySql.label_for(loc),
+    };
+    match loc {
+        Locale::ZhCn => format!(
+            "OceanBase 租户兼容模式不匹配：当前连接配置为「{exp_label}」，但目标租户为 {detected_mode} 模式，请改选「{suggested}」。"
+        ),
+        Locale::ZhTw => format!(
+            "OceanBase 租戶相容模式不符：目前連線設定為「{exp_label}」，但目標租戶為 {detected_mode} 模式，請改選「{suggested}」。"
+        ),
+        Locale::En => format!(
+            "OceanBase tenant compatibility mode mismatch: connection is configured as \"{exp_label}\", but target tenant runs in {detected_mode} mode; select \"{suggested}\" instead."
+        ),
+    }
+}
+
+pub(crate) fn format_pg_timestamptz_missing_tz(raw: &str) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "无法将 '{raw}' 解析为 TIMESTAMPTZ：缺少显式时区偏移（例如 Z 或 +08:00）。"
+        ),
+        Locale::ZhTw => format!(
+            "無法將 '{raw}' 解析為 TIMESTAMPTZ：缺少明確時區位移（例如 Z 或 +08:00）。"
+        ),
+        Locale::En => format!(
+            "Cannot parse '{raw}' as TIMESTAMPTZ: explicit timezone offset (e.g., Z or +08:00) is required."
+        ),
     }
 }

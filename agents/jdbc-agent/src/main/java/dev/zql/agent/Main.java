@@ -9,8 +9,9 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -20,6 +21,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class Main {
     private static final Object STDOUT_LOCK = new Object();
+    private static final int WORKER_CORE_THREADS = 4;
+    private static final int WORKER_MAX_THREADS = 32;
+    private static final int WORKER_QUEUE_CAPACITY = 256;
 
     private Main() {}
 
@@ -44,11 +48,20 @@ public final class Main {
         Runtime.getRuntime().addShutdownHook(new Thread(manager::closeAll, "zql-jdbc-shutdown"));
 
         AtomicInteger workerSeq = new AtomicInteger(1);
-        ExecutorService executor = Executors.newCachedThreadPool(runnable -> {
-            Thread thread = new Thread(runnable, "zql-jdbc-worker-" + workerSeq.getAndIncrement());
-            thread.setDaemon(true);
-            return thread;
-        });
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+            WORKER_CORE_THREADS,
+            WORKER_MAX_THREADS,
+            60L,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(WORKER_QUEUE_CAPACITY),
+            runnable -> {
+                Thread thread = new Thread(runnable, "zql-jdbc-worker-" + workerSeq.getAndIncrement());
+                thread.setDaemon(true);
+                return thread;
+            },
+            new ThreadPoolExecutor.AbortPolicy()
+        );
+        executor.allowCoreThreadTimeOut(true);
 
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
             String line;
@@ -58,7 +71,11 @@ public final class Main {
                     continue;
                 }
                 final String frame = trimmed;
-                executor.submit(() -> handleFrame(frame, manager, rpcOut));
+                try {
+                    executor.submit(() -> handleFrame(frame, manager, rpcOut));
+                } catch (RejectedExecutionException rejected) {
+                    writeOverloadError(frame, manager, rpcOut);
+                }
             }
         } finally {
             executor.shutdown();
@@ -72,6 +89,25 @@ public final class Main {
             }
             manager.closeAll();
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void writeOverloadError(String frame, JdbcSessionManager manager, PrintStream rpcOut) {
+        Object id = null;
+        I18n.Locale locale = manager.getDefaultLocale();
+        try {
+            Object parsed = JsonCodec.parse(frame);
+            if (parsed instanceof Map<?, ?> rawMap) {
+                Map<String, Object> req = (Map<String, Object>) rawMap;
+                id = req.get("id");
+                Map<String, Object> params = req.get("params") instanceof Map<?, ?> m
+                    ? (Map<String, Object>) m
+                    : Collections.emptyMap();
+                locale = manager.resolveLocale(params, I18n.parseOptional(req.get("locale")));
+            }
+        } catch (Throwable ignored) {
+        }
+        writeError(rpcOut, id, -32000, 503, I18n.agentBusy(locale), locale);
     }
 
     @SuppressWarnings("unchecked")

@@ -706,6 +706,7 @@ mod tests {
             connect_timeout_secs: 5,
             driver_mode: mode,
             drivers_dir: Some(dir),
+            readonly: false,
         }
     }
 

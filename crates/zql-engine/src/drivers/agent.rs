@@ -9,8 +9,8 @@ use crate::i18n::drivers::{
     format_agent_exited_retry, format_agent_missing_stdin, format_agent_missing_stdout,
     format_agent_parse_method_failed, format_agent_parse_open_failed,
     format_agent_parse_ping_failed, format_agent_response_timeout, format_agent_send_failed,
-    format_agent_serialize_failed, format_agent_spawn_failed, format_agent_unexpected_exit,
-    format_sql_timeout,
+    format_agent_send_timeout, format_agent_serialize_failed, format_agent_spawn_failed,
+    format_agent_unexpected_exit, format_sql_timeout,
 };
 use super::{
     AgentProbeInfo, AgentRoutineInvokeParams, AgentRoutineInvokeResult, ConnectParams,
@@ -37,6 +37,7 @@ use zql_core::{
 
 const DEFAULT_RPC_TIMEOUT_SECS: u64 = 30;
 const CANCEL_RPC_TIMEOUT_SECS: u64 = 3;
+const STDIN_WRITE_TIMEOUT_SECS: u64 = 5;
 pub const DEFAULT_AGENT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const AGENT_REAPER_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -278,19 +279,31 @@ impl AgentProcess {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
 
-        {
+        let write_timeout_secs = timeout_secs.clamp(1, STDIN_WRITE_TIMEOUT_SECS);
+        let write_outcome = tokio::time::timeout(Duration::from_secs(write_timeout_secs), async {
             let mut stdin = self.stdin.lock().await;
-            let write_res = match stdin.write_all(encoded.as_bytes()).await {
-                Ok(()) => stdin.flush().await,
-                Err(e) => Err(e),
-            };
-            if let Err(e) = write_res {
+            stdin.write_all(encoded.as_bytes()).await?;
+            stdin.flush().await
+        })
+        .await;
+        match write_outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
                 self.pending.lock().await.remove(&id);
-                self.alive.store(false, Ordering::Release);
+                self.shutdown().await;
                 return Err(ZqlError::new(
                     502,
                     ErrorCode::ConnectionOperationFailed,
                     format_agent_send_failed(&self.driver_label, e),
+                ));
+            }
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                self.shutdown().await;
+                return Err(ZqlError::new(
+                    504,
+                    ErrorCode::SqlTimeout,
+                    format_agent_send_timeout(&self.driver_label, write_timeout_secs),
                 ));
             }
         }
@@ -970,14 +983,20 @@ impl AgentSession {
         {
             Ok(v) => v,
             Err(err) => {
+                // Mark session broken on cancel/timeout/transport failure so dirty sessions never return to pool (P1-9)
                 if !self.process.is_alive() {
                     self.broken.store(true, Ordering::Release);
                     evict_dead_process(&self.process).await;
+                } else if matches!(err.code, ErrorCode::SqlCancelled | ErrorCode::SqlTimeout)
+                    || matches!(err.status, 502 | 504)
+                {
+                    self.broken.store(true, Ordering::Release);
                 }
                 return Err(err);
             }
         };
         serde_json::from_str(val.as_deref().map(RawValue::get).unwrap_or("null")).map_err(|e| {
+            self.broken.store(true, Ordering::Release);
             ZqlError::new(
                 502,
                 ErrorCode::ConnectionOperationFailed,
@@ -1220,6 +1239,34 @@ impl DbSession for AgentSession {
         Ok(resp.objects)
     }
 
+    async fn list_object_remarks(
+        &self,
+        namespace: Option<&str>,
+    ) -> ZqlResult<HashMap<String, String>> {
+        // Explicitly request remarks (`includeRemarks: true`) so JDBC Agent's Oracle/DM
+        // table comment fallback (`fetchOracleTableComments`) is reachable on demand (P-05).
+        let resp: ObjectsResponse = self
+            .call(
+                "session.list_objects",
+                json!({
+                    "sessionId": self.session_id,
+                    "namespace": namespace,
+                    "includeRemarks": true,
+                }),
+                DEFAULT_RPC_TIMEOUT_SECS,
+                None,
+            )
+            .await?;
+        Ok(resp
+            .objects
+            .into_iter()
+            .filter_map(|obj| {
+                let remarks = obj.remarks?.trim().to_string();
+                (!remarks.is_empty()).then_some((obj.name, remarks))
+            })
+            .collect())
+    }
+
     async fn inspect_columns(
         &self,
         namespace: Option<&str>,
@@ -1450,6 +1497,7 @@ for line in sys.stdin:
             connect_timeout_secs: 5,
             driver_mode: DriverMode::JdbcAgent,
             drivers_dir: Some(dir.clone()),
+            readonly: false,
         };
         let before = spec.clone();
         let opening = tokio::spawn(async move {
@@ -1606,6 +1654,7 @@ for raw in sys.stdin:
             connect_timeout_secs: 5,
             driver_mode: DriverMode::ExternalAgent,
             drivers_dir: Some(dir.clone()),
+            readonly: false,
         };
 
         // Sessionless capability probe via session.ping
@@ -1706,8 +1755,118 @@ for raw in sys.stdin:
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::SqlCancelled);
+        // Cancelled query must mark AgentSession broken even when agent process stays alive (P1-9)
+        assert!(sess.is_broken());
 
         drop(sess);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_list_object_remarks_passes_include_remarks_true() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("zql-remarks-agent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("remarks-agent.py");
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    rid = req.get("id")
+    m = req.get("method")
+    p = req.get("params", {})
+    if m == "session.open":
+        res = {"sessionId": "remarks-sess-1"}
+    elif m == "session.list_objects":
+        if p.get("includeRemarks") is True:
+            res = {"objects": [
+                {"schemaName": "HR", "name": "EMPLOYEES", "objectType": "TABLE", "remarks": "Employee master"},
+                {"schemaName": "HR", "name": "EMPTY_NOTE", "objectType": "TABLE", "remarks": ""}
+            ]}
+        else:
+            res = {"objects": [
+                {"schemaName": "HR", "name": "EMPLOYEES", "objectType": "TABLE", "remarks": None}
+            ]}
+    else:
+        res = {"ok": True}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
+    sys.stdout.flush()
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let params = ConnectParams {
+            db_type: DbType::Oracle,
+            jdbc_url: "jdbc:oracle:thin:@//localhost:1521/ORCL".into(),
+            username: "hr".into(),
+            password: String::new(),
+            default_schema: None,
+            init_sql: None,
+            connect_timeout_secs: 5,
+            driver_mode: DriverMode::ExternalAgent,
+            drivers_dir: Some(dir.clone()),
+            readonly: false,
+        };
+        let sess = AgentSession::connect_binary(&script_path, &params).await.unwrap();
+        let fast = sess.list_objects(Some("HR")).await.unwrap();
+        assert_eq!(fast.len(), 1);
+        assert!(fast[0].remarks.is_none());
+
+        let remarks = sess.list_object_remarks(Some("HR")).await.unwrap();
+        assert_eq!(remarks.get("EMPLOYEES").map(String::as_str), Some("Employee master"));
+        assert!(!remarks.contains_key("EMPTY_NOTE"));
+
+        let proc_arc = sess.process.clone();
+        drop(sess);
+        proc_arc.shutdown().await;
+        evict_dead_process(&proc_arc).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_stdin_write_timeout_terminates_stalled_process_without_deadlock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("zql-stall-agent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("stall-agent.py");
+        // Never reads stdin after startup; sleeps so a large payload fills OS pipe buffer and stalls write_all
+        let script = r#"#!/usr/bin/env python3
+import time
+time.sleep(30)
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let spec = AgentLaunchSpec {
+            program: script_path.clone(),
+            args: vec![],
+            envs: vec![],
+            driver_label: "stall-mock".into(),
+            jdbc_fingerprint: None,
+        };
+        let process = AgentProcess::spawn(&spec).await.unwrap();
+        // Send a 2 MiB payload to saturate macOS/Linux pipe buffer with 1s timeout
+        let huge = "x".repeat(2 * 1024 * 1024);
+        let err = tokio::time::timeout(
+            Duration::from_secs(4),
+            process.request_raw("session.query", json!({ "sql": huge }), 1, None),
+        )
+        .await
+        .expect("stdin write must time out rather than deadlock")
+        .unwrap_err();
+        assert!(matches!(err.code, ErrorCode::SqlTimeout | ErrorCode::ConnectionOperationFailed));
+        assert!(!process.is_alive());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1750,6 +1909,7 @@ for raw in sys.stdin:
             connect_timeout_secs: 5,
             driver_mode: DriverMode::ExternalAgent,
             drivers_dir: Some(dir.clone()),
+            readonly: false,
         };
 
         let sess = AgentSession::connect_binary(&script_path, &params)
@@ -1862,6 +2022,7 @@ for raw in sys.stdin:
             connect_timeout_secs: 5,
             driver_mode: DriverMode::ExternalAgent,
             drivers_dir: Some(dir.clone()),
+            readonly: false,
         };
 
         let sess = run_in_locale(Locale::ZhTw, AgentSession::connect_binary(&script_path, &params))

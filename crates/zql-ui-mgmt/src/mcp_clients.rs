@@ -443,6 +443,34 @@ fn yaml_double_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// 生成推荐的环境变量持久化接入片段（避免在配置文件中直接硬编码明文 API Key，`UI-22`）。
+pub fn build_mcp_env_var_recommendation(kind: McpClientGuideKind, endpoint_url: &str) -> String {
+    let shell_export = "# ~/.zshrc or ~/.bashrc\nexport ZQL_MCP_API_KEY=\"zql_mcp_YOUR_AGENT_KEY\"";
+    match kind {
+        McpClientGuideKind::CodexCli => format!(
+            "{shell_export}\n\n# ~/.codex/config.toml\n[mcp_servers.zql]\nurl = \"{}\"\nbearer_token_env_var = \"ZQL_MCP_API_KEY\"\n",
+            toml_escape(endpoint_url)
+        ),
+        McpClientGuideKind::Dsh => format!(
+            "{shell_export}\n\n# cordis.patch.yml\n- insert:\n    - id: mcp-zql\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: zql\n        transport: streamable-http\n        url: {}\n        headers:\n          Authorization: !!js '`Bearer ${{process.env.ZQL_MCP_API_KEY}}`'\n",
+            yaml_double_quote(endpoint_url)
+        ),
+        McpClientGuideKind::GenericHttp => format!(
+            "{shell_export}\n\ncurl -sS -X POST \"{endpoint_url}\" \\\n  -H \"Content-Type: application/json\" \\\n  -H \"Authorization: Bearer ${{ZQL_MCP_API_KEY}}\" \\\n  -d '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}}'"
+        ),
+        _ => {
+            let root_key = kind.json_root_key();
+            let entry = build_json_zql_entry(kind, endpoint_url, "${ZQL_MCP_API_KEY}");
+            let mut servers = Map::new();
+            servers.insert("zql".to_string(), entry);
+            let mut root = Map::new();
+            root.insert(root_key.to_string(), Value::Object(servers));
+            let json_snippet = serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_default();
+            format!("{shell_export}\n\n{json_snippet}")
+        }
+    }
+}
+
 /// 生成可直接复制的客户端接入配置片段（JSON / TOML / YAML / HTTP）。
 pub fn build_mcp_client_guide_json(
     kind: McpClientGuideKind,
@@ -827,7 +855,41 @@ pub fn write_config_atomically_with_backup(
     write_config_atomically_with_backup_for(path, content, current_locale())
 }
 
+fn write_private_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+    }
+}
+
+fn ensure_private_file_mode(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// 按指定语种执行带自动备份（`<file>.zql.bak`）的原子写盘（同目录临时文件 + rename）。
+/// 在 Unix 平台上对配置文件与 `.zql.bak` 显式强制设置 `0600` 权限，防止同机其他用户读取明文 `Bearer zql_mcp_*` 凭据 (`P1-10`)。
 pub fn write_config_atomically_with_backup_for(
     path: &Path,
     content: &str,
@@ -842,7 +904,10 @@ pub fn write_config_atomically_with_backup_for(
     }
     let backup_path = if path.is_file() {
         let bak = PathBuf::from(format!("{}.zql.bak", path.display()));
-        std::fs::copy(path, &bak).map_err(|e| {
+        let existing_bytes = std::fs::read(path).map_err(|e| {
+            format_err_backup_config(&bak.display().to_string(), &e.to_string(), locale)
+        })?;
+        write_private_bytes(&bak, &existing_bytes).map_err(|e| {
             format_err_backup_config(&bak.display().to_string(), &e.to_string(), locale)
         })?;
         Some(bak)
@@ -855,7 +920,7 @@ pub fn write_config_atomically_with_backup_for(
         path.display(),
         uuid::Uuid::new_v4().simple()
     ));
-    std::fs::write(&tmp, content.as_bytes())
+    write_private_bytes(&tmp, content.as_bytes())
         .map_err(|e| format_err_write_temp_config(&e.to_string(), locale))?;
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
@@ -865,6 +930,9 @@ pub fn write_config_atomically_with_backup_for(
             locale,
         ));
     }
+    ensure_private_file_mode(path).map_err(|e| {
+        format_err_replace_config(&path.display().to_string(), &e.to_string(), locale)
+    })?;
     Ok(backup_path)
 }
 
@@ -1143,7 +1211,25 @@ model = "o4-mini"
         );
         let final_txt = std::fs::read_to_string(&cfg).unwrap();
         assert!(final_txt.contains("\"keep\""));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let cfg_mode = std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
+            assert_eq!(cfg_mode, 0o600, "MCP config must be 0600 on Unix (P1-10)");
+            let bak = report.backup_path.as_ref().unwrap();
+            let bak_mode = std::fs::metadata(bak).unwrap().permissions().mode() & 0o777;
+            assert_eq!(bak_mode, 0o600, "MCP .zql.bak must be 0600 on Unix (P1-10)");
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_var_recommendation_avoids_hardcoding_plaintext_keys() {
+        for &kind in McpClientGuideKind::ALL {
+            let rec = build_mcp_env_var_recommendation(kind, "http://127.0.0.1:15173/mcp");
+            assert!(rec.contains("ZQL_MCP_API_KEY"));
+            assert!(rec.contains("http://127.0.0.1:15173/mcp"));
+        }
     }
 
     #[test]

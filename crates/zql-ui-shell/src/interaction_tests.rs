@@ -1409,7 +1409,8 @@ fn tab_strip_watch_fingerprint_ignores_initial_sql_and_detects_meta_changes() {
 
     let fp1 = TabStripWatchFingerprint::from_state(&state);
     // 仅改变后台 SQL 内容（未改变 dirty/title）时标签栏指纹保持不变
-    state.tabs[0].initial_sql = Some(std::sync::Arc::from("SELECT ".to_string() + &"1".repeat(8192)));
+    state.tabs[0].initial_sql =
+        Some(std::sync::Arc::from("SELECT ".to_string() + &"1".repeat(8192)));
     let fp2 = TabStripWatchFingerprint::from_state(&state);
     assert_eq!(fp1, fp2);
 
@@ -1417,4 +1418,277 @@ fn tab_strip_watch_fingerprint_ignores_initial_sql_and_detects_meta_changes() {
     state.tabs[0].dirty = true;
     let fp3 = TabStripWatchFingerprint::from_state(&state);
     assert_ne!(fp2, fp3);
+}
+
+// ============================================================================
+// 4. Overlay Shortcut Isolation & TypedConfirmationModal Interaction Tests
+// ============================================================================
+
+struct ModalShortcutIsolationHarness {
+    modal_open: bool,
+    input: Entity<gpui_kit::component::input::InputState>,
+    leaked_actions: Rc<RefCell<Vec<&'static str>>>,
+}
+
+impl Render for ModalShortcutIsolationHarness {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::shortcuts::{
+            ActivateTab1, CloseActiveTab, ExecuteScript, ExecuteSql, FormatSql, NewSqlTab,
+            OpenCommandPalette, OpenObjectSearch, SaveActiveTab, ToggleExplorer,
+        };
+        let tokens = ThemeTokens::light();
+        let leaked = self.leaked_actions.clone();
+        let mut root = div()
+            .id("shortcut-isolation-root")
+            .size_full()
+            .on_action({
+                let l = leaked.clone();
+                move |_: &ExecuteSql, _, _| l.borrow_mut().push("ExecuteSql")
+            })
+            .on_action({
+                let l = leaked.clone();
+                move |_: &ExecuteScript, _, _| l.borrow_mut().push("ExecuteScript")
+            })
+            .on_action({
+                let l = leaked.clone();
+                move |_: &FormatSql, _, _| l.borrow_mut().push("FormatSql")
+            })
+            .on_action({
+                let l = leaked.clone();
+                move |_: &SaveActiveTab, _, _| l.borrow_mut().push("SaveActiveTab")
+            })
+            .on_action({
+                let l = leaked.clone();
+                move |_: &CloseActiveTab, _, _| l.borrow_mut().push("CloseActiveTab")
+            })
+            .on_action({
+                let l = leaked.clone();
+                move |_: &NewSqlTab, _, _| l.borrow_mut().push("NewSqlTab")
+            })
+            .on_action({
+                let l = leaked.clone();
+                move |_: &ActivateTab1, _, _| l.borrow_mut().push("ActivateTab1")
+            })
+            .on_action({
+                let l = leaked.clone();
+                move |_: &ToggleExplorer, _, _| l.borrow_mut().push("ToggleExplorer")
+            })
+            .on_action({
+                let l = leaked.clone();
+                move |_: &OpenCommandPalette, _, _| l.borrow_mut().push("OpenCommandPalette")
+            })
+            .on_action({
+                let l = leaked.clone();
+                move |_: &OpenObjectSearch, _, _| l.borrow_mut().push("OpenObjectSearch")
+            });
+
+        if self.modal_open {
+            let input_el = gpui_kit::component::input::Input::new(&self.input);
+            root = root.child(
+                ModalShell::new("iso-modal", IconName::Braces, "Test Modal")
+                    .body(div().p(px(16.0)).child(input_el))
+                    .render(window, &tokens),
+            );
+        }
+        root
+    }
+}
+
+#[gpui_kit::test]
+fn guard_overlay_backdrop_blocks_workspace_actions_from_leaking_behind_modal(
+    cx: &mut TestAppContext,
+) {
+    use crate::shortcuts::{
+        ActivateTab1, CloseActiveTab, ExecuteScript, ExecuteSql, FormatSql, NewSqlTab,
+        OpenCommandPalette, OpenObjectSearch, SaveActiveTab, ToggleExplorer,
+    };
+    cx.update(gpui_kit::init);
+    cx.update(register_keybindings);
+
+    let leaked = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let mut input_slot = None;
+    let leaked_for_win = leaked.clone();
+    let window = cx.open_window(size(px(900.), px(640.)), |window, cx| {
+        let input = cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx));
+        input_slot = Some(input.clone());
+        let harness = cx.new(|_| ModalShortcutIsolationHarness {
+            modal_open: true,
+            input,
+            leaked_actions: leaked_for_win,
+        });
+        Root::new(harness, window, cx)
+    });
+    let input = input_slot.unwrap();
+    dispatch_and_render(window, cx, |window, cx| {
+        window.activate_window();
+        input.update(cx, |inp, cx| inp.focus(window, cx));
+    });
+
+    dispatch_and_render(window, cx, |window, cx| {
+        window.dispatch_action(Box::new(ExecuteSql), cx);
+        window.dispatch_action(Box::new(ExecuteScript), cx);
+        window.dispatch_action(Box::new(FormatSql), cx);
+        window.dispatch_action(Box::new(SaveActiveTab), cx);
+        window.dispatch_action(Box::new(CloseActiveTab), cx);
+        window.dispatch_action(Box::new(NewSqlTab), cx);
+        window.dispatch_action(Box::new(ActivateTab1), cx);
+        window.dispatch_action(Box::new(ToggleExplorer), cx);
+        window.dispatch_action(Box::new(OpenCommandPalette), cx);
+        window.dispatch_action(Box::new(OpenObjectSearch), cx);
+    });
+
+    assert!(
+        leaked.borrow().is_empty(),
+        "open overlay must block workspace actions from bubbling behind modal, leaked: {:?}",
+        *leaked.borrow()
+    );
+}
+
+#[gpui_kit::test]
+fn typed_confirmation_modal_clears_back_to_back_prod_prompt_and_tracks_enter_feedback(
+    cx: &mut TestAppContext,
+) {
+    use crate::{ConfirmationPrompt, TypedConfirmationModal};
+    cx.update(gpui_kit::init);
+    cx.update(register_keybindings);
+
+    let mut state_slot = None;
+    let mut modal_slot = None;
+    let window = cx.open_window(size(px(900.), px(640.)), |window, cx| {
+        let state = cx.new(|_| AppState::new(None));
+        let modal = cx.new(|cx| TypedConfirmationModal::new(state.clone(), window, cx));
+        state_slot = Some(state);
+        modal_slot = Some(modal.clone());
+        Root::new(modal, window, cx)
+    });
+    let state = state_slot.unwrap();
+    let modal = modal_slot.unwrap();
+
+    // Open Prod confirmation #1
+    let (tx1, mut rx1) = tokio::sync::oneshot::channel();
+    dispatch_and_render(window, cx, |window, cx| {
+        window.activate_window();
+        state.update(cx, |s, cx| {
+            s.open_confirmation(
+                ConfirmationPrompt::Production {
+                    connection_name: "prod-pg".into(),
+                    action_label: "执行 SQL".into(),
+                    detail: None,
+                },
+                tx1,
+                cx,
+            );
+        });
+    });
+
+    // 1. Enter on empty input sets submit_attempted and does NOT confirm
+    dispatch_and_render(window, cx, |window, cx| {
+        modal.update(cx, |m, cx| m.trigger_confirm_for_test(window, cx));
+    });
+    cx.update(|cx| {
+        assert!(modal.read(cx).submit_attempted_for_test());
+        assert!(state.read(cx).pending_confirmation.is_some());
+    });
+    assert!(rx1.try_recv().is_err());
+
+    // 2. Typing mismatched text + Enter still rejects
+    let confirm_input = cx.update(|cx| modal.read(cx).confirm_input_for_test());
+    dispatch_and_render(window, cx, |window, cx| {
+        confirm_input.update(cx, |inp, cx| inp.set_value("prod-wrong", window, cx));
+        modal.update(cx, |m, cx| m.trigger_confirm_for_test(window, cx));
+    });
+    cx.update(|cx| {
+        assert!(modal.read(cx).submit_attempted_for_test());
+        assert!(state.read(cx).pending_confirmation.is_some());
+    });
+
+    // 3. Typing exact name confirms #1 AND opening identical Prod prompt #2 immediately
+    // (without any intermediate empty frame) must clear input and validation state!
+    let (tx2, _rx2) = tokio::sync::oneshot::channel();
+    dispatch_and_render(window, cx, |window, cx| {
+        confirm_input.update(cx, |inp, cx| inp.set_value("prod-pg", window, cx));
+        modal.update(cx, |m, cx| m.trigger_confirm_for_test(window, cx));
+        state.update(cx, |s, cx| {
+            s.open_confirmation(
+                ConfirmationPrompt::Production {
+                    connection_name: "prod-pg".into(),
+                    action_label: "执行 SQL".into(),
+                    detail: None,
+                },
+                tx2,
+                cx,
+            );
+        });
+    });
+
+    let res1 = rx1.try_recv().expect("prompt #1 must resolve").unwrap();
+    assert_eq!(res1.typed_text, "prod-pg");
+    cx.update(|cx| {
+        assert_eq!(
+            modal.read(cx).confirm_input_value_for_test(cx),
+            "",
+            "back-to-back identical Prod prompt must start with empty confirmation input"
+        );
+        assert!(!modal.read(cx).submit_attempted_for_test());
+    });
+}
+
+#[gpui_kit::test]
+fn command_palette_arrow_keys_follow_grouped_visual_order(cx: &mut TestAppContext) {
+    use crate::CommandPaletteModal;
+    cx.update(gpui_kit::init);
+    cx.update(register_keybindings);
+
+    let mut state_slot = None;
+    let mut palette_slot = None;
+    let window = cx.open_window(size(px(900.), px(640.)), |window, cx| {
+        let state = cx.new(|_| {
+            let mut s = AppState::new(None);
+            s.apply_set_connections(vec![make_profile(1, "dev-pg", Environment::Dev)]);
+            // Boost a Navigation command so raw `filter_commands` interleaves Navigation and SQL
+            s.recent_commands = vec!["view.toggle_theme".into()];
+            s
+        });
+        let palette = cx.new(|cx| CommandPaletteModal::new(state.clone(), window, cx));
+        state_slot = Some(state);
+        palette_slot = Some(palette.clone());
+        Root::new(palette, window, cx)
+    });
+    let state = state_slot.unwrap();
+    let palette = palette_slot.unwrap();
+
+    dispatch_and_render(window, cx, |window, cx| {
+        window.activate_window();
+        state.update(cx, |s, cx| s.open_command_palette(cx));
+    });
+
+    let visual_ids = cx.update(|cx| palette.update(cx, |p, cx| p.visual_command_ids_for_test(cx)));
+    assert!(visual_ids.len() >= 4);
+    let initial_sel = cx.update(|cx| palette.update(cx, |p, cx| p.selected_command_id_for_test(cx)));
+    assert_eq!(initial_sel.as_deref(), Some(visual_ids[0].as_str()));
+
+    let q_input = cx.update(|cx| palette.read(cx).query_input_for_test());
+    dispatch_and_render(window, cx, |window, cx| {
+        q_input.update(cx, |inp, cx| inp.focus(window, cx));
+    });
+
+    // Press Down twice and verify selection steps strictly through visual_ids[1] then visual_ids[2]
+    dispatch_and_render(window, cx, |window, cx| {
+        window.press("down", cx);
+    });
+    let sel_1 = cx.update(|cx| palette.update(cx, |p, cx| p.selected_command_id_for_test(cx)));
+    assert_eq!(sel_1.as_deref(), Some(visual_ids[1].as_str()));
+
+    dispatch_and_render(window, cx, |window, cx| {
+        window.press("down", cx);
+    });
+    let sel_2 = cx.update(|cx| palette.update(cx, |p, cx| p.selected_command_id_for_test(cx)));
+    assert_eq!(sel_2.as_deref(), Some(visual_ids[2].as_str()));
+
+    // Press Up once and verify it steps cleanly back to visual_ids[1]
+    dispatch_and_render(window, cx, |window, cx| {
+        window.press("up", cx);
+    });
+    let sel_back = cx.update(|cx| palette.update(cx, |p, cx| p.selected_command_id_for_test(cx)));
+    assert_eq!(sel_back.as_deref(), Some(visual_ids[1].as_str()));
 }

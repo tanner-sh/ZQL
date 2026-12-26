@@ -104,7 +104,7 @@ crate::define_messages! {
         MgmtSectionUsers => ("用户管理", "使用者管理", "Users"),
         MgmtSectionAccess => ("访问控制", "存取控制", "Access Control"),
 
-        // Audit action labels (124)
+        // Audit action labels
         AuditSqlExecute => ("执行 SQL", "執行 SQL", "Execute SQL"),
         AuditSqlQuery => ("只读 SQL 查询", "唯讀 SQL 查詢", "Read-only SQL Query"),
         AuditSqlExecuteScript => ("执行 SQL 脚本", "執行 SQL 指令碼", "Execute SQL Script"),
@@ -165,6 +165,7 @@ crate::define_messages! {
         ),
         AuditSchemaSnapshotCapture => ("采集结构快照", "擷取結構快照", "Capture Schema Snapshot"),
         AuditSchemaSnapshotUnchanged => ("结构快照无变化", "結構快照無變化", "Schema Snapshot Unchanged"),
+        AuditSchemaSnapshotDelete => ("删除结构快照", "刪除結構快照", "Delete Schema Snapshot"),
         AuditSchemaSnapshotTargetSave => (
             "保存结构快照采集任务",
             "儲存結構快照擷取任務",
@@ -198,6 +199,7 @@ crate::define_messages! {
         AuditSessionKill => ("终止数据库会话", "終止資料庫工作階段", "Kill Database Session"),
         AuditConnectionArchiveExport => ("导出连接配置", "匯出連線設定", "Export Connection Archive"),
         AuditConnectionArchiveImport => ("导入连接配置", "匯入連線設定", "Import Connection Archive"),
+        AuditConfigArchiveImport => ("导入配置归档", "匯入設定封存", "Import Configuration Archive"),
         AuditBackupTaskCreate => ("新建备份任务", "新增備份任務", "Create Backup Task"),
         AuditBackupTaskUpdate => ("修改备份任务", "修改備份任務", "Update Backup Task"),
         AuditBackupTaskDelete => ("删除备份任务", "刪除備份任務", "Delete Backup Task"),
@@ -222,7 +224,9 @@ crate::define_messages! {
         ),
         AuditRestoreStart => ("开始恢复", "開始還原", "Start Restore"),
         AuditRestoreCancel => ("取消恢复", "取消還原", "Cancel Restore"),
+        AuditRestoreCancelled => ("恢复任务已取消", "還原任務已取消", "Restore Cancelled"),
         AuditRestoreSuccess => ("恢复任务完成", "還原任務完成", "Restore Completed"),
+        AuditRestoreFailed => ("恢复任务失败", "還原任務失敗", "Restore Failed"),
         AuditRestoreCommitUnknown => (
             "恢复提交结果未知",
             "還原提交結果未知",
@@ -252,15 +256,45 @@ crate::define_messages! {
         AuditMcpAgentUpdate => ("修改 MCP Agent", "修改 MCP Agent", "Update MCP Agent"),
         AuditMcpAgentDelete => ("删除 MCP Agent", "刪除 MCP Agent", "Delete MCP Agent"),
         AuditMcpAgentRotateKey => ("轮换 MCP 密钥", "輪換 MCP 金鑰", "Rotate MCP Key"),
+        AuditMcpAgentFlagsUpdate => (
+            "修改 MCP Agent 开关",
+            "修改 MCP Agent 開關",
+            "Update MCP Agent Flags"
+        ),
+        AuditMcpAgentGrantUpdate => (
+            "修改 MCP Agent 连接授权",
+            "修改 MCP Agent 連線授權",
+            "Update MCP Agent Connection Grant"
+        ),
+        AuditMcpAgentProdGrant => (
+            "授权 MCP Agent 访问生产连接",
+            "授權 MCP Agent 存取正式連線",
+            "Grant MCP Agent Production Access"
+        ),
         AuditMcpConfigUpdate => ("修改 MCP 配置", "修改 MCP 設定", "Update MCP Settings"),
+        AuditMcpStatusUpdate => ("切换 MCP 服务状态", "切換 MCP 服務狀態", "Update MCP Server Status"),
         AuditMigrationArtifactUpload => ("上传标准迁移制品", "上傳標準遷移產物", "Upload Migration Artifact"),
+        AuditMigrationArtifactFromStorage => (
+            "从存储导入迁移制品",
+            "從儲存匯入遷移產物",
+            "Import Migration Artifact from Storage"
+        ),
+        AuditMigrationArtifactDownload => ("下载标准迁移制品", "下載標準遷移產物", "Download Migration Artifact"),
         AuditMigrationArtifactDelete => ("删除标准迁移制品", "刪除標準遷移產物", "Delete Migration Artifact"),
         AuditMigrationAssess => ("评估数据库类型转换", "評估資料庫類型轉換", "Assess Database Migration"),
         AuditMigrationStart => ("启动数据库迁移转换", "啟動資料庫遷移轉換", "Start Database Migration"),
+        AuditMigrationDirect => ("执行在线直连迁移", "執行線上直連遷移", "Run Online Direct Migration"),
+        AuditMigrationExportArtifact => ("导出标准迁移制品", "匯出標準遷移產物", "Export Migration Artifact"),
+        AuditMigrationImportArtifact => ("导入标准迁移制品", "匯入標準遷移產物", "Import Migration Artifact"),
         AuditMigrationRetry => (
             "断点重试数据库迁移",
             "斷點重試資料庫遷移",
             "Resume / Retry Database Migration"
+        ),
+        AuditMigrationRetryFailed => (
+            "重试失败的迁移项",
+            "重試失敗的遷移項目",
+            "Retry Failed Migration Items"
         ),
         AuditMigrationCancelRequest => (
             "请求取消数据库迁移",
@@ -313,6 +347,14 @@ crate::define_messages! {
         AuditAccessTokenRevoke => ("吊销访问令牌", "撤銷存取權杖", "Revoke Access Token"),
         AuditAuthorizationDenied => ("系统权限被拒绝", "系統權限被拒絕", "Authorization Denied"),
         AuditAuditExport => ("导出审计日志", "匯出稽核日誌", "Export Audit Log"),
+        AuditAlertTest => ("测试审计告警推送", "測試稽核告警推播", "Test Audit Alert Webhook"),
+        AuditAdminBootstrap => ("初始化管理员账号", "初始化管理員帳號", "Bootstrap Admin Account"),
+        AuditDriverJarImport => ("导入 JDBC 驱动 JAR", "匯入 JDBC 驅動 JAR", "Import JDBC Driver JAR"),
+        AuditInterruptedJobsRecovered => (
+            "恢复异常中断的后台任务",
+            "復原異常中斷的背景任務",
+            "Recover Interrupted Background Jobs"
+        ),
 
         // Blocking chain / sessions
         ActiveSessionsUnsupported => (

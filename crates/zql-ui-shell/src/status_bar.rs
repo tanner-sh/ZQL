@@ -1,5 +1,5 @@
 use crate::{
-    header::management_section_for_task_kind,
+    header::{BackgroundTaskTarget, background_task_target},
     i18n::{
         ShellMsg, StatusBarMsg,
         shell::format_shortcut_tooltip,
@@ -9,7 +9,7 @@ use crate::{
         },
     },
     layout::progress_bar,
-    overlays::guard_overlay_backdrop,
+    overlays::{clamp_modal_width, guard_overlay_backdrop},
     primitives::{
         OVERLAY_ROOT_PRIORITY, PanelEmpty, SegmentedControl, SegmentedOption, SegmentedTone,
         animate_popover_card, is_staging_tags, readonly_short_badge, staging_badge, status_beacon,
@@ -508,8 +508,13 @@ impl Render for WorkspaceStatusBarView {
                     .hover(move |s| s.bg(hover_bg))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.app_state.update(cx, |s, cx| {
-                            s.bg_tasks_open = !s.bg_tasks_open;
-                            cx.notify();
+                            if s.bg_tasks_open && s.notification_tab == NotificationTab::Tasks {
+                                s.bg_tasks_open = false;
+                                cx.emit(WorkbenchEvent::RestoreFocus);
+                                cx.notify();
+                            } else {
+                                s.open_notification_center(NotificationTab::Tasks, cx);
+                            }
                         });
                     }))
                     .child(
@@ -793,7 +798,9 @@ impl Render for BackgroundTasksPopoverView {
                         .map(|p| format!("{p}%"))
                         .unwrap_or_else(|| StatusBarMsg::TaskInProgress.get(locale).to_string());
                     let tid_cancel = t.task_id.clone();
-                    let section = management_section_for_task_kind(&t.kind);
+                    let tid_open = t.task_id.clone();
+                    let kind_open = t.kind.clone();
+                    let conn_name_open = t.connection_name.clone();
                     let (task_accent, kind_label) = task_kind_accent(&t.kind, locale, tokens);
                     let bar_hex = if pct == Some(100) {
                         tokens.success
@@ -873,9 +880,56 @@ impl Render for BackgroundTasksPopoverView {
                             .small()
                             .label(StatusBarMsg::NotifTaskDetails.get(locale))
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                let target = background_task_target(&kind_open, &tid_open);
+                                let conn_hint = conn_name_open.clone();
+                                let kind_str = kind_open.clone();
                                 this.app_state.update(cx, |s, cx| {
                                     s.bg_tasks_open = false;
-                                    s.open_management(section, cx);
+                                    match target {
+                                        BackgroundTaskTarget::Management(section) => {
+                                            s.open_management(section, cx);
+                                        }
+                                        BackgroundTaskTarget::SqlFileDrawer { task_id } => {
+                                            if let Some(tab_id) = resolve_background_task_tab(
+                                                s,
+                                                &BackgroundTaskTarget::SqlFileDrawer {
+                                                    task_id: task_id.clone(),
+                                                },
+                                                conn_hint.as_deref(),
+                                            ) && s.active_tab_id.as_ref() != Some(&tab_id)
+                                            {
+                                                s.activate_tab(&tab_id, cx);
+                                            }
+                                            cx.emit(WorkbenchEvent::ExecuteCommand(
+                                                "sql.files".into(),
+                                            ));
+                                            cx.emit(WorkbenchEvent::FocusBackgroundTask {
+                                                task_id,
+                                                kind: kind_str,
+                                            });
+                                            cx.notify();
+                                        }
+                                        BackgroundTaskTarget::CommandWindow { task_id } => {
+                                            if let Some(tab_id) = resolve_background_task_tab(
+                                                s,
+                                                &BackgroundTaskTarget::CommandWindow {
+                                                    task_id: task_id.clone(),
+                                                },
+                                                conn_hint.as_deref(),
+                                            ) {
+                                                s.activate_tab(&tab_id, cx);
+                                            } else {
+                                                cx.emit(WorkbenchEvent::ExecuteCommand(
+                                                    "sql.new_cmd_window".into(),
+                                                ));
+                                            }
+                                            cx.emit(WorkbenchEvent::FocusBackgroundTask {
+                                                task_id,
+                                                kind: kind_str,
+                                            });
+                                            cx.notify();
+                                        }
+                                    }
                                 });
                             })),
                     );
@@ -1253,6 +1307,9 @@ impl Render for BackgroundTasksPopoverView {
             let _ = view_weak.update(cx, |this, cx| this.close(cx));
         });
 
+        let vp_w: f32 = window.viewport_size().width.into();
+        let popover_w = clamp_modal_width(452.0, vp_w);
+
         let backdrop = guard_overlay_backdrop(
             div()
                 .id("bg-tasks-popover-backdrop")
@@ -1265,7 +1322,9 @@ impl Render for BackgroundTasksPopoverView {
                         .absolute()
                         .right(px(SPACE_LG))
                         .bottom(px(STATUS_BAR_HEIGHT + SPACE_MD))
-                        .w(px(452.0))
+                        .w(px(popover_w))
+                        .min_w_0()
+                        .max_w_full()
                         .max_h(px(popover_max_h))
                         .rounded(ThemeTokens::radius_lg())
                         .bg(ThemeTokens::color(tokens.surface_raised))
@@ -1371,5 +1430,74 @@ impl Render for BackgroundTasksPopoverView {
         );
 
         window_overlay(window, OVERLAY_ROOT_PRIORITY, backdrop).into_any_element()
+    }
+}
+
+/// Resolve the best existing workspace tab to activate when jumping to a `SQL_FILE` or
+/// `COMMAND_WINDOW` background task from the Notification Center.
+pub(crate) fn resolve_background_task_tab(
+    state: &AppState,
+    target: &BackgroundTaskTarget,
+    connection_name: Option<&str>,
+) -> Option<DocumentTabId> {
+    let conn_id_hint = connection_name.and_then(|name| {
+        state
+            .connections
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| c.id)
+    });
+    match target {
+        BackgroundTaskTarget::Management(_) => None,
+        BackgroundTaskTarget::SqlFileDrawer { .. } => {
+            if let Some(active) = state.active_tab()
+                && matches!(active.id, DocumentTabId::Sql(_))
+                && conn_id_hint.is_none_or(|cid| active.connection_id == cid)
+            {
+                return Some(active.id.clone());
+            }
+            state
+                .tabs
+                .iter()
+                .find(|t| {
+                    matches!(t.id, DocumentTabId::Sql(_))
+                        && conn_id_hint.is_some_and(|cid| t.connection_id == cid)
+                })
+                .or_else(|| {
+                    state
+                        .tabs
+                        .iter()
+                        .find(|t| matches!(t.id, DocumentTabId::Sql(_)))
+                })
+                .map(|t| t.id.clone())
+        }
+        BackgroundTaskTarget::CommandWindow { task_id } => {
+            let stripped = task_id
+                .strip_prefix("cmd:")
+                .or_else(|| task_id.strip_prefix("command_window:"))
+                .unwrap_or(task_id.as_str());
+            state
+                .tabs
+                .iter()
+                .find(|t| match &t.id {
+                    DocumentTabId::CommandWindow(cid_str) => {
+                        cid_str == task_id || cid_str == stripped
+                    }
+                    _ => false,
+                })
+                .or_else(|| {
+                    state.tabs.iter().find(|t| {
+                        matches!(t.id, DocumentTabId::CommandWindow(_))
+                            && conn_id_hint.is_some_and(|cid| t.connection_id == cid)
+                    })
+                })
+                .or_else(|| {
+                    state
+                        .tabs
+                        .iter()
+                        .find(|t| matches!(t.id, DocumentTabId::CommandWindow(_)))
+                })
+                .map(|t| t.id.clone())
+        }
     }
 }

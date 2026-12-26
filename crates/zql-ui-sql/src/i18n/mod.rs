@@ -120,6 +120,11 @@ mod tests {
                 drawers::format_stream_exec_done(600, loc),
                 drawers::format_job_statements_progress(5, 10, loc),
                 drawers::format_failed_lines(12, 14, "SELECT * FROM x", loc),
+                drawers::format_history_load_failed("locked", loc),
+                drawers::format_stream_exec_cancelled(1, loc),
+                drawers::format_stream_exec_cancelled(12, loc),
+                drawers::format_stream_exec_rolled_back(1, loc),
+                drawers::format_stream_exec_rolled_back(12, loc),
                 // result_grid
                 result_grid::format_col_type("decimal(10,2)", loc),
                 result_grid::format_col_source("orders", "amount", loc),
@@ -182,6 +187,11 @@ mod tests {
                 result_grid::format_affected_rows_badge(1, loc),
                 result_grid::format_affected_rows_badge(7, loc),
                 result_grid::format_elapsed_ms_badge(25, loc),
+                result_grid::format_commit_preview_summary(1, loc),
+                result_grid::format_commit_preview_summary(3, loc),
+                result_grid::format_commit_preview_failed("timeout", loc),
+                result_grid::format_tab_result_status(1, 5, loc),
+                result_grid::format_tab_result_status(25, 12, loc),
             ];
             for sample in samples {
                 assert!(

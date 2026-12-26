@@ -1,5 +1,8 @@
 use crate::{
-    drawers::{SqlFileExecutionDrawer, SqlFileSubmitHook, SqlHistoryDrawer, SqlSnippetDrawer},
+    drawers::{
+        SqlFileCancelHook, SqlFileExecutionDrawer, SqlFileSubmitHook, SqlHistoryDrawer,
+        SqlSnippetDrawer,
+    },
     editor::SqlEditorView,
     export_modal::SqlExportModal,
     i18n::{ConsoleMsg, WorkspaceMsg, workspace as i18n_ws},
@@ -79,6 +82,13 @@ pub(crate) fn sql_contains_ddl(sql: &str, db_type: DbType, delimiter: Option<&st
 
 const MANUAL_TX_PENDING_OUTCOME: &str = "MANUAL_TX_OPEN";
 
+fn is_tx_invalidated_error(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::TransactionNotFound | ErrorCode::TransactionNotOwned
+    )
+}
+
 fn script_status(
     status: &str,
     statements: &[zql_engine::SqlStatementResult],
@@ -95,6 +105,14 @@ fn script_status(
         Some(other) => other,
         None => WorkspaceMsg::TxOutcomeAutocommit.get(locale),
     };
+    if status.eq_ignore_ascii_case("CANCELLED") {
+        let summary = WorkspaceMsg::SqlCancelledStatus.get(locale);
+        return WorkspaceStatus {
+            kind: StatusKind::Info,
+            text: i18n_ws::format_script_status_text(summary, successful, tx, elapsed_ms, locale),
+            detail: None,
+        };
+    }
     let ok = status == "SUCCESS" && failure.is_none();
     let summary = match failure {
         Some(stmt) => i18n_ws::format_script_stmt_failed(stmt.index + 1, stmt.start_line, locale),
@@ -159,6 +177,7 @@ pub struct SqlWorkspaceView {
     pub snippet_drawer: Option<Entity<SqlSnippetDrawer>>,
     pub file_drawer: Option<Entity<SqlFileExecutionDrawer>>,
     on_submit_file: Option<SqlFileSubmitHook>,
+    on_cancel_file: Option<SqlFileCancelHook>,
 
     pub results_mode: ResultsPaneMode,
     pub page_size: usize,
@@ -170,6 +189,11 @@ pub struct SqlWorkspaceView {
     close_requested: bool,
     pub started_at: Option<Instant>,
     pub active_tx: Option<SqlTransactionInfo>,
+    /// Connection & schema locked to the currently displayed result set (`P1-4`, `UI-06`, `UI-07`).
+    /// Pagination, pushdown filtering, reload, and export strictly bind to this origin even if the
+    /// user switches the editor's active schema afterwards.
+    pub result_connection_id: Option<i64>,
+    pub result_execution_schema: Option<String>,
     pub last_executed_sql: String,
     pub last_params: HashMap<String, CellValue>,
     _subscriptions: Vec<Subscription>,
@@ -200,10 +224,12 @@ impl SqlWorkspaceView {
             )
             .with_tab_id(tab_id.clone())
         });
-        let results =
-            cx.new(|cx| ResultGridView::new(engine.clone(), app_state.clone(), window, cx));
+        let results = cx.new(|cx| {
+            ResultGridView::new(engine.clone(), app_state.clone(), window, cx)
+                .with_tab_id(tab_id.clone())
+        });
 
-        // Wire ResultGrid Retry / Page (with pushdown TableQuery) / PageSize / Export callbacks
+        // Wire ResultGrid Retry / Reload / Page (with pushdown TableQuery) / PageSize / Export callbacks
         let this_weak = cx.weak_entity();
         results.update(cx, |r, _| {
             r.configured_page_size = initial_page_size;
@@ -212,6 +238,13 @@ impl SqlWorkspaceView {
                 let workspace = w1.clone();
                 window.defer(cx, move |window, cx| {
                     let _ = workspace.update(cx, |this, cx| this.trigger_execute(false, window, cx));
+                });
+            }));
+            let w_reload = this_weak.clone();
+            r.on_reload_result = Some(Arc::new(move |_window, cx| {
+                let workspace = w_reload.clone();
+                cx.defer(move |cx| {
+                    let _ = workspace.update(cx, |this, cx| this.reload_active_result(cx));
                 });
             }));
             let w2 = this_weak.clone();
@@ -245,8 +278,10 @@ impl SqlWorkspaceView {
         editor.update(cx, |ed, _| {
             ed.on_save_snippet = Some(Rc::new(move |sql, window, cx| {
                 let _ = w_snip.update(cx, |this, cx| {
-                    this.ensure_snippet_drawer(window, cx)
-                        .update(cx, |d, cx| d.open_with_sql(sql, window, cx));
+                    let cid = Some(this.connection_id);
+                    this.ensure_snippet_drawer(window, cx).update(cx, |d, cx| {
+                        d.open_with_sql_for_connection(cid, sql, window, cx);
+                    });
                 });
             }));
         });
@@ -310,10 +345,24 @@ impl SqlWorkspaceView {
                             );
                         });
                     } else {
+                        let conn_changed = this.connection_id != *connection_id;
                         this.connection_id = *connection_id;
                         this.execution_schema = schema.clone();
                         let cid = *connection_id;
                         let sc = schema.clone();
+                        if conn_changed {
+                            this.last_executed_sql.clear();
+                            this.last_params.clear();
+                            this.result_connection_id = None;
+                            this.result_execution_schema = None;
+                            this.results.update(cx, |r, cx| r.clear_results(cx));
+                            let tid = this.tab_id.clone();
+                            this.app_state
+                                .update(cx, |s, cx| s.clear_tab_status(&tid, cx));
+                        }
+                        if let Some(ref drawer) = this.snippet_drawer {
+                            drawer.update(cx, |d, _| d.set_connection_id(Some(cid)));
+                        }
                         this.editor
                             .update(cx, |ed, cx| ed.set_connection(cid, sc, cx));
                         this.sync_header_dock(cx);
@@ -329,6 +378,28 @@ impl SqlWorkspaceView {
                         ed.sync_cursor_to_status_bar(cx);
                     });
                     cx.notify();
+                }
+                WorkbenchEvent::CloseTab(id) if id == &tid_for_sub => {
+                    this.close_all_local_overlays(cx);
+                    if this.running {
+                        this.cancel_execution(cx);
+                    }
+                    if let Some(tx) = this.active_tx.take() {
+                        this.sync_status_bar_tx(cx);
+                        if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
+                            let eng = this.engine.clone();
+                            rt_handle.spawn(async move {
+                                let _ = eng
+                                    .sql
+                                    .finish_transaction(&tx.id, false, "desktop")
+                                    .await;
+                            });
+                        }
+                    }
+                    let tid = this.tab_id.clone();
+                    this.app_state.update(cx, |s, _| {
+                        s.clear_tab_running_guards(&tid);
+                    });
                 }
                 WorkbenchEvent::LanguageChanged(_) => {
                     this.sync_header_dock(cx);
@@ -427,6 +498,7 @@ impl SqlWorkspaceView {
             snippet_drawer: None,
             file_drawer: None,
             on_submit_file: None,
+            on_cancel_file: None,
             results_mode: ResultsPaneMode::Normal,
             page_size: initial_page_size,
             editor_split_ratio: 0.46,
@@ -437,6 +509,8 @@ impl SqlWorkspaceView {
             close_requested: false,
             started_at: None,
             active_tx: None,
+            result_connection_id: None,
+            result_execution_schema: None,
             last_executed_sql: String::new(),
             last_params: HashMap::new(),
             _subscriptions: vec![app_sub, editor_obs, app_obs],
@@ -473,9 +547,11 @@ impl SqlWorkspaceView {
         if is_pageable && !self.running {
             self.load_page(0, push_query, cx);
         } else {
+            let tid = self.tab_id.clone();
             self.app_state.update(cx, |s, cx| {
                 let locale = s.locale();
-                s.set_status(
+                s.set_tab_status(
+                    &tid,
                     WorkspaceStatus {
                         kind: StatusKind::Info,
                         text: i18n_ws::format_page_size_updated(clamped, locale),
@@ -537,6 +613,45 @@ impl SqlWorkspaceView {
             .unwrap_or(DbType::Sqlite)
     }
 
+    fn is_connection_readonly(&self, cx: &gpui_kit::App) -> bool {
+        self.app_state
+            .read(cx)
+            .connection_by_id(self.connection_id)
+            .is_some_and(|c| c.readonly)
+    }
+
+    pub fn has_local_overlay_open(&self, cx: &gpui_kit::App) -> bool {
+        self.param_modal.as_ref().is_some_and(|m| m.read(cx).is_open())
+            || self.export_modal.as_ref().is_some_and(|m| m.read(cx).is_open())
+            || self.history_drawer.as_ref().is_some_and(|d| d.read(cx).is_open())
+            || self.snippet_drawer.as_ref().is_some_and(|d| d.read(cx).is_open())
+            || self.file_drawer.as_ref().is_some_and(|d| d.read(cx).is_open())
+            || self.results.read(cx).has_open_modal()
+    }
+
+    pub fn is_blocked_by_overlay(&self, cx: &gpui_kit::App) -> bool {
+        self.app_state.read(cx).has_blocking_overlay() || self.has_local_overlay_open(cx)
+    }
+
+    fn close_all_local_overlays(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref m) = self.param_modal {
+            m.update(cx, |m, cx| m.close(cx));
+        }
+        if let Some(ref m) = self.export_modal {
+            m.update(cx, |m, cx| m.close(cx));
+        }
+        if let Some(ref d) = self.history_drawer {
+            d.update(cx, |d, cx| d.close(cx));
+        }
+        if let Some(ref d) = self.snippet_drawer {
+            d.update(cx, |d, cx| d.close(cx));
+        }
+        if let Some(ref d) = self.file_drawer {
+            d.update(cx, |d, cx| d.close(cx));
+        }
+        self.results.update(cx, |r, cx| r.close_modals(cx));
+    }
+
     fn sync_editor_runtime_state(&self, cx: &mut Context<Self>) {
         let running_at = self.running.then_some(self.started_at).flatten();
         let tx_locked = self.active_tx.is_some();
@@ -546,9 +661,14 @@ impl SqlWorkspaceView {
 
     fn sync_header_dock(&self, cx: &mut Context<Self>) {
         self.sync_editor_runtime_state(cx);
-        let (is_active, locale) = {
+        let (is_active, locale, readonly) = {
             let s = self.app_state.read(cx);
-            (s.active_tab_id.as_ref() == Some(&self.tab_id), s.locale())
+            (
+                s.active_tab_id.as_ref() == Some(&self.tab_id),
+                s.locale(),
+                s.connection_by_id(self.connection_id)
+                    .is_some_and(|c| c.readonly),
+            )
         };
         if !is_active {
             return;
@@ -615,7 +735,7 @@ impl SqlWorkspaceView {
                 shortcut: None,
                 primary: false,
                 danger: false,
-                disabled: self.running,
+                disabled: self.running || readonly,
             });
         }
 
@@ -680,14 +800,25 @@ impl SqlWorkspaceView {
     }
 
     pub fn format_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_blocked_by_overlay(cx) {
+            return;
+        }
         let db_type = self.db_type(cx);
         self.editor
             .update(cx, |ed, cx| ed.format_sql(db_type, window, cx));
     }
 
     pub fn goto_definition(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.is_blocked_by_overlay(cx) {
+            return false;
+        }
         self.editor
             .update(cx, |ed, cx| ed.goto_definition_under_cursor(cx))
+    }
+
+    pub fn with_cancel_file(mut self, callback: SqlFileCancelHook) -> Self {
+        self.on_cancel_file = Some(callback);
+        self
     }
 
     pub fn set_file_submit_callback(
@@ -699,6 +830,19 @@ impl SqlWorkspaceView {
         if let Some(ref drawer) = self.file_drawer {
             drawer.update(cx, |d, _| {
                 d.on_submit_file = Some(callback);
+            });
+        }
+    }
+
+    pub fn set_file_cancel_callback(
+        &mut self,
+        callback: SqlFileCancelHook,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_cancel_file = Some(callback.clone());
+        if let Some(ref drawer) = self.file_drawer {
+            drawer.update(cx, |d, _| {
+                d.set_cancel_file_callback(callback);
             });
         }
     }
@@ -783,9 +927,11 @@ impl SqlWorkspaceView {
         let engine = self.engine.clone();
         let app_state = self.app_state.clone();
         let submit_cb = self.on_submit_file.clone();
+        let cancel_cb = self.on_cancel_file.clone();
         let drawer = cx.new(|cx| {
             let mut d = SqlFileExecutionDrawer::new(engine, app_state, window, cx);
             d.on_submit_file = submit_cb;
+            d.on_cancel_file = cancel_cb;
             d
         });
         self.file_drawer = Some(drawer.clone());
@@ -800,8 +946,9 @@ impl SqlWorkspaceView {
     }
 
     pub fn open_snippets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cid = Some(self.connection_id);
         let drawer = self.ensure_snippet_drawer(window, cx);
-        drawer.update(cx, |d, cx| d.open(cx));
+        drawer.update(cx, |d, cx| d.open_for_connection(cid, cx));
         cx.notify();
     }
 
@@ -822,7 +969,7 @@ impl SqlWorkspaceView {
     }
 
     pub fn trigger_execute(&mut self, as_script: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running {
+        if self.running || self.is_blocked_by_overlay(cx) {
             return;
         }
         let db_type = self.db_type(cx);
@@ -844,9 +991,9 @@ impl SqlWorkspaceView {
             SqlSplitter::split(&sql, db_type, delimiter.as_deref()).len() > 1
         };
 
-        // Check for `:param` placeholders first (single query mode)
+        // Check for `:param` placeholders first (single query mode, dialect-aware)
         if !effective_as_script {
-            let param_names = SqlParameters::parse(&sql);
+            let param_names = SqlParameters::parse_for_dialect(&sql, db_type);
             if !param_names.is_empty() {
                 let this_weak = cx.weak_entity();
                 let defaults: HashMap<String, String> = self
@@ -892,18 +1039,50 @@ impl SqlWorkspaceView {
         unscoped_confirm: bool,
         cx: &mut Context<Self>,
     ) {
+        let conn_id = self.connection_id;
+        let schema = self.execution_schema.clone();
+        self.execute_with_confirmations_on(
+            sql,
+            as_script,
+            params,
+            prod_confirm,
+            unscoped_confirm,
+            conn_id,
+            schema,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_with_confirmations_on(
+        &mut self,
+        sql: String,
+        as_script: bool,
+        params: Option<HashMap<String, CellValue>>,
+        prod_confirm: Option<String>,
+        unscoped_confirm: bool,
+        conn_id: i64,
+        schema: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(request_id) = self.start_execution(cx) else {
             return;
         };
         let exec_id = request_id.clone();
         let engine = self.engine.clone();
         let app_state = self.app_state.clone();
-        let conn_id = self.connection_id;
-        let schema = self.execution_schema.clone();
         let delimiter = self.editor.read(cx).delimiter.clone();
         let delimiter_for_ddl = delimiter.clone();
-        let db_type_for_ddl = self.db_type(cx);
-        let active_tx_id = self.active_tx.as_ref().map(|t| t.id.clone());
+        let db_type_for_ddl = app_state
+            .read(cx)
+            .connection_by_id(conn_id)
+            .map(|c| c.db_type)
+            .unwrap_or_else(|| self.db_type(cx));
+        let active_tx_id = self
+            .active_tx
+            .as_ref()
+            .filter(|t| t.connection_id == conn_id)
+            .map(|t| t.id.clone());
         let conn_name = app_state
             .read(cx)
             .connection_by_id(conn_id)
@@ -931,9 +1110,10 @@ impl SqlWorkspaceView {
                     if let Some(tx_id) = active_tx_id {
                         match engine
                             .sql
-                            .execute_in_transaction_with_limit(
+                            .execute_in_transaction_with_params(
                                 &tx_id,
                                 &sql_clone,
+                                params_clone.as_ref(),
                                 "desktop",
                                 unscoped_confirm,
                                 Some(&exec_id),
@@ -996,6 +1176,8 @@ impl SqlWorkspaceView {
                         let locale = app_state.read(cx).locale();
                         let ddl_changed =
                             sql_contains_ddl(&sql, db_type_for_ddl, delimiter_for_ddl.as_deref());
+                        this.result_connection_id = Some(conn_id);
+                        this.result_execution_schema = schema.clone();
                         this.last_executed_sql = sql.clone();
                         this.last_params = params.unwrap_or_default();
                         let rows = multi.primary.rows.len();
@@ -1024,8 +1206,10 @@ impl SqlWorkspaceView {
                         } else {
                             i18n_ws::format_query_completed_single(rows, ms, locale)
                         };
+                        let tid = this.tab_id.clone();
                         app_state.update(cx, |s, cx| {
-                            s.set_status(
+                            s.set_tab_status(
+                                &tid,
                                 WorkspaceStatus {
                                     kind: StatusKind::Success,
                                     text: status_text,
@@ -1041,6 +1225,8 @@ impl SqlWorkspaceView {
                 Ok(ExecOutcome::Script(resp)) => {
                     let _ = this.update(cx, |this, cx| {
                         let locale = app_state.read(cx).locale();
+                        this.result_connection_id = Some(conn_id);
+                        this.result_execution_schema = schema.clone();
                         this.last_executed_sql = sql;
                         this.last_params.clear();
                         let status = script_status(
@@ -1062,7 +1248,8 @@ impl SqlWorkspaceView {
                                 });
                             });
                         }
-                        app_state.update(cx, |s, cx| s.set_status(status, cx));
+                        let tid = this.tab_id.clone();
+                        app_state.update(cx, |s, cx| s.set_tab_status(&tid, status, cx));
                         this.sync_header_dock(cx);
                         cx.notify();
                     });
@@ -1070,8 +1257,10 @@ impl SqlWorkspaceView {
                 Ok(ExecOutcome::Tx(resp)) => {
                     let _ = this.update(cx, |this, cx| {
                         let locale = app_state.read(cx).locale();
+                        this.result_connection_id = Some(conn_id);
+                        this.result_execution_schema = schema.clone();
                         this.last_executed_sql = sql;
-                        this.last_params.clear();
+                        this.last_params = params.unwrap_or_default();
                         let status = script_status(
                             &resp.status,
                             &resp.results,
@@ -1079,7 +1268,8 @@ impl SqlWorkspaceView {
                             Some(MANUAL_TX_PENDING_OUTCOME),
                             locale,
                         );
-                        app_state.update(cx, |s, cx| s.set_status(status, cx));
+                        let tid = this.tab_id.clone();
+                        app_state.update(cx, |s, cx| s.set_tab_status(&tid, status, cx));
                         this.active_tx = Some(resp.transaction);
                         this.sync_status_bar_tx(cx);
                         this.results.update(cx, |r, cx| {
@@ -1141,21 +1331,47 @@ impl SqlWorkspaceView {
                                     // Preserve prior prod_confirm when confirming unscoped mutation
                                     (prod_confirm, true)
                                 };
-                            this.execute_with_confirmations(
+                            this.execute_with_confirmations_on(
                                 sql,
                                 as_script,
                                 params,
                                 next_prod,
                                 next_unscoped,
+                                conn_id,
+                                schema,
                                 cx,
                             );
                         });
                     }
                 }
+                Ok(ExecOutcome::Err(err)) if err.code == ErrorCode::SqlCancelled => {
+                    let _ = this.update(cx, |this, cx| {
+                        let locale = app_state.read(cx).locale();
+                        let tid = this.tab_id.clone();
+                        app_state.update(cx, |s, cx| {
+                            s.set_tab_status(
+                                &tid,
+                                WorkspaceStatus {
+                                    kind: StatusKind::Info,
+                                    text: WorkspaceMsg::SqlCancelledStatus.get(locale).to_string(),
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    });
+                }
                 Ok(ExecOutcome::Err(err)) => {
+                    let tx_invalidated = is_tx_invalidated_error(err.code);
                     let msg = format!("[{}] {}", err.code, err.message);
                     let _ = this.update(cx, |this, cx| {
                         let locale = app_state.read(cx).locale();
+                        if tx_invalidated {
+                            this.active_tx = None;
+                            this.sync_status_bar_tx(cx);
+                        }
                         this.results.update(cx, |r, cx| r.set_error(msg.clone(), cx));
                         app_state.update(cx, |s, cx| {
                             s.push_error(
@@ -1166,6 +1382,9 @@ impl SqlWorkspaceView {
                             );
                         });
                         this.sync_header_dock(cx);
+                        if tx_invalidated {
+                            this.sync_active_tx_from_server(conn_id, cx);
+                        }
                         cx.notify();
                     });
                 }
@@ -1184,7 +1403,7 @@ impl SqlWorkspaceView {
     }
 
     pub fn trigger_explain(&mut self, cx: &mut Context<Self>) {
-        if self.running {
+        if self.running || self.is_blocked_by_overlay(cx) {
             return;
         }
         let sql = self.editor.read(cx).selected_or_all_sql(cx);
@@ -1268,6 +1487,35 @@ impl SqlWorkspaceView {
                         });
                     }
                 }
+                Ok(Err(e)) if e.code == ErrorCode::SqlCancelled => {
+                    let _ = this.update(cx, |this, cx| {
+                        let locale = app_state.read(cx).locale();
+                        this.results.update(cx, |r, cx| {
+                            r.loading = false;
+                            r.explain_loading = false;
+                            if r.sub_tab == crate::ResultSubTab::Explain
+                                && !r.explain_view.read(cx).has_response()
+                            {
+                                r.sub_tab = crate::ResultSubTab::Grid;
+                            }
+                            cx.notify();
+                        });
+                        let tid = this.tab_id.clone();
+                        app_state.update(cx, |s, cx| {
+                            s.set_tab_status(
+                                &tid,
+                                WorkspaceStatus {
+                                    kind: StatusKind::Info,
+                                    text: WorkspaceMsg::SqlCancelledStatus.get(locale).to_string(),
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    });
+                }
                 Ok(Err(e)) => {
                     let _ = this.update(cx, |this, cx| {
                         this.results.update(cx, |r, cx| {
@@ -1290,6 +1538,57 @@ impl SqlWorkspaceView {
             }
         })
         .detach();
+    }
+
+    fn locked_result_target(&self, cx: &gpui_kit::App) -> (i64, Option<String>) {
+        if let Some(cid) = self.result_connection_id {
+            return (cid, self.result_execution_schema.clone());
+        }
+        let rg = self.results.read(cx);
+        if rg.connection_id > 0 {
+            return (rg.connection_id, rg.schema_name.clone());
+        }
+        (self.connection_id, self.execution_schema.clone())
+    }
+
+    /// Safely refresh the currently displayed result set by re-executing the original query bound
+    /// to its locked connection & schema (used by conflict modal "Discard & Reload Latest", `P2-8`).
+    pub fn reload_active_result(&mut self, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        let (target_sql, is_pageable, page_offset, push_query) = {
+            let rg = self.results.read(cx);
+            let sql = rg
+                .active_result_sql()
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| self.last_executed_sql.clone());
+            let (pageable, offset) = rg
+                .active_result()
+                .map(|r| (r.pageable, r.offset))
+                .unwrap_or((false, 0));
+            (sql, pageable, offset, rg.current_pushdown_query(cx))
+        };
+        if target_sql.trim().is_empty() {
+            return;
+        }
+        if is_pageable {
+            self.load_page_with_confirm(target_sql, page_offset, push_query, None, cx);
+        } else {
+            let (conn_id, schema) = self.locked_result_target(cx);
+            let params = (!self.last_params.is_empty()).then(|| self.last_params.clone());
+            self.execute_with_confirmations_on(
+                target_sql,
+                false,
+                params,
+                None,
+                false,
+                conn_id,
+                schema,
+                cx,
+            );
+        }
     }
 
     pub fn load_page(&mut self, offset: usize, query: TableQuery, cx: &mut Context<Self>) {
@@ -1318,8 +1617,12 @@ impl SqlWorkspaceView {
         };
         let engine = self.engine.clone();
         let app_state = self.app_state.clone();
-        let conn_id = self.connection_id;
-        let schema = self.execution_schema.clone();
+        let (conn_id, schema) = self.locked_result_target(cx);
+        let active_tx_id = self
+            .active_tx
+            .as_ref()
+            .filter(|tx| tx.connection_id == conn_id)
+            .map(|tx| tx.id.clone());
         let conn_name = app_state
             .read(cx)
             .connection_by_id(conn_id)
@@ -1339,7 +1642,16 @@ impl SqlWorkspaceView {
         };
         cx.spawn(async move |this, cx| {
             let outcome = tokio::runtime::Handle::current()
-                .spawn(async move { engine.sql.query_page_lazy(&req).await })
+                .spawn(async move {
+                    if let Some(tx_id) = active_tx_id.as_deref() {
+                        engine
+                            .sql
+                            .query_page_in_transaction_lazy(tx_id, &req, "desktop")
+                            .await
+                    } else {
+                        engine.sql.query_page_lazy(&req).await
+                    }
+                })
                 .await;
             if !this
                 .update(cx, |this, cx| this.complete_execution(&request_id, cx))
@@ -1350,8 +1662,25 @@ impl SqlWorkspaceView {
             match outcome {
                 Ok(Ok(res)) => {
                     let _ = this.update(cx, |this, cx| {
+                        let locale = app_state.read(cx).locale();
+                        let rows = res.rows.len();
+                        let ms = res.elapsed_ms;
+                        this.result_connection_id = Some(conn_id);
+                        this.result_execution_schema = schema.clone();
                         this.results
                             .update(cx, |r, cx| r.set_page_result(conn_id, schema, res, cx));
+                        let tid = this.tab_id.clone();
+                        app_state.update(cx, |s, cx| {
+                            s.set_tab_status(
+                                &tid,
+                                WorkspaceStatus {
+                                    kind: StatusKind::Success,
+                                    text: i18n_ws::format_query_completed_single(rows, ms, locale),
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
                         this.sync_header_dock(cx);
                         cx.notify();
                     });
@@ -1396,12 +1725,39 @@ impl SqlWorkspaceView {
                         });
                     }
                 }
-                Ok(Err(e)) => {
+                Ok(Err(e)) if e.code == ErrorCode::SqlCancelled => {
                     let _ = this.update(cx, |this, cx| {
+                        let locale = app_state.read(cx).locale();
+                        let tid = this.tab_id.clone();
+                        app_state.update(cx, |s, cx| {
+                            s.set_tab_status(
+                                &tid,
+                                WorkspaceStatus {
+                                    kind: StatusKind::Info,
+                                    text: WorkspaceMsg::SqlCancelledStatus.get(locale).to_string(),
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
+                        this.sync_header_dock(cx);
+                        cx.notify();
+                    });
+                }
+                Ok(Err(e)) => {
+                    let tx_invalidated = is_tx_invalidated_error(e.code);
+                    let _ = this.update(cx, |this, cx| {
+                        if tx_invalidated {
+                            this.active_tx = None;
+                            this.sync_status_bar_tx(cx);
+                        }
                         this.results.update(cx, |r, cx| {
                             r.set_error(format!("[{}] {}", e.code, e.message), cx)
                         });
                         this.sync_header_dock(cx);
+                        if tx_invalidated {
+                            this.sync_active_tx_from_server(conn_id, cx);
+                        }
                         cx.notify();
                     });
                 }
@@ -1431,6 +1787,10 @@ impl SqlWorkspaceView {
         let tick_id = request_id.clone();
         self.running = true;
         self.started_at = Some(Instant::now());
+        let tid = self.tab_id.clone();
+        self.app_state.update(cx, |s, _| {
+            s.set_tab_running_guard(&tid, "sql_workspace", true);
+        });
         self.results.update(cx, |r, cx| {
             r.loading = true;
             cx.notify();
@@ -1468,6 +1828,10 @@ impl SqlWorkspaceView {
         }
         self.running = false;
         self.started_at = None;
+        let tid = self.tab_id.clone();
+        self.app_state.update(cx, |s, _| {
+            s.set_tab_running_guard(&tid, "sql_workspace", false);
+        });
         self.results.update(cx, |r, cx| {
             r.loading = false;
             r.explain_loading = false;
@@ -1493,7 +1857,12 @@ impl SqlWorkspaceView {
         } else if self.active_tx.is_some() {
             self.finish_tx(false, cx);
         } else {
-            self.app_state.update(cx, |s, cx| s.close_tab(&self.tab_id, cx));
+            self.close_all_local_overlays(cx);
+            let tid = self.tab_id.clone();
+            self.app_state.update(cx, |s, cx| {
+                s.clear_tab_running_guards(&tid);
+                s.close_tab(&tid, cx);
+            });
         }
     }
 
@@ -1522,11 +1891,69 @@ impl SqlWorkspaceView {
         self.begin_tx_with_confirm(None, cx);
     }
 
+    fn sync_active_tx_from_server(&mut self, conn_id: i64, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        let app_state = self.app_state.clone();
+        cx.spawn(async move |this, cx| {
+            let server_tx = tokio::runtime::Handle::current()
+                .spawn(async move { engine.sql.active_transaction(conn_id, "desktop").await })
+                .await
+                .ok()
+                .flatten();
+            let _ = this.update(cx, |this, cx| {
+                if this.connection_id != conn_id || this.close_requested {
+                    return;
+                }
+                let recovered = server_tx.is_some() && this.active_tx.is_none();
+                this.active_tx = server_tx;
+                this.sync_header_dock(cx);
+                this.sync_status_bar_tx(cx);
+                if recovered {
+                    let locale = app_state.read(cx).locale();
+                    let tid = this.tab_id.clone();
+                    app_state.update(cx, |s, cx| {
+                        s.set_tab_status(
+                            &tid,
+                            WorkspaceStatus {
+                                kind: StatusKind::Info,
+                                text: WorkspaceMsg::TxRecoveredStatus.get(locale).to_string(),
+                                detail: None,
+                            },
+                            cx,
+                        );
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn begin_tx_with_confirm(&mut self, prod_confirm: Option<String>, cx: &mut Context<Self>) {
         if self.running || self.active_tx.is_some() {
             return;
         }
+        if self.is_connection_readonly(cx) {
+            let tid = self.tab_id.clone();
+            self.app_state.update(cx, |s, cx| {
+                let locale = s.locale();
+                s.set_tab_status(
+                    &tid,
+                    WorkspaceStatus {
+                        kind: StatusKind::Info,
+                        text: WorkspaceMsg::TooltipManualTxReadonly.get(locale).to_string(),
+                        detail: None,
+                    },
+                    cx,
+                );
+            });
+            return;
+        }
         self.running = true;
+        let tid = self.tab_id.clone();
+        self.app_state.update(cx, |s, _| {
+            s.set_tab_running_guard(&tid, "sql_workspace", true);
+        });
         self.sync_header_dock(cx);
         cx.notify();
         let engine = self.engine.clone();
@@ -1549,6 +1976,10 @@ impl SqlWorkspaceView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.running = false;
+                let tid = this.tab_id.clone();
+                this.app_state.update(cx, |s, _| {
+                    s.set_tab_running_guard(&tid, "sql_workspace", false);
+                });
                 this.sync_header_dock(cx);
                 cx.notify();
             });
@@ -1584,10 +2015,14 @@ impl SqlWorkspaceView {
                     }
                 }
                 Ok(Err(e)) => {
+                    let already_open = e.code == ErrorCode::TransactionAlreadyOpen;
                     let _ = this.update(cx, |this, cx| {
                         this.results.update(cx, |r, cx| {
                             r.set_error(format!("[{}] {}", e.code, e.message), cx)
                         });
+                        if already_open {
+                            this.sync_active_tx_from_server(conn_id, cx);
+                        }
                         cx.notify();
                     });
                 }
@@ -1613,16 +2048,25 @@ impl SqlWorkspaceView {
             return;
         };
         self.running = true;
+        let tid = self.tab_id.clone();
+        self.app_state.update(cx, |s, _| {
+            s.set_tab_running_guard(&tid, "sql_workspace", true);
+        });
         self.sync_header_dock(cx);
         cx.notify();
         let engine = self.engine.clone();
         let app_state = self.app_state.clone();
+        let tx_conn_id = tx.connection_id;
         cx.spawn(async move |this, cx| {
             let outcome = tokio::runtime::Handle::current()
                 .spawn(async move { engine.sql.finish_transaction(&tx.id, commit, "desktop").await })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.running = false;
+                let tid = this.tab_id.clone();
+                this.app_state.update(cx, |s, _| {
+                    s.set_tab_running_guard(&tid, "sql_workspace", false);
+                });
                 this.sync_header_dock(cx);
                 let close = std::mem::take(&mut this.close_requested);
                 match outcome {
@@ -1632,7 +2076,8 @@ impl SqlWorkspaceView {
                         this.sync_status_bar_tx(cx);
                         app_state.update(cx, |s, cx| {
                             let locale = s.locale();
-                            s.set_status(
+                            s.set_tab_status(
+                                &tid,
                                 WorkspaceStatus {
                                     kind: StatusKind::Success,
                                     text: if commit {
@@ -1650,12 +2095,34 @@ impl SqlWorkspaceView {
                         }
                     }
                     Ok(Err(e)) => {
-                        if e.code == ErrorCode::TransactionNotFound {
+                        if is_tx_invalidated_error(e.code) {
                             this.active_tx = None;
                             this.sync_header_dock(cx);
                             this.sync_status_bar_tx(cx);
+                            if close {
+                                this.close_confirmed(cx);
+                                return;
+                            }
+                            let locale = app_state.read(cx).locale();
+                            app_state.update(cx, |s, cx| {
+                                s.set_tab_status(
+                                    &tid,
+                                    WorkspaceStatus {
+                                        kind: StatusKind::Info,
+                                        text: WorkspaceMsg::TxExpiredClearedStatus
+                                            .get(locale)
+                                            .to_string(),
+                                        detail: Some(format!("[{}] {}", e.code, e.message)),
+                                    },
+                                    cx,
+                                );
+                            });
+                            this.sync_active_tx_from_server(tx_conn_id, cx);
+                        } else {
+                            this.results.update(cx, |r, cx| {
+                                r.set_error(format!("[{}] {}", e.code, e.message), cx)
+                            });
                         }
-                        this.results.update(cx, |r, cx| r.set_error(format!("[{}] {}", e.code, e.message), cx));
                     }
                     Err(e) => {
                         let locale = app_state.read(cx).locale();
@@ -1691,8 +2158,8 @@ impl SqlWorkspaceView {
                     self.last_executed_sql.clone()
                 }
             });
-        let conn_id = self.connection_id;
-        let schema = self.execution_schema.clone();
+        let (conn_id, schema) = self.locked_result_target(cx);
+        let params = self.last_params.clone();
         let modal = self.ensure_export_modal(window, cx);
         modal.update(cx, |m, cx| {
             m.open_for(
@@ -1700,6 +2167,7 @@ impl SqlWorkspaceView {
                     connection_id: conn_id,
                     schema_name: schema,
                     sql,
+                    params,
                     result: res,
                     selected_rows,
                 },
@@ -1821,6 +2289,7 @@ impl Render for SqlWorkspaceView {
                             .on_click(cx.listener(|this, _, _, cx| this.finish_tx(false, cx))),
                     );
             } else {
+                let readonly = self.is_connection_readonly(cx);
                 let tx_label = if viewport_w < 960.0 {
                     None
                 } else if locale == Locale::En {
@@ -1830,8 +2299,12 @@ impl Render for SqlWorkspaceView {
                 };
                 left = left.child(
                     zql_tool_button("sql-tx-begin", IconName::Lock, tx_label)
-                        .tooltip(WorkspaceMsg::TooltipManualTx.get(locale))
-                        .disabled(self.running)
+                        .tooltip(if readonly {
+                            WorkspaceMsg::TooltipManualTxReadonly.get(locale)
+                        } else {
+                            WorkspaceMsg::TooltipManualTx.get(locale)
+                        })
+                        .disabled(self.running || readonly)
                         .on_click(cx.listener(|this, _, _, cx| this.begin_tx(cx))),
                 );
             }
@@ -2243,11 +2716,20 @@ impl Render for SqlWorkspaceView {
             .flex_col()
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                 if this.resizing_split {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.resizing_split = false;
+                        cx.notify();
+                        return;
+                    }
                     let y: f32 = ev.position.y.into();
-                    let rel = (y - top_chrome_h) / available_h;
-                    this.editor_split_ratio = rel.clamp(0.18, 0.85);
-                    this.user_resized_empty = true;
-                    cx.notify();
+                    let next_ratio = ((y - top_chrome_h) / available_h).clamp(0.18, 0.85);
+                    let ratio_changed = (next_ratio - this.editor_split_ratio).abs() > 0.0005;
+                    let resized_changed = !this.user_resized_empty;
+                    if ratio_changed || resized_changed {
+                        this.editor_split_ratio = next_ratio;
+                        this.user_resized_empty = true;
+                        cx.notify();
+                    }
                 }
             }))
             .on_mouse_up(
@@ -2259,14 +2741,29 @@ impl Render for SqlWorkspaceView {
                     }
                 }),
             )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.resizing_split {
+                        this.resizing_split = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &ExecuteSql, window, cx| {
-                this.trigger_execute(false, window, cx);
+                if !this.is_blocked_by_overlay(cx) {
+                    this.trigger_execute(false, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ExecuteScript, window, cx| {
-                this.trigger_execute(true, window, cx);
+                if !this.is_blocked_by_overlay(cx) {
+                    this.trigger_execute(true, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &FormatSql, window, cx| {
-                this.format_sql(window, cx);
+                if !this.is_blocked_by_overlay(cx) {
+                    this.format_sql(window, cx);
+                }
             }))
             .children(inline_toolbar)
             .children(tx_banner)
@@ -2379,5 +2876,645 @@ mod tests {
             None
         ));
         assert!(!sql_contains_ddl("   ", DbType::Sqlite, None));
+    }
+
+    use gpui_kit::{TestAppContext, base::Root, px, size};
+    use zql_core::{ConnectionRequest, DriverMode, Environment};
+    use zql_dialects::DialectRegistry;
+    use zql_store::Store;
+
+    fn sqlite_conn_req(name: &str, jdbc_url: &str, readonly: bool) -> ConnectionRequest {
+        ConnectionRequest {
+            name: name.into(),
+            db_type: DbType::Sqlite,
+            jdbc_url: jdbc_url.into(),
+            username: String::new(),
+            password: None,
+            environment: Environment::Dev,
+            readonly,
+            driver_mode: DriverMode::Auto,
+            group_name: None,
+            tags: None,
+            default_schema: Some("main".into()),
+            init_sql: None,
+            description: None,
+            ssh: None,
+        }
+    }
+
+    fn pump_until(
+        cx: &mut TestAppContext,
+        timeout: std::time::Duration,
+        mut pred: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
+        let start = std::time::Instant::now();
+        while start.elapsed() < timeout {
+            cx.run_until_parked();
+            if pred(cx) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        cx.run_until_parked();
+        assert!(pred(cx), "condition not met within {timeout:?}");
+    }
+
+    #[test]
+    fn ui04_script_status_treats_cancelled_neutrally() {
+        let log = [zql_engine::SqlStatementResult {
+            index: 0,
+            sql: "SELECT 1".into(),
+            start_line: 1,
+            end_line: 1,
+            status: "SUCCESS".into(),
+            result: None,
+            error: None,
+        }];
+        for &locale in Locale::ALL {
+            let st = script_status("CANCELLED", &log, 12, None, locale);
+            assert_eq!(st.kind, StatusKind::Info);
+            assert!(st.detail.is_none());
+            assert!(st.text.contains(WorkspaceMsg::SqlCancelledStatus.get(locale)));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn p1_4_p1_5_p1_6_ui02_ui03_ui05_ui06_ui07_workspace_execution_tx_and_guards(
+        cx: &mut TestAppContext,
+    ) {
+        cx.background_executor.allow_parking();
+        cx.update(gpui_kit::init);
+        cx.update(zql_ui_shell::register_keybindings);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _rt_guard = rt.enter();
+
+        let dir = std::env::temp_dir().join(format!(
+            "zql-ui-sql-ws-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db1_url = format!("jdbc:sqlite:{}", dir.join("one.sqlite").display());
+        let db2_url = format!("jdbc:sqlite:{}", dir.join("two.sqlite").display());
+
+        let store = Arc::new(Store::open_in_memory("workspace-regression-test").unwrap());
+        let conn1 = store
+            .create_connection(&sqlite_conn_req("db-one", &db1_url, false))
+            .unwrap();
+        let conn2 = store
+            .create_connection(&sqlite_conn_req("db-two-ro", &db2_url, true))
+            .unwrap();
+        let engine = Arc::new(EngineHub::new(store, Arc::new(DialectRegistry::default())));
+
+        rt.block_on(async {
+            engine
+                .sql
+                .execute(
+                    &SqlExecuteRequest {
+                        connection_id: conn1.id,
+                        sql: "CREATE TABLE items (id INT PRIMARY KEY, name TEXT);".into(),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            for i in 1..=6 {
+                engine
+                    .sql
+                    .execute(
+                        &SqlExecuteRequest {
+                            connection_id: conn1.id,
+                            sql: format!("INSERT INTO items VALUES ({i}, 'row-{i}');"),
+                            ..Default::default()
+                        },
+                        false,
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let tab_id = DocumentTabId::Sql("ws-reg-1".into());
+        let mut ws_slot = None;
+        let mut state_slot = None;
+        let window = cx.open_window(size(px(1280.), px(780.)), |window, cx| {
+            let state = cx.new(|_| {
+                let mut s = AppState::new(None);
+                s.connections = vec![conn1.clone(), conn2.clone()];
+                s.tabs.push(DocumentTab {
+                    id: tab_id.clone(),
+                    title: "SQL".into(),
+                    connection_id: conn1.id,
+                    execution_schema: Some("main".into()),
+                    dirty: false,
+                    initial_sql: None,
+                });
+                s.active_tab_id = Some(tab_id.clone());
+                s
+            });
+            let ws = cx.new(|cx| {
+                SqlWorkspaceView::new(
+                    tab_id.clone(),
+                    conn1.id,
+                    Some("main".into()),
+                    Some("SELECT id, name FROM items ORDER BY id".into()),
+                    engine.clone(),
+                    state.clone(),
+                    window,
+                    cx,
+                )
+            });
+            ws_slot = Some(ws.clone());
+            state_slot = Some(state);
+            Root::new(ws, window, cx)
+        });
+        let ws = ws_slot.unwrap();
+        let state = state_slot.unwrap();
+
+        // 1. P1-6 + UI-02: Blocking overlay prevents Format/Execute/Explain
+        cx.update_window(window.into(), |_, window, cx| {
+            state.update(cx, |s, _| {
+                s.set_local_modal_active("external-test-modal", true);
+            });
+            assert!(ws.read(cx).is_blocked_by_overlay(cx));
+            ws.update(cx, |w, cx| {
+                w.trigger_execute(false, window, cx);
+                assert!(!w.running, "blocked overlay must prevent execution");
+            });
+            state.update(cx, |s, _| {
+                s.set_local_modal_active("external-test-modal", false);
+            });
+            assert!(!ws.read(cx).is_blocked_by_overlay(cx));
+        })
+        .unwrap();
+
+        // 2. P1-5: Begin manual transaction, insert uncommitted row with `:name` param, then page inside tx!
+        cx.update(|cx| {
+            ws.update(cx, |w, cx| {
+                w.page_size = 5;
+                w.trigger_begin_tx(cx);
+            });
+        });
+        pump_until(cx, std::time::Duration::from_secs(3), |cx| {
+            cx.update(|cx| !ws.read(cx).running && ws.read(cx).active_tx.is_some())
+        });
+
+        let mut ins_params = HashMap::new();
+        ins_params.insert("name".to_string(), CellValue::String("tx_uncommitted".into()));
+        cx.update(|cx| {
+            ws.update(cx, |w, cx| {
+                w.execute_with_confirmations(
+                    "INSERT INTO items (id, name) VALUES (7, :name)".into(),
+                    false,
+                    Some(ins_params),
+                    None,
+                    false,
+                    cx,
+                );
+            });
+        });
+        pump_until(cx, std::time::Duration::from_secs(3), |cx| {
+            cx.update(|cx| {
+                !ws.read(cx).running
+                    && ws.read(cx).active_tx.as_ref().is_some_and(|tx| tx.statement_count >= 1)
+            })
+        });
+
+        // Query inside tx with `:target` param to verify execute_in_transaction_with_params works!
+        let mut q_params = HashMap::new();
+        q_params.insert("target".to_string(), CellValue::String("tx_uncommitted".into()));
+        cx.update(|cx| {
+            ws.update(cx, |w, cx| {
+                w.execute_with_confirmations(
+                    "SELECT id, name FROM items WHERE name = :target".into(),
+                    false,
+                    Some(q_params),
+                    None,
+                    false,
+                    cx,
+                );
+            });
+        });
+        pump_until(cx, std::time::Duration::from_secs(3), |cx| {
+            cx.update(|cx| !ws.read(cx).running && ws.read(cx).results.read(cx).active_result().is_some())
+        });
+        cx.update(|cx| {
+            let res = ws.read(cx).results.read(cx).active_result().unwrap();
+            assert_eq!(res.rows.len(), 1);
+            assert_eq!(res.rows[0][0], CellValue::Int(7));
+            assert_eq!(res.rows[0][1], CellValue::String("tx_uncommitted".into()));
+            assert!(
+                state.read(cx).tab_status(&tab_id).is_some(),
+                "UI-03: tab status must be recorded on execution completion"
+            );
+        });
+
+        // Now run a pageable SELECT inside tx and load page 2 (offset=5) -> MUST see uncommitted row 7!
+        cx.update(|cx| {
+            ws.update(cx, |w, cx| {
+                w.execute_with_confirmations(
+                    "SELECT id, name FROM items ORDER BY id".into(),
+                    false,
+                    None,
+                    None,
+                    false,
+                    cx,
+                );
+            });
+        });
+        pump_until(cx, std::time::Duration::from_secs(3), |cx| {
+            cx.update(|cx| !ws.read(cx).running && ws.read(cx).results.read(cx).active_result().is_some_and(|r| r.rows.len() == 5))
+        });
+
+        cx.update(|cx| {
+            ws.update(cx, |w, cx| w.load_page(5, TableQuery::default(), cx));
+        });
+        pump_until(cx, std::time::Duration::from_secs(3), |cx| {
+            cx.update(|cx| {
+                !ws.read(cx).running
+                    && ws
+                        .read(cx)
+                        .results
+                        .read(cx)
+                        .active_result()
+                        .is_some_and(|r| r.offset == 5)
+            })
+        });
+        cx.update(|cx| {
+            let res = ws.read(cx).results.read(cx).active_result().unwrap();
+            assert_eq!(
+                res.rows.len(),
+                2,
+                "in-tx pagination must see rows 6 AND uncommitted row 7"
+            );
+            assert_eq!(res.rows[1][0], CellValue::Int(7));
+        });
+
+        // Rollback tx cleanly
+        cx.update(|cx| ws.update(cx, |w, cx| w.trigger_finish_tx(false, cx)));
+        pump_until(cx, std::time::Duration::from_secs(3), |cx| {
+            cx.update(|cx| !ws.read(cx).running && ws.read(cx).active_tx.is_none())
+        });
+
+        // 3. UI-07: Switching schema keeps existing result locked to original (conn1, "main")
+        cx.update(|cx| {
+            state.update(cx, |_, cx| {
+                cx.emit(WorkbenchEvent::SelectTabSchema {
+                    tab_id: tab_id.clone(),
+                    schema: Some("temp".into()),
+                });
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let w = ws.read(cx);
+            assert_eq!(w.execution_schema.as_deref(), Some("temp"));
+            assert_eq!(
+                w.locked_result_target(cx),
+                (conn1.id, Some("main".into())),
+                "UI-07: result origin must stay locked to original schema after schema switch"
+            );
+        });
+
+        // 4. P1-4 + UI-06 + UI-05: Switching connection to readonly conn2 clears old results/params & disables manual tx!
+        cx.update(|cx| {
+            state.update(cx, |_, cx| {
+                cx.emit(WorkbenchEvent::SelectTabConnection {
+                    tab_id: tab_id.clone(),
+                    connection_id: conn2.id,
+                    schema: Some("main".into()),
+                });
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let w = ws.read(cx);
+            assert_eq!(w.connection_id, conn2.id);
+            assert!(w.last_executed_sql.is_empty());
+            assert!(w.last_params.is_empty());
+            assert!(w.result_connection_id.is_none());
+            assert!(w.results.read(cx).active_result().is_none());
+            assert!(state.read(cx).tab_status(&tab_id).is_none());
+            // UI-05: Readonly connection disables sql.tx.begin in header dock
+            let begin_action = state
+                .read(cx)
+                .header_dock
+                .actions
+                .iter()
+                .find(|a| a.id == "sql.tx.begin")
+                .expect("sql.tx.begin dock action must exist");
+            assert!(begin_action.disabled, "UI-05: readonly connection must disable begin tx");
+        });
+        // Calling trigger_begin_tx on readonly connection must be refused immediately
+        cx.update(|cx| {
+            ws.update(cx, |w, cx| {
+                w.trigger_begin_tx(cx);
+                assert!(!w.running);
+                assert!(w.active_tx.is_none());
+            });
+        });
+
+        cx.update_window(window.into(), |_, window, _| window.remove_window())
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn p2_13_p06_stale_tx_finish_allows_close_and_exec_clears_and_recovers_server_tx(
+        cx: &mut TestAppContext,
+    ) {
+        cx.background_executor.allow_parking();
+        cx.update(gpui_kit::init);
+        cx.update(zql_ui_shell::register_keybindings);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _rt_guard = rt.enter();
+
+        let dir = std::env::temp_dir().join(format!(
+            "zql-ui-sql-tx-stale-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_url = format!("jdbc:sqlite:{}", dir.join("tx.sqlite").display());
+        let store = Arc::new(Store::open_in_memory("workspace-stale-tx-test").unwrap());
+        let conn = store
+            .create_connection(&sqlite_conn_req("tx-db", &db_url, false))
+            .unwrap();
+        let engine = Arc::new(EngineHub::new(store, Arc::new(DialectRegistry::default())));
+
+        // Open a real server-side transaction so we can test P-06 recovery!
+        let real_tx = rt
+            .block_on(async {
+                engine
+                    .sql
+                    .begin_transaction(conn.id, Some("main".into()), "desktop", None)
+                    .await
+            })
+            .unwrap();
+
+        let tab_id = DocumentTabId::Sql("ws-stale-tx".into());
+        let mut ws_slot = None;
+        let mut state_slot = None;
+        let window = cx.open_window(size(px(1200.), px(720.)), |window, cx| {
+            let state = cx.new(|_| {
+                let mut s = AppState::new(None);
+                s.connections = vec![conn.clone()];
+                s.tabs.push(DocumentTab {
+                    id: tab_id.clone(),
+                    title: "SQL".into(),
+                    connection_id: conn.id,
+                    execution_schema: Some("main".into()),
+                    dirty: false,
+                    initial_sql: None,
+                });
+                s.active_tab_id = Some(tab_id.clone());
+                s
+            });
+            let ws = cx.new(|cx| {
+                SqlWorkspaceView::new(
+                    tab_id.clone(),
+                    conn.id,
+                    Some("main".into()),
+                    Some("SELECT 1".into()),
+                    engine.clone(),
+                    state.clone(),
+                    window,
+                    cx,
+                )
+            });
+            ws_slot = Some(ws.clone());
+            state_slot = Some(state);
+            Root::new(ws, window, cx)
+        });
+        let ws = ws_slot.unwrap();
+        let state = state_slot.unwrap();
+
+        // P-06: Execute against a bogus/expired active_tx id -> must clear stale tx and recover real_tx from server!
+        cx.update(|cx| {
+            ws.update(cx, |w, cx| {
+                w.active_tx = Some(SqlTransactionInfo {
+                    id: "expired-tx-id-999".into(),
+                    connection_id: conn.id,
+                    schema_name: Some("main".into()),
+                    actor: "desktop".into(),
+                    statement_count: 1,
+                    started_at: String::new(),
+                    last_used_at: String::new(),
+                    idle_timeout_seconds: 300,
+                });
+                w.execute_with_confirmations("SELECT 1".into(), false, None, None, false, cx);
+            });
+        });
+        pump_until(cx, std::time::Duration::from_secs(3), |cx| {
+            cx.update(|cx| {
+                !ws.read(cx).running
+                    && ws
+                        .read(cx)
+                        .active_tx
+                        .as_ref()
+                        .is_some_and(|tx| tx.id == real_tx.id)
+            })
+        });
+
+        // Finish real_tx on server behind the UI's back, then close_confirmed -> P2-13 must close tab despite TransactionNotFound!
+        rt.block_on(async {
+            let _ = engine
+                .sql
+                .finish_transaction(&real_tx.id, false, "desktop")
+                .await;
+        });
+
+        cx.update(|cx| {
+            ws.update(cx, |w, cx| w.close_confirmed(cx));
+        });
+        pump_until(cx, std::time::Duration::from_secs(3), |cx| {
+            cx.update(|cx| !state.read(cx).tabs.iter().any(|t| t.id == tab_id))
+        });
+
+        cx.update_window(window.into(), |_, window, _| window.remove_window())
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn p1_dialect_aware_param_modal_and_direct_close_tab_overlay_cleanup(
+        cx: &mut TestAppContext,
+    ) {
+        cx.background_executor.allow_parking();
+        cx.update(gpui_kit::init);
+        cx.update(zql_ui_shell::register_keybindings);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _rt_guard = rt.enter();
+
+        let store = Arc::new(Store::open_in_memory("workspace-dialect-params-close-test").unwrap());
+        let sqlite_conn = store
+            .create_connection(&sqlite_conn_req(
+                "sqlite-param",
+                "jdbc:sqlite::memory:",
+                false,
+            ))
+            .unwrap();
+        let mysql_conn = store
+            .create_connection(&ConnectionRequest {
+                name: "mysql-param".into(),
+                db_type: DbType::MySql,
+                jdbc_url: "jdbc:mysql://localhost:3306/demo".into(),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: DriverMode::Auto,
+                group_name: None,
+                tags: None,
+                default_schema: Some("demo".into()),
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+        let engine = Arc::new(EngineHub::new(store, Arc::new(DialectRegistry::default())));
+
+        let tab_sqlite = DocumentTabId::Sql("ws-param-sqlite".into());
+        let tab_mysql = DocumentTabId::Sql("ws-param-mysql".into());
+        let mut ws_sqlite_slot = None;
+        let mut ws_mysql_slot = None;
+        let mut state_slot = None;
+
+        let window = cx.open_window(size(px(1200.), px(720.)), |window, cx| {
+            let state = cx.new(|_| {
+                let mut s = AppState::new(None);
+                s.connections = vec![sqlite_conn.clone(), mysql_conn.clone()];
+                s.tabs.push(DocumentTab {
+                    id: tab_sqlite.clone(),
+                    title: "SQLite".into(),
+                    connection_id: sqlite_conn.id,
+                    execution_schema: Some("main".into()),
+                    dirty: false,
+                    initial_sql: None,
+                });
+                s.tabs.push(DocumentTab {
+                    id: tab_mysql.clone(),
+                    title: "MySQL".into(),
+                    connection_id: mysql_conn.id,
+                    execution_schema: Some("demo".into()),
+                    dirty: false,
+                    initial_sql: None,
+                });
+                s.active_tab_id = Some(tab_sqlite.clone());
+                s
+            });
+            let ws_sqlite = cx.new(|cx| {
+                SqlWorkspaceView::new(
+                    tab_sqlite.clone(),
+                    sqlite_conn.id,
+                    Some("main".into()),
+                    Some("SELECT '\\' AS bs, :id".into()),
+                    engine.clone(),
+                    state.clone(),
+                    window,
+                    cx,
+                )
+            });
+            let ws_mysql = cx.new(|cx| {
+                SqlWorkspaceView::new(
+                    tab_mysql.clone(),
+                    mysql_conn.id,
+                    Some("demo".into()),
+                    Some("SELECT 1 # :note".into()),
+                    engine.clone(),
+                    state.clone(),
+                    window,
+                    cx,
+                )
+            });
+            ws_sqlite_slot = Some(ws_sqlite.clone());
+            ws_mysql_slot = Some(ws_mysql);
+            state_slot = Some(state);
+            Root::new(ws_sqlite, window, cx)
+        });
+        let ws_sqlite = ws_sqlite_slot.unwrap();
+        let ws_mysql = ws_mysql_slot.unwrap();
+        let state = state_slot.unwrap();
+
+        // 1. SQLite: `\` is NOT an escape inside `'...'`, so `:id` MUST open SqlParameterModal
+        cx.update_window(window.into(), |_, window, cx| {
+            ws_sqlite.update(cx, |w, cx| w.trigger_execute(false, window, cx));
+            let modal_open = ws_sqlite
+                .read(cx)
+                .param_modal
+                .as_ref()
+                .is_some_and(|m| m.read(cx).is_open());
+            assert!(
+                modal_open,
+                "SQLite `SELECT '\\' AS bs, :id` must prompt for :id parameter"
+            );
+            assert!(state.read(cx).has_blocking_overlay());
+        })
+        .unwrap();
+
+        // 2. Direct WorkbenchEvent::CloseTab (e.g. CloseOtherTabs / CloseAllTabs) MUST clear local overlays & running guards!
+        cx.update(|cx| {
+            state.update(cx, |s, cx| {
+                s.set_tab_running_guard(&tab_sqlite, "sql_workspace", true);
+                cx.emit(WorkbenchEvent::CloseTab(tab_sqlite.clone()));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                !state.read(cx).has_blocking_overlay(),
+                "CloseTab must clear open local modals so remaining tabs are not deadlocked"
+            );
+            assert!(
+                !state.read(cx).is_tab_running_guarded(&tab_sqlite),
+                "CloseTab must clear running guards"
+            );
+        });
+
+        // 3. MySQL: `# :note` is a line comment, so trigger_execute must NOT open SqlParameterModal
+        assert!(
+            SqlParameters::parse_for_dialect("SELECT 1 # :note", DbType::MySql).is_empty(),
+            "MySQL # comment must not be parsed as parameter"
+        );
+        assert_eq!(
+            SqlParameters::parse_for_dialect("SELECT '\\' AS bs, :id", DbType::Sqlite),
+            vec!["id".to_string()]
+        );
+        cx.update_window(window.into(), |_, window, cx| {
+            ws_mysql.update(cx, |w, cx| w.trigger_execute(false, window, cx));
+            assert!(
+                ws_mysql.read(cx).param_modal.is_none(),
+                "MySQL `SELECT 1 # :note` must NOT open SqlParameterModal"
+            );
+            // Opening history drawer then emitting CloseTab directly must clear local overlays & cancel
+            ws_mysql.update(cx, |w, cx| w.open_history(window, cx));
+            assert!(state.read(cx).has_blocking_overlay());
+            state.update(cx, |_, cx| {
+                cx.emit(WorkbenchEvent::CloseTab(tab_mysql.clone()));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                !state.read(cx).has_blocking_overlay(),
+                "CloseTab must clear open local history drawer overlay"
+            );
+            assert!(
+                !state.read(cx).is_tab_running_guarded(&tab_mysql),
+                "CloseTab must clear running guards on mysql tab"
+            );
+        });
+        cx.update_window(window.into(), |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
     }
 }

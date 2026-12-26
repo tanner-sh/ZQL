@@ -32,7 +32,7 @@
 ### 1.3 未覆盖项与环境边界声明（诚实标注）
 | 未覆盖 / 边界项 | 原因与边界说明 |
 | --- | --- |
-| 真实 Oracle / OceanBase-Oracle / 达梦 DM8 实例 | 纯 Rust 默认构建未内置专有 C/ODBC 驱动，本次按 [docs/architecture.md](../architecture.md#41-数据库驱动实现矩阵) 实测了 HTTP `501` 诊断路径，未连接真实商业库 |
+| 真实 Oracle / OceanBase-Oracle / 达梦 DM8 实例 | 纯 Rust 默认构建未内置专有 C/ODBC 驱动，本次按 [docs/architecture.md](../architecture.md#41-数据库驱动实现矩阵按成熟度分级) 实测了 HTTP `501` 诊断路径，未连接真实商业库 |
 | 真实 FTPS 服务与操作系统已挂载 SMB/NFS 卷 | 未部署外部 FTPS/SMB/NFS 服务，本次仅实测了未挂载 SMB/NFS 返回 HTTP `501` 与真实 SFTP/LOCAL 存储闭环 |
 | macOS 实时 GUI 键鼠自动化回放 | 测试宿主终端未获得 macOS 辅助功能（Accessibility）权限（`System Events` error 1002），严守安全红线未绕过；`<1200px` 窄屏视觉已通过 `ZQL_WINDOW_SIZE=1080x760` 实机双主题截屏闭环，但实时键鼠驱动的浮层焦点切换、行内编辑冲突弹窗与图表 Canvas 8 色绘图实拍仍以自动化单测与静态源码审计覆盖 |
 | `AuthMode::Local` 经 `zql-app` 桌面二进制启动 | `zql-app` 当前固定以 `AuthMode::Disabled` 启动嵌入式服务，`AuthMode::Local` 全链路通过独立测试 harness 调用 `zql-server::ZqlServer::start_with_config(Web, Local)` 启动真实 TCP 服务端实测 |

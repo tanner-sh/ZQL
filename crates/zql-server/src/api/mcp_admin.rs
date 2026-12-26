@@ -29,21 +29,24 @@ fn agent_view(agent: &McpAgentRecord) -> Value {
             .map(|g| json!({"connectionId":g.connection_id,"accessLevel":g.access_level}))
             .collect::<Vec<_>>()
     );
-    value.as_object_mut().unwrap().remove("connections");
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("connections");
+    }
     value
 }
 fn config(state: &ServerState) -> ApiResult<Json<Value>> {
     let store = &state.services.store;
     let settings = store.get_mcp_settings()?;
     let mut limits = json!(settings);
-    let obj = limits.as_object_mut().unwrap();
-    for field in [
-        "enabled",
-        "createdAt",
-        "updatedAt",
-        "scriptMaxConcurrentPerConnection",
-    ] {
-        obj.remove(field);
+    if let Some(obj) = limits.as_object_mut() {
+        for field in [
+            "enabled",
+            "createdAt",
+            "updatedAt",
+            "scriptMaxConcurrentPerConnection",
+        ] {
+            obj.remove(field);
+        }
     }
     limits["maxScriptsPerConnection"] = json!(settings.script_max_concurrent_per_connection);
     let agents = store

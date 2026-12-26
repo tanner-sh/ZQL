@@ -38,6 +38,27 @@ zql_core::define_messages! {
             "目前連線不支援 MySQL 資料表屬性面板",
             "MySQL table properties are not supported for this connection"
         ),
+        MysqlPropsLoadFailedHint => (
+            "加载 MySQL 表属性失败，已禁用保存以避免覆盖原有表注释或物理属性，请刷新重试。",
+            "載入 MySQL 資料表屬性失敗，已停用儲存以避免覆寫原有資料表註解或實體屬性，請重新整理後重試。",
+            "Failed to load MySQL table properties. Saving is disabled to avoid overwriting existing comments or options; please refresh and retry."
+        ),
+        MysqlAutoIncInvalidErr => (
+            "自增起始值 (AUTO_INCREMENT) 必须为正整数（≥ 1），留空则保持不变。",
+            "自增起始值 (AUTO_INCREMENT) 必須為正整數（≥ 1），留空則維持不變。",
+            "AUTO_INCREMENT must be a positive integer (>= 1), or leave blank to keep unchanged."
+        ),
+        ReloadDesignerDirtyTitle => (
+            "放弃表设计器中未保存的修改？",
+            "放棄資料表設計器中未儲存的修改？",
+            "Discard unsaved Table Designer changes?"
+        ),
+        ReloadDesignerDirtyDesc => (
+            "刷新表结构会覆盖当前表设计器中尚未执行的列/索引变更。",
+            "重新整理資料表結構將會覆寫目前資料表設計器中尚未執行的欄位/索引變更。",
+            "Refreshing table structure will overwrite unapplied column/index changes in Table Designer."
+        ),
+        ReloadDesignerDirtyConfirm => ("放弃并刷新", "放棄並重新整理", "Discard & Refresh"),
         MysqlSectionTitle => (
             "MySQL / MariaDB 表级物理属性",
             "MySQL / MariaDB 資料表實體屬性",

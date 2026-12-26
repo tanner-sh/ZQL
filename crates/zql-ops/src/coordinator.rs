@@ -78,8 +78,16 @@ pub enum BackendEvent {
 
 struct TrackedOp {
     item: ActiveOperationItem,
+    related_connection_ids: Vec<i64>,
     cancel: CancellationToken,
     last_broadcast_at: Instant,
+}
+
+impl TrackedOp {
+    fn involves_connection(&self, connection_id: i64) -> bool {
+        self.item.connection_id == Some(connection_id)
+            || self.related_connection_ids.contains(&connection_id)
+    }
 }
 
 /// RAII guard for a registered background operation. Automatically releases both the active
@@ -256,9 +264,39 @@ impl BackgroundTaskCoordinator {
         title: impl Into<String>,
         progress_total: u64,
     ) -> ZqlResult<OperationGuard> {
+        self.register_guarded_for_connections(
+            id,
+            kind,
+            connection_id,
+            &[],
+            title,
+            progress_total,
+        )
+        .await
+    }
+
+    /// Like [`Self::register_guarded`], also associating additional connection IDs (e.g. source
+    /// connection in direct migration or data transfer) so connection modification/deletion checks
+    /// detect in-flight multi-connection tasks (R-11).
+    pub async fn register_guarded_for_connections(
+        self: &Arc<Self>,
+        id: impl Into<String>,
+        kind: OperationKind,
+        connection_id: Option<i64>,
+        extra_connection_ids: &[i64],
+        title: impl Into<String>,
+        progress_total: u64,
+    ) -> ZqlResult<OperationGuard> {
         let id = id.into();
-        let (cancel, permit) =
-            self.register_inner(id.clone(), kind, connection_id, title.into(), progress_total, true)?;
+        let (cancel, permit) = self.register_inner(
+            id.clone(),
+            kind,
+            connection_id,
+            extra_connection_ids,
+            title.into(),
+            progress_total,
+            true,
+        )?;
         Ok(OperationGuard {
             coordinator: Arc::clone(self),
             id,
@@ -277,16 +315,25 @@ impl BackgroundTaskCoordinator {
         title: impl Into<String>,
         progress_total: u64,
     ) -> ZqlResult<CancellationToken> {
-        let (cancel, _permit) =
-            self.register_inner(id.into(), kind, connection_id, title.into(), progress_total, false)?;
+        let (cancel, _permit) = self.register_inner(
+            id.into(),
+            kind,
+            connection_id,
+            &[],
+            title.into(),
+            progress_total,
+            false,
+        )?;
         Ok(cancel)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_inner(
         &self,
         id: String,
         kind: OperationKind,
         connection_id: Option<i64>,
+        extra_connection_ids: &[i64],
         title: String,
         progress_total: u64,
         acquire_permit: bool,
@@ -337,6 +384,16 @@ impl BackgroundTaskCoordinator {
             None
         };
 
+        let mut related_connection_ids = Vec::new();
+        if let Some(cid) = connection_id {
+            related_connection_ids.push(cid);
+        }
+        for &cid in extra_connection_ids {
+            if !related_connection_ids.contains(&cid) {
+                related_connection_ids.push(cid);
+            }
+        }
+
         let cancel = CancellationToken::new();
         guard.insert(
             id.clone(),
@@ -352,6 +409,7 @@ impl BackgroundTaskCoordinator {
                     progress_total,
                     started_at: Utc::now().to_rfc3339(),
                 },
+                related_connection_ids,
                 cancel: cancel.clone(),
                 last_broadcast_at: Instant::now(),
             },
@@ -443,6 +501,48 @@ impl BackgroundTaskCoordinator {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_empty()
     }
+
+    /// Returns `true` if any active background operation currently uses `connection_id`
+    /// (as primary, source, or target connection) (R-11).
+    pub async fn has_active_tasks_for_connection(&self, connection_id: i64) -> bool {
+        self.active
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .any(|op| op.involves_connection(connection_id))
+    }
+
+    /// Returns all active background operations currently using `connection_id`,
+    /// sorted by `started_at` (R-11).
+    pub async fn active_tasks_for_connection(&self, connection_id: i64) -> Vec<ActiveOperationItem> {
+        let guard = self
+            .active
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut items: Vec<ActiveOperationItem> = guard
+            .values()
+            .filter(|op| op.involves_connection(connection_id))
+            .map(|op| op.item.clone())
+            .collect();
+        items.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+        items
+    }
+
+    /// Cancel all active operations whose ID starts with `prefix`, returning the number cancelled.
+    pub(crate) async fn cancel_by_prefix(&self, prefix: &str) -> usize {
+        let guard = self
+            .active
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut count = 0usize;
+        for (id, op) in guard.iter() {
+            if id.starts_with(prefix) {
+                op.cancel.cancel();
+                count += 1;
+            }
+        }
+        count
+    }
 }
 
 fn build_snapshot(
@@ -451,7 +551,7 @@ fn build_snapshot(
 ) -> ActiveOperationsSnapshot {
     let mut items: Vec<ActiveOperationItem> = map
         .values()
-        .filter(|op| filter_conn.is_none() || op.item.connection_id == filter_conn)
+        .filter(|op| filter_conn.is_none_or(|cid| op.involves_connection(cid)))
         .map(|op| op.item.clone())
         .collect();
     items.sort_by(|a, b| a.started_at.cmp(&b.started_at));
@@ -785,5 +885,40 @@ mod tests {
 
         guard.finish();
         assert!(rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn tracks_active_tasks_across_primary_and_secondary_connections() {
+        let coord = test_coordinator(2, 4, 2);
+        assert!(!coord.has_active_tasks_for_connection(10).await);
+        assert!(!coord.has_active_tasks_for_connection(20).await);
+
+        let g = coord
+            .register_guarded_for_connections(
+                "mig:1",
+                OperationKind::Migration,
+                Some(10),
+                &[20],
+                "migrate 10->20",
+                100,
+            )
+            .await
+            .unwrap();
+
+        assert!(coord.has_active_tasks_for_connection(10).await);
+        assert!(coord.has_active_tasks_for_connection(20).await);
+        assert!(!coord.has_active_tasks_for_connection(30).await);
+
+        let src_tasks = coord.active_tasks_for_connection(10).await;
+        let dst_tasks = coord.active_tasks_for_connection(20).await;
+        assert_eq!(src_tasks.len(), 1);
+        assert_eq!(dst_tasks.len(), 1);
+        assert_eq!(src_tasks[0].id, "mig:1");
+        assert_eq!(dst_tasks[0].id, "mig:1");
+
+        g.finish();
+        assert!(!coord.has_active_tasks_for_connection(10).await);
+        assert!(!coord.has_active_tasks_for_connection(20).await);
+        assert!(coord.active_tasks_for_connection(10).await.is_empty());
     }
 }

@@ -79,6 +79,41 @@ zql_core::define_messages! {
             "目前的 MCP 代理程式禁止修改正式環境連線。",
             "Current MCP agent is not allowed to modify production connections."
         ),
+        PasswordMaskOrBlankForbiddenOnChange => (
+            "通过 MCP 修改 jdbcUrl、username 或 dbType 时禁止省略密码、传入空白或掩码 `******`；请提供新密码或显式传入 clearPassword=true 清空密码。",
+            "透過 MCP 修改 jdbcUrl、username 或 dbType 時禁止省略密碼、傳入空白或遮罩 `******`；請提供新密碼或明確傳入 clearPassword=true 清除密碼。",
+            "When changing jdbcUrl, username, or dbType via MCP, password cannot be omitted, blank, or masked (`******`). Provide a new password or explicitly set clearPassword=true."
+        ),
+        SshCredentialsRequiredOnHostOrUserChange => (
+            "通过 MCP 修改 SSH 主机、端口或用户名时必须重新提供非掩码 SSH 凭据。",
+            "透過 MCP 修改 SSH 主機、連接埠或使用者名稱時必須重新提供非遮罩 SSH 憑證。",
+            "Non-masked SSH credentials must be provided again when changing SSH host, port, or username via MCP."
+        ),
+        JsonRpcParseError => (
+            "无效的 JSON-RPC 请求体，JSON 解析失败。",
+            "無效的 JSON-RPC 請求主體，JSON 解析失敗。",
+            "Parse error: invalid JSON payload."
+        ),
+        JsonRpcInvalidRequest => (
+            "无效的 JSON-RPC 2.0 请求对象。",
+            "無效的 JSON-RPC 2.0 請求物件。",
+            "Invalid Request: expected a JSON-RPC 2.0 request object."
+        ),
+        JsonRpcInvalidVersion => (
+            "JSON-RPC 协议版本必须为 \"2.0\"。",
+            "JSON-RPC 協定版本必須為 \"2.0\"。",
+            "Invalid Request: jsonrpc version must be \"2.0\"."
+        ),
+        McpQueryTimeout => (
+            "MCP 查询执行超时，已触发取消。",
+            "MCP 查詢執行逾時，已觸發取消。",
+            "MCP query execution timed out and was cancelled."
+        ),
+        McpSseTooManyConnections => (
+            "MCP SSE 并发连接数已达上限，请关闭闲置流后重试。",
+            "MCP SSE 並行連線數已達上限，請關閉閒置串流後重試。",
+            "Maximum concurrent MCP SSE connections reached. Close idle streams and retry."
+        ),
     }
 }
 
@@ -329,5 +364,29 @@ pub fn format_invalid_environment(other: &str) -> String {
         Locale::ZhCn => format!("无效的环境名称「{other}」（支持 dev | test | prod）。"),
         Locale::ZhTw => format!("無效的環境名稱「{other}」（支援 dev | test | prod）。"),
         Locale::En => format!("Invalid environment \"{other}\" (expected dev | test | prod)."),
+    }
+}
+
+pub fn format_invalid_browse_filters(err: impl std::fmt::Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("无效的 filters 筛选参数：{err}"),
+        Locale::ZhTw => format!("無效的 filters 篩選參數：{err}"),
+        Locale::En => format!("Invalid filters parameter: {err}"),
+    }
+}
+
+pub fn format_invalid_browse_sorts(err: impl std::fmt::Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("无效的 sorts 排序参数：{err}"),
+        Locale::ZhTw => format!("無效的 sorts 排序參數：{err}"),
+        Locale::En => format!("Invalid sorts parameter: {err}"),
+    }
+}
+
+pub fn format_mcp_unsupported_method(method: &str) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("不支持的 MCP 方法：{method}"),
+        Locale::ZhTw => format!("不支援的 MCP 方法：{method}"),
+        Locale::En => format!("Unsupported MCP method: {method}"),
     }
 }

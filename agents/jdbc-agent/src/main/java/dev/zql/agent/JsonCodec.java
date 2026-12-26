@@ -1,5 +1,7 @@
 package dev.zql.agent;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -9,6 +11,8 @@ import java.util.Map;
  * Zero-dependency RFC 8259 JSON parser and serializer for NDJSON JSON-RPC 2.0 frames.
  */
 public final class JsonCodec {
+    static final int MAX_DEPTH = 128;
+
     private JsonCodec() {}
 
     public static Object parse(String text) {
@@ -26,17 +30,22 @@ public final class JsonCodec {
 
     public static String stringify(Object value) {
         StringBuilder sb = new StringBuilder(256);
-        writeValue(sb, value);
+        writeValue(sb, value, 0);
         return sb.toString();
     }
 
-    private static void writeValue(StringBuilder sb, Object value) {
+    private static void writeValue(StringBuilder sb, Object value, int depth) {
+        if (depth > MAX_DEPTH) {
+            throw new IllegalArgumentException("JSON serialization depth exceeds maximum of " + MAX_DEPTH);
+        }
         if (value == null) {
             sb.append("null");
         } else if (value instanceof Boolean b) {
             sb.append(b ? "true" : "false");
-        } else if (value instanceof Integer || value instanceof Long || value instanceof Short || value instanceof Byte) {
+        } else if (value instanceof Integer || value instanceof Long || value instanceof Short || value instanceof Byte || value instanceof BigInteger) {
             sb.append(value.toString());
+        } else if (value instanceof BigDecimal bd) {
+            sb.append(bd.toPlainString());
         } else if (value instanceof Double d) {
             if (Double.isFinite(d)) {
                 sb.append(d);
@@ -63,7 +72,7 @@ public final class JsonCodec {
                 first = false;
                 writeString(sb, String.valueOf(entry.getKey()));
                 sb.append(':');
-                writeValue(sb, entry.getValue());
+                writeValue(sb, entry.getValue(), depth + 1);
             }
             sb.append('}');
         } else if (value instanceof Iterable<?> iterable) {
@@ -74,7 +83,7 @@ public final class JsonCodec {
                     sb.append(',');
                 }
                 first = false;
-                writeValue(sb, item);
+                writeValue(sb, item, depth + 1);
             }
             sb.append(']');
         } else if (value instanceof Object[] array) {
@@ -83,7 +92,7 @@ public final class JsonCodec {
                 if (i > 0) {
                     sb.append(',');
                 }
-                writeValue(sb, array[i]);
+                writeValue(sb, array[i], depth + 1);
             }
             sb.append(']');
         } else {
@@ -118,9 +127,21 @@ public final class JsonCodec {
     private static final class Parser {
         private final String src;
         private int pos = 0;
+        private int depth = 0;
 
         Parser(String src) {
             this.src = src;
+        }
+
+        private void enterNesting() {
+            depth++;
+            if (depth > MAX_DEPTH) {
+                throw new IllegalArgumentException("JSON nesting depth exceeds maximum of " + MAX_DEPTH);
+            }
+        }
+
+        private void leaveNesting() {
+            depth--;
         }
 
         boolean eof() {
@@ -161,51 +182,61 @@ public final class JsonCodec {
         }
 
         private Map<String, Object> parseObject() {
-            expect('{');
-            Map<String, Object> map = new LinkedHashMap<>();
-            skipWhitespace();
-            if (peek('}')) {
-                pos++;
-                return map;
-            }
-            while (true) {
+            enterNesting();
+            try {
+                expect('{');
+                Map<String, Object> map = new LinkedHashMap<>();
                 skipWhitespace();
-                String key = parseString();
-                skipWhitespace();
-                expect(':');
-                Object val = parseValue();
-                map.put(key, val);
-                skipWhitespace();
-                if (peek(',')) {
-                    pos++;
-                } else if (peek('}')) {
+                if (peek('}')) {
                     pos++;
                     return map;
-                } else {
-                    throw new IllegalArgumentException("Expected ',' or '}' at " + pos);
                 }
+                while (true) {
+                    skipWhitespace();
+                    String key = parseString();
+                    skipWhitespace();
+                    expect(':');
+                    Object val = parseValue();
+                    map.put(key, val);
+                    skipWhitespace();
+                    if (peek(',')) {
+                        pos++;
+                    } else if (peek('}')) {
+                        pos++;
+                        return map;
+                    } else {
+                        throw new IllegalArgumentException("Expected ',' or '}' at " + pos);
+                    }
+                }
+            } finally {
+                leaveNesting();
             }
         }
 
         private List<Object> parseArray() {
-            expect('[');
-            List<Object> list = new ArrayList<>();
-            skipWhitespace();
-            if (peek(']')) {
-                pos++;
-                return list;
-            }
-            while (true) {
-                list.add(parseValue());
+            enterNesting();
+            try {
+                expect('[');
+                List<Object> list = new ArrayList<>();
                 skipWhitespace();
-                if (peek(',')) {
-                    pos++;
-                } else if (peek(']')) {
+                if (peek(']')) {
                     pos++;
                     return list;
-                } else {
-                    throw new IllegalArgumentException("Expected ',' or ']' at " + pos);
                 }
+                while (true) {
+                    list.add(parseValue());
+                    skipWhitespace();
+                    if (peek(',')) {
+                        pos++;
+                    } else if (peek(']')) {
+                        pos++;
+                        return list;
+                    } else {
+                        throw new IllegalArgumentException("Expected ',' or ']' at " + pos);
+                    }
+                }
+            } finally {
+                leaveNesting();
             }
         }
 
@@ -251,15 +282,23 @@ public final class JsonCodec {
             if (peek('-')) {
                 pos++;
             }
+            int intStart = pos;
             while (!eof() && isDigit(src.charAt(pos))) {
                 pos++;
+            }
+            if (pos == intStart) {
+                throw new IllegalArgumentException("Invalid number at " + start);
             }
             boolean isFloat = false;
             if (!eof() && src.charAt(pos) == '.') {
                 isFloat = true;
                 pos++;
+                int fracStart = pos;
                 while (!eof() && isDigit(src.charAt(pos))) {
                     pos++;
+                }
+                if (pos == fracStart) {
+                    throw new IllegalArgumentException("Invalid fractional number at " + start);
                 }
             }
             if (!eof() && (src.charAt(pos) == 'e' || src.charAt(pos) == 'E')) {
@@ -268,18 +307,26 @@ public final class JsonCodec {
                 if (!eof() && (src.charAt(pos) == '+' || src.charAt(pos) == '-')) {
                     pos++;
                 }
+                int expStart = pos;
                 while (!eof() && isDigit(src.charAt(pos))) {
                     pos++;
+                }
+                if (pos == expStart) {
+                    throw new IllegalArgumentException("Invalid exponent at " + start);
                 }
             }
             String token = src.substring(start, pos);
             if (isFloat) {
-                return Double.parseDouble(token);
+                double parsed = Double.parseDouble(token);
+                if (Double.isFinite(parsed)) {
+                    return parsed;
+                }
+                return new BigDecimal(token);
             }
             try {
                 return Long.parseLong(token);
             } catch (NumberFormatException ex) {
-                return Double.parseDouble(token);
+                return new BigInteger(token);
             }
         }
 

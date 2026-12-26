@@ -198,7 +198,6 @@ impl Render for DocumentTabStripView {
             active_id,
             multi_conn,
             has_closed_tabs,
-            active_conn_id,
             conn_map,
             explorer_collapsed,
             toggle_sidebar_sc,
@@ -229,7 +228,6 @@ impl Render for DocumentTabStripView {
                 state.active_tab_id.clone(),
                 state.has_multiple_tab_connections(),
                 !state.closed_tabs.is_empty(),
-                state.active_connection_id,
                 conn_map,
                 state.explorer_collapsed,
                 state.effective_shortcut_display("view.toggle_explorer"),
@@ -647,15 +645,13 @@ impl Render for DocumentTabStripView {
             zql_icon_button("tab-new-sql", IconName::Plus)
                 .tooltip(new_tab_tip)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(cid) = active_conn_id {
-                        this.app_state.update(cx, |s, cx| {
+                    this.app_state.update(cx, |s, cx| {
+                        if let Some(cid) = s.active_connection_id {
                             s.open_new_sql_tab(cid, None, None, None, cx);
-                        });
-                    } else {
-                        this.app_state.update(cx, |s, cx| {
+                        } else {
                             s.open_tool(WorkspaceToolKind::Connections, None, cx);
-                        });
-                    }
+                        }
+                    });
                 })),
         )
         .children(has_menu_entries.then(|| {

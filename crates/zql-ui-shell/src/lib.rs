@@ -30,16 +30,17 @@ pub use brand::{
 pub use db_icons::{
     ALL_DB_TYPE_SVG_ASSETS, db_type_icon, db_type_icon_path, db_type_svg_bytes, load_db_type_svg,
 };
-pub use explorer::{ExplorerObjectKind, ResourceExplorerView};
+pub use explorer::{ExplorerObjectKind, ResourceExplorerView, build_explorer_preview_select};
 pub use gpui_kit;
 pub use grid_display::{
     ColumnSemanticHint, MAX_GRID_CELL_DISPLAY_CHARS, classify_column_type_hint,
     format_cell_value_for_grid, format_grid_str_display, format_grid_str_display_with_limit,
 };
 pub use header::{
-    ConnectionClearCallback, ConnectionSelectCallback, ConnectionSelectOptions, DockBadgeTone,
-    HeaderDockView, connection_menu_item, connection_menu_item_for, connection_select_trigger,
-    connection_switcher, favorite_connections_button, populate_connection_menu,
+    BackgroundTaskTarget, ConnectionClearCallback, ConnectionSelectCallback,
+    ConnectionSelectOptions, DockBadgeTone, HeaderDockView, background_task_target,
+    connection_menu_item, connection_menu_item_for, connection_select_trigger, connection_switcher,
+    favorite_connections_button, management_section_for_task_kind, populate_connection_menu,
     populate_connection_menu_for, resolve_dock_badge_accent,
 };
 pub use i18n::ShortcutCategory;
@@ -51,12 +52,16 @@ pub use layout::{
     readonly_field_box, section_card, segmented_meter, settings_card, sub_toolbar, subtle_card,
     table_head_strip, workspace_toolbar,
 };
-pub use modals::{CellViewerModal, TypedConfirmationModal, compute_cell_viewer_dimensions};
+pub use modals::{
+    CellViewerModal, TypedConfirmInputState, TypedConfirmationModal,
+    compute_cell_viewer_dimensions, evaluate_confirmation_input,
+};
 pub use overlays::{
     ConflictCellDisplay, ConflictColumnKind, ConflictColumnRow, ConflictModalSpec, DrawerShell,
     ExportBoolToggleCallback, ExportConfirmCallback, ExportModalSpec, ModalShell,
-    OverlayCloseCallback, OverlayKeyDownCallback, classify_conflict_column, guard_overlay_backdrop,
-    render_conflict_modal, render_conflict_modal_for, render_export_modal, render_export_modal_for,
+    OverlayCloseCallback, OverlayKeyDownCallback, clamp_drawer_width, clamp_modal_height,
+    clamp_modal_width, classify_conflict_column, guard_overlay_backdrop, render_conflict_modal,
+    render_conflict_modal_for, render_export_modal, render_export_modal_for,
 };
 pub use palettes::{
     CommandPaletteModal, ObjectSearchModal, SHORTCUT_GUIDE_ENTRIES, ShortcutGuideEntry,
@@ -1794,5 +1799,798 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn explorer_width_transient_updates_memory_only_until_commit_or_drop() {
+        let dir = std::env::temp_dir().join(format!("zql-width-trans-{}", uuid::Uuid::new_v4()));
+        let store = PreferencesStore::new(dir.join("preferences.json"));
+        {
+            let mut state = AppState::new(Some(store.clone()));
+            state.persist_preferences();
+            state.flush_preferences_sync();
+            assert_eq!(store.load().unwrap().explorer_width, 252.0);
+
+            assert!(state.apply_explorer_width_transient(340.0));
+            assert_eq!(state.explorer_width, 340.0);
+            // Must NOT touch disk during mouse-move drag
+            assert_eq!(store.load().unwrap().explorer_width, 252.0);
+
+            // Same value is a no-op; non-finite is ignored; out-of-range clamps cleanly
+            assert!(!state.apply_explorer_width_transient(340.0));
+            assert!(!state.apply_explorer_width_transient(f32::NAN));
+            assert!(state.apply_explorer_width_transient(999.0));
+            assert_eq!(state.explorer_width, 560.0);
+            assert_eq!(store.load().unwrap().explorer_width, 252.0);
+
+            // Commit writes once to disk
+            state.commit_explorer_width();
+            state.flush_preferences_sync();
+            assert_eq!(store.load().unwrap().explorer_width, 560.0);
+
+            // Uncommitted transient change before Drop is safely flushed on Drop
+            assert!(state.apply_explorer_width_transient(310.0));
+            assert_eq!(store.load().unwrap().explorer_width, 560.0);
+        }
+        assert_eq!(store.load().unwrap().explorer_width, 310.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cell_viewer_cache_precomputes_metrics_and_matches_dimension_formula() {
+        use crate::modals::CellViewerCachedContent;
+        use std::time::{Duration, Instant};
+
+        // 1. JSON payload precomputes pretty text, line count, char count, and caches dimensions
+        let json_req = CellViewerRequest {
+            row_num: 1,
+            col_label: "payload".into(),
+            raw_text: r#"{"user":"张三","roles":["admin","dba"],"active":true}"#.into(),
+            is_null: false,
+        };
+        let mut cached = CellViewerCachedContent::from_request(&json_req);
+        assert!(cached.is_json);
+        assert_eq!(cached.raw_char_count, json_req.raw_text.chars().count());
+        assert!(cached.metrics.raw_lines > 1);
+        assert_eq!(
+            cached.dimensions(true, 1280.0, 800.0),
+            compute_cell_viewer_dimensions(cached.displayed_text.as_str(), true, 1280.0, 800.0)
+        );
+        assert_eq!(
+            cached.dimensions(false, 720.0, 500.0),
+            compute_cell_viewer_dimensions(cached.displayed_text.as_str(), false, 720.0, 500.0)
+        );
+
+        // 2. Large (4 MiB) payload precomputes quickly and subsequent dimension lookups are O(1)
+        let big = "a".repeat(4 * 1024 * 1024);
+        let big_req = CellViewerRequest {
+            row_num: 2,
+            col_label: "blob_text".into(),
+            raw_text: big,
+            is_null: false,
+        };
+        let mut big_cached = CellViewerCachedContent::from_request(&big_req);
+        assert!(!big_cached.is_json);
+        assert_eq!(big_cached.raw_char_count, 4 * 1024 * 1024);
+        assert_eq!(big_cached.metrics.raw_lines, 1);
+
+        let start = Instant::now();
+        for _ in 0..1_000 {
+            let (w, h) = big_cached.dimensions(true, 1440.0, 900.0);
+            assert_eq!(w, MODAL_WIDE_WIDTH);
+            assert_eq!(h, 720.0);
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "cached dimension lookups must be O(1)"
+        );
+        // Unwrapped single long line keeps minimum height (not saturated height)
+        let (_, unwrapped_h) = big_cached.dimensions(false, 1440.0, 900.0);
+        assert_eq!(unwrapped_h, 220.0);
+    }
+
+    #[test]
+    fn command_palette_grouped_display_order_aligns_keyboard_navigation() {
+        use crate::palettes::grouped_display_commands;
+        use zql_core::command_palette::{
+            PaletteCommand, filter_commands, move_command_selection,
+        };
+
+        let cmds = vec![
+            PaletteCommand {
+                id: "sql.a".into(),
+                title: "alpha".into(),
+                section: "SQL".into(),
+                keywords: None,
+                hint: None,
+                disabled_reason: None,
+            },
+            PaletteCommand {
+                id: "view.b".into(),
+                title: "alpha view".into(),
+                section: "View".into(),
+                keywords: None,
+                hint: None,
+                disabled_reason: None,
+            },
+            PaletteCommand {
+                id: "sql.c".into(),
+                title: "my alpha sql".into(),
+                section: "SQL".into(),
+                keywords: None,
+                hint: None,
+                disabled_reason: None,
+            },
+            PaletteCommand {
+                id: "sql.disabled".into(),
+                title: "alpha disabled".into(),
+                section: "SQL".into(),
+                keywords: None,
+                hint: None,
+                disabled_reason: Some("disabled".into()),
+            },
+        ];
+
+        // `filter_commands` interleaves SQL -> View -> SQL -> SQL(disabled)
+        let scored = filter_commands(&cmds, "alpha", &[]);
+        let raw_ids: Vec<&str> = scored.iter().map(|s| s.command.id.as_str()).collect();
+        assert_eq!(raw_ids, vec!["sql.a", "view.b", "sql.c", "sql.disabled"]);
+
+        // Grouped visual order puts all SQL items together BEFORE View!
+        let (groups, visual_flat) = grouped_display_commands(&scored);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].section, "SQL");
+        assert_eq!(groups[1].section, "View");
+        let visual_ids: Vec<&str> = visual_flat.iter().map(|s| s.command.id.as_str()).collect();
+        assert_eq!(visual_ids, vec!["sql.a", "sql.c", "sql.disabled", "view.b"]);
+
+        // Down arrow walks strictly top-to-bottom across groups, skipping disabled items
+        let i0 = move_command_selection(None, 1, &visual_flat);
+        assert_eq!(i0, Some(0));
+        assert_eq!(visual_flat[i0.unwrap()].command.id, "sql.a");
+        let i1 = move_command_selection(i0, 1, &visual_flat);
+        assert_eq!(i1, Some(1));
+        assert_eq!(visual_flat[i1.unwrap()].command.id, "sql.c");
+        let i2 = move_command_selection(i1, 1, &visual_flat);
+        assert_eq!(i2, Some(3)); // skipped index 2 (sql.disabled)
+        assert_eq!(visual_flat[i2.unwrap()].command.id, "view.b");
+        let i3 = move_command_selection(i2, -1, &visual_flat);
+        assert_eq!(i3, Some(1)); // Up skips disabled back to sql.c
+    }
+
+    #[test]
+    fn typed_confirmation_unique_instance_ids_and_three_state_validation() {
+        let prompt = ConfirmationPrompt::Production {
+            connection_name: "prod-orders".into(),
+            action_label: "执行 SQL".into(),
+            detail: None,
+        };
+        let (tx1, _rx1) = tokio::sync::oneshot::channel();
+        let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        let p1 = PendingConfirmation::new(prompt.clone(), tx1);
+        let p2 = PendingConfirmation::new(prompt.clone(), tx2);
+        assert!(p2.id > p1.id);
+        assert_ne!(
+            TypedConfirmationModal::prompt_key(&p1),
+            TypedConfirmationModal::prompt_key(&p2)
+        );
+
+        assert_eq!(
+            evaluate_confirmation_input(&prompt, ""),
+            TypedConfirmInputState::Empty
+        );
+        assert_eq!(
+            evaluate_confirmation_input(&prompt, "   \n\t "),
+            TypedConfirmInputState::Empty
+        );
+        assert_eq!(
+            evaluate_confirmation_input(&prompt, "prod-order"),
+            TypedConfirmInputState::Mismatch
+        );
+        assert_eq!(
+            evaluate_confirmation_input(&prompt, "PROD-ORDERS"),
+            TypedConfirmInputState::Mismatch
+        );
+        assert_eq!(
+            evaluate_confirmation_input(&prompt, "  prod-orders  "),
+            TypedConfirmInputState::Matched
+        );
+    }
+
+    #[test]
+    fn explorer_preview_select_quotes_identifiers_and_adapts_limit_for_all_dialects() {
+        assert_eq!(
+            build_explorer_preview_select(Some(DbType::PostgreSql), Some("my\"sc"), "order items", 100),
+            "SELECT * FROM \"my\"\"sc\".\"order items\"\nLIMIT 100;\n"
+        );
+        assert_eq!(
+            build_explorer_preview_select(Some(DbType::MySql), Some("app`db"), "user`tbl", 100),
+            "SELECT * FROM `app``db`.`user``tbl`\nLIMIT 100;\n"
+        );
+        assert_eq!(
+            build_explorer_preview_select(Some(DbType::MariaDb), Some("shop"), "orders", 100),
+            "SELECT * FROM `shop`.`orders`\nLIMIT 100;\n"
+        );
+        assert_eq!(
+            build_explorer_preview_select(Some(DbType::OceanBaseMySql), Some("ob"), "t1", 100),
+            "SELECT * FROM `ob`.`t1`\nLIMIT 100;\n"
+        );
+        assert_eq!(
+            build_explorer_preview_select(Some(DbType::ClickHouse), Some("analytics"), "events", 100),
+            "SELECT * FROM `analytics`.`events`\nLIMIT 100;\n"
+        );
+        assert_eq!(
+            build_explorer_preview_select(Some(DbType::SqlServer), Some("dbo"), "Order]Details", 100),
+            "SELECT TOP 100 * FROM [dbo].[Order]]Details];\n"
+        );
+        assert_eq!(
+            build_explorer_preview_select(Some(DbType::Oracle), Some("HR"), "EMPLOYEES", 100),
+            "SELECT * FROM \"HR\".\"EMPLOYEES\"\nFETCH FIRST 100 ROWS ONLY;\n"
+        );
+        assert_eq!(
+            build_explorer_preview_select(Some(DbType::OceanBaseOracle), Some("HR"), "EMP", 100),
+            "SELECT * FROM \"HR\".\"EMP\"\nFETCH FIRST 100 ROWS ONLY;\n"
+        );
+        assert_eq!(
+            build_explorer_preview_select(Some(DbType::Dameng), Some("SYSDBA"), "T_ORDER", 100),
+            "SELECT * FROM \"SYSDBA\".\"T_ORDER\"\nLIMIT 100;\n"
+        );
+        assert_eq!(
+            build_explorer_preview_select(Some(DbType::Sqlite), None, "select", 100),
+            "SELECT * FROM \"select\"\nLIMIT 100;\n"
+        );
+        assert_eq!(
+            build_explorer_preview_select(Some(DbType::H2), Some("   "), "USERS", 100),
+            "SELECT * FROM \"USERS\"\nLIMIT 100;\n"
+        );
+    }
+
+    #[test]
+    fn overlay_dimensions_preserve_wide_targets_and_clamp_narrow_viewports() {
+        // Wide screen preserves design-tier widths
+        assert_eq!(clamp_modal_width(MODAL_FORM_WIDTH, 1280.0), MODAL_FORM_WIDTH);
+        assert_eq!(clamp_modal_width(MODAL_WIDE_WIDTH, 1280.0), MODAL_WIDE_WIDTH);
+        assert_eq!(clamp_drawer_width(DRAWER_FORM_WIDTH, 1280.0), DRAWER_FORM_WIDTH);
+        assert_eq!(clamp_drawer_width(DRAWER_BROWSE_WIDTH, 1280.0), DRAWER_BROWSE_WIDTH);
+        assert_eq!(
+            clamp_drawer_width(DRAWER_WORKSPACE_WIDTH, 1280.0),
+            DRAWER_WORKSPACE_WIDTH
+        );
+
+        // Narrow viewports clamp cleanly within viewport bounds
+        assert_eq!(clamp_modal_width(MODAL_WIDE_WIDTH, 720.0), 720.0 - 48.0);
+        assert_eq!(clamp_drawer_width(DRAWER_WORKSPACE_WIDTH, 720.0), 720.0 - 32.0);
+        assert_eq!(clamp_modal_height(620.0, 500.0), 500.0 - 48.0);
+
+        // Ultra-narrow viewport never overflows or produces negative sizes
+        let tiny_w = clamp_modal_width(MODAL_WIDE_WIDTH, 320.0);
+        assert!(tiny_w > 0.0 && tiny_w <= 320.0);
+        let tiny_dw = clamp_drawer_width(DRAWER_BROWSE_WIDTH, 320.0);
+        assert!(tiny_dw > 0.0 && tiny_dw <= 320.0);
+    }
+
+    #[test]
+    fn app_state_blocking_overlay_and_running_guards_are_idempotent() {
+        let mut state = AppState::new(None);
+        assert!(!state.has_blocking_overlay());
+        assert!(!state.has_modal_blocking_palettes());
+
+        // Palettes block workspace actions, but don't block palette-to-palette toggling
+        state.command_palette_open = true;
+        assert!(state.has_blocking_overlay());
+        assert!(!state.has_modal_blocking_palettes());
+        state.command_palette_open = false;
+
+        // Local modals are keyed & idempotent
+        assert!(state.set_local_modal_active("sql-params:t1", true));
+        assert!(!state.set_local_modal_active("sql-params:t1", true));
+        assert_eq!(state.active_local_modal_count(), 1);
+        assert!(state.has_blocking_overlay());
+        assert!(state.has_modal_blocking_palettes());
+
+        assert!(state.set_local_modal_active("sql-export:t1", true));
+        assert!(state.set_local_modal_active("table-lifecycle:t2", true));
+        assert_eq!(state.clear_local_modals_with_prefix("sql-"), 2);
+        assert_eq!(state.active_local_modal_count(), 1);
+        state.clear_local_modals();
+        assert!(!state.has_blocking_overlay());
+
+        // Running close/quit guards for CommandWindow & RoutineInvoke
+        let cmd_id = DocumentTabId::CommandWindow("cmd-1".into());
+        assert!(!state.has_any_running_guard());
+        assert!(state.set_tab_running_guard(&cmd_id, "command_window", true));
+        assert!(!state.set_tab_running_guard(&cmd_id, "command_window", true));
+        assert!(state.is_tab_running_guarded(&cmd_id));
+        assert_eq!(state.running_guarded_tab_count([&cmd_id]), 1);
+        assert!(state.has_any_running_guard());
+
+        assert!(state.set_global_running_guard("routine:42", true));
+        assert_eq!(state.global_running_guard_count(), 1);
+        assert!(state.set_tab_running_guard(&cmd_id, "command_window", false));
+        assert!(!state.is_tab_running_guarded(&cmd_id));
+        assert!(state.has_any_running_guard());
+        assert!(state.set_global_running_guard("routine:42", false));
+        assert!(!state.has_any_running_guard());
+    }
+
+    #[test]
+    fn close_tab_prefers_same_connection_neighbor_clears_cursor_tx_and_resets_status() {
+        let mut state = AppState::new(None);
+        let c1_sql = DocumentTabId::Sql("c1-sql".into());
+        let c1_tbl = DocumentTabId::TableData {
+            connection_id: 1,
+            schema: Some("public".into()),
+            table: "users".into(),
+        };
+        let c2_sql = DocumentTabId::Sql("c2-sql".into());
+        state.tabs = vec![
+            DocumentTab {
+                id: c1_sql.clone(),
+                title: "SQL 1".into(),
+                connection_id: 1,
+                execution_schema: Some("public".into()),
+                dirty: false,
+                initial_sql: None,
+            },
+            DocumentTab {
+                id: c1_tbl.clone(),
+                title: "users".into(),
+                connection_id: 1,
+                execution_schema: Some("public".into()),
+                dirty: false,
+                initial_sql: None,
+            },
+            DocumentTab {
+                id: c2_sql.clone(),
+                title: "SQL 2".into(),
+                connection_id: 2,
+                execution_schema: Some("prod".into()),
+                dirty: false,
+                initial_sql: None,
+            },
+        ];
+        state.active_tab_id = Some(c1_tbl.clone());
+        state.editor_cursor = Some(EditorCursorStatus {
+            line: 4,
+            column: 9,
+            selected_chars: 0,
+            statement_count: 1,
+        });
+        state.active_tx_badge = Some(ActiveTxStatus {
+            connection_id: 1,
+            statement_count: 2,
+            schema_name: Some("public".into()),
+        });
+        assert!(state.apply_set_tab_status(
+            &c1_tbl,
+            zql_core::WorkspaceStatus {
+                kind: zql_core::StatusKind::Success,
+                text: "Loaded 500 rows".into(),
+                detail: None,
+            }
+        ));
+        assert_eq!(state.status.text, "Loaded 500 rows");
+
+        // Closing c1_tbl (index 1) prefers same-connection neighbor c1_sql (index 0) over c2_sql (index 2)!
+        let events = state.apply_close_tab(&c1_tbl);
+        assert_eq!(state.active_tab_id.as_ref(), Some(&c1_sql));
+        assert!(state.editor_cursor.is_none());
+        assert!(state.active_tx_badge.is_none());
+        assert_eq!(state.status.text, state.default_ready_status().text);
+        assert!(events.iter().any(|e| matches!(e, WorkbenchEvent::ActivateTab(id) if id == &c1_sql)));
+
+        // Save per-tab status on c1_sql while c1_sql is active, and on c2_sql while c2_sql is inactive
+        assert!(state.apply_set_tab_status(
+            &c1_sql,
+            zql_core::WorkspaceStatus {
+                kind: zql_core::StatusKind::Success,
+                text: "c1 query ok".into(),
+                detail: None,
+            }
+        ));
+        assert!(!state.apply_set_tab_status(
+            &c2_sql,
+            zql_core::WorkspaceStatus {
+                kind: zql_core::StatusKind::Success,
+                text: "c2 query ok".into(),
+                detail: None,
+            }
+        ));
+        assert_eq!(state.status.text, "c1 query ok");
+
+        // Closing c1_sql activates c2_sql and restores c2_sql's cached status
+        let _ = state.apply_close_tab(&c1_sql);
+        assert_eq!(state.active_tab_id.as_ref(), Some(&c2_sql));
+        assert_eq!(state.status.text, "c2 query ok");
+
+        // Closing the last tab resets status to Ready and clears cursor/tx
+        state.editor_cursor = Some(EditorCursorStatus {
+            line: 1,
+            column: 1,
+            selected_chars: 0,
+            statement_count: 1,
+        });
+        let _ = state.apply_close_tab(&c2_sql);
+        assert!(state.active_tab_id.is_none());
+        assert!(state.editor_cursor.is_none());
+        assert!(state.active_tx_badge.is_none());
+        assert_eq!(state.status.text, state.default_ready_status().text);
+    }
+
+    #[test]
+    fn delete_connection_emits_select_connection_stashes_sql_drafts_and_prunes_caches() {
+        let mut state = AppState::new(None);
+        let c1 = sample_profile(1, "old-db", Environment::Dev);
+        let c2 = sample_profile(2, "next-db", Environment::Test);
+        state.apply_set_connections(vec![c1, c2.clone()]);
+        state.active_connection_id = Some(1);
+        state.favorite_connection_ids.insert(1);
+        state.apply_set_connection_namespaces(1, vec!["public".into()]);
+
+        let sql_draft = DocumentTabId::Sql("sql-draft-1".into());
+        let tbl_tab = DocumentTabId::TableData {
+            connection_id: 1,
+            schema: Some("public".into()),
+            table: "orders".into(),
+        };
+        state.tabs = vec![
+            DocumentTab {
+                id: sql_draft.clone(),
+                title: "重要草稿".into(),
+                connection_id: 1,
+                execution_schema: Some("public".into()),
+                dirty: true,
+                initial_sql: Some("SELECT * FROM important_report".into()),
+            },
+            DocumentTab {
+                id: tbl_tab.clone(),
+                title: "orders".into(),
+                connection_id: 1,
+                execution_schema: Some("public".into()),
+                dirty: false,
+                initial_sql: None,
+            },
+        ];
+        state.active_tab_id = Some(sql_draft.clone());
+        state.pinned_tab_ids.insert(sql_draft.clone());
+        state.active_tx_badge = Some(ActiveTxStatus {
+            connection_id: 1,
+            statement_count: 1,
+            schema_name: Some("public".into()),
+        });
+
+        assert_eq!(state.connection_tabs(1).len(), 2);
+        assert_eq!(state.connection_dirty_tab_count(1), 1);
+        assert!(state.connection_has_active_tx(1));
+        assert!(state.has_unsaved_drafts_for_connection(1));
+
+        let events = state.apply_set_connections(vec![c2]);
+        assert_eq!(state.active_connection_id, Some(2));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, WorkbenchEvent::SelectConnection(2))),
+            "deleting active connection must emit SelectConnection for the newly active connection"
+        );
+        assert!(state.tabs.is_empty());
+        assert!(state.pinned_tab_ids.is_empty());
+        assert!(!state.favorite_connection_ids.contains(&1));
+        assert!(state.connection_namespaces(1).is_none());
+        assert!(state.active_tx_badge.is_none());
+        // Non-empty SQL draft was stashed into closed_tabs rebound to surviving connection 2
+        assert_eq!(state.closed_tabs.len(), 1);
+        assert_eq!(state.closed_tabs[0].id, sql_draft);
+        assert_eq!(state.closed_tabs[0].connection_id, 2);
+        assert_eq!(
+            state.closed_tabs[0].initial_sql.as_deref(),
+            Some("SELECT * FROM important_report")
+        );
+    }
+
+    #[test]
+    fn resolve_new_sql_tab_schema_prefers_same_conn_active_sql_tab_over_explorer_schema() {
+        let mut state = AppState::new(None);
+        let mut c1 = sample_profile(1, "pg-1", Environment::Dev);
+        c1.default_schema = Some("default_sc".into());
+        let c2 = sample_profile(2, "pg-2", Environment::Test);
+        state.connections = vec![c1, c2];
+        state.active_connection_id = Some(1);
+        state.explorer_schema = Some("explorer_sc".into());
+
+        let sql_c1 = DocumentTabId::Sql("sql-1".into());
+        let sql_c2 = DocumentTabId::Sql("sql-2".into());
+        let tbl_c1 = DocumentTabId::TableData {
+            connection_id: 1,
+            schema: Some("tbl_sc".into()),
+            table: "t".into(),
+        };
+        state.tabs = vec![
+            DocumentTab {
+                id: sql_c1.clone(),
+                title: "SQL 1".into(),
+                connection_id: 1,
+                execution_schema: Some("analytics".into()),
+                dirty: false,
+                initial_sql: None,
+            },
+            DocumentTab {
+                id: sql_c2.clone(),
+                title: "SQL 2".into(),
+                connection_id: 2,
+                execution_schema: Some("other_conn_sc".into()),
+                dirty: false,
+                initial_sql: None,
+            },
+            DocumentTab {
+                id: tbl_c1.clone(),
+                title: "t".into(),
+                connection_id: 1,
+                execution_schema: Some("tbl_sc".into()),
+                dirty: false,
+                initial_sql: None,
+            },
+        ];
+
+        // 1. Active tab is SQL on same connection -> inherits its execution_schema ("analytics")
+        state.active_tab_id = Some(sql_c1);
+        assert_eq!(
+            state.resolve_new_sql_tab_schema(1, None).as_deref(),
+            Some("analytics")
+        );
+        // Explicit schema still wins over inherited schema
+        assert_eq!(
+            state
+                .resolve_new_sql_tab_schema(1, Some("explicit".into()))
+                .as_deref(),
+            Some("explicit")
+        );
+
+        // 2. Active tab is SQL on a DIFFERENT connection -> falls back to explorer_schema
+        state.active_tab_id = Some(sql_c2);
+        assert_eq!(
+            state.resolve_new_sql_tab_schema(1, None).as_deref(),
+            Some("explorer_sc")
+        );
+
+        // 3. Active tab is TableData (not SQL) -> falls back to explorer_schema
+        state.active_tab_id = Some(tbl_c1);
+        assert_eq!(
+            state.resolve_new_sql_tab_schema(1, None).as_deref(),
+            Some("explorer_sc")
+        );
+
+        // 4. Without explorer_schema -> falls back to configured default_schema
+        state.explorer_schema = None;
+        assert_eq!(
+            state.resolve_new_sql_tab_schema(1, None).as_deref(),
+            Some("default_sc")
+        );
+    }
+
+    #[test]
+    fn background_task_routing_distinguishes_sql_file_and_command_window() {
+        use crate::status_bar::resolve_background_task_tab;
+        use zql_core::ManagementSection;
+
+        assert_eq!(
+            background_task_target("SQL_FILE", "sqlfile:9"),
+            BackgroundTaskTarget::SqlFileDrawer {
+                task_id: "sqlfile:9".into()
+            }
+        );
+        assert_eq!(
+            background_task_target("command_window", "cmd:win-1"),
+            BackgroundTaskTarget::CommandWindow {
+                task_id: "cmd:win-1".into()
+            }
+        );
+        assert_eq!(
+            background_task_target("BACKUP", "bk-1"),
+            BackgroundTaskTarget::Management(ManagementSection::Backups)
+        );
+        assert_eq!(
+            background_task_target("MIGRATION", "mig-1"),
+            BackgroundTaskTarget::Management(ManagementSection::DatabaseMigration)
+        );
+
+        let mut state = AppState::new(None);
+        state.connections = vec![
+            sample_profile(1, "dev-db", Environment::Dev),
+            sample_profile(2, "prod-db", Environment::Prod),
+        ];
+        let sql_2 = DocumentTabId::Sql("sql-2".into());
+        let cmd_1 = DocumentTabId::CommandWindow("win-1".into());
+        state.tabs = vec![
+            DocumentTab {
+                id: sql_2.clone(),
+                title: "SQL 2".into(),
+                connection_id: 2,
+                execution_schema: None,
+                dirty: false,
+                initial_sql: None,
+            },
+            DocumentTab {
+                id: cmd_1.clone(),
+                title: "Command".into(),
+                connection_id: 1,
+                execution_schema: None,
+                dirty: false,
+                initial_sql: None,
+            },
+        ];
+
+        assert_eq!(
+            resolve_background_task_tab(
+                &state,
+                &BackgroundTaskTarget::CommandWindow {
+                    task_id: "cmd:win-1".into()
+                },
+                None
+            ),
+            Some(cmd_1)
+        );
+        assert_eq!(
+            resolve_background_task_tab(
+                &state,
+                &BackgroundTaskTarget::SqlFileDrawer {
+                    task_id: "sqlfile:9".into()
+                },
+                Some("prod-db")
+            ),
+            Some(sql_2)
+        );
+    }
+
+    #[test]
+    fn rename_and_rekey_object_detail_tab_syncs_state_and_deduplicates_canonical_names() {
+        let mut state = AppState::new(None);
+        let old_id = DocumentTabId::ObjectDetail {
+            connection_id: 1,
+            schema: Some("SCOTT".into()),
+            name: "orders".into(),
+            object_type: "TABLE".into(),
+        };
+        state.tabs.push(DocumentTab {
+            id: old_id.clone(),
+            title: "orders · 结构".into(),
+            connection_id: 1,
+            execution_schema: Some("SCOTT".into()),
+            dirty: true,
+            initial_sql: None,
+        });
+        state.active_tab_id = Some(old_id.clone());
+        state.pinned_tab_ids.insert(old_id.clone());
+        state.set_tab_running_guard(&old_id, "ddl", true);
+        state.apply_set_tab_status(
+            &old_id,
+            zql_core::WorkspaceStatus {
+                kind: zql_core::StatusKind::Info,
+                text: "12 cols".into(),
+                detail: None,
+            },
+        );
+
+        // 1. In-place rename updates tab id, title, active_tab_id, pinned, status & guards, keeping dirty
+        let events = state.apply_rename_object_detail_tab(1, Some("scott"), "orders", "orders_v2");
+        let expected_new = DocumentTabId::ObjectDetail {
+            connection_id: 1,
+            schema: Some("SCOTT".into()),
+            name: "orders_v2".into(),
+            object_type: "TABLE".into(),
+        };
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.tabs[0].id, expected_new);
+        assert!(state.tabs[0].title.contains("orders_v2"));
+        assert!(state.tabs[0].dirty);
+        assert_eq!(state.active_tab_id.as_ref(), Some(&expected_new));
+        assert!(state.is_tab_pinned(&expected_new));
+        assert!(!state.is_tab_pinned(&old_id));
+        assert!(state.is_tab_running_guarded(&expected_new));
+        assert_eq!(
+            state.tab_status(&expected_new).map(|s| s.text.as_str()),
+            Some("12 cols")
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkbenchEvent::TabIdChanged { old_id: o, new_id: n } if o == &old_id && n == &expected_new
+        )));
+
+        // 2. Oracle canonical rekey merges duplicate lowercase tab into already-open uppercase tab
+        let upper_id = DocumentTabId::ObjectDetail {
+            connection_id: 1,
+            schema: Some("SCOTT".into()),
+            name: "USERS".into(),
+            object_type: "TABLE".into(),
+        };
+        let lower_id = DocumentTabId::ObjectDetail {
+            connection_id: 1,
+            schema: Some("SCOTT".into()),
+            name: "users".into(),
+            object_type: "TABLE".into(),
+        };
+        state.tabs.push(DocumentTab {
+            id: upper_id.clone(),
+            title: "USERS · 结构".into(),
+            connection_id: 1,
+            execution_schema: Some("SCOTT".into()),
+            dirty: false,
+            initial_sql: None,
+        });
+        state.tabs.push(DocumentTab {
+            id: lower_id.clone(),
+            title: "users · 结构".into(),
+            connection_id: 1,
+            execution_schema: Some("SCOTT".into()),
+            dirty: true,
+            initial_sql: None,
+        });
+        state.active_tab_id = Some(lower_id.clone());
+
+        let rekey_events = state.apply_rekey_object_detail_tab(1, Some("SCOTT"), "users", "USERS");
+        assert_eq!(state.tabs.len(), 2); // orders_v2 + USERS (no duplicate!)
+        assert_eq!(state.active_tab_id.as_ref(), Some(&upper_id));
+        assert!(state.tabs.iter().find(|t| t.id == upper_id).unwrap().dirty);
+        assert!(rekey_events.iter().any(|e| matches!(e, WorkbenchEvent::CloseTab(id) if id == &lower_id)));
+        assert!(rekey_events.iter().any(|e| matches!(e, WorkbenchEvent::ActivateTab(id) if id == &upper_id)));
+    }
+
+    #[test]
+    fn command_window_tabs_persist_with_legacy_preferences_compatibility() {
+        let dir = std::env::temp_dir().join(format!("zql-cmd-persist-{}", uuid::Uuid::new_v4()));
+        let store = PreferencesStore::new(dir.join("preferences.json"));
+
+        // 1. Legacy preferences.json with plain SQL tab IDs deserializes cleanly as Sql tabs
+        let legacy_json = r#"{
+            "version": 3,
+            "sqlSessionTabs": [
+                { "id": "legacy-sql-1", "title": "查询 1", "connectionId": 1, "schemaName": "main", "sql": "SELECT 1", "pinned": false }
+            ],
+            "activeSqlTabId": "legacy-sql-1"
+        }"#;
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(store.path(), legacy_json).unwrap();
+        let mut state = AppState::new(Some(store.clone()));
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.tabs[0].id, DocumentTabId::Sql("legacy-sql-1".into()));
+
+        // 2. Add a pinned CommandWindow tab, edit its buffer, activate it, and persist
+        let cmd_id = DocumentTabId::CommandWindow("cmd-deploy-1".into());
+        state.tabs.push(DocumentTab {
+            id: cmd_id.clone(),
+            title: "命令窗口".into(),
+            connection_id: 1,
+            execution_schema: Some("main".into()),
+            dirty: false,
+            initial_sql: None,
+        });
+        assert!(state.apply_sql_tab_content(&cmd_id, "CREATE TABLE t(id INT);\nINSERT INTO t VALUES (1);".into()));
+        assert!(state.tabs[1].dirty);
+        assert!(state.apply_mark_sql_tab_saved(&cmd_id));
+        assert!(!state.tabs[1].dirty);
+        state.pinned_tab_ids.insert(cmd_id.clone());
+        state.active_tab_id = Some(cmd_id.clone());
+        state.persist_preferences();
+        state.flush_preferences_sync();
+
+        // 3. Reloading restores BOTH Sql and CommandWindow tabs, active tab, pinned state, and script
+        let mut reloaded = AppState::new(Some(store.clone()));
+        assert_eq!(reloaded.tabs.len(), 2);
+        assert_eq!(reloaded.tabs[0].id, DocumentTabId::Sql("legacy-sql-1".into()));
+        assert_eq!(reloaded.tabs[1].id, cmd_id);
+        assert_eq!(reloaded.active_tab_id.as_ref(), Some(&cmd_id));
+        assert!(reloaded.is_tab_pinned(&cmd_id));
+        assert_eq!(
+            reloaded.tabs[1].initial_sql.as_deref(),
+            Some("CREATE TABLE t(id INT);\nINSERT INTO t VALUES (1);")
+        );
+
+        // 4. Closing CommandWindow tab persists it in recently_closed_tabs and restores after reload
+        let _ = reloaded.apply_close_tab(&cmd_id);
+        reloaded.flush_preferences_sync();
+        let reloaded_closed = AppState::new(Some(store));
+        assert_eq!(reloaded_closed.closed_tabs.len(), 1);
+        assert_eq!(reloaded_closed.closed_tabs[0].id, cmd_id);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

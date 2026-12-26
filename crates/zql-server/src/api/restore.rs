@@ -80,7 +80,9 @@ pub(super) async fn post_restore_upload(
         ctx.user.as_ref().map(|u| u.id),
     )?;
     let mut value = json!(upload);
-    value.as_object_mut().unwrap().remove("filePath");
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("filePath");
+    }
     Ok((StatusCode::CREATED, Json(value)))
 }
 
@@ -114,14 +116,131 @@ pub(super) struct RestoreRequest {
     unscoped_mutation_confirmed: bool,
 }
 
+fn format_requires_native_tool(file_format: Option<&str>, source_name: Option<&str>) -> bool {
+    if let Some(f) = file_format.map(str::trim).filter(|s| !s.is_empty()) {
+        let up = f.to_ascii_uppercase();
+        if matches!(
+            up.as_str(),
+            "PG_DUMP" | "PGDUMP" | "DUMP" | "ORACLE_DMP" | "DMP" | "MYSQL"
+        ) {
+            return true;
+        }
+    }
+    if let Some(name) = source_name {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".dmp")
+            || lower.ends_with(".dump")
+            || lower.ends_with(".pgdump")
+            || lower.ends_with(".custom")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_restore_schema_name(raw: Option<&str>) -> ApiResult<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.len() > 128
+        || trimmed.starts_with('-')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '#' | '.'))
+    {
+        return Err(ZqlError::bad_request(ApiMsg::RestoreInvalidSchemaName.text()).into());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn validate_native_connect_name(
+    raw: Option<&str>,
+    target: &zql_core::ConnectionProfile,
+) -> ApiResult<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.len() > 256
+        || trimmed.starts_with('-')
+        || trimmed.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || b"\"'@=();&|`$<>".contains(&b)
+        })
+    {
+        return Err(ZqlError::bad_request(ApiMsg::RestoreInvalidNativeConnectName.text()).into());
+    }
+    // If nativeConnectName embeds a host/port (EZConnect `//host[:port]/svc` or `host:port/svc`),
+    // enforce that its host and port exactly match the target connection's `jdbc_url` so an
+    // attacker cannot redirect `imp` to an arbitrary host to exfiltrate stored Oracle credentials.
+    if trimmed.contains('/') || trimmed.contains(':') {
+        let without_slashes = trimmed.strip_prefix("//").unwrap_or(trimmed);
+        let host_port = without_slashes.split('/').next().unwrap_or("");
+        let (nc_host, nc_port) = if let Some(rest) = host_port.strip_prefix('[') {
+            let Some((addr, tail)) = rest.split_once(']') else {
+                return Err(
+                    ZqlError::bad_request(ApiMsg::RestoreInvalidNativeConnectName.text()).into(),
+                );
+            };
+            let port = if tail.is_empty() {
+                None
+            } else {
+                let Some(p) = tail.strip_prefix(':').and_then(|s| s.parse::<u16>().ok()) else {
+                    return Err(ZqlError::bad_request(
+                        ApiMsg::RestoreInvalidNativeConnectName.text(),
+                    )
+                    .into());
+                };
+                Some(p)
+            };
+            (addr, port)
+        } else if let Some((h, p)) = host_port.split_once(':') {
+            let port = p
+                .parse::<u16>()
+                .map_err(|_| ZqlError::bad_request(ApiMsg::RestoreInvalidNativeConnectName.text()))?;
+            (h, Some(port))
+        } else {
+            (host_port, None)
+        };
+        if nc_host.is_empty() {
+            return Err(
+                ZqlError::bad_request(ApiMsg::RestoreInvalidNativeConnectName.text()).into(),
+            );
+        }
+        let target_ep = zql_engine::drivers::parse_endpoint(target.db_type, &target.jdbc_url)
+            .ok_or_else(|| ZqlError::bad_request(ApiMsg::RestoreNativeConnectMismatch.text()))?;
+        let host_matches = nc_host.eq_ignore_ascii_case(&target_ep.host);
+        let port_matches = nc_port.is_none_or(|p| p == target_ep.port);
+        if !host_matches || !port_matches {
+            return Err(ZqlError::forbidden(
+                ErrorCode::AccessDenied,
+                ApiMsg::RestoreNativeConnectMismatch.text(),
+            )
+            .into());
+        }
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 impl RestoreRequest {
     fn native_options(&self) -> RestoreNativeOptions {
         RestoreNativeOptions {
             file_format: self.file_format.clone(),
             tool_path: None,
             extra_args: None,
-            native_connect_name: self.native_connect_name.clone(),
-            schema_name: self.schema_name.clone(),
+            native_connect_name: self
+                .native_connect_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            schema_name: self
+                .schema_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             use_native_tool: self.use_native_tool,
         }
     }
@@ -137,6 +256,7 @@ impl RestoreRequest {
         Option<zql_ops::backup::BackupFile>,
     )> {
         let store = &state.services.store;
+        ctx.require_authenticated()?;
         ctx.require_permissions(
             store,
             self.target_connection_id,
@@ -145,6 +265,17 @@ impl RestoreRequest {
         check_format(self.file_format.as_deref())?;
         if self.tool_path.is_some() || self.extra_args.is_some() {
             return Err(ZqlError::bad_request(ApiMsg::RemoteRestoreNoLocalToolPath.text()).into());
+        }
+        let normalized_schema = validate_restore_schema_name(self.schema_name.as_deref())?;
+        let explicit_native = self.use_native_tool
+            || format_requires_native_tool(self.file_format.as_deref(), None)
+            || self
+                .native_connect_name
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        if explicit_native {
+            ctx.require_non_pat()?;
+            ctx.require_admin()?;
         }
         let (conflict_enum, mode) = parse_conflict_mode(self.conflict_mode.as_deref())?;
         let (kind, id) = match (
@@ -251,6 +382,12 @@ impl RestoreRequest {
             actor: Some(ctx.actor.clone()),
         };
         let target = store.get_connection(self.target_connection_id)?;
+        if !explicit_native && format_requires_native_tool(self.file_format.as_deref(), Some(&request.source_name)) {
+            ctx.require_non_pat()?;
+            ctx.require_admin()?;
+        }
+        let normalized_native_connect =
+            validate_native_connect_name(self.native_connect_name.as_deref(), &target)?;
         let binding = json!([
             request.source_kind,
             request.source_id,
@@ -263,6 +400,8 @@ impl RestoreRequest {
             self.source_db_type,
             self.file_format,
             self.use_native_tool,
+            normalized_native_connect,
+            normalized_schema,
             target.updated_at,
             target.jdbc_url
         ]);
@@ -313,7 +452,9 @@ pub(super) async fn post_restore_preflight(
 
 fn public_job(job: &zql_store::RestoreJobRecord) -> Value {
     let mut value = json!(job);
-    value.as_object_mut().unwrap().remove("sourceFilePath");
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("sourceFilePath");
+    }
     value
 }
 
@@ -433,7 +574,8 @@ pub(super) async fn cancel_restore(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&s, &h, true)?;
-    let mut job = s.services.store.get_restore_job(id)?;
+    ctx.require_authenticated()?;
+    let job = s.services.store.get_restore_job(id)?;
     ctx.require_permissions(
         &s.services.store,
         job.target_connection_id,
@@ -442,14 +584,6 @@ pub(super) async fn cancel_restore(
     if job.actor != ctx.actor {
         ctx.require_admin()?;
     }
-    if job.status == "RUNNING"
-        && s.services
-            .ops
-            .coordinator
-            .cancel(&format!("restore:{id}"))
-            .await
-    {
-        job.cancel_requested = true;
-    }
-    Ok(Json(public_job(&job)))
+    let updated = s.services.ops.restore.cancel_restore_job(id).await?;
+    Ok(Json(public_job(&updated)))
 }

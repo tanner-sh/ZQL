@@ -3,12 +3,60 @@ set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
-ZQL_HOME_DIR="${ZQL_HOME:-$HOME/.zql}"
+resolve_default_zql_home() {
+    trimmed_env=$(printf '%s' "${ZQL_HOME:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    if [ -n "$trimmed_env" ]; then
+        printf '%s' "$trimmed_env"
+        return
+    fi
+    case "$(uname -s)" in
+        Darwin)
+            printf '%s/Library/Application Support/ZQL' "$HOME"
+            ;;
+        MINGW*|MSYS*|CYGWIN*)
+            printf '%s/ZQL' "${LOCALAPPDATA:-${USERPROFILE:-$HOME}}"
+            ;;
+        *)
+            if [ -n "${XDG_DATA_HOME:-}" ]; then
+                printf '%s/zql' "$XDG_DATA_HOME"
+            else
+                printf '%s/.local/share/zql' "$HOME"
+            fi
+            ;;
+    esac
+}
+
+ZQL_HOME_DIR=$(resolve_default_zql_home)
 PROFILE="release"
 FEATURES=""
 NO_DEFAULT_FEATURES=0
 SKIP_JDBC=0
 SKIP_NATIVE=0
+CURRENT_TMP=""
+
+cleanup_tmp() {
+    if [ -n "$CURRENT_TMP" ] && [ -e "$CURRENT_TMP" ]; then
+        rm -f "$CURRENT_TMP"
+    fi
+}
+trap cleanup_tmp EXIT INT TERM
+
+atomic_install() {
+    src="$1"
+    dst="$2"
+    mode="${3:-}"
+    dst_dir=$(dirname -- "$dst")
+    dst_base=$(basename -- "$dst")
+    tmp="$dst_dir/.${dst_base}.tmp.$$"
+    CURRENT_TMP="$tmp"
+    rm -f "$tmp"
+    cp "$src" "$tmp"
+    if [ -n "$mode" ]; then
+        chmod "$mode" "$tmp"
+    fi
+    mv -f "$tmp" "$dst"
+    CURRENT_TMP=""
+}
 
 usage() {
     cat <<'EOF'
@@ -19,7 +67,10 @@ Tier 2 原生代理已合并为单一二进制 `zql-native-agent`，并按启用
 `zql-agent-oracle` / `zql-agent-dm` / `zql-agent-h2`（通过 `argv[0]` 自动路由）。
 
 选项：
-  --zql-home <dir>       指定 ZQL_HOME 根目录（默认读取 $ZQL_HOME，否则 $HOME/.zql）
+  --zql-home <dir>       指定 ZQL_HOME 根目录（默认读取 $ZQL_HOME，否则按平台自动对齐：
+                         macOS: ~/Library/Application Support/ZQL
+                         Linux: ${XDG_DATA_HOME:-~/.local/share}/zql
+                         Windows: %LOCALAPPDATA%\ZQL）
   --features <list>      传给 agents/native-agent 的 Cargo features（例如 oci、dpi、h2、full）
   --no-default-features  关闭 agents/native-agent 默认特性（例如仅编译 --features oci 时不拉取 tokio-postgres）
   --dist                 使用 dist 配置（fat LTO）构建最小体积原生代理
@@ -78,7 +129,7 @@ if [ "$SKIP_JDBC" -eq 0 ]; then
     if command -v javac >/dev/null 2>&1 && command -v jar >/dev/null 2>&1; then
         printf '[1/2] 构建 Tier 3 通用 JDBC 代理（Java 17 目标）...\n'
         sh "$SCRIPT_DIR/jdbc-agent/build.sh"
-        cp "$SCRIPT_DIR/jdbc-agent/target/zql-jdbc-agent.jar" "$AGENTS_DIR/zql-jdbc-agent.jar"
+        atomic_install "$SCRIPT_DIR/jdbc-agent/target/zql-jdbc-agent.jar" "$AGENTS_DIR/zql-jdbc-agent.jar"
         printf '  已安装：%s\n' "$AGENTS_DIR/zql-jdbc-agent.jar"
     else
         printf '[1/2] 跳过 zql-jdbc-agent：未检测到 javac/jar（需要 JDK 17+）\n' >&2
@@ -92,7 +143,7 @@ if [ "$SKIP_NATIVE" -eq 0 ]; then
             "$([ "$NO_DEFAULT_FEATURES" -eq 1 ] && printf ', no-default-features' || true)" \
             "${FEATURES:+, features=$FEATURES}"
         NATIVE_MANIFEST="$SCRIPT_DIR/native-agent/Cargo.toml"
-        set -- cargo build --manifest-path "$NATIVE_MANIFEST" --bin zql-native-agent
+        set -- cargo build --manifest-path "$NATIVE_MANIFEST" --locked --bin zql-native-agent
         case "$PROFILE" in
             release) set -- "$@" --release ;;
             dist) set -- "$@" --profile dist ;;
@@ -106,7 +157,8 @@ if [ "$SKIP_NATIVE" -eq 0 ]; then
         fi
         "$@"
 
-        BIN_SRC_DIR="$SCRIPT_DIR/native-agent/target/$PROFILE"
+        NATIVE_TARGET_DIR="${CARGO_TARGET_DIR:-$SCRIPT_DIR/native-agent/target}"
+        BIN_SRC_DIR="$NATIVE_TARGET_DIR/$PROFILE"
         EXT=""
         if [ -f "$BIN_SRC_DIR/zql-native-agent" ]; then
             SRC_BIN="$BIN_SRC_DIR/zql-native-agent"
@@ -119,10 +171,12 @@ if [ "$SKIP_NATIVE" -eq 0 ]; then
         fi
 
         BASE_NAME="zql-native-agent$EXT"
-        cp "$SRC_BIN" "$AGENTS_DIR/$BASE_NAME"
-        chmod +x "$AGENTS_DIR/$BASE_NAME"
+        if [ -z "$EXT" ]; then
+            atomic_install "$SRC_BIN" "$AGENTS_DIR/$BASE_NAME" "0755"
+        else
+            atomic_install "$SRC_BIN" "$AGENTS_DIR/$BASE_NAME"
+        fi
         printf '  已安装主二进制：%s\n' "$AGENTS_DIR/$BASE_NAME"
-
         # 不将仅提供诊断的程序安装到自动路由目录，以免遮蔽可用的 JDBC 驱动。
         enabled=$(printf '%s' "$FEATURES" | tr ' ' ',')
         for bin in zql-agent-oracle zql-agent-dm zql-agent-h2; do
@@ -158,19 +212,22 @@ if [ "$SKIP_NATIVE" -eq 0 ]; then
                 printf '  跳过仅诊断模式的 %s，启用 %s 特性后可安装。\n' "$bin" "$required"
                 continue
             fi
-
             TARGET_PATH="$AGENTS_DIR/$bin$EXT"
             if [ -z "$EXT" ]; then
-                rm -f "$TARGET_PATH"
-                if ln -s "$BASE_NAME" "$TARGET_PATH" 2>/dev/null; then
+                TMP_LINK="$AGENTS_DIR/.${bin}.tmp.$$"
+                CURRENT_TMP="$TMP_LINK"
+                rm -f "$TMP_LINK"
+                if ln -s "$BASE_NAME" "$TMP_LINK" 2>/dev/null && mv -f "$TMP_LINK" "$TARGET_PATH"; then
+                    CURRENT_TMP=""
                     printf '  已安装兼容软链：%s -> %s\n' "$TARGET_PATH" "$BASE_NAME"
                 else
-                    cp "$AGENTS_DIR/$BASE_NAME" "$TARGET_PATH"
-                    chmod +x "$TARGET_PATH"
+                    rm -f "$TMP_LINK"
+                    CURRENT_TMP=""
+                    atomic_install "$AGENTS_DIR/$BASE_NAME" "$TARGET_PATH" "0755"
                     printf '  已安装（回退拷贝）：%s\n' "$TARGET_PATH"
                 fi
             else
-                cp "$AGENTS_DIR/$BASE_NAME" "$TARGET_PATH"
+                atomic_install "$AGENTS_DIR/$BASE_NAME" "$TARGET_PATH"
                 printf '  已安装：%s\n' "$TARGET_PATH"
             fi
         done

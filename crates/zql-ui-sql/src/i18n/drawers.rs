@@ -28,6 +28,23 @@ zql_core::define_messages! {
         HistoryFilterAll => ("全部", "全部", "All"),
         HistoryFilterSuccess => ("成功", "成功", "Success"),
         HistoryFilterFailed => ("失败", "失敗", "Failed"),
+        HistoryLoadingRecords => (
+            "正在加载 SQL 执行历史...",
+            "正在載入 SQL 執行歷史...",
+            "Loading SQL history..."
+        ),
+        HistoryLoadingStats => (
+            "正在统计 SQL 执行数据...",
+            "正在統計 SQL 執行資料...",
+            "Loading SQL statistics..."
+        ),
+        HistoryStatsUnavailable => (
+            "暂无统计数据",
+            "暫無統計資料",
+            "Statistics unavailable"
+        ),
+        HistoryLoadMore => ("加载更多", "載入更多", "Load More"),
+        HistoryLoadingMore => ("加载中...", "載入中...", "Loading..."),
 
         // SQL Snippets drawer
         SnippetSearchPlaceholder => (
@@ -96,6 +113,26 @@ zql_core::define_messages! {
         ),
         FileScriptFailed => ("脚本执行失败", "指令碼執行失敗", "Script execution failed"),
         FileCancelRequested => ("已请求取消执行", "已請求取消執行", "Cancellation requested"),
+        FileCancelling => (
+            "正在向后端发送取消信号...",
+            "正在向後端發送取消訊號...",
+            "Cancelling execution..."
+        ),
+        FileCancelled => (
+            "大 SQL 文件执行已取消",
+            "大型 SQL 檔案執行已取消",
+            "SQL file execution cancelled"
+        ),
+        FileConfirmCancelled => (
+            "已取消安全确认，未执行文件",
+            "已取消安全確認，未執行檔案",
+            "Safety confirmation cancelled; file was not executed"
+        ),
+        FileScriptRolledBack => (
+            "执行完成并已回滚 (ROLLBACK)",
+            "執行完成並已回滾 (ROLLBACK)",
+            "Completed and rolled back (ROLLBACK)"
+        ),
         FileConnDefaultSchema => ("连接默认", "連線預設", "Connection default"),
         FileConnUnavailable => ("连接不可用", "連線不可用", "Connection unavailable"),
         FileFieldPath => ("SQL 脚本文件路径", "SQL 指令碼檔案路徑", "SQL Script File Path"),
@@ -211,5 +248,35 @@ pub fn format_failed_lines(start: i64, end: i64, sql: &str, locale: Locale) -> S
         Locale::ZhCn => format!("失败行 {start}-{end}: {sql}"),
         Locale::ZhTw => format!("失敗行 {start}-{end}: {sql}"),
         Locale::En => format!("Failed L{start}-{end}: {sql}"),
+    }
+}
+
+pub fn format_history_load_failed(err: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("加载 SQL 历史失败: {err}"),
+        Locale::ZhTw => format!("載入 SQL 歷史失敗: {err}"),
+        Locale::En => format!("Failed to load SQL history: {err}"),
+    }
+}
+
+pub fn format_stream_exec_cancelled(done_count: i64, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("已取消执行（已完成 {done_count} 条语句）"),
+        Locale::ZhTw => format!("已取消執行（已完成 {done_count} 筆陳述式）"),
+        Locale::En => format!(
+            "Execution cancelled ({done_count} {} completed)",
+            en_plural(done_count.max(0) as u64, "statement", "statements"),
+        ),
+    }
+}
+
+pub fn format_stream_exec_rolled_back(done_count: i64, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("流式执行完成并已回滚：{done_count} 条语句 (ROLLBACK)"),
+        Locale::ZhTw => format!("串流執行完成並已回滾：{done_count} 筆陳述式 (ROLLBACK)"),
+        Locale::En => format!(
+            "Streaming completed and rolled back: {done_count} {} (ROLLBACK)",
+            en_plural(done_count.max(0) as u64, "statement", "statements"),
+        ),
     }
 }

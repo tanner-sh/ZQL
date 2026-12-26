@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use zql_core::i18n::{Locale, current_locale};
@@ -49,8 +50,74 @@ pub fn resolve_history_path_with(
         .unwrap_or_else(|| PathBuf::from(".zql_history"))
 }
 
-/// Load `profiles.json`. Returns an empty `ProfilesFile` if the file does not yet exist.
-pub fn load_profiles(path: &Path) -> CliResult<ProfilesFile> {
+fn profiles_lock_path(path: &Path) -> PathBuf {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("profiles.json");
+    parent.join(format!(".{file_name}.lock"))
+}
+
+fn acquire_profiles_exclusive_lock(path: &Path) -> CliResult<File> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|err| {
+        CliError::execution(
+            "PROFILE_CONFIG_WRITE_FAILED",
+            i18n::format_profile_create_dir_failed(parent.display(), err),
+        )
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+
+    let lock_path = profiles_lock_path(path);
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let lock_file = open_opts.open(&lock_path).map_err(|err| {
+        CliError::execution(
+            "PROFILE_CONFIG_LOCK_FAILED",
+            i18n::format_profile_lock_failed(lock_path.display(), err),
+        )
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+    }
+
+    lock_file.lock().map_err(|err| {
+        CliError::execution(
+            "PROFILE_CONFIG_LOCK_FAILED",
+            i18n::format_profile_lock_failed(lock_path.display(), err),
+        )
+    })?;
+    Ok(lock_file)
+}
+
+fn try_acquire_profiles_shared_lock(path: &Path) -> Option<File> {
+    let lock_path = profiles_lock_path(path);
+    let file = OpenOptions::new().read(true).open(&lock_path).ok()?;
+    file.lock_shared().ok()?;
+    Some(file)
+}
+
+fn load_profiles_unlocked(path: &Path) -> CliResult<ProfilesFile> {
     match fs::read_to_string(path) {
         Ok(raw) => {
             if raw.trim().is_empty() {
@@ -71,9 +138,11 @@ pub fn load_profiles(path: &Path) -> CliResult<ProfilesFile> {
     }
 }
 
-/// Atomically persist `profiles.json` with restrictive Unix permissions (`0700` dir, `0600` file).
-pub fn save_profiles(path: &Path, profiles: &ProfilesFile) -> CliResult<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+fn save_profiles_unlocked(path: &Path, profiles: &ProfilesFile) -> CliResult<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|err| {
         CliError::execution(
             "PROFILE_CONFIG_WRITE_FAILED",
@@ -101,22 +170,17 @@ pub fn save_profiles(path: &Path, profiles: &ProfilesFile) -> CliResult<()> {
     let temp_path = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
 
     let write_res = (|| -> std::io::Result<()> {
+        let mut open_opts = OpenOptions::new();
+        open_opts.create_new(true).write(true);
         #[cfg(unix)]
         {
-            use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
-            let mut f = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&temp_path)?;
-            f.write_all(serialized.as_bytes())?;
-            f.sync_all()?;
+            open_opts.mode(0o600);
         }
-        #[cfg(not(unix))]
-        {
-            fs::write(&temp_path, serialized.as_bytes())?;
-        }
+        let mut f = open_opts.open(&temp_path)?;
+        f.write_all(serialized.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
         fs::rename(&temp_path, path)?;
         Ok(())
     })();
@@ -138,14 +202,30 @@ pub fn save_profiles(path: &Path, profiles: &ProfilesFile) -> CliResult<()> {
     Ok(())
 }
 
-/// Load, mutate, and atomically save `profiles.json`.
+/// Load `profiles.json` under a shared cross-process lock (when a lock file exists).
+/// Returns an empty `ProfilesFile` if the file does not yet exist.
+pub fn load_profiles(path: &Path) -> CliResult<ProfilesFile> {
+    let _shared_lock = try_acquire_profiles_shared_lock(path);
+    load_profiles_unlocked(path)
+}
+
+/// Atomically persist `profiles.json` under an exclusive cross-process file lock
+/// with restrictive Unix permissions (`0700` dir, `0600` file).
+pub fn save_profiles(path: &Path, profiles: &ProfilesFile) -> CliResult<()> {
+    let _lock = acquire_profiles_exclusive_lock(path)?;
+    save_profiles_unlocked(path, profiles)
+}
+
+/// Load, mutate, and atomically save `profiles.json` under a single exclusive cross-process lock,
+/// preventing lost updates across concurrent CLI invocations or threads.
 pub fn update_profiles<T, F>(path: &Path, mutate: F) -> CliResult<T>
 where
     F: FnOnce(&mut ProfilesFile) -> CliResult<T>,
 {
-    let mut data = load_profiles(path)?;
+    let _lock = acquire_profiles_exclusive_lock(path)?;
+    let mut data = load_profiles_unlocked(path)?;
     let out = mutate(&mut data)?;
-    save_profiles(path, &data)?;
+    save_profiles_unlocked(path, &data)?;
     Ok(out)
 }
 

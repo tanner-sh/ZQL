@@ -10,7 +10,7 @@ use crate::{
             format_sub_tab_indexes, format_target_ddl_heading, format_uq_count,
         },
     },
-    runtime::{ensure_production_confirmation, run_on_tokio, update_weak},
+    runtime::{ensure_production_confirmation, run_on_tokio_result, update_weak},
     style::constraint_toggle_pill,
 };
 use gpui_kit::{
@@ -20,7 +20,7 @@ use gpui_kit::{
     component::{
         Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Editor, EditorState, Input, InputState},
+        input::{Editor, EditorState, Input, InputEvent, InputState},
         scroll::ScrollableElement as _,
     },
     div,
@@ -473,12 +473,14 @@ struct ColumnRowInputs {
     type_name: Entity<InputState>,
     default_value: Entity<InputState>,
     comment: Entity<InputState>,
+    _subs: Vec<Subscription>,
 }
 
 struct IndexRowInputs {
     id: usize,
     name: Entity<InputState>,
     columns_csv: Entity<InputState>,
+    _subs: Vec<Subscription>,
 }
 
 #[derive(Clone, Debug)]
@@ -514,8 +516,20 @@ pub struct TableDefinitionEditor {
     preview_statements: Vec<String>,
     stale_warning: Option<String>,
     error_message: Option<String>,
+    draft_revision: u64,
+    op_revision: u64,
     busy: bool,
     _subs: Vec<Subscription>,
+}
+
+/// Pure helper checking whether an async designer preview/execute callback is still current (P2-09).
+fn is_designer_op_current(
+    current_op_rev: u64,
+    req_op_rev: u64,
+    current_draft_rev: u64,
+    req_draft_rev: u64,
+) -> bool {
+    current_op_rev == req_op_rev && current_draft_rev == req_draft_rev
 }
 
 pub type TableDefinitionEditorView = TableDefinitionEditor;
@@ -557,6 +571,8 @@ impl TableDefinitionEditor {
             preview_statements: Vec::new(),
             stale_warning: None,
             error_message: None,
+            draft_revision: 0,
+            op_revision: 0,
             busy: false,
             _subs: vec![app_state_sub, lang_sub],
         };
@@ -620,6 +636,9 @@ impl TableDefinitionEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+        self.op_revision = self.op_revision.wrapping_add(1);
+        self.busy = false;
         self.draft = TableDesignDraft::from_object_detail(db_type, detail);
         self.foreign_keys = detail.foreign_keys.clone();
         self.preview_editor = None;
@@ -635,63 +654,112 @@ impl TableDefinitionEditor {
         self.draft.is_dirty()
     }
 
+    fn subscribe_input_live(
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(input, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change | InputEvent::Blur) {
+                this.draft_revision = this.draft_revision.wrapping_add(1);
+                this.sync_from_inputs(cx);
+                this.emit_dirty(cx);
+                cx.notify();
+            }
+        })
+    }
+
+    fn make_column_row_inputs(
+        col: &DraftColumnSpec,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ColumnRowInputs {
+        let id = col.id;
+        let name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(TableDesignerMsg::ColNamePlaceholder.get(locale))
+                .default_value(col.name.clone())
+        });
+        let type_name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(TableDesignerMsg::ColTypePlaceholder.get(locale))
+                .default_value(col.type_name.clone())
+        });
+        let default_value = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(TableDesignerMsg::ColDefaultPlaceholder.get(locale))
+                .default_value(col.default_value.clone().unwrap_or_default())
+        });
+        let comment_ph = if col.original_name.is_some() {
+            TableDesignerMsg::ColCommentExistingPlaceholder.get(locale)
+        } else {
+            TableDesignerMsg::ColCommentNewPlaceholder.get(locale)
+        };
+        let comment = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(comment_ph)
+                .default_value(col.comment_value.clone())
+        });
+        let subs = vec![
+            Self::subscribe_input_live(&name, window, cx),
+            Self::subscribe_input_live(&type_name, window, cx),
+            Self::subscribe_input_live(&default_value, window, cx),
+            Self::subscribe_input_live(&comment, window, cx),
+        ];
+        ColumnRowInputs {
+            id,
+            name,
+            type_name,
+            default_value,
+            comment,
+            _subs: subs,
+        }
+    }
+
+    fn make_index_row_inputs(
+        idx: &DraftIndexSpec,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> IndexRowInputs {
+        let id = idx.id;
+        let name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(TableDesignerMsg::IdxNamePlaceholder.get(locale))
+                .default_value(idx.name.clone())
+        });
+        let columns_csv = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(TableDesignerMsg::IdxColumnsPlaceholder.get(locale))
+                .default_value(idx.columns.join(", "))
+        });
+        let subs = vec![
+            Self::subscribe_input_live(&name, window, cx),
+            Self::subscribe_input_live(&columns_csv, window, cx),
+        ];
+        IndexRowInputs {
+            id,
+            name,
+            columns_csv,
+            _subs: subs,
+        }
+    }
+
     fn rebuild_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = self.app_state.read(cx).locale();
         self.col_inputs.clear();
-        for col in &self.draft.columns {
-            let id = col.id;
-            let name = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(TableDesignerMsg::ColNamePlaceholder.get(locale))
-                    .default_value(col.name.clone())
-            });
-            let type_name = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(TableDesignerMsg::ColTypePlaceholder.get(locale))
-                    .default_value(col.type_name.clone())
-            });
-            let default_value = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(TableDesignerMsg::ColDefaultPlaceholder.get(locale))
-                    .default_value(col.default_value.clone().unwrap_or_default())
-            });
-            let comment_ph = if col.original_name.is_some() {
-                TableDesignerMsg::ColCommentExistingPlaceholder.get(locale)
-            } else {
-                TableDesignerMsg::ColCommentNewPlaceholder.get(locale)
-            };
-            let comment = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(comment_ph)
-                    .default_value(col.comment_value.clone())
-            });
-            self.col_inputs.push(ColumnRowInputs {
-                id,
-                name,
-                type_name,
-                default_value,
-                comment,
-            });
+        let cols = self.draft.columns.clone();
+        for col in &cols {
+            self.col_inputs
+                .push(Self::make_column_row_inputs(col, locale, window, cx));
         }
 
         self.idx_inputs.clear();
-        for idx in &self.draft.indexes {
-            let id = idx.id;
-            let name = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(TableDesignerMsg::IdxNamePlaceholder.get(locale))
-                    .default_value(idx.name.clone())
-            });
-            let columns_csv = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(TableDesignerMsg::IdxColumnsPlaceholder.get(locale))
-                    .default_value(idx.columns.join(", "))
-            });
-            self.idx_inputs.push(IndexRowInputs {
-                id,
-                name,
-                columns_csv,
-            });
+        let idxs = self.draft.indexes.clone();
+        for idx in &idxs {
+            self.idx_inputs
+                .push(Self::make_index_row_inputs(idx, locale, window, cx));
         }
     }
 
@@ -734,35 +802,16 @@ impl TableDefinitionEditor {
     }
 
     fn add_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let locale = self.app_state.read(cx).locale();
         self.sync_from_inputs(cx);
         let id = self.draft.add_column();
-        if let Some(col) = self.draft.columns.iter().find(|c| c.id == id) {
-            let name = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(TableDesignerMsg::ColNamePlaceholder.get(locale))
-                    .default_value(col.name.clone())
-            });
-            let type_name = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(TableDesignerMsg::ColTypePlaceholder.get(locale))
-                    .default_value(col.type_name.clone())
-            });
-            let default_value = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(TableDesignerMsg::ColDefaultPlaceholder.get(locale))
-            });
-            let comment = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(TableDesignerMsg::ColCommentNewPlaceholder.get(locale))
-            });
-            self.col_inputs.push(ColumnRowInputs {
-                id,
-                name,
-                type_name,
-                default_value,
-                comment,
-            });
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+        if let Some(col) = self.draft.columns.iter().find(|c| c.id == id).cloned() {
+            self.col_inputs
+                .push(Self::make_column_row_inputs(&col, locale, window, cx));
         }
         self.active_sub_tab = DesignerSubTab::Columns;
         self.emit_dirty(cx);
@@ -770,43 +819,42 @@ impl TableDefinitionEditor {
     }
 
     fn drop_column(&mut self, id: usize, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         self.sync_from_inputs(cx);
         self.draft.drop_column(id);
         self.col_inputs.retain(|i| i.id != id);
+        self.draft_revision = self.draft_revision.wrapping_add(1);
         self.emit_dirty(cx);
         cx.notify();
     }
 
     fn move_column(&mut self, idx: usize, delta: isize, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         self.sync_from_inputs(cx);
         if self.draft.move_column(idx, delta) {
             let target = (idx as isize + delta) as usize;
             self.col_inputs.swap(idx, target);
+            self.draft_revision = self.draft_revision.wrapping_add(1);
             self.emit_dirty(cx);
             cx.notify();
         }
     }
 
     fn add_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let locale = self.app_state.read(cx).locale();
         self.sync_from_inputs(cx);
         let id = self.draft.add_index();
-        if let Some(idx) = self.draft.indexes.iter().find(|i| i.id == id) {
-            let name = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(TableDesignerMsg::IdxNamePlaceholder.get(locale))
-                    .default_value(idx.name.clone())
-            });
-            let columns_csv = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(TableDesignerMsg::IdxColumnsPlaceholder.get(locale))
-                    .default_value(idx.columns.join(", "))
-            });
-            self.idx_inputs.push(IndexRowInputs {
-                id,
-                name,
-                columns_csv,
-            });
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+        if let Some(idx) = self.draft.indexes.iter().find(|i| i.id == id).cloned() {
+            self.idx_inputs
+                .push(Self::make_index_row_inputs(&idx, locale, window, cx));
         }
         self.active_sub_tab = DesignerSubTab::Indexes;
         self.emit_dirty(cx);
@@ -814,18 +862,28 @@ impl TableDefinitionEditor {
     }
 
     fn drop_index(&mut self, id: usize, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         self.sync_from_inputs(cx);
         self.draft.drop_index(id);
         self.idx_inputs.retain(|i| i.id != id);
+        self.draft_revision = self.draft_revision.wrapping_add(1);
         self.emit_dirty(cx);
         cx.notify();
     }
 
     fn preview_ddl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         self.sync_from_inputs(cx);
         self.emit_dirty(cx);
         self.active_sub_tab = DesignerSubTab::DiffDdl;
         let req = self.draft.to_request(None);
+        let req_draft_rev = self.draft_revision;
+        self.op_revision = self.op_revision.wrapping_add(1);
+        let op_rev = self.op_revision;
         self.busy = true;
         self.error_message = None;
         self.stale_warning = None;
@@ -836,9 +894,19 @@ impl TableDefinitionEditor {
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move { engine.design.preview_design(conn_id, &req).await }).await;
+            let res = run_on_tokio_result(async move {
+                engine.design.preview_design(conn_id, &req).await
+            })
+            .await;
             update_weak(&weak, cx, |this, window, cx| {
+                if this.op_revision != op_rev {
+                    return;
+                }
                 this.busy = false;
+                if !is_designer_op_current(this.op_revision, op_rev, this.draft_revision, req_draft_rev) {
+                    cx.notify();
+                    return;
+                }
                 match res {
                     Ok(resp) => {
                         let loc = this.app_state.read(cx).locale();
@@ -877,8 +945,13 @@ impl TableDefinitionEditor {
     }
 
     fn execute_design(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         self.sync_from_inputs(cx);
         let mut req = self.draft.to_request(None);
+        self.op_revision = self.op_revision.wrapping_add(1);
+        let op_rev = self.op_revision;
         self.busy = true;
         self.error_message = None;
         self.stale_warning = None;
@@ -909,20 +982,25 @@ impl TableDefinitionEditor {
                 Ok(c) => c,
                 Err(_) => {
                     update_weak(&weak, cx, |this, _, cx| {
-                        this.busy = false;
-                        cx.notify();
+                        if this.op_revision == op_rev {
+                            this.busy = false;
+                            cx.notify();
+                        }
                     });
                     return;
                 }
             };
             req.production_confirmation = prod_confirm;
 
-            let res = run_on_tokio(async move {
+            let res = run_on_tokio_result(async move {
                 engine.design.execute_design(conn_id, &req, "desktop").await
             })
             .await;
 
             update_weak(&weak, cx, |this, _, cx| {
+                if this.op_revision != op_rev {
+                    return;
+                }
                 this.busy = false;
                 match res {
                     Ok(resp) => {
@@ -978,6 +1056,7 @@ impl Render for TableDefinitionEditor {
         let diff_lines = self.draft.compute_structural_diff_for(locale);
         let diff_count = diff_lines.len();
         let active_sub = self.active_sub_tab;
+        let is_busy = self.busy;
 
         // Compact single-row sub-view navigation + contextual actions (eliminates 3-toolbar stacking)
         let w_cols = cx.weak_entity();
@@ -1115,16 +1194,22 @@ impl Render for TableDefinitionEditor {
                             .child(
                                 zql_icon_button(("td-up", col_id), IconName::ChevronUp)
                                     .tooltip(TableDesignerMsg::MoveColUpTooltip.get(locale))
-                                    .disabled(idx == 0)
+                                    .disabled(is_busy || idx == 0)
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.busy {
+                                            return;
+                                        }
                                         this.move_column(idx, -1, cx);
                                     })),
                             )
                             .child(
                                 zql_icon_button(("td-dn", col_id), IconName::ChevronDown)
                                     .tooltip(TableDesignerMsg::MoveColDownTooltip.get(locale))
-                                    .disabled(idx + 1 >= col_count)
+                                    .disabled(is_busy || idx + 1 >= col_count)
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.busy {
+                                            return;
+                                        }
                                         this.move_column(idx, 1, cx);
                                     })),
                             ),
@@ -1152,11 +1237,14 @@ impl Render for TableDefinitionEditor {
                                 Some(IconName::Key),
                                 "PK",
                                 is_pk,
-                                false,
+                                is_busy,
                                 tokens.warning,
                                 &tokens,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.busy {
+                                    return;
+                                }
                                 this.sync_from_inputs(cx);
                                 if let Some(c) =
                                     this.draft.columns.iter_mut().find(|c| c.id == col_id)
@@ -1166,6 +1254,7 @@ impl Render for TableDefinitionEditor {
                                         c.nullable = false;
                                     }
                                 }
+                                this.draft_revision = this.draft_revision.wrapping_add(1);
                                 this.emit_dirty(cx);
                                 cx.notify();
                             })),
@@ -1182,12 +1271,12 @@ impl Render for TableDefinitionEditor {
                                     TableDesignerMsg::ToggleNotNull.get(locale)
                                 },
                                 !is_nullable,
-                                is_pk,
+                                is_pk || is_busy,
                                 tokens.danger,
                                 &tokens,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if is_pk {
+                                if is_pk || this.busy {
                                     return;
                                 }
                                 this.sync_from_inputs(cx);
@@ -1196,6 +1285,7 @@ impl Render for TableDefinitionEditor {
                                 {
                                     c.nullable = !c.nullable;
                                 }
+                                this.draft_revision = this.draft_revision.wrapping_add(1);
                                 this.emit_dirty(cx);
                                 cx.notify();
                             })),
@@ -1208,17 +1298,21 @@ impl Render for TableDefinitionEditor {
                                 None,
                                 TableDesignerMsg::ToggleAutoInc.get(locale),
                                 is_ai,
-                                false,
+                                is_busy,
                                 tokens.object_matview,
                                 &tokens,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.busy {
+                                    return;
+                                }
                                 this.sync_from_inputs(cx);
                                 if let Some(c) =
                                     this.draft.columns.iter_mut().find(|c| c.id == col_id)
                                 {
                                     c.auto_increment = !c.auto_increment;
                                 }
+                                this.draft_revision = this.draft_revision.wrapping_add(1);
                                 this.emit_dirty(cx);
                                 cx.notify();
                             })),
@@ -1246,7 +1340,11 @@ impl Render for TableDefinitionEditor {
                     div().w(px(32.0)).flex_shrink_0().child(
                         zql_icon_button(("td-drop-col", col_id), IconName::Trash)
                             .tooltip(TableDesignerMsg::DeleteColTooltip.get(locale))
+                            .disabled(is_busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.busy {
+                                    return;
+                                }
                                 this.drop_column(col_id, cx);
                             })),
                     ),
@@ -1345,6 +1443,7 @@ impl Render for TableDefinitionEditor {
                         DropdownSelect::new(("td-idx-type-select", idx_id))
                             .sm()
                             .full_width()
+                            .disabled(is_busy)
                             .locale(locale)
                             .item(
                                 DropdownOption::new(
@@ -1354,12 +1453,16 @@ impl Render for TableDefinitionEditor {
                                 .selected(!is_unique)
                                 .on_select(move |_, cx| {
                                     let _ = w_norm.update(cx, |this, cx| {
+                                        if this.busy {
+                                            return;
+                                        }
                                         this.sync_from_inputs(cx);
                                         if let Some(i) =
                                             this.draft.indexes.iter_mut().find(|i| i.id == idx_id)
                                         {
                                             i.unique = false;
                                         }
+                                        this.draft_revision = this.draft_revision.wrapping_add(1);
                                         this.emit_dirty(cx);
                                         cx.notify();
                                     });
@@ -1374,12 +1477,16 @@ impl Render for TableDefinitionEditor {
                                 .tone(DropdownTone::Tinted(tokens.object_routine))
                                 .on_select(move |_, cx| {
                                     let _ = w_uniq.update(cx, |this, cx| {
+                                        if this.busy {
+                                            return;
+                                        }
                                         this.sync_from_inputs(cx);
                                         if let Some(i) =
                                             this.draft.indexes.iter_mut().find(|i| i.id == idx_id)
                                         {
                                             i.unique = true;
                                         }
+                                        this.draft_revision = this.draft_revision.wrapping_add(1);
                                         this.emit_dirty(cx);
                                         cx.notify();
                                     });
@@ -1397,7 +1504,11 @@ impl Render for TableDefinitionEditor {
                     div().w(px(32.0)).flex_shrink_0().child(
                         zql_icon_button(("td-drop-idx", idx_id), IconName::Trash)
                             .tooltip(TableDesignerMsg::DeleteIdxTooltip.get(locale))
+                            .disabled(is_busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.busy {
+                                    return;
+                                }
                                 this.drop_index(idx_id, cx);
                             })),
                     ),
@@ -1805,7 +1916,10 @@ impl Render for TableDefinitionEditor {
                                     .ghost()
                                     .small()
                                     .label(TableDesignerMsg::BtnResetDraft.get(locale))
+                                    .disabled(self.busy)
                                     .on_click(cx.listener(|this, _, window, cx| {
+                                        this.draft_revision = this.draft_revision.wrapping_add(1);
+                                        this.op_revision = this.op_revision.wrapping_add(1);
                                         this.draft.reset();
                                         this.rebuild_inputs(window, cx);
                                         this.preview_editor = None;
@@ -1901,16 +2015,25 @@ impl Render for TableDefinitionEditor {
                         .child(inline_feedback_banner(false, err, &tokens)),
                 )
             })
-            // Focused single sub-view body
+            // Focused single sub-view body (both vertical and horizontal scrollbars so narrow
+            // windows never clip trailing comment inputs or Delete buttons — P2-09).
             .child(
                 div()
                     .id("td-scroll-body")
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
-                    .overflow_y_scrollbar()
+                    .overflow_scrollbar()
                     .pb(px(SPACE_XL))
                     .child(
                         div()
+                            .w_full()
+                            .when(active_sub == DesignerSubTab::Columns, |d| {
+                                d.min_w(px(if show_comments { 960.0 } else { 780.0 }))
+                            })
+                            .when(active_sub == DesignerSubTab::Indexes, |d| {
+                                d.min_w(px(640.0))
+                            })
                             .text_size(px(FONT_MD))
                             .flex()
                             .flex_col()
@@ -2023,5 +2146,12 @@ mod tests {
 
         draft.drop_index(idx_id);
         assert!(draft.indexes.is_empty());
+    }
+
+    #[test]
+    fn p2_09_designer_revision_guard_rejects_stale_preview_after_edit_or_reset() {
+        assert!(is_designer_op_current(1, 1, 5, 5));
+        assert!(!is_designer_op_current(2, 1, 5, 5));
+        assert!(!is_designer_op_current(1, 1, 6, 5));
     }
 }

@@ -1,15 +1,18 @@
 use crate::drivers::{
     AgentRoutineInvokeParams, AgentRoutineParam, uses_postgres_wire_protocol,
 };
+use crate::i18n::ops::{
+    format_invalid_mssql_param_name, format_invalid_routine_identifier,
+};
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
 use crate::schema_objects::introspect_routine_params_on_session;
 use crate::sql::SqlExecutionRegistry;
 use zql_core::{
     CellValue, DbType, ExecutionGuard, ExtraResultSet, RoutineParameterMeta, RoutineParameterMode,
-    SchemaObjectKind, SqlResult, StatementKind, ZqlResult,
+    SchemaObjectKind, SqlResult, StatementKind, ZqlError, ZqlResult,
 };
-use zql_dialects::DialectRegistry;
+use zql_dialects::{DatabaseDialect, DialectRegistry};
 use zql_store::{NewAuditEvent, Store};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -100,7 +103,12 @@ impl RoutineInvocationService {
             true,
         )?;
         let dialect = self.dialects.dialect_for(profile.db_type, &profile.jdbc_url);
-        let qualified = dialect.qualified_name(req.schema_name.as_deref(), &req.name);
+        // Validate routine & schema identifier segments upfront for both Agent RPC and Native paths (P0-09)
+        let (validated_schema, validated_name, qualified) = validate_and_qualify_routine_name(
+            dialect.as_ref(),
+            req.schema_name.as_deref(),
+            &req.name,
+        )?;
         let numbered = uses_postgres_wire_protocol(profile.db_type, &profile.jdbc_url);
         let is_mysql_family = profile.db_type.is_mysql_compatible();
         let actor = req.actor.as_deref().unwrap_or("desktop");
@@ -130,7 +138,7 @@ impl RoutineInvocationService {
 
         let mut pooled = self.pools.borrow(profile.id).await?;
         self.pools.ensure_current(&profile)?;
-        let orig_ns = pooled.select_namespace(req.schema_name.as_deref().map(str::trim)).await?;
+        let orig_ns = pooled.select_namespace(validated_schema.as_deref()).await?;
         // Clear any stale session warnings/notices before executing this routine
         pooled.session().clear_session_warnings().await;
 
@@ -139,8 +147,8 @@ impl RoutineInvocationService {
             pooled.session(),
             dialect.as_ref(),
             req.kind,
-            req.schema_name.as_deref(),
-            &req.name,
+            validated_schema.as_deref(),
+            &validated_name,
         )
         .await
         .unwrap_or_default();
@@ -150,8 +158,8 @@ impl RoutineInvocationService {
         let agent_params = build_agent_routine_params(req, &param_metas);
         let agent_req = AgentRoutineInvokeParams {
             kind: req.kind,
-            schema_name: req.schema_name.clone(),
-            name: req.name.clone(),
+            schema_name: validated_schema.clone(),
+            name: validated_name.clone(),
             params: agent_params,
             max_rows: 5000,
             timeout_secs: timeout,
@@ -239,7 +247,14 @@ impl RoutineInvocationService {
                 .any(|p| matches!(p.mode, RoutineParamMode::Out | RoutineParamMode::InOut))
         {
             let (batch_sql, batch_binds, out_names) =
-                build_mssql_proc_output_batch(&qualified, &req.params, &param_metas);
+                match build_mssql_proc_output_batch(&qualified, &req.params, &param_metas) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        pooled.restore_namespace(orig_ns.as_deref()).await;
+                        drop(lease);
+                        return Err(err);
+                    }
+                };
             bind_vals = batch_binds;
             mssql_out_names = out_names;
             batch_sql
@@ -319,7 +334,14 @@ impl RoutineInvocationService {
                 .execute_update(&set_sql, &set_binds, 10, cancel.clone())
                 .await
             {
-                pooled.restore_namespace(orig_ns.as_deref()).await;
+                if matches!(
+                    err.code,
+                    zql_core::ErrorCode::SqlCancelled | zql_core::ErrorCode::SqlTimeout
+                ) {
+                    pooled.mark_broken();
+                } else {
+                    pooled.restore_namespace(orig_ns.as_deref()).await;
+                }
                 drop(lease);
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 self.record_failure(
@@ -623,6 +645,202 @@ fn build_agent_routine_params(
     out
 }
 
+/// Parse and validate dot-separated SQL identifier segments (mirroring `JdbcSessionManager`
+/// defense-in-depth for external agents and native SQL generation, P0-09).
+fn parse_routine_identifier_segments(raw: &str, max_segments: usize) -> ZqlResult<Vec<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ZqlError::bad_request(format_invalid_routine_identifier(
+            "empty identifier",
+        )));
+    }
+    if trimmed.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err(ZqlError::bad_request(format_invalid_routine_identifier(
+            "control characters are forbidden",
+        )));
+    }
+
+    let mut segments = Vec::new();
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            return Err(ZqlError::bad_request(format_invalid_routine_identifier(
+                "trailing separator",
+            )));
+        }
+
+        let seg = if bytes[i] == b'"' {
+            i += 1;
+            let mut sb = String::new();
+            let mut closed = false;
+            while let Some(c) = trimmed[i..].chars().next() {
+                i += c.len_utf8();
+                if c == '"' {
+                    if i < len && bytes[i] == b'"' {
+                        sb.push('"');
+                        i += 1;
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    sb.push(c);
+                }
+            }
+            if !closed {
+                return Err(ZqlError::bad_request(format_invalid_routine_identifier(
+                    "unclosed double quote",
+                )));
+            }
+            if sb.trim().is_empty() {
+                return Err(ZqlError::bad_request(format_invalid_routine_identifier(
+                    "empty quoted identifier segment",
+                )));
+            }
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < len {
+                if bytes[i] == b'.' {
+                    i += 1;
+                    if i >= len {
+                        return Err(ZqlError::bad_request(format_invalid_routine_identifier(
+                            "trailing separator",
+                        )));
+                    }
+                } else {
+                    return Err(ZqlError::bad_request(format_invalid_routine_identifier(
+                        "unexpected trailing characters after quoted identifier",
+                    )));
+                }
+            }
+            sb
+        } else {
+            let start = i;
+            while i < len && bytes[i] != b'.' {
+                i += trimmed[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            let raw_seg = trimmed[start..i].trim();
+            if raw_seg.is_empty() {
+                return Err(ZqlError::bad_request(format_invalid_routine_identifier(
+                    "empty identifier segment",
+                )));
+            }
+            if !raw_seg
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '#'))
+            {
+                return Err(ZqlError::bad_request(format_invalid_routine_identifier(
+                    "illegal character in unquoted identifier segment",
+                )));
+            }
+            if i < len && bytes[i] == b'.' {
+                i += 1;
+                if i >= len {
+                    return Err(ZqlError::bad_request(format_invalid_routine_identifier(
+                        "trailing separator",
+                    )));
+                }
+            }
+            raw_seg.to_string()
+        };
+
+        segments.push(seg);
+        if segments.len() > max_segments {
+            return Err(ZqlError::bad_request(format_invalid_routine_identifier(
+                "too many identifier segments",
+            )));
+        }
+    }
+
+    if segments.is_empty() {
+        return Err(ZqlError::bad_request(format_invalid_routine_identifier(
+            "empty identifier",
+        )));
+    }
+    Ok(segments)
+}
+
+pub(crate) fn validate_and_qualify_routine_name(
+    dialect: &dyn DatabaseDialect,
+    schema_name: Option<&str>,
+    routine_name: &str,
+) -> ZqlResult<(Option<String>, String, String)> {
+    let routine_segments = parse_routine_identifier_segments(routine_name, 3)?;
+    let validated_schema = match schema_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sc) => {
+            let segs = parse_routine_identifier_segments(sc, 1)?;
+            Some(segs.into_iter().next().unwrap_or_default())
+        }
+        None => None,
+    };
+
+    let mut all_segments: Vec<String> = Vec::with_capacity(3);
+    if let Some(ref sc) = validated_schema {
+        if routine_segments.len() >= 2 && routine_segments[0].eq_ignore_ascii_case(sc) {
+            all_segments.extend(routine_segments.iter().cloned());
+        } else {
+            all_segments.push(sc.clone());
+            all_segments.extend(routine_segments.iter().cloned());
+        }
+    } else {
+        all_segments.extend(routine_segments.iter().cloned());
+    }
+
+    if all_segments.is_empty() || all_segments.len() > 3 {
+        return Err(ZqlError::bad_request(format_invalid_routine_identifier(
+            "expected 1..=3 identifier segments",
+        )));
+    }
+
+    let qualified = all_segments
+        .iter()
+        .map(|s| dialect.quote_identifier(s))
+        .collect::<Vec<_>>()
+        .join(".");
+    let canonical_name = routine_segments
+        .iter()
+        .map(|s| {
+            if s.chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '#'))
+            {
+                s.clone()
+            } else {
+                format!("\"{}\"", s.replace('"', "\"\""))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".");
+    Ok((validated_schema, canonical_name, qualified))
+}
+
+/// Strict T-SQL parameter identifier validation (P0-09):
+/// strips at most one leading `@` and validates that the identifier strictly matches
+/// `[A-Za-z_][A-Za-z0-9_]*`. Rejects any injection payload with 400 Bad Request.
+pub(crate) fn validate_mssql_param_name(raw: &str) -> ZqlResult<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let ident = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    let mut chars = ident.chars();
+    let Some(first) = chars.next() else {
+        return Err(ZqlError::bad_request(format_invalid_mssql_param_name(trimmed)));
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(ZqlError::bad_request(format_invalid_mssql_param_name(trimmed)));
+    }
+    Ok(Some(format!("@{ident}")))
+}
+
 fn sanitize_mssql_declare_type(raw: Option<&str>) -> String {
     let Some(t) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return "NVARCHAR(MAX)".into();
@@ -634,13 +852,31 @@ fn sanitize_mssql_declare_type(raw: Option<&str>) -> String {
         | "datetime" | "datetime2" | "smalldatetime" | "time" | "datetimeoffset"
         | "uniqueidentifier" | "money" | "smallmoney" | "xml" | "sql_variant" => t.to_string(),
         "decimal" | "numeric" => "DECIMAL(38,10)".into(),
-        _ if t
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '(' | ')' | ',' | ' ')) =>
-        {
-            t.to_string()
+        _ => {
+            // Strictly allow only `<ident>` or `<ident>(<digits|max>[, <digits>])` to prevent
+            // second-order T-SQL injection via metadata type strings.
+            if let Some((base, rest)) = t.split_once('(')
+                && let Some(inner) = rest.strip_suffix(')')
+                && !base.is_empty()
+                && base.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                let args: Vec<&str> = inner.split(',').map(str::trim).collect();
+                let args_ok = match args.as_slice() {
+                    [a] => a.eq_ignore_ascii_case("max") || (!a.is_empty() && a.bytes().all(|b| b.is_ascii_digit())),
+                    [a, b] => {
+                        !a.is_empty()
+                            && a.bytes().all(|ch| ch.is_ascii_digit())
+                            && !b.is_empty()
+                            && b.bytes().all(|ch| ch.is_ascii_digit())
+                    }
+                    _ => false,
+                };
+                if args_ok {
+                    return format!("{base}({})", args.join(","));
+                }
+            }
+            "NVARCHAR(MAX)".into()
         }
-        _ => "NVARCHAR(MAX)".into(),
     }
 }
 
@@ -650,7 +886,7 @@ pub(crate) fn build_mssql_proc_output_batch(
     qualified: &str,
     params: &[RoutineParamInput],
     metas: &[RoutineParameterMeta],
-) -> (String, Vec<CellValue>, Vec<String>) {
+) -> ZqlResult<(String, Vec<CellValue>, Vec<String>)> {
     let mut decls = Vec::new();
     let mut exec_args = Vec::new();
     let mut select_cols = Vec::new();
@@ -673,21 +909,7 @@ pub(crate) fn build_mssql_proc_output_batch(
             .or_else(|| non_return_metas.get(idx))
             .copied();
 
-        let param_ident = {
-            let trimmed = p.name.trim();
-            if trimmed.is_empty() {
-                None
-            } else if trimmed.starts_with('@') {
-                Some(trimmed.to_string())
-            } else if trimmed
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                Some(format!("@{trimmed}"))
-            } else {
-                None
-            }
-        };
+        let param_ident = validate_mssql_param_name(&p.name)?;
 
         match p.mode {
             RoutineParamMode::In => {
@@ -708,7 +930,7 @@ pub(crate) fn build_mssql_proc_output_batch(
                 } else {
                     exec_args.push(format!("{var} OUTPUT"));
                 }
-                let alias = p.name.trim_start_matches('@').replace(']', "]]");
+                let alias = p.name.trim().trim_start_matches('@').replace(']', "]]");
                 select_cols.push(format!("{var} AS [{alias}]"));
                 out_names.push(p.name.clone());
             }
@@ -721,7 +943,7 @@ pub(crate) fn build_mssql_proc_output_batch(
                 } else {
                     exec_args.push(format!("{var} OUTPUT"));
                 }
-                let alias = p.name.trim_start_matches('@').replace(']', "]]");
+                let alias = p.name.trim().trim_start_matches('@').replace(']', "]]");
                 select_cols.push(format!("{var} AS [{alias}]"));
                 out_names.push(p.name.clone());
             }
@@ -740,7 +962,7 @@ pub(crate) fn build_mssql_proc_output_batch(
     if !select_cols.is_empty() {
         script.push_str(&format!("\nSELECT {};", select_cols.join(", ")));
     }
-    (script, binds, out_names)
+    Ok((script, binds, out_names))
 }
 
 #[cfg(test)]
@@ -799,7 +1021,7 @@ mod tests {
             },
         ];
         let (sql, binds, out_names) =
-            build_mssql_proc_output_batch("[dbo].[sp_calc]", &params, &metas);
+            build_mssql_proc_output_batch("[dbo].[sp_calc]", &params, &metas).unwrap();
         assert!(sql.contains("DECLARE @_zql_out_1 int = ?;"), "sql={sql}");
         assert!(sql.contains("DECLARE @_zql_out_2 nvarchar(MAX);"), "sql={sql}");
         assert!(
@@ -812,5 +1034,53 @@ mod tests {
         );
         assert_eq!(binds, vec![CellValue::Int(7), CellValue::Int(10)]);
         assert_eq!(out_names, vec!["p_total", "@p_msg"]);
+    }
+
+    #[test]
+    fn rejects_mssql_param_name_injection_and_validates_routine_identifiers() {
+        // P0-09: `@`-prefixed injection payloads must be rejected with 400 Bad Request
+        for bad_name in [
+            "@a = 1; DELETE FROM dbo.orders; --",
+            "@a; DROP TABLE dbo.users",
+            "@@version",
+            "@",
+            "@1bad",
+            "a b",
+            "p_id; SELECT 1",
+        ] {
+            let params = vec![
+                RoutineParamInput {
+                    name: bad_name.into(),
+                    mode: RoutineParamMode::In,
+                    value: CellValue::Int(1),
+                },
+                RoutineParamInput {
+                    name: "@p_out".into(),
+                    mode: RoutineParamMode::Out,
+                    value: CellValue::Null,
+                },
+            ];
+            let err = build_mssql_proc_output_batch("[dbo].[sp_calc]", &params, &[]).unwrap_err();
+            assert_eq!(err.code, zql_core::ErrorCode::BadRequest, "bad_name={bad_name}");
+        }
+
+        // Second-order metadata declare type injection falls back safely
+        assert_eq!(sanitize_mssql_declare_type(Some("nvarchar(128)")), "nvarchar(128)");
+        assert_eq!(sanitize_mssql_declare_type(Some("decimal(18, 4)")), "decimal(18,4)");
+        assert_eq!(sanitize_mssql_declare_type(Some("int EXEC sp_evil")), "NVARCHAR(MAX)");
+        assert_eq!(sanitize_mssql_declare_type(Some("int) SELECT 1; --")), "NVARCHAR(MAX)");
+
+        // Defense-in-depth routine & schema identifier segment validation (P0-09)
+        let reg = DialectRegistry::new();
+        let ora = reg.dialect_for(DbType::Oracle, "");
+        let (sc, nm, qual) = validate_and_qualify_routine_name(ora.as_ref(), Some("HR"), "PKG.SP_CALC").unwrap();
+        assert_eq!(sc.as_deref(), Some("HR"));
+        assert_eq!(nm, "PKG.SP_CALC");
+        assert_eq!(qual, "\"HR\".\"PKG\".\"SP_CALC\"");
+
+        assert!(validate_and_qualify_routine_name(ora.as_ref(), Some("HR"), "SP_DEMO()); DELETE FROM t; --").is_err());
+        assert!(validate_and_qualify_routine_name(ora.as_ref(), Some("HR; DROP TABLE x"), "SP_DEMO").is_err());
+        assert!(validate_and_qualify_routine_name(ora.as_ref(), None, "a.b.c.d").is_err());
+        assert!(validate_and_qualify_routine_name(ora.as_ref(), None, "\"unclosed").is_err());
     }
 }

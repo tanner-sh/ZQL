@@ -86,6 +86,29 @@ zql_core::define_messages! {
             "完整查詢上限 100,000 列",
             "Full query limit: 100,000 rows"
         ),
+        TargetTableRequired => (
+            "SQL INSERT 导出请先填写目标表名",
+            "SQL INSERT 匯出請先填寫目標資料表名稱",
+            "Please enter a target table name for SQL INSERT export"
+        ),
+        RunningBatchExport => (
+            "正在后台写入导出文件...",
+            "正在背景寫入匯出檔案...",
+            "Writing export file in background..."
+        ),
+        AwaitingSavePath => (
+            "正在等待选择保存路径...",
+            "正在等待選擇儲存路徑...",
+            "Choosing save destination..."
+        ),
+        CancelExport => ("取消导出", "取消匯出", "Cancel Export"),
+        CancellingExport => ("正在取消...", "正在取消...", "Cancelling..."),
+        ExportCancelled => ("已取消导出", "已取消匯出", "Export cancelled"),
+        SqlTruncatedCellsBlocked => (
+            "当前结果集包含被截断的超长单元格，已拦截 SQL INSERT 导出以防写入残缺数据。请改用完整查询导出或其他格式。",
+            "目前結果集包含被截斷的超長儲存格，已攔截 SQL INSERT 匯出以防寫入殘缺資料。請改用完整查詢匯出或其他格式。",
+            "Result set contains truncated cells; SQL INSERT export is blocked to prevent partial data writes. Use full-query export or another format."
+        ),
     }
 }
 
@@ -181,4 +204,20 @@ pub fn format_footer_loaded_batch(row_count: usize, locale: Locale) -> String {
             en_plural(row_count, "row", "rows"),
         ),
     }
+}
+
+/// Detect whether a localized/English driver warning string indicates cell/LOB truncation.
+pub fn warning_mentions_cell_truncation(warning: &str) -> bool {
+    let low = warning.to_ascii_lowercase();
+    (low.contains("truncat")
+        && (low.contains("cell")
+            || low.contains("lob")
+            || low.contains("clob")
+            || low.contains("blob")
+            || low.contains("column")
+            || low.contains("value")
+            || low.contains("buffer")))
+        || (warning.contains("截断")
+            && (warning.contains("单元格") || warning.contains("缓冲区") || warning.contains("超长")))
+        || (warning.contains("截斷") && (warning.contains("儲存格") || warning.contains("緩衝區")))
 }

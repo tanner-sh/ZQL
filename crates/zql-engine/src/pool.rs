@@ -1,5 +1,6 @@
 use crate::drivers::{
-    open_session, parse_endpoint, rewrite_url_for_tunnel, ConnectParams, DbSession,
+    open_session, parse_endpoint, rewrite_url_for_tunnel, sanitize_jdbc_url_for_display,
+    ConnectParams, DbSession,
 };
 use crate::i18n::drivers::{
     DriverMsg, format_max_active_pools_reached, format_pool_exhausted,
@@ -685,7 +686,9 @@ pub async fn build_connect_params(
 
     if profile.ssh.enabled {
         let ep = parse_endpoint(profile.db_type, &profile.jdbc_url).ok_or_else(|| {
-            ZqlError::bad_request(format_ssh_tunnel_parse_url_failed(&profile.jdbc_url))
+            ZqlError::bad_request(format_ssh_tunnel_parse_url_failed(
+                &sanitize_jdbc_url_for_display(&profile.jdbc_url),
+            ))
         })?;
         let ssh_cfg = SshTunnelConfig {
             enabled: true,
@@ -715,6 +718,7 @@ pub async fn build_connect_params(
             connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS,
             driver_mode: profile.driver_mode,
             drivers_dir,
+            readonly: profile.readonly,
         },
         tunnel,
     ))

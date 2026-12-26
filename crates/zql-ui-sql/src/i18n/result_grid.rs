@@ -185,6 +185,35 @@ zql_core::define_messages! {
         FilterLogicOr => ("逻辑: OR", "邏輯: OR", "Logic: OR"),
         FilterAddRule => ("添加条件", "新增條件", "Add Filter"),
         FilterClearAll => ("清空全部", "清除全部", "Clear All"),
+
+        // Inline edit guardrails & commit preview modal
+        NotNullCannotSetNull => (
+            "该列为 NOT NULL，无法设为 NULL",
+            "此欄位為 NOT NULL，無法設為 NULL",
+            "Column is NOT NULL and cannot be set to NULL"
+        ),
+        OracleEmptyStringHint => (
+            "提示：Oracle / OceanBase Oracle 会将空字符串 \"\" 视为 NULL",
+            "提示：Oracle / OceanBase Oracle 會將空字串 \"\" 視為 NULL",
+            "Note: Oracle / OceanBase Oracle treats empty string \"\" as NULL"
+        ),
+        OracleEmptyStringNotNullError => (
+            "Oracle 会将空字符串 \"\" 视为 NULL，无法写入 NOT NULL 列",
+            "Oracle 會將空字串 \"\" 視為 NULL，無法寫入 NOT NULL 欄位",
+            "Oracle treats empty string \"\" as NULL, which violates NOT NULL"
+        ),
+        CommitPreviewTitle => (
+            "确认提交 SQL 预览",
+            "確認提交 SQL 預覽",
+            "Review SQL Before Commit"
+        ),
+        CommitPreviewLoading => (
+            "正在生成变更 SQL 预览...",
+            "正在產生變更 SQL 預覽...",
+            "Generating SQL change preview..."
+        ),
+        CommitPreviewConfirm => ("确认提交", "確認提交", "Confirm Commit"),
+        CommitPreviewCancel => ("取消", "取消", "Cancel"),
     }
 }
 
@@ -601,5 +630,35 @@ pub fn format_elapsed_ms_badge(elapsed_ms: u64, locale: Locale) -> String {
         Locale::ZhCn => format!("耗时 {elapsed_ms} ms"),
         Locale::ZhTw => format!("耗時 {elapsed_ms} ms"),
         Locale::En => format!("Elapsed {elapsed_ms} ms"),
+    }
+}
+
+pub fn format_commit_preview_summary(update_count: usize, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("即将提交以下 {update_count} 条 UPDATE 语句，请核对后确认："),
+        Locale::ZhTw => format!("即將提交以下 {update_count} 筆 UPDATE 陳述式，請核對後確認："),
+        Locale::En => format!(
+            "About to execute {update_count} UPDATE {}. Review before committing:",
+            en_plural(update_count, "statement", "statements"),
+        ),
+    }
+}
+
+pub fn format_commit_preview_failed(err: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("生成 SQL 预览失败: {err}"),
+        Locale::ZhTw => format!("產生 SQL 預覽失敗: {err}"),
+        Locale::En => format!("Failed to generate SQL preview: {err}"),
+    }
+}
+
+pub fn format_tab_result_status(rows: usize, elapsed_ms: u64, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("结果集 · {rows} 行 · {elapsed_ms} ms"),
+        Locale::ZhTw => format!("結果集 · {rows} 列 · {elapsed_ms} ms"),
+        Locale::En => format!(
+            "Result · {rows} {} · {elapsed_ms} ms",
+            en_plural(rows, "row", "rows"),
+        ),
     }
 }

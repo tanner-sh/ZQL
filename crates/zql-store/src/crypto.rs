@@ -38,8 +38,17 @@ pub struct MasterKeyAdoptReport {
     pub replaced_existing_file: bool,
 }
 
-/// AES-256-GCM + HMAC-SHA256 service backed by a 32-byte key derived via `SHA-256(master_key_material)`.
+/// AES-256-GCM + domain-separated HMAC-SHA256 service backed by a 32-byte master key
+/// derived via `SHA-256(master_key_material)`.
 /// Holds a pre-expanded `Aes256Gcm` cipher schedule so hot encrypt/decrypt paths never re-expand round keys.
+///
+/// Compatibility invariant:
+/// - `self.key` (`SHA-256(master_key_material)`) is preserved unchanged for AES-256-GCM
+///   encryption/decryption of persisted database secrets (`db_connection`, `storage_profile`)
+///   and for `key_bytes()` compatibility with existing callers/fingerprints.
+/// - Domain-separated subkeys (`derive_subkey`, `row_locator_key`, `table_cursor_key`,
+///   `sign_for_domain`) derive independent 32-byte keys via `HMAC-SHA256(self.key, domain)`
+///   so ephemeral HMAC tokens never reuse the raw AES-256-GCM encryption key across domains.
 #[derive(Clone)]
 pub struct CryptoService {
     key: [u8; 32],
@@ -55,6 +64,13 @@ impl std::fmt::Debug for CryptoService {
 }
 
 impl CryptoService {
+    /// Domain separation label for ephemeral row-locator HMAC tokens.
+    pub const DOMAIN_ROW_LOCATOR: &'static str = "zql:hmac:row-locator:v1";
+    /// Domain separation label for ephemeral keyset table-cursor HMAC tokens.
+    pub const DOMAIN_TABLE_CURSOR: &'static str = "zql:hmac:table-cursor:v1";
+    /// Domain separation label for generic `CryptoService::sign` calls.
+    pub const DOMAIN_GENERIC_SIGN: &'static str = "zql:hmac:generic-sign:v1";
+
     /// Derive the 32-byte key as `SHA-256(master_key_material.as_bytes())`.
     pub fn new(master_key_material: &str) -> Self {
         let mut hasher = Sha256::new();
@@ -68,10 +84,27 @@ impl CryptoService {
     }
 
     /// Load master key material from the ZQL environment, local secret file, or OS keychain.
+    /// Respects `ZQL_DISABLE_KEYCHAIN=1|true|yes` even when `use_keychain` is `true`.
     pub fn load_or_init(home: &AppHome, use_keychain: bool) -> ZqlResult<Self> {
-        home.ensure_dirs()?;
+        let env_key = std::env::var(MASTER_KEY_ENV_VAR).ok();
+        Self::load_or_init_with_env(
+            home,
+            use_keychain,
+            keychain_disabled_in_env(),
+            env_key.as_deref(),
+        )
+    }
 
-        if let Ok(env_key) = std::env::var(MASTER_KEY_ENV_VAR) {
+    pub(crate) fn load_or_init_with_env(
+        home: &AppHome,
+        use_keychain: bool,
+        disable_keychain: bool,
+        env_master_key: Option<&str>,
+    ) -> ZqlResult<Self> {
+        home.ensure_dirs()?;
+        let allow_keychain = use_keychain && !disable_keychain;
+
+        if let Some(env_key) = env_master_key {
             let trimmed = env_key.trim();
             if !trimmed.is_empty() {
                 return Ok(Self::new(trimmed));
@@ -81,37 +114,61 @@ impl CryptoService {
         // Check existing master key file first (deterministic across restarts in same home)
         let key_file = home.master_key_path();
         if let Some(material) = read_trimmed_file(&key_file)? {
+            let _ = crate::home::restrict_file_permissions(&key_file);
             return Ok(Self::new(&material));
         }
 
-        // Try OS Keychain if enabled
-        if use_keychain && let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+        // Try OS Keychain if enabled and not disabled via `ZQL_DISABLE_KEYCHAIN`
+        if allow_keychain
+            && let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
             && let Ok(secret) = entry.get_password()
-                && !secret.trim().is_empty()
-            {
-                return Ok(Self::new(secret.trim()));
-            }
+            && !secret.trim().is_empty()
+        {
+            return Ok(Self::new(secret.trim()));
+        }
 
         // Generate fresh 32-byte random hex master key material
         let mut raw = [0u8; 32];
         rand::rng().fill_bytes(&mut raw);
         let material = hex_encode(&raw);
 
-        if use_keychain
+        if allow_keychain
             && let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
             && entry.set_password(&material).is_ok()
         {
             // Also persist file copy in home secrets dir so isolated homes remain portable
-            let _ = write_secret_file(&key_file, &material);
+            let _ = write_secret_file(&key_file, &material, true);
             return Ok(Self::new(&material));
         }
 
-        write_secret_file(&key_file, &material)?;
+        write_secret_file(&key_file, &material, true)?;
         Ok(Self::new(&material))
     }
 
     pub fn key_bytes(&self) -> &[u8; 32] {
         &self.key
+    }
+
+    /// Derive a domain-separated 32-byte subkey via `HMAC-SHA256(master_key, domain)`.
+    /// Does not affect stored AES-256-GCM ciphertexts, which continue to use `self.key`.
+    pub fn derive_subkey(&self, domain: &str) -> [u8; 32] {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.key)
+            .expect("HMAC-SHA256 accepts 32-byte key");
+        mac.update(domain.as_bytes());
+        let bytes = mac.finalize().into_bytes();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&bytes);
+        out
+    }
+
+    /// Domain-separated 32-byte HMAC key for [`zql_core::codec::RowLocatorCodec`].
+    pub fn row_locator_key(&self) -> [u8; 32] {
+        self.derive_subkey(Self::DOMAIN_ROW_LOCATOR)
+    }
+
+    /// Domain-separated 32-byte HMAC key for [`zql_core::codec::TableCursorCodec`].
+    pub fn table_cursor_key(&self) -> [u8; 32] {
+        self.derive_subkey(Self::DOMAIN_TABLE_CURSOR)
     }
 
     /// Encrypt UTF-8 plaintext with random 12-byte IV + AES-256-GCM -> `Base64(IV || ct || tag)`.
@@ -186,15 +243,21 @@ impl CryptoService {
         }
     }
 
-    /// Compute `HMAC-SHA256(key, value)` (32 bytes) for row locators / table cursors.
-    pub fn sign(&self, value: &str) -> [u8; 32] {
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.key)
+    /// Compute domain-separated `HMAC-SHA256(derive_subkey(domain), value)` (32 bytes).
+    pub fn sign_for_domain(&self, domain: &str, value: &str) -> [u8; 32] {
+        let subkey = self.derive_subkey(domain);
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&subkey)
             .expect("HMAC-SHA256 accepts 32-byte key");
         mac.update(value.as_bytes());
         let bytes = mac.finalize().into_bytes();
         let mut out = [0u8; 32];
         out.copy_from_slice(&bytes);
         out
+    }
+
+    /// Compute domain-separated `HMAC-SHA256` (32 bytes) using [`Self::DOMAIN_GENERIC_SIGN`].
+    pub fn sign(&self, value: &str) -> [u8; 32] {
+        self.sign_for_domain(Self::DOMAIN_GENERIC_SIGN, value)
     }
 
     /// Compute hex-encoded `HMAC-SHA256(secret, payload)` (used for webhook signatures).
@@ -302,7 +365,13 @@ pub fn adopt_master_key_with_options(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| home.master_key_path());
     let replaced_existing_file = target_path.exists();
-    write_secret_file(&target_path, trimmed)?;
+    // Only tighten parent directory permissions when writing inside `<home>/secrets/`;
+    // never `chmod 0700` arbitrary user-supplied parent dirs such as `/tmp` or `$HOME`.
+    let restrict_parent = target_file.is_none()
+        || target_path
+            .parent()
+            .is_some_and(|p| p == home.secrets_dir().as_path());
+    write_secret_file(&target_path, trimmed, restrict_parent)?;
 
     let (keychain_synced, keychain_warning) = if sync_keychain {
         match keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
@@ -334,10 +403,13 @@ pub fn adopt_master_key_with_options(
     })
 }
 
+pub(crate) fn parse_disable_keychain_flag(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
 fn keychain_disabled_in_env() -> bool {
-    std::env::var(DISABLE_KEYCHAIN_ENV_VAR)
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    let val = std::env::var(DISABLE_KEYCHAIN_ENV_VAR).ok();
+    parse_disable_keychain_flag(val.as_deref())
 }
 
 /// Encrypted configuration archive (`zql-config-archive` v1) using PBKDF2-HMAC-SHA256 + AES-256-GCM with header AAD.
@@ -544,7 +616,7 @@ fn read_trimmed_file(path: &Path) -> ZqlResult<Option<String>> {
     }
 }
 
-fn write_secret_file(path: &Path, content: &str) -> ZqlResult<()> {
+fn write_secret_file(path: &Path, content: &str, restrict_parent: bool) -> ZqlResult<()> {
     let parent = path.parent().ok_or_else(|| {
         ZqlError::bad_request(crate::i18n::format_key_file_missing_parent(path.display()))
     })?;
@@ -555,6 +627,9 @@ fn write_secret_file(path: &Path, content: &str) -> ZqlResult<()> {
             format!("Failed to create {}: {e}", parent.display()),
         )
     })?;
+    if restrict_parent {
+        crate::home::restrict_dir_permissions(parent)?;
+    }
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())

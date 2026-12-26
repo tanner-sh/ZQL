@@ -1,4 +1,8 @@
-use crate::i18n::{ShellMsg, shell::format_sql_tab_title};
+use crate::i18n::{
+    ShellMsg,
+    explorer::format_table_structure_tab_title,
+    shell::format_sql_tab_title,
+};
 use crate::shortcuts::{
     effective_shortcut_raw, format_keystroke_for_display, normalize_binding_str,
     register_keybindings_with_overrides, shortcut_descriptor,
@@ -19,6 +23,7 @@ use zql_store::{
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -207,6 +212,87 @@ impl Drop for PrefsSaver {
             let _ = handle.join();
         }
     }
+}
+
+/// Prefix embedded into `SqlSessionTab::id` when persisting `DocumentTabId::CommandWindow` tabs
+/// inside `preferences.json`, keeping full backwards compatibility with legacy `preferences.json`.
+const PERSISTED_CMD_WINDOW_PREFIX: &str = "zql:cmd:";
+
+static NEXT_CONFIRMATION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn encode_persisted_session_tab_id(id: &DocumentTabId) -> Option<String> {
+    match id {
+        DocumentTabId::Sql(raw) => Some(raw.clone()),
+        DocumentTabId::CommandWindow(raw) => Some(format!("{PERSISTED_CMD_WINDOW_PREFIX}{raw}")),
+        _ => None,
+    }
+}
+
+fn decode_persisted_session_tab_id(raw: &str) -> DocumentTabId {
+    if let Some(cmd_id) = raw.strip_prefix(PERSISTED_CMD_WINDOW_PREFIX) {
+        DocumentTabId::CommandWindow(cmd_id.to_string())
+    } else {
+        DocumentTabId::Sql(raw.to_string())
+    }
+}
+
+fn tab_id_matches_for_dirty(existing: &DocumentTabId, target: &DocumentTabId) -> bool {
+    if existing == target {
+        return true;
+    }
+    match (existing, target) {
+        (
+            DocumentTabId::ObjectDetail {
+                connection_id: c1,
+                schema: s1,
+                name: n1,
+                ..
+            },
+            DocumentTabId::ObjectDetail {
+                connection_id: c2,
+                schema: s2,
+                name: n2,
+                ..
+            },
+        ) => {
+            c1 == c2
+                && normalize_schema_key(s1.as_deref()) == normalize_schema_key(s2.as_deref())
+                && n1 == n2
+        }
+        _ => false,
+    }
+}
+
+fn pick_next_tab_after_close(
+    remaining_tabs: &[DocumentTab],
+    removed_pos: usize,
+    removed_tab: &DocumentTab,
+) -> Option<DocumentTabId> {
+    if remaining_tabs.is_empty() {
+        return None;
+    }
+    if removed_tab.id.is_connection_scoped() {
+        let target_cid = removed_tab.connection_id;
+        for dist in 0..=remaining_tabs.len() {
+            if let Some(right) = remaining_tabs.get(removed_pos + dist)
+                && right.id.is_connection_scoped()
+                && right.connection_id == target_cid
+            {
+                return Some(right.id.clone());
+            }
+            if let Some(left_idx) = removed_pos.checked_sub(dist + 1)
+                && let Some(left) = remaining_tabs.get(left_idx)
+                && left.id.is_connection_scoped()
+                && left.connection_id == target_cid
+            {
+                return Some(left.id.clone());
+            }
+        }
+    }
+    remaining_tabs
+        .get(removed_pos)
+        .or_else(|| remaining_tabs.last())
+        .map(|t| t.id.clone())
 }
 
 /// System catalogs rendered dimmed / grouped last and skipped when inferring a default schema.
@@ -1008,6 +1094,9 @@ pub struct ConfirmationResult {
 /// Active confirmation request with reply channel wrapped in `Arc<Mutex<Option<...>>>` so UI state stays `Clone`-friendly.
 #[derive(Clone)]
 pub struct PendingConfirmation {
+    /// Monotonically increasing unique instance id so back-to-back identical confirmation prompts
+    /// never reuse the previous input buffer or validation state.
+    pub id: u64,
     pub prompt: ConfirmationPrompt,
     reply: Arc<Mutex<Option<oneshot::Sender<Option<ConfirmationResult>>>>>,
 }
@@ -1015,6 +1104,7 @@ pub struct PendingConfirmation {
 impl std::fmt::Debug for PendingConfirmation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingConfirmation")
+            .field("id", &self.id)
             .field("prompt", &self.prompt)
             .finish()
     }
@@ -1026,6 +1116,7 @@ impl PendingConfirmation {
         reply: oneshot::Sender<Option<ConfirmationResult>>,
     ) -> Self {
         Self {
+            id: NEXT_CONFIRMATION_ID.fetch_add(1, Ordering::Relaxed),
             prompt,
             reply: Arc::new(Mutex::new(Some(reply))),
         }
@@ -1061,6 +1152,12 @@ pub enum WorkbenchEvent {
     RequestCloseTab(DocumentTabId),
     CloseTab(DocumentTabId),
     ActivateTab(DocumentTabId),
+    /// Emitted when an open tab's identity is renamed or canonicalized (e.g. table rename or
+    /// Oracle canonical uppercase rekey) so hosts can rekey cached tab views without recreating them.
+    TabIdChanged {
+        old_id: DocumentTabId,
+        new_id: DocumentTabId,
+    },
     LoadMoreExplorerObjects {
         connection_id: i64,
         schema: Option<String>,
@@ -1128,6 +1225,12 @@ pub enum WorkbenchEvent {
     InstallZqlCli,
     CheckUpdates,
     CancelBackgroundTask(String),
+    /// Request focusing/opening the workspace view hosting a specific background task
+    /// (especially `SQL_FILE` execution drawer or `COMMAND_WINDOW` console tab).
+    FocusBackgroundTask {
+        task_id: String,
+        kind: String,
+    },
     LoadExplorerTableColumns {
         connection_id: i64,
         schema: Option<String>,
@@ -1189,6 +1292,7 @@ pub struct AppState {
 
     pub explorer_collapsed: bool,
     pub explorer_width: f32,
+    explorer_width_dirty: std::cell::Cell<bool>,
     pub explorer_schema: Option<String>,
     /// 侧栏对象树是否显示表/视图注释（默认 `false`，首屏仅展示对象名、开启后按需异步回填注释）。
     pub explorer_show_comments: bool,
@@ -1223,6 +1327,7 @@ pub struct AppState {
     pub active_sql_delimiter: String,
     pub active_operations: ActiveOperations,
     pub status: WorkspaceStatus,
+    tab_statuses: HashMap<DocumentTabId, WorkspaceStatus>,
     pub trailing_status: Option<String>,
     pub editor_cursor: Option<EditorCursorStatus>,
     editor_cursor_entity: Option<gpui_kit::Entity<EditorCursorModel>>,
@@ -1259,7 +1364,16 @@ pub struct AppState {
     pub object_search_open: bool,
     pub bg_tasks_open: bool,
     pub cell_viewer: Option<CellViewerRequest>,
+    cell_viewer_seq: u64,
     pub pending_confirmation: Option<PendingConfirmation>,
+    /// Keyed registry of currently open view-local blocking modals/drawers (e.g. `SqlParameterModal`,
+    /// `SqlExportModal`, `TableLifecyclePanel`, `RoutineInvokeModal`) used by [`Self::has_blocking_overlay`].
+    active_local_overlays: HashSet<String>,
+    /// Active close/quit guards for tabs with in-flight executions (e.g. `CommandWindow` scripts
+    /// or `SchemaObject` routine invocations), keyed by `(tab_id, guard_key)`.
+    running_tab_guards: HashMap<DocumentTabId, HashSet<String>>,
+    /// Global non-tab-scoped active running close/quit guards.
+    running_global_guards: HashSet<String>,
     /// Optional pre-selected `(connection_id, schema)` forwarded into `DataSearchPanelView`.
     pub pending_data_search_target: Option<(i64, Option<String>)>,
 
@@ -1310,7 +1424,7 @@ impl AppState {
         let mut saved_sql_baselines = HashMap::new();
         for st in &prefs.sql_session_tabs {
             if let Some(cid) = st.connection_id {
-                let id = DocumentTabId::Sql(st.id.clone());
+                let id = decode_persisted_session_tab_id(&st.id);
                 if st.pinned {
                     pinned_tab_ids.insert(id.clone());
                 }
@@ -1327,7 +1441,8 @@ impl AppState {
         }
         let active_tab_id = prefs
             .active_sql_tab_id
-            .map(DocumentTabId::Sql)
+            .as_deref()
+            .map(decode_persisted_session_tab_id)
             .filter(|id| tabs.iter().any(|t| &t.id == id))
             .or_else(|| tabs.first().map(|t| t.id.clone()));
 
@@ -1337,7 +1452,7 @@ impl AppState {
             .filter_map(|st| {
                 let cid = st.connection_id?;
                 Some(DocumentTab {
-                    id: DocumentTabId::Sql(st.id.clone()),
+                    id: decode_persisted_session_tab_id(&st.id),
                     title: st.title.clone(),
                     connection_id: cid,
                     execution_schema: st.schema_name.clone(),
@@ -1354,6 +1469,7 @@ impl AppState {
             favorite_connection_ids,
             explorer_collapsed: prefs.explorer_collapsed,
             explorer_width: prefs.explorer_width.clamp(200.0, 560.0),
+            explorer_width_dirty: std::cell::Cell::new(false),
             explorer_schema: None,
             explorer_show_comments: false,
             catalogs: HashMap::new(),
@@ -1382,6 +1498,7 @@ impl AppState {
                 text: ShellMsg::StatusReady.get(locale).to_string(),
                 detail: None,
             },
+            tab_statuses: HashMap::new(),
             trailing_status: None,
             editor_cursor: None,
             editor_cursor_entity: None,
@@ -1426,7 +1543,11 @@ impl AppState {
             object_search_open: false,
             bg_tasks_open: false,
             cell_viewer: None,
+            cell_viewer_seq: 0,
             pending_confirmation: None,
+            active_local_overlays: HashSet::new(),
+            running_tab_guards: HashMap::new(),
+            running_global_guards: HashSet::new(),
             pending_data_search_target: None,
             prefs_store,
             prefs_load_ok,
@@ -1942,11 +2063,146 @@ impl AppState {
         }
     }
 
+    /// Default idle status bar summary for the active locale.
+    pub fn default_ready_status(&self) -> WorkspaceStatus {
+        WorkspaceStatus {
+            kind: StatusKind::Info,
+            text: ShellMsg::StatusReady.get(self.locale).to_string(),
+            detail: None,
+        }
+    }
+
+    /// Synchronize status bar, header dock, cursor, transaction badge, and management flag
+    /// whenever `active_tab_id` changes from `prev_active`.
+    fn sync_chrome_for_active_tab(&mut self, prev_active: Option<&DocumentTabId>) {
+        if self.active_tab_id.as_ref() == prev_active {
+            return;
+        }
+        let next_is_scoped = self
+            .active_tab_id
+            .as_ref()
+            .is_some_and(DocumentTabId::is_connection_scoped);
+        if !next_is_scoped {
+            self.clear_header_dock();
+        }
+        self.editor_cursor = None;
+        self.active_tx_badge = None;
+        self.management_open = matches!(self.active_tab_id, Some(DocumentTabId::Management));
+        self.status = self
+            .active_tab_id
+            .as_ref()
+            .and_then(|id| self.tab_statuses.get(id).cloned())
+            .unwrap_or_else(|| self.default_ready_status());
+    }
+
+    fn sync_editor_cursor_entity(&self, cx: &mut Context<Self>) {
+        if let Some(ent) = self.editor_cursor_entity.clone() {
+            let next_cursor = self.editor_cursor.clone();
+            ent.update(cx, |m, cx| {
+                if m.0 != next_cursor {
+                    m.0 = next_cursor;
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    /// Inspect all currently open tabs scoped to `connection_id` (useful before deleting a connection).
+    pub fn connection_tabs(&self, connection_id: i64) -> Vec<&DocumentTab> {
+        self.tabs
+            .iter()
+            .filter(|t| t.id.is_connection_scoped() && t.connection_id == connection_id)
+            .collect()
+    }
+
+    /// Count open dirty tabs scoped to `connection_id`.
+    pub fn connection_dirty_tab_count(&self, connection_id: i64) -> usize {
+        self.tabs
+            .iter()
+            .filter(|t| t.id.is_connection_scoped() && t.connection_id == connection_id && t.dirty)
+            .count()
+    }
+
+    /// Returns `true` when `connection_id` has an active manual transaction badge recorded.
+    pub fn connection_has_active_tx(&self, connection_id: i64) -> bool {
+        self.active_tx_badge
+            .as_ref()
+            .is_some_and(|tx| tx.connection_id == connection_id)
+    }
+
+    /// Returns `true` when `connection_id` has any dirty tab or non-empty SQL / CommandWindow draft.
+    pub fn has_unsaved_drafts_for_connection(&self, connection_id: i64) -> bool {
+        self.tabs.iter().any(|t| {
+            t.id.is_connection_scoped()
+                && t.connection_id == connection_id
+                && (t.dirty
+                    || (matches!(t.id, DocumentTabId::Sql(_) | DocumentTabId::CommandWindow(_))
+                        && t.initial_sql
+                            .as_deref()
+                            .is_some_and(|sql| !sql.trim().is_empty())))
+        })
+    }
+
+    /// Pure migration of open SQL & CommandWindow tabs from `from_connection_id` to
+    /// `to_connection_id` (useful before deleting a connection to keep active drafts open).
+    pub fn apply_rebind_connection_sql_drafts(
+        &mut self,
+        from_connection_id: i64,
+        to_connection_id: i64,
+    ) -> Vec<WorkbenchEvent> {
+        if from_connection_id == to_connection_id || self.connection_by_id(to_connection_id).is_none() {
+            return Vec::new();
+        }
+        let target_schema = self.connection_by_id(to_connection_id).and_then(|c| {
+            let schemas = self.connection_schema_names(to_connection_id);
+            resolve_effective_default_schema(c, schemas)
+        });
+        let mut events = Vec::new();
+        for tab in &mut self.tabs {
+            if tab.connection_id == from_connection_id
+                && matches!(tab.id, DocumentTabId::Sql(_) | DocumentTabId::CommandWindow(_))
+            {
+                tab.connection_id = to_connection_id;
+                tab.execution_schema = target_schema.clone();
+                events.push(WorkbenchEvent::SelectTabConnection {
+                    tab_id: tab.id.clone(),
+                    connection_id: to_connection_id,
+                    schema: target_schema.clone(),
+                });
+            }
+        }
+        if !events.is_empty() {
+            self.persist_preferences();
+        }
+        events
+    }
+
+    /// Rebind open SQL & CommandWindow drafts from `from_connection_id` to `to_connection_id`,
+    /// emitting `SelectTabConnection` events and returning the number of rebound tabs.
+    pub fn rebind_connection_sql_drafts(
+        &mut self,
+        from_connection_id: i64,
+        to_connection_id: i64,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let events = self.apply_rebind_connection_sql_drafts(from_connection_id, to_connection_id);
+        let count = events.len();
+        if count > 0 {
+            for ev in events {
+                cx.emit(ev);
+            }
+            cx.notify();
+        }
+        count
+    }
+
     /// Pure connection-list reconciliation: updates active connection, schema,
-    /// removes ghost tabs pointing at deleted connections, and returns events to emit.
+    /// cleans up deleted-connection caches/tabs (preserving non-empty SQL/CommandWindow drafts
+    /// into `closed_tabs` when a fallback connection remains), and returns events to emit.
     pub fn apply_set_connections(&mut self, connections: Vec<ConnectionProfile>) -> Vec<WorkbenchEvent> {
         let mut events = Vec::new();
         let prev_active = self.active_connection_id;
+        let prev_active_tab = self.active_tab_id.clone();
         let prev_configured_schema = self
             .active_connection()
             .and_then(resolve_configured_default_schema);
@@ -1959,10 +2215,12 @@ impl AppState {
         } else if self.active_connection_id.is_none() {
             self.active_connection_id = self.connections.first().map(|c| c.id);
         }
+        let active_conn_changed = self.active_connection_id != prev_active;
         let next_configured_schema = self
             .active_connection()
             .and_then(resolve_configured_default_schema);
-        if self.active_connection_id != prev_active || next_configured_schema != prev_configured_schema {
+        let schema_config_changed = next_configured_schema != prev_configured_schema;
+        if active_conn_changed || schema_config_changed {
             self.explorer_schema = self.active_connection().and_then(|conn| {
                 let schemas = self.connection_schema_names(conn.id);
                 resolve_effective_default_schema(conn, schemas)
@@ -1974,38 +2232,105 @@ impl AppState {
             self.explorer_schema = resolve_effective_default_schema(conn, schemas);
         }
 
+        // Prune caches and favorites belonging to deleted connections.
+        let before_fav = self.favorite_connection_ids.len();
+        self.favorite_connection_ids
+            .retain(|cid| valid_ids.contains(cid));
+        if self.favorite_connection_ids.len() != before_fav {
+            self.favorites_revision = self.favorites_revision.wrapping_add(1);
+        }
+        self.catalogs.retain(|cid, _| valid_ids.contains(cid));
+        self.schema_catalogs
+            .retain(|(cid, _), _| valid_ids.contains(cid));
+        let before_ns = self.namespaces.len();
+        self.namespaces.retain(|cid, _| valid_ids.contains(cid));
+        if self.namespaces.len() != before_ns {
+            self.namespaces_revision = self.namespaces_revision.wrapping_add(1);
+        }
+        let before_cols = self.explorer_table_columns.len();
+        self.explorer_table_columns
+            .retain(|k, _| valid_ids.contains(&k.connection_id));
+        if self.explorer_table_columns.len() != before_cols {
+            self.explorer_columns_revision = self.explorer_columns_revision.wrapping_add(1);
+        }
+        if self
+            .active_tx_badge
+            .as_ref()
+            .is_some_and(|tx| !valid_ids.contains(&tx.connection_id))
+        {
+            self.active_tx_badge = None;
+        }
+
         // Remove ghost tabs whose connections have been deleted or no longer exist.
-        let removed_tabs: Vec<DocumentTabId> = self
+        let prev_active_pos = self
+            .active_tab_id
+            .as_ref()
+            .and_then(|aid| self.tabs.iter().position(|t| &t.id == aid))
+            .unwrap_or(0);
+        let removed_tabs: Vec<DocumentTab> = self
             .tabs
             .iter()
             .filter(|t| t.id.is_connection_scoped() && !valid_ids.contains(&t.connection_id))
-            .map(|t| t.id.clone())
+            .cloned()
             .collect();
         if !removed_tabs.is_empty() {
-            for tid in &removed_tabs {
-                self.saved_sql_baselines.remove(tid);
+            let fallback_conn = self.active_connection_id;
+            let fallback_schema = fallback_conn.and_then(|cid| {
+                self.connection_by_id(cid).and_then(|c| {
+                    let schemas = self.connection_schema_names(cid);
+                    resolve_effective_default_schema(c, schemas)
+                })
+            });
+            for tab in &removed_tabs {
+                self.saved_sql_baselines.remove(&tab.id);
+                self.pinned_tab_ids.remove(&tab.id);
+                self.tab_statuses.remove(&tab.id);
+                self.running_tab_guards.remove(&tab.id);
             }
             self.tabs
                 .retain(|t| !t.id.is_connection_scoped() || valid_ids.contains(&t.connection_id));
             self.closed_tabs
                 .retain(|t| !t.id.is_connection_scoped() || valid_ids.contains(&t.connection_id));
+
+            // Preserve non-empty SQL / CommandWindow drafts in recently closed tabs (rebound to the
+            // surviving active connection) so deleting a connection never destroys unsaved scripts.
+            if let Some(target_cid) = fallback_conn {
+                for tab in removed_tabs.iter().rev() {
+                    if matches!(tab.id, DocumentTabId::Sql(_) | DocumentTabId::CommandWindow(_))
+                        && tab
+                            .initial_sql
+                            .as_deref()
+                            .is_some_and(|sql| !sql.trim().is_empty())
+                    {
+                        let mut recoverable = tab.clone();
+                        recoverable.connection_id = target_cid;
+                        recoverable.execution_schema = fallback_schema.clone();
+                        recoverable.dirty = false;
+                        self.closed_tabs.retain(|c| c.id != recoverable.id);
+                        self.closed_tabs.insert(0, recoverable);
+                    }
+                }
+                self.closed_tabs.truncate(20);
+            }
+
             let active_removed = self
                 .active_tab_id
                 .as_ref()
                 .is_some_and(|aid| !self.tabs.iter().any(|t| &t.id == aid));
             let mut next_activated = None;
             if active_removed {
-                if let Some(next) = self.tabs.first() {
-                    self.active_tab_id = Some(next.id.clone());
-                    next_activated = Some(next.id.clone());
-                } else {
-                    self.active_tab_id = None;
-                    self.clear_header_dock();
-                }
+                let next_tab_id = self
+                    .tabs
+                    .get(prev_active_pos)
+                    .or_else(|| self.tabs.last())
+                    .map(|t| t.id.clone());
+                self.active_tab_id = next_tab_id.clone();
+                self.sync_chrome_for_active_tab(prev_active_tab.as_ref());
+                next_activated = next_tab_id;
             }
             self.persist_preferences();
-            for tid in removed_tabs {
-                events.push(WorkbenchEvent::CloseTab(tid));
+            for tab in removed_tabs {
+                events.push(WorkbenchEvent::CloseTab(tab.id));
             }
             if let Some(next_id) = next_activated {
                 events.push(WorkbenchEvent::ActivateTab(next_id));
@@ -2013,6 +2338,22 @@ impl AppState {
             if self.sync_management_sidebar() {
                 events.push(WorkbenchEvent::ToggleExplorer);
             }
+        } else if active_conn_changed {
+            self.persist_preferences();
+        }
+
+        if active_conn_changed
+            && let Some(next_cid) = self.active_connection_id
+        {
+            events.push(WorkbenchEvent::SelectConnection(next_cid));
+        } else if !active_conn_changed
+            && schema_config_changed
+            && let Some(cid) = self.active_connection_id
+        {
+            events.push(WorkbenchEvent::SelectExplorerSchema {
+                connection_id: cid,
+                schema: self.explorer_schema.clone(),
+            });
         }
         events.push(WorkbenchEvent::ConnectionsChanged);
         self.connections_revision = self.connections_revision.wrapping_add(1);
@@ -2020,7 +2361,9 @@ impl AppState {
     }
 
     pub fn set_connections(&mut self, connections: Vec<ConnectionProfile>, cx: &mut Context<Self>) {
-        for ev in self.apply_set_connections(connections) {
+        let events = self.apply_set_connections(connections);
+        self.sync_editor_cursor_entity(cx);
+        for ev in events {
             cx.emit(ev);
         }
         cx.notify();
@@ -2161,28 +2504,49 @@ impl AppState {
         }
     }
 
-    /// 侧栏拖拽期间调用：仅在宽度变化 `>= 0.5px` 时更新内存宽度并刷新布局，绝不触发磁盘写入。
-    /// 拖拽松手时调用 [`Self::commit_explorer_width`] 完成一次偏好持久化。
-    pub fn set_explorer_width_transient(&mut self, width: f32, cx: &mut Context<Self>) {
-        let clamped = width.clamp(200.0, 560.0);
-        if (clamped - self.explorer_width).abs() < 0.5 {
-            return;
+    /// Pure in-memory sidebar width update during drag (zero disk I/O).
+    /// Returns `true` when the clamped width actually changed by at least `0.5px`
+    /// (filtering subpixel drag noise while preserving finite clamping & drop-flush safety).
+    pub fn apply_explorer_width_transient(&mut self, width: f32) -> bool {
+        let clamped = if width.is_finite() {
+            width.clamp(200.0, 560.0)
+        } else {
+            self.explorer_width
+        };
+        if (self.explorer_width - clamped).abs() < 0.5 {
+            return false;
         }
         self.explorer_width = clamped;
-        cx.notify();
+        self.explorer_width_dirty.set(true);
+        true
     }
 
-    /// 侧栏拖拽结束（`on_mouse_up`）时持久化最终宽度。
+    /// Update sidebar width in memory during mouse-move dragging without touching disk.
+    /// Call [`Self::commit_explorer_width`] on mouse release to persist to `preferences.json`.
+    pub fn set_explorer_width_transient(&mut self, width: f32, cx: &mut Context<Self>) {
+        if self.apply_explorer_width_transient(width) {
+            cx.notify();
+        }
+    }
+
+    /// Persist the current sidebar width to `preferences.json` (call once on drag release).
     pub fn commit_explorer_width(&self) {
+        self.explorer_width_dirty.set(false);
         self.persist_preferences();
     }
 
     pub fn set_explorer_width(&mut self, width: f32, cx: &mut Context<Self>) {
-        let clamped = width.clamp(200.0, 560.0);
+        let clamped = if width.is_finite() {
+            width.clamp(200.0, 560.0)
+        } else {
+            self.explorer_width
+        };
         if (clamped - self.explorer_width).abs() < 0.5 {
+            self.explorer_width_dirty.set(false);
             return;
         }
         self.explorer_width = clamped;
+        self.explorer_width_dirty.set(false);
         self.persist_preferences();
         cx.notify();
     }
@@ -2405,14 +2769,60 @@ impl AppState {
         }
     }
 
+    /// Resolve the initial `execution_schema` for a newly opened SQL tab on `connection_id`:
+    /// 1. Explicit `requested_schema` (when non-empty);
+    /// 2. Currently active tab's `execution_schema` when it is a SQL tab on the same `connection_id`;
+    /// 3. Sidebar `explorer_schema` when the sidebar is browsing `connection_id`;
+    /// 4. Effective default schema of `connection_id`.
+    pub fn resolve_new_sql_tab_schema(
+        &self,
+        connection_id: i64,
+        requested_schema: Option<String>,
+    ) -> Option<String> {
+        requested_schema
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.active_tab()
+                    .filter(|t| {
+                        matches!(t.id, DocumentTabId::Sql(_)) && t.connection_id == connection_id
+                    })
+                    .and_then(|t| t.execution_schema.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .or_else(|| {
+                (self.active_connection_id == Some(connection_id))
+                    .then(|| {
+                        self.explorer_schema
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    })
+                    .flatten()
+            })
+            .or_else(|| {
+                self.connection_by_id(connection_id).and_then(|c| {
+                    let schemas = self.connection_schema_names(connection_id);
+                    resolve_effective_default_schema(c, schemas)
+                })
+            })
+    }
+
     pub fn open_or_activate_tab(&mut self, tab: DocumentTab, cx: &mut Context<Self>) {
+        let prev_active = self.active_tab_id.clone();
         if let Some(existing) = self.tabs.iter_mut().find(|t| t.id == tab.id) {
             existing.title = tab.title.clone();
-            self.active_tab_id = Some(existing.id.clone());
-            cx.emit(WorkbenchEvent::ActivateTab(existing.id.clone()));
+            let existing_id = existing.id.clone();
+            self.active_tab_id = Some(existing_id.clone());
+            self.sync_chrome_for_active_tab(prev_active.as_ref());
+            self.sync_editor_cursor_entity(cx);
+            cx.emit(WorkbenchEvent::ActivateTab(existing_id));
         } else {
             let id = tab.id.clone();
-            if matches!(id, DocumentTabId::Sql(_)) {
+            if matches!(id, DocumentTabId::Sql(_) | DocumentTabId::CommandWindow(_)) {
                 self.saved_sql_baselines.insert(
                     id.clone(),
                     tab.initial_sql
@@ -2423,6 +2833,8 @@ impl AppState {
             }
             self.tabs.push(tab.clone());
             self.active_tab_id = Some(id);
+            self.sync_chrome_for_active_tab(prev_active.as_ref());
+            self.sync_editor_cursor_entity(cx);
             self.persist_preferences();
             cx.emit(WorkbenchEvent::OpenTab(tab));
         }
@@ -2441,18 +2853,7 @@ impl AppState {
         let seq = self.next_sql_tab_seq;
         self.next_sql_tab_seq += 1;
         let id = DocumentTabId::Sql(format!("sql-{seq}-{}", uuid::Uuid::new_v4().simple()));
-        let resolved_schema = schema
-            .or_else(|| {
-                (self.active_connection_id == Some(connection_id))
-                    .then(|| self.explorer_schema.clone())
-                    .flatten()
-            })
-            .or_else(|| {
-                self.connection_by_id(connection_id).and_then(|c| {
-                    let schemas = self.connection_schema_names(connection_id);
-                    resolve_effective_default_schema(c, schemas)
-                })
-            });
+        let resolved_schema = self.resolve_new_sql_tab_schema(connection_id, schema);
         let tab = DocumentTab {
             id: id.clone(),
             title: title.unwrap_or_else(|| format_sql_tab_title(seq, self.locale)),
@@ -2467,23 +2868,10 @@ impl AppState {
 
     pub fn activate_tab(&mut self, id: &DocumentTabId, cx: &mut Context<Self>) {
         if let Some(tab_id) = self.tabs.iter().find(|t| &t.id == id).map(|t| t.id.clone()) {
+            let prev_active = self.active_tab_id.clone();
             self.active_tab_id = Some(tab_id.clone());
-            if !tab_id.is_connection_scoped() {
-                self.clear_header_dock();
-            }
-            if !matches!(tab_id, DocumentTabId::Sql(_)) {
-                self.editor_cursor = None;
-                self.active_tx_badge = None;
-                if let Some(ent) = self.editor_cursor_entity.clone() {
-                    ent.update(cx, |m, cx| {
-                        if m.0.is_some() {
-                            m.0 = None;
-                            cx.notify();
-                        }
-                    });
-                }
-            }
-            self.management_open = matches!(tab_id, DocumentTabId::Management);
+            self.sync_chrome_for_active_tab(prev_active.as_ref());
+            self.sync_editor_cursor_entity(cx);
             self.persist_preferences();
             cx.emit(WorkbenchEvent::ActivateTab(tab_id));
             self.after_active_tab_changed(cx);
@@ -2648,39 +3036,31 @@ impl AppState {
     }
 
     /// Pure tab-closing transition returning emitted events (`CloseTab` + optional `ActivateTab`).
+    /// Prefers the nearest same-connection neighbor when closing a connection-scoped tab, and
+    /// immediately clears cursor / transaction badge / stale status when switching away from SQL.
     pub fn apply_close_tab(&mut self, id: &DocumentTabId) -> Vec<WorkbenchEvent> {
         let Some(pos) = self.tabs.iter().position(|t| &t.id == id) else {
             return Vec::new();
         };
+        let prev_active = self.active_tab_id.clone();
         let removed = self.tabs.remove(pos);
         self.pinned_tab_ids.remove(id);
         self.saved_sql_baselines.remove(id);
+        self.tab_statuses.remove(id);
+        self.running_tab_guards.remove(id);
         if matches!(removed.id, DocumentTabId::Management) {
             self.management_open = false;
         } else if !matches!(removed.id, DocumentTabId::Tool(_)) {
-            self.closed_tabs.insert(0, removed);
+            self.closed_tabs.insert(0, removed.clone());
             self.closed_tabs.truncate(20);
         }
 
         let mut next_activated: Option<DocumentTabId> = None;
         if self.active_tab_id.as_ref() == Some(id) {
-            let next_tab_id = if pos < self.tabs.len() {
-                self.tabs.get(pos).map(|t| t.id.clone())
-            } else {
-                self.tabs.last().map(|t| t.id.clone())
-            };
-            if let Some(next_id) = next_tab_id {
-                self.active_tab_id = Some(next_id.clone());
-                if !next_id.is_connection_scoped() {
-                    self.clear_header_dock();
-                }
-                self.management_open = matches!(next_id, DocumentTabId::Management);
-                next_activated = Some(next_id);
-            } else {
-                self.active_tab_id = None;
-                self.management_open = false;
-                self.clear_header_dock();
-            }
+            let next_tab_id = pick_next_tab_after_close(&self.tabs, pos, &removed);
+            self.active_tab_id = next_tab_id.clone();
+            self.sync_chrome_for_active_tab(prev_active.as_ref());
+            next_activated = next_tab_id;
         }
         self.persist_preferences();
         let mut events = vec![WorkbenchEvent::CloseTab(id.clone())];
@@ -2698,6 +3078,7 @@ impl AppState {
         if events.is_empty() {
             return;
         }
+        self.sync_editor_cursor_entity(cx);
         for ev in events {
             cx.emit(ev);
         }
@@ -2716,17 +3097,237 @@ impl AppState {
 
     pub fn reopen_closed_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.closed_tabs.len() {
-            let tab = self.closed_tabs.remove(index);
+            let mut tab = self.closed_tabs.remove(index);
+            if tab.id.is_connection_scoped() && self.connection_by_id(tab.connection_id).is_none() {
+                if let Some(fallback_cid) = self.active_connection_id {
+                    tab.connection_id = fallback_cid;
+                    tab.execution_schema = self.connection_by_id(fallback_cid).and_then(|c| {
+                        let schemas = self.connection_schema_names(fallback_cid);
+                        resolve_effective_default_schema(c, schemas)
+                    });
+                } else {
+                    self.persist_preferences();
+                    cx.notify();
+                    return;
+                }
+            }
             self.persist_preferences();
             self.open_or_activate_tab(tab, cx);
         }
     }
 
     pub fn set_tab_dirty(&mut self, id: &DocumentTabId, dirty: bool, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.iter_mut().find(|t| &t.id == id) {
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| tab_id_matches_for_dirty(&t.id, id))
+            && tab.dirty != dirty
+        {
             tab.dirty = dirty;
             cx.notify();
         }
+    }
+
+    /// Pure internal helper for renaming or canonicalizing an `ObjectDetail` tab identity.
+    /// Synchronizes `tabs` (including `title` and `dirty`), `active_tab_id`, `pinned_tab_ids`,
+    /// `tab_statuses`, `running_tab_guards`, and `closed_tabs`. If a tab with `new_name` already
+    /// exists (e.g. Oracle lowercase jump colliding with an already-open uppercase tab), merges
+    /// into the existing canonical tab cleanly.
+    fn apply_rekey_object_detail_tab_inner(
+        &mut self,
+        conn_id: i64,
+        schema: Option<&str>,
+        old_name: &str,
+        new_name: &str,
+    ) -> Vec<WorkbenchEvent> {
+        let trimmed_new = new_name.trim();
+        if trimmed_new.is_empty() || old_name == trimmed_new {
+            return Vec::new();
+        }
+        let target_sc = normalize_schema_key(schema);
+        let find_detail = |tabs: &[DocumentTab], want_name: &str, exact: bool| -> Option<usize> {
+            tabs.iter().position(|t| match &t.id {
+                DocumentTabId::ObjectDetail {
+                    connection_id,
+                    schema: sc,
+                    name,
+                    ..
+                } => {
+                    *connection_id == conn_id
+                        && normalize_schema_key(sc.as_deref()) == target_sc
+                        && if exact {
+                            name == want_name
+                        } else {
+                            name.eq_ignore_ascii_case(want_name)
+                        }
+                }
+                _ => false,
+            })
+        };
+
+        let old_pos = find_detail(&self.tabs, old_name, true)
+            .or_else(|| find_detail(&self.tabs, old_name, false));
+        let Some(old_pos) = old_pos else {
+            return Vec::new();
+        };
+
+        let old_id = self.tabs[old_pos].id.clone();
+        let (old_schema, old_obj_type) = match &old_id {
+            DocumentTabId::ObjectDetail {
+                schema: sc,
+                object_type,
+                ..
+            } => (sc.clone(), object_type.clone()),
+            _ => return Vec::new(),
+        };
+        let new_id = DocumentTabId::ObjectDetail {
+            connection_id: conn_id,
+            schema: old_schema,
+            name: trimmed_new.to_string(),
+            object_type: old_obj_type,
+        };
+        if old_id == new_id {
+            return Vec::new();
+        }
+
+        // Check if another tab already holds the canonical target name.
+        let existing_pos = self.tabs.iter().enumerate().position(|(ix, t)| {
+            ix != old_pos
+                && matches!(
+                    &t.id,
+                    DocumentTabId::ObjectDetail {
+                        connection_id,
+                        schema: sc,
+                        name,
+                        ..
+                    } if *connection_id == conn_id
+                        && normalize_schema_key(sc.as_deref()) == target_sc
+                        && name == trimmed_new
+                )
+        });
+
+        if let Some(raw_existing_pos) = existing_pos {
+            let removed = self.tabs.remove(old_pos);
+            let keep_pos = if old_pos < raw_existing_pos {
+                raw_existing_pos - 1
+            } else {
+                raw_existing_pos
+            };
+            let existing_id = self.tabs[keep_pos].id.clone();
+            self.tabs[keep_pos].dirty |= removed.dirty;
+            if self.pinned_tab_ids.remove(&old_id) {
+                self.pinned_tab_ids.insert(existing_id.clone());
+            }
+            if let Some(old_guards) = self.running_tab_guards.remove(&old_id) {
+                self.running_tab_guards
+                    .entry(existing_id.clone())
+                    .or_default()
+                    .extend(old_guards);
+            }
+            self.tab_statuses.remove(&old_id);
+            self.closed_tabs.retain(|t| t.id != old_id);
+
+            let mut events = vec![WorkbenchEvent::CloseTab(old_id.clone())];
+            if self.active_tab_id.as_ref() == Some(&old_id) {
+                self.active_tab_id = Some(existing_id.clone());
+                self.status = self
+                    .tab_statuses
+                    .get(&existing_id)
+                    .cloned()
+                    .unwrap_or_else(|| self.default_ready_status());
+                events.push(WorkbenchEvent::ActivateTab(existing_id));
+            }
+            return events;
+        }
+
+        // In-place rekey preserving dirty state, pinned state, status, guards, and active tab.
+        self.tabs[old_pos].id = new_id.clone();
+        self.tabs[old_pos].title = format_table_structure_tab_title(trimmed_new, self.locale);
+        if self.active_tab_id.as_ref() == Some(&old_id) {
+            self.active_tab_id = Some(new_id.clone());
+        }
+        if self.pinned_tab_ids.remove(&old_id) {
+            self.pinned_tab_ids.insert(new_id.clone());
+        }
+        if let Some(st) = self.tab_statuses.remove(&old_id) {
+            self.tab_statuses.insert(new_id.clone(), st);
+        }
+        if let Some(guards) = self.running_tab_guards.remove(&old_id) {
+            self.running_tab_guards.insert(new_id.clone(), guards);
+        }
+        for closed in &mut self.closed_tabs {
+            if closed.id == old_id {
+                closed.id = new_id.clone();
+                closed.title = format_table_structure_tab_title(trimmed_new, self.locale);
+            }
+        }
+        vec![WorkbenchEvent::TabIdChanged { old_id, new_id }]
+    }
+
+    /// Pure rename of an open `ObjectDetail` tab (e.g. after `ALTER TABLE RENAME`).
+    pub fn apply_rename_object_detail_tab(
+        &mut self,
+        conn_id: i64,
+        schema: Option<&str>,
+        old_name: &str,
+        new_name: &str,
+    ) -> Vec<WorkbenchEvent> {
+        self.apply_rekey_object_detail_tab_inner(conn_id, schema, old_name, new_name)
+    }
+
+    /// Rename an open `ObjectDetail` tab and synchronize `tabs`, `active_tab_id`, `pinned_tab_ids`,
+    /// dirty state, status summary, and running close-guards. Emits `TabIdChanged` (or `CloseTab` +
+    /// `ActivateTab` if merged with an already-open tab of the target name).
+    pub fn rename_object_detail_tab(
+        &mut self,
+        conn_id: i64,
+        schema: Option<&str>,
+        old_name: &str,
+        new_name: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let events = self.apply_rename_object_detail_tab(conn_id, schema, old_name, new_name);
+        if events.is_empty() {
+            return false;
+        }
+        for ev in events {
+            cx.emit(ev);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Pure canonical rekey of an `ObjectDetail` tab (e.g. Oracle lowercase `"users"` -> canonical
+    /// `"USERS"` returned by metadata), deduplicating if the canonical tab is already open.
+    pub fn apply_rekey_object_detail_tab(
+        &mut self,
+        conn_id: i64,
+        schema: Option<&str>,
+        old_name: &str,
+        canonical_name: &str,
+    ) -> Vec<WorkbenchEvent> {
+        self.apply_rekey_object_detail_tab_inner(conn_id, schema, old_name, canonical_name)
+    }
+
+    /// Canonicalize an open `ObjectDetail` tab key (e.g. Oracle lowercase jump -> canonical case)
+    /// and deduplicate against an already-open canonical tab if present.
+    pub fn rekey_object_detail_tab(
+        &mut self,
+        conn_id: i64,
+        schema: Option<&str>,
+        old_name: &str,
+        canonical_name: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let events = self.apply_rekey_object_detail_tab(conn_id, schema, old_name, canonical_name);
+        if events.is_empty() {
+            return false;
+        }
+        for ev in events {
+            cx.emit(ev);
+        }
+        cx.notify();
+        true
     }
 
     /// Pure SQL content update returning `true` if state changed.
@@ -2788,7 +3389,7 @@ impl AppState {
         let Some(tab) = self.tabs.iter_mut().find(|t| &t.id == id) else {
             return (false, false);
         };
-        if !matches!(tab.id, DocumentTabId::Sql(_)) {
+        if !matches!(tab.id, DocumentTabId::Sql(_) | DocumentTabId::CommandWindow(_)) {
             return (false, false);
         }
         let current = tab.initial_sql.as_deref().unwrap_or("");
@@ -2927,6 +3528,63 @@ impl AppState {
         self.status = status.clone();
         cx.emit(WorkbenchEvent::NotifyStatus(status));
         cx.notify();
+    }
+
+    /// Pure per-tab status update: stores `status` for `tab_id`, and immediately updates the
+    /// visible status bar only when `tab_id` is the active tab. Returns `true` when the active
+    /// status bar changed.
+    pub fn apply_set_tab_status(
+        &mut self,
+        tab_id: &DocumentTabId,
+        status: WorkspaceStatus,
+    ) -> bool {
+        if !self.tabs.iter().any(|t| &t.id == tab_id) {
+            return false;
+        }
+        self.tab_statuses.insert(tab_id.clone(), status.clone());
+        if self.active_tab_id.as_ref() == Some(tab_id) {
+            self.status = status;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Record a tab-scoped status summary (rows / latency / object stats) so switching back to a
+    /// cached tab automatically restores its own summary and never leaks another tab's summary.
+    pub fn set_tab_status(
+        &mut self,
+        tab_id: &DocumentTabId,
+        status: WorkspaceStatus,
+        cx: &mut Context<Self>,
+    ) {
+        if self.apply_set_tab_status(tab_id, status.clone()) {
+            cx.emit(WorkbenchEvent::NotifyStatus(status));
+            cx.notify();
+        }
+    }
+
+    /// Clear any cached status summary for `tab_id`; if active, resets the status bar to Ready.
+    pub fn clear_tab_status(&mut self, tab_id: &DocumentTabId, cx: &mut Context<Self>) {
+        self.tab_statuses.remove(tab_id);
+        if self.active_tab_id.as_ref() == Some(tab_id) {
+            self.reset_status_to_ready(cx);
+        }
+    }
+
+    /// Read the cached status summary for `tab_id`, if any.
+    pub fn tab_status(&self, tab_id: &DocumentTabId) -> Option<&WorkspaceStatus> {
+        self.tab_statuses.get(tab_id)
+    }
+
+    /// Immediately reset the global status bar summary back to Ready.
+    pub fn reset_status_to_ready(&mut self, cx: &mut Context<Self>) {
+        let ready = self.default_ready_status();
+        if self.status != ready {
+            self.status = ready.clone();
+            cx.emit(WorkbenchEvent::NotifyStatus(ready));
+            cx.notify();
+        }
     }
 
     fn record_notification_internal(
@@ -3106,13 +3764,19 @@ impl AppState {
         }
     }
 
+    pub fn cell_viewer_seq(&self) -> u64 {
+        self.cell_viewer_seq
+    }
+
     pub fn open_cell_viewer(&mut self, req: CellViewerRequest, cx: &mut Context<Self>) {
+        self.cell_viewer_seq = self.cell_viewer_seq.wrapping_add(1);
         self.cell_viewer = Some(req);
         cx.notify();
     }
 
     pub fn close_cell_viewer(&mut self, cx: &mut Context<Self>) {
         if self.cell_viewer.take().is_some() {
+            self.cell_viewer_seq = self.cell_viewer_seq.wrapping_add(1);
             cx.emit(WorkbenchEvent::RestoreFocus);
             cx.notify();
         }
@@ -3155,6 +3819,123 @@ impl AppState {
         }
     }
 
+    /// Register or unregister a view-local blocking modal/drawer by stable key (e.g.
+    /// `"sql-params:<tab_id>"`, `"sql-export:<tab_id>"`, `"table-lifecycle"`).
+    /// Idempotent: repeated calls with the same key never double-count or underflow.
+    pub fn set_local_modal_active(&mut self, key: impl Into<String>, active: bool) -> bool {
+        let key = key.into();
+        if active {
+            self.active_local_overlays.insert(key)
+        } else {
+            self.active_local_overlays.remove(&key)
+        }
+    }
+
+    /// Remove all registered view-local blocking overlays matching `prefix` (e.g. on tab close).
+    pub fn clear_local_modals_with_prefix(&mut self, prefix: &str) -> usize {
+        let before = self.active_local_overlays.len();
+        self.active_local_overlays.retain(|k| !k.starts_with(prefix));
+        before - self.active_local_overlays.len()
+    }
+
+    /// Clear all registered view-local blocking overlays.
+    pub fn clear_local_modals(&mut self) {
+        self.active_local_overlays.clear();
+    }
+
+    /// Count of currently active registered view-local blocking overlays.
+    pub fn active_local_modal_count(&self) -> usize {
+        self.active_local_overlays.len()
+    }
+
+    /// Returns `true` when any shell-level modal/palette/popover OR any registered view-local
+    /// modal/drawer is currently open and must block underlying workbench shortcuts.
+    pub fn has_blocking_overlay(&self) -> bool {
+        self.pending_confirmation.is_some()
+            || self.cell_viewer.is_some()
+            || self.command_palette_open
+            || self.object_search_open
+            || self.bg_tasks_open
+            || !self.active_local_overlays.is_empty()
+    }
+
+    /// Returns `true` when a non-palette modal/drawer/popover is active (used to prevent `⌘K`/`⌘P`
+    /// from opening palettes over confirmations, cell viewer, or view-local dialogs).
+    pub fn has_modal_blocking_palettes(&self) -> bool {
+        self.pending_confirmation.is_some()
+            || self.cell_viewer.is_some()
+            || self.bg_tasks_open
+            || !self.active_local_overlays.is_empty()
+    }
+
+    /// Register or unregister a tab-scoped running close/quit guard (e.g. running `CommandWindow`
+    /// script or `SchemaObject` routine invocation). Idempotent per `(tab_id, guard_key)`.
+    pub fn set_tab_running_guard(
+        &mut self,
+        tab_id: &DocumentTabId,
+        guard_key: impl Into<String>,
+        running: bool,
+    ) -> bool {
+        let key = guard_key.into();
+        if running {
+            self.running_tab_guards
+                .entry(tab_id.clone())
+                .or_default()
+                .insert(key)
+        } else if let Some(set) = self.running_tab_guards.get_mut(tab_id) {
+            let removed = set.remove(&key);
+            if set.is_empty() {
+                self.running_tab_guards.remove(tab_id);
+            }
+            removed
+        } else {
+            false
+        }
+    }
+
+    /// Remove all running close-guards for `tab_id`.
+    pub fn clear_tab_running_guards(&mut self, tab_id: &DocumentTabId) -> bool {
+        self.running_tab_guards.remove(tab_id).is_some()
+    }
+
+    /// Returns `true` if `tab_id` has any active running close-guard registered.
+    pub fn is_tab_running_guarded(&self, tab_id: &DocumentTabId) -> bool {
+        self.running_tab_guards
+            .get(tab_id)
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    /// Count how many of `tab_ids` currently have active running close-guards registered.
+    pub fn running_guarded_tab_count<'a>(
+        &self,
+        tab_ids: impl IntoIterator<Item = &'a DocumentTabId>,
+    ) -> usize {
+        tab_ids
+            .into_iter()
+            .filter(|id| self.is_tab_running_guarded(id))
+            .count()
+    }
+
+    /// Register or unregister a global (non-tab-scoped) running close/quit guard.
+    pub fn set_global_running_guard(&mut self, guard_key: impl Into<String>, running: bool) -> bool {
+        let key = guard_key.into();
+        if running {
+            self.running_global_guards.insert(key)
+        } else {
+            self.running_global_guards.remove(&key)
+        }
+    }
+
+    /// Count of active global (non-tab-scoped) running close/quit guards.
+    pub fn global_running_guard_count(&self) -> usize {
+        self.running_global_guards.len()
+    }
+
+    /// Returns `true` when any tab-scoped or global running close/quit guard is active.
+    pub fn has_any_running_guard(&self) -> bool {
+        !self.running_global_guards.is_empty()
+            || self.running_tab_guards.values().any(|s| !s.is_empty())
+    }
     pub fn clear_header_dock(&mut self) {
         if self.header_dock.actions.is_empty()
             && self.header_dock.badge_text.is_none()
@@ -3397,7 +4178,9 @@ impl AppState {
         self.command_palette_open = false;
         self.object_search_open = false;
         self.bg_tasks_open = false;
-        self.cell_viewer = None;
+        if self.cell_viewer.take().is_some() {
+            self.cell_viewer_seq = self.cell_viewer_seq.wrapping_add(1);
+        }
         if let Some(pending) = self.pending_confirmation.take() {
             pending.resolve(None);
         }
@@ -3433,35 +4216,35 @@ impl AppState {
         prefs.sql_session_tabs = self
             .tabs
             .iter()
-            .filter_map(|t| match &t.id {
-                DocumentTabId::Sql(id) => Some(SqlSessionTab {
-                    id: id.clone(),
+            .filter_map(|t| {
+                let encoded_id = encode_persisted_session_tab_id(&t.id)?;
+                Some(SqlSessionTab {
+                    id: encoded_id,
                     title: t.title.clone(),
                     connection_id: Some(t.connection_id),
                     schema_name: t.execution_schema.clone(),
                     sql: t.initial_sql.as_deref().unwrap_or_default().to_string(),
                     pinned: self.pinned_tab_ids.contains(&t.id),
-                }),
-                _ => None,
+                })
             })
             .collect();
-        prefs.active_sql_tab_id = match &self.active_tab_id {
-            Some(DocumentTabId::Sql(id)) => Some(id.clone()),
-            _ => None,
-        };
+        prefs.active_sql_tab_id = self
+            .active_tab_id
+            .as_ref()
+            .and_then(encode_persisted_session_tab_id);
         prefs.recently_closed_tabs = self
             .closed_tabs
             .iter()
-            .filter_map(|t| match &t.id {
-                DocumentTabId::Sql(id) => Some(SqlSessionTab {
-                    id: id.clone(),
+            .filter_map(|t| {
+                let encoded_id = encode_persisted_session_tab_id(&t.id)?;
+                Some(SqlSessionTab {
+                    id: encoded_id,
                     title: t.title.clone(),
                     connection_id: Some(t.connection_id),
                     schema_name: t.execution_schema.clone(),
                     sql: t.initial_sql.as_deref().unwrap_or_default().to_string(),
                     pinned: false,
-                }),
-                _ => None,
+                })
             })
             .take(zql_store::preferences::MAX_RECENTLY_CLOSED_TABS)
             .collect();
@@ -3478,6 +4261,7 @@ impl AppState {
         };
         saver.schedule(snapshot);
         self.session_save_pending.set(false);
+        self.explorer_width_dirty.set(false);
     }
 
     /// 同步原子落盘最新偏好快照（阻塞至后台写入线程完成），用于应用退出、窗口关闭/隐藏与确定性测试。
@@ -3488,6 +4272,7 @@ impl AppState {
         let snapshot = self.build_preferences_snapshot();
         saver.flush_sync(snapshot);
         self.session_save_pending.set(false);
+        self.explorer_width_dirty.set(false);
     }
 
     #[cfg(test)]
@@ -3501,7 +4286,12 @@ impl AppState {
 
 impl Drop for AppState {
     fn drop(&mut self) {
-        self.flush_sql_session();
+        if self.explorer_width_dirty.get() {
+            self.explorer_width_dirty.set(false);
+            self.flush_preferences_sync();
+        } else {
+            self.flush_sql_session();
+        }
     }
 }
 

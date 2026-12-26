@@ -79,6 +79,15 @@ pub struct ObjectSearchHit {
     pub remarks: Option<String>,
 }
 
+/// Paginated object search result carrying exact `limit + 1` truncation detection (R-17).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectSearchResult {
+    pub items: Vec<ObjectSearchHit>,
+    pub truncated: bool,
+    pub total_matched: usize,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CompletionCatalog {
@@ -743,19 +752,21 @@ impl MetadataCacheService {
         })
     }
 
-    pub async fn search_objects(
+    /// Global object search with exact `limit + 1` truncation detection and prefix-first ranking (R-17).
+    pub async fn search_objects_with_truncation(
         &self,
         connection_id: i64,
         schema: Option<&str>,
         keyword: &str,
         limit: usize,
-    ) -> ZqlResult<Vec<ObjectSearchHit>> {
+    ) -> ZqlResult<ObjectSearchResult> {
         let all = self.list_all_objects_shared(connection_id, schema).await?;
         let needle = keyword.trim().to_lowercase();
-        let mut hits: Vec<ObjectSearchHit> = all
+        let clamped_limit = limit.clamp(1, 200);
+
+        let mut matched: Vec<ObjectSearchHit> = all
             .iter()
             .filter(|o| needle.is_empty() || o.name.to_lowercase().contains(&needle))
-            .take(limit.clamp(1, 200))
             .map(|o| ObjectSearchHit {
                 kind: o.object_type.clone(),
                 schema_name: o.schema_name.clone(),
@@ -763,12 +774,33 @@ impl MetadataCacheService {
                 remarks: o.remarks.clone(),
             })
             .collect();
-        hits.sort_by(|a, b| {
+        matched.sort_by(|a, b| {
             let a_prefix = u8::from(!a.name.to_lowercase().starts_with(&needle));
             let b_prefix = u8::from(!b.name.to_lowercase().starts_with(&needle));
             a_prefix.cmp(&b_prefix).then_with(|| a.name.cmp(&b.name))
         });
-        Ok(hits)
+
+        let total_matched = matched.len();
+        let truncated = total_matched > clamped_limit;
+        matched.truncate(clamped_limit);
+        Ok(ObjectSearchResult {
+            items: matched,
+            truncated,
+            total_matched,
+        })
+    }
+
+    pub async fn search_objects(
+        &self,
+        connection_id: i64,
+        schema: Option<&str>,
+        keyword: &str,
+        limit: usize,
+    ) -> ZqlResult<Vec<ObjectSearchHit>> {
+        Ok(self
+            .search_objects_with_truncation(connection_id, schema, keyword, limit)
+            .await?
+            .items)
     }
 
     pub async fn completion_catalog(
@@ -1722,5 +1754,64 @@ mod tests {
         assert_eq!(diagram.relations[0].to_column, "id");
 
         let _ = std::fs::remove_file(db_path);
+    }
+
+    #[tokio::test]
+    async fn search_objects_with_truncation_ranks_prefix_matches_and_reports_exact_truncation() {
+        let path = std::env::temp_dir().join(format!("zql-search-{}.db", uuid::Uuid::new_v4()));
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE z_item_alpha (id INT);\
+                 CREATE TABLE a_item_beta (id INT);\
+                 CREATE TABLE item_primary (id INT);\
+                 CREATE TABLE item_secondary (id INT);",
+            )
+            .unwrap();
+        }
+        let store = Arc::new(Store::open_in_memory("search-trunc-key").unwrap());
+        let dialects = Arc::new(DialectRegistry::new());
+        let pools = Arc::new(PoolRegistry::new(store.clone()));
+        let metadata = MetadataCacheService::new(store.clone(), pools, dialects);
+        let cid = store
+            .create_connection(&zql_core::ConnectionRequest {
+                name: "search-sqlite".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: format!("jdbc:sqlite:{}", path.display()),
+                username: String::new(),
+                password: None,
+                environment: zql_core::Environment::Dev,
+                readonly: false,
+                driver_mode: zql_core::DriverMode::Native,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap()
+            .id;
+
+        // 4 matches total, limit 2 -> truncated = true, prefix matches ranked first (R-17)
+        let res = metadata
+            .search_objects_with_truncation(cid, Some("main"), "item", 2)
+            .await
+            .unwrap();
+        assert!(res.truncated);
+        assert_eq!(res.total_matched, 4);
+        assert_eq!(res.items.len(), 2);
+        assert_eq!(res.items[0].name, "item_primary");
+        assert_eq!(res.items[1].name, "item_secondary");
+
+        // Exact boundary limit == total_matched -> truncated = false
+        let exact = metadata
+            .search_objects_with_truncation(cid, Some("main"), "item", 4)
+            .await
+            .unwrap();
+        assert!(!exact.truncated);
+        assert_eq!(exact.items.len(), 4);
+
+        let _ = std::fs::remove_file(path);
     }
 }

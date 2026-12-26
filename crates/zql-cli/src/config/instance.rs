@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
 use std::path::Path;
 use zql_core::i18n::current_locale;
 
@@ -23,7 +24,48 @@ pub fn normalize_server_url(raw: &str) -> CliResult<String> {
             i18n::format_server_url_scheme_required(raw),
         ));
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CliError::usage(
+            "INVALID_SERVER_URL",
+            CliMsg::ServerUrlEmbeddedCredentials.text(),
+        ));
+    }
     Ok(trimmed.to_string())
+}
+
+/// Returns `true` when `raw` uses plain `http://` targeting a non-loopback host
+/// (i.e. anything other than `localhost`, `127.0.0.0/8`, `::1`, or IPv4-mapped loopback).
+pub fn is_insecure_remote_http_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    !is_loopback_host(host)
+}
+
+/// Returns `true` when a URL host string refers to a local loopback address.
+pub fn is_loopback_host(host: &str) -> bool {
+    let unbracketed = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or_else(|| host.trim());
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+    }
+    unbracketed
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case("localhost")
 }
 
 /// Compare two server URLs for canonical equality.

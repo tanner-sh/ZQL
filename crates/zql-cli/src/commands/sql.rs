@@ -12,15 +12,15 @@ use crate::cli::{
 };
 use crate::client::{ApiClient, RequestOptions, encode_query_component};
 use crate::commands::{
-    CommandContext, bind_sql_params, bind_sql_params_for_db, params_to_json_map, parse_sql_params,
-    read_sql_input, resolve_conn_arg, resolve_connection,
+    CommandContext, bind_sql_params_for_db, params_to_json_map, parse_sql_params, read_sql_input,
+    resolve_conn_arg, resolve_connection,
 };
 use crate::errors::{CliError, CliResult};
 use crate::format::{format_key_value, format_tabular};
 use crate::i18n::{self, CliMsg};
 use crate::types::{
-    ActiveTransactionResponseDto, OutputFormat, SqlFileTaskDto, SqlResultDto, SqlScriptResultDto,
-    SqlTransactionDto,
+    ActiveTransactionResponseDto, ConnectionDto, OutputFormat, SqlFileTaskDto, SqlResultDto,
+    SqlScriptResultDto, SqlTransactionDto,
 };
 
 const CANCEL_REQUEST_TIMEOUT_SECS: u64 = 5;
@@ -375,6 +375,7 @@ pub async fn handle_tx_command(ctx: &CommandContext, action: &TxCommand) -> CliR
         }
         TxCommand::Exec {
             id,
+            connection,
             sql,
             file,
             params,
@@ -383,7 +384,13 @@ pub async fn handle_tx_command(ctx: &CommandContext, action: &TxCommand) -> CliR
         } => {
             let raw_sql = read_sql_input(sql.as_deref(), file.as_deref(), true)?;
             let parsed_params = parse_sql_params(params)?;
-            let bound = bind_sql_params(&raw_sql, &parsed_params);
+            let bound = if parsed_params.is_empty() {
+                raw_sql
+            } else {
+                validate_tx_path(id, ctx.locale())?;
+                let db_type = resolve_tx_db_type(ctx, id, connection.as_deref()).await?;
+                bind_sql_params_for_db(&raw_sql, &parsed_params, db_type.as_deref())
+            };
             tx_exec(ctx, id, &bound, *max_rows, *confirm_unscoped).await
         }
         TxCommand::Commit { id } => {
@@ -397,6 +404,42 @@ pub async fn handle_tx_command(ctx: &CommandContext, action: &TxCommand) -> CliR
             Ok(())
         }
     }
+}
+
+async fn resolve_tx_db_type(
+    ctx: &CommandContext,
+    tx_id: &str,
+    explicit_conn: Option<&str>,
+) -> CliResult<Option<String>> {
+    if let Some(conn_ref) = explicit_conn {
+        let conn = resolve_connection(&ctx.client, conn_ref).await?;
+        return Ok(Some(conn.db_type));
+    }
+
+    let connections: Vec<ConnectionDto> = ctx
+        .client
+        .request_json("/api/connections", &RequestOptions::get())
+        .await?;
+
+    for conn in connections {
+        let resp: CliResult<ActiveTransactionResponseDto> = ctx
+            .client
+            .request_json(
+                &format!("/api/sql/transactions/active?connectionId={}", conn.id),
+                &RequestOptions::get(),
+            )
+            .await;
+        if let Ok(active) = resp
+            && active
+                .transaction
+                .as_ref()
+                .is_some_and(|tx| tx.id == tx_id)
+        {
+            return Ok(Some(conn.db_type));
+        }
+    }
+
+    Ok(None)
 }
 
 pub async fn tx_begin(
@@ -618,19 +661,53 @@ async fn handle_script_submit(ctx: &CommandContext, args: &ScriptSubmitArgs) -> 
 
 async fn poll_script_until_done(
     ctx: &CommandContext,
-    mut task: SqlFileTaskDto,
+    task: SqlFileTaskDto,
     poll_interval_ms: u64,
 ) -> CliResult<SqlFileTaskDto> {
+    poll_script_until_done_with_signal(ctx, task, poll_interval_ms, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+}
+
+/// Testable core of background script polling supporting Ctrl-C interruption (`ExitCode::Interrupted`).
+pub async fn poll_script_until_done_with_signal<F>(
+    ctx: &CommandContext,
+    mut task: SqlFileTaskDto,
+    poll_interval_ms: u64,
+    cancel_signal: F,
+) -> CliResult<SqlFileTaskDto>
+where
+    F: Future<Output = ()>,
+{
     let interval = Duration::from_millis(poll_interval_ms.clamp(100, 30_000));
+    tokio::pin!(cancel_signal);
+
     while !task.is_terminal() {
-        tokio::time::sleep(interval).await;
-        task = ctx
-            .client
-            .request_json(
-                &format!("/api/sql-file-executions/{}", task.id),
-                &RequestOptions::get(),
-            )
-            .await?;
+        tokio::select! {
+            _ = &mut cancel_signal => {
+                return Err(CliError::interrupted(
+                    "INTERRUPTED",
+                    i18n::format_script_wait_interrupted(task.id, ctx.locale()),
+                ));
+            }
+            _ = tokio::time::sleep(interval) => {}
+        }
+
+        let path = format!("/api/sql-file-executions/{}", task.id);
+        let opts = RequestOptions::get();
+        let req_fut = ctx.client.request_json::<SqlFileTaskDto>(&path, &opts);
+        tokio::pin!(req_fut);
+
+        task = tokio::select! {
+            _ = &mut cancel_signal => {
+                return Err(CliError::interrupted(
+                    "INTERRUPTED",
+                    i18n::format_script_wait_interrupted(task.id, ctx.locale()),
+                ));
+            }
+            res = &mut req_fut => res?,
+        };
     }
     Ok(task)
 }
@@ -685,6 +762,9 @@ pub fn render_sql_result(ctx: &CommandContext, result: &SqlResultDto) {
             "{}",
             serde_json::to_string_pretty(result).unwrap_or_else(|_| "{}".to_string())
         );
+        if result.is_truncated() {
+            eprintln!("{}", CliMsg::WarnQueryTruncated.get(locale));
+        }
         return;
     }
 
@@ -705,13 +785,12 @@ pub fn render_sql_result(ctx: &CommandContext, result: &SqlResultDto) {
                     result.affected_rows, result.elapsed_ms
                 );
             }
-            OutputFormat::Table => {
+            OutputFormat::Table | OutputFormat::Json => {
                 println!(
                     "{}",
                     i18n::format_sql_affected_rows(result.affected_rows, result.elapsed_ms, locale)
                 );
             }
-            OutputFormat::Json => unreachable!(),
         }
         return;
     }
@@ -741,7 +820,8 @@ pub fn render_sql_result(ctx: &CommandContext, result: &SqlResultDto) {
         }
     }
 
-    if result.is_truncated() && !ctx.quiet {
+    // Never swallow truncation warnings even in `--quiet` mode.
+    if result.is_truncated() {
         eprintln!("{}", CliMsg::WarnQueryTruncated.get(locale));
     }
     if ctx.format == OutputFormat::Table && !ctx.quiet {
@@ -772,12 +852,17 @@ pub fn render_sql_script_result(
         return Ok(());
     }
 
+    let any_truncated = script.results.iter().any(|s| s.result.is_truncated());
+
     match ctx.format {
         OutputFormat::Json => {
             println!(
                 "{}",
                 serde_json::to_string_pretty(script).unwrap_or_else(|_| "{}".to_string())
             );
+            if any_truncated {
+                eprintln!("{}", CliMsg::WarnQueryTruncated.get(locale));
+            }
         }
         OutputFormat::Ndjson => {
             for stmt in &script.results {
@@ -785,6 +870,9 @@ pub fn render_sql_script_result(
                     "{}",
                     serde_json::to_string(stmt).unwrap_or_else(|_| "{}".to_string())
                 );
+            }
+            if any_truncated {
+                eprintln!("{}", CliMsg::WarnQueryTruncated.get(locale));
             }
         }
         OutputFormat::Csv => {
@@ -809,6 +897,9 @@ pub fn render_sql_script_result(
                 })
                 .collect();
             println!("{}", format_tabular(OutputFormat::Csv, &headers, &rows, None));
+            if any_truncated {
+                eprintln!("{}", CliMsg::WarnQueryTruncated.get(locale));
+            }
         }
         OutputFormat::Table => {
             for stmt in script.results.iter().filter(|s| s.status == "SUCCESS") {

@@ -1087,6 +1087,7 @@ pub const KNOWN_AUDIT_ACTIONS: &[&str] = &[
     "TABLE_RELATION_REMOVE",
     "SCHEMA_SNAPSHOT_CAPTURE",
     "SCHEMA_SNAPSHOT_UNCHANGED",
+    "SCHEMA_SNAPSHOT_DELETE",
     "SCHEMA_SNAPSHOT_TARGET_SAVE",
     "SCHEMA_SNAPSHOT_TARGET_DELETE",
     "SCHEMA_DRIFT",
@@ -1108,6 +1109,7 @@ pub const KNOWN_AUDIT_ACTIONS: &[&str] = &[
     "SESSION_KILL",
     "CONNECTION_ARCHIVE_EXPORT",
     "CONNECTION_ARCHIVE_IMPORT",
+    "CONFIG_ARCHIVE_IMPORT",
     "BACKUP_TASK_CREATE",
     "BACKUP_TASK_UPDATE",
     "BACKUP_TASK_DELETE",
@@ -1124,7 +1126,9 @@ pub const KNOWN_AUDIT_ACTIONS: &[&str] = &[
     "BACKUP_UPLOAD_RETRY_FAILED",
     "RESTORE_START",
     "RESTORE_CANCEL",
+    "RESTORE_CANCELLED",
     "RESTORE_SUCCESS",
+    "RESTORE_FAILED",
     "RESTORE_COMMIT_UNKNOWN",
     "STORAGE_PROFILE_CREATE",
     "STORAGE_PROFILE_UPDATE",
@@ -1142,12 +1146,23 @@ pub const KNOWN_AUDIT_ACTIONS: &[&str] = &[
     "MCP_AGENT_UPDATE",
     "MCP_AGENT_DELETE",
     "MCP_AGENT_ROTATE_KEY",
+    "MCP_AGENT_ROTATE",
+    "MCP_AGENT_FLAGS_UPDATE",
+    "MCP_AGENT_GRANT_UPDATE",
+    "MCP_AGENT_PROD_GRANT",
     "MCP_CONFIG_UPDATE",
+    "MCP_STATUS_UPDATE",
     "MIGRATION_ARTIFACT_UPLOAD",
+    "MIGRATION_ARTIFACT_FROM_STORAGE",
+    "MIGRATION_ARTIFACT_DOWNLOAD",
     "MIGRATION_ARTIFACT_DELETE",
     "MIGRATION_ASSESS",
     "MIGRATION_START",
+    "MIGRATION_DIRECT",
+    "MIGRATION_EXPORT_ARTIFACT",
+    "MIGRATION_IMPORT_ARTIFACT",
     "MIGRATION_RETRY",
+    "MIGRATION_RETRY_FAILED",
     "MIGRATION_CANCEL_REQUEST",
     "MIGRATION_VERIFY",
     "MIGRATION_EXPORT_SUCCESS",
@@ -1165,6 +1180,9 @@ pub const KNOWN_AUDIT_ACTIONS: &[&str] = &[
     "USER_GROUP_CREATE",
     "USER_GROUP_UPDATE",
     "USER_GROUP_DELETE",
+    "GROUP_CREATE",
+    "GROUP_UPDATE",
+    "GROUP_DELETE",
     "CONNECTION_ACCESS_UPDATE",
     "CONNECTION_ACCESS_DENIED",
     "AUTH_LOGIN",
@@ -1172,9 +1190,14 @@ pub const KNOWN_AUDIT_ACTIONS: &[&str] = &[
     "AUTH_LOGOUT",
     "ACCESS_TOKEN_CREATE",
     "ACCESS_TOKEN_UPDATE_SCOPE",
+    "TOKEN_UPDATE_SCOPE",
     "ACCESS_TOKEN_REVOKE",
     "AUTHORIZATION_DENIED",
     "AUDIT_EXPORT",
+    "AUDIT_ALERT_TEST",
+    "ADMIN_BOOTSTRAP",
+    "DRIVER_JAR_IMPORT",
+    "INTERRUPTED_JOBS_RECOVERED",
 ];
 
 /// Maps ZQL audit action codes to localized labels, categories, and risk flags for `locale`.
@@ -1224,6 +1247,7 @@ pub fn audit_action_meta_for(action: &str, locale: Locale) -> Option<AuditAction
         "TABLE_RELATION_REMOVE" => m(CoreMsg::AuditTableRelationRemove, Data, false),
         "SCHEMA_SNAPSHOT_CAPTURE" => m(CoreMsg::AuditSchemaSnapshotCapture, Data, false),
         "SCHEMA_SNAPSHOT_UNCHANGED" => m(CoreMsg::AuditSchemaSnapshotUnchanged, Data, false),
+        "SCHEMA_SNAPSHOT_DELETE" => m(CoreMsg::AuditSchemaSnapshotDelete, Data, true),
         "SCHEMA_SNAPSHOT_TARGET_SAVE" => m(CoreMsg::AuditSchemaSnapshotTargetSave, Data, false),
         "SCHEMA_SNAPSHOT_TARGET_DELETE" => m(CoreMsg::AuditSchemaSnapshotTargetDelete, Data, false),
         "SCHEMA_DRIFT" => m(CoreMsg::AuditSchemaDrift, Data, false),
@@ -1245,6 +1269,7 @@ pub fn audit_action_meta_for(action: &str, locale: Locale) -> Option<AuditAction
         "SESSION_KILL" => m(CoreMsg::AuditSessionKill, Connection, true),
         "CONNECTION_ARCHIVE_EXPORT" => m(CoreMsg::AuditConnectionArchiveExport, Security, true),
         "CONNECTION_ARCHIVE_IMPORT" => m(CoreMsg::AuditConnectionArchiveImport, Security, true),
+        "CONFIG_ARCHIVE_IMPORT" => m(CoreMsg::AuditConfigArchiveImport, Security, true),
         "BACKUP_TASK_CREATE" => m(CoreMsg::AuditBackupTaskCreate, Backup, false),
         "BACKUP_TASK_UPDATE" => m(CoreMsg::AuditBackupTaskUpdate, Backup, false),
         "BACKUP_TASK_DELETE" => m(CoreMsg::AuditBackupTaskDelete, Backup, true),
@@ -1261,7 +1286,9 @@ pub fn audit_action_meta_for(action: &str, locale: Locale) -> Option<AuditAction
         "BACKUP_UPLOAD_RETRY_FAILED" => m(CoreMsg::AuditBackupUploadRetryFailed, Backup, false),
         "RESTORE_START" => m(CoreMsg::AuditRestoreStart, Restore, true),
         "RESTORE_CANCEL" => m(CoreMsg::AuditRestoreCancel, Restore, false),
+        "RESTORE_CANCELLED" => m(CoreMsg::AuditRestoreCancelled, Restore, false),
         "RESTORE_SUCCESS" => m(CoreMsg::AuditRestoreSuccess, Restore, false),
+        "RESTORE_FAILED" => m(CoreMsg::AuditRestoreFailed, Restore, true),
         "RESTORE_COMMIT_UNKNOWN" => m(CoreMsg::AuditRestoreCommitUnknown, Restore, true),
         "STORAGE_PROFILE_CREATE" => m(CoreMsg::AuditStorageProfileCreate, Storage, false),
         "STORAGE_PROFILE_UPDATE" => m(CoreMsg::AuditStorageProfileUpdate, Storage, false),
@@ -1278,13 +1305,27 @@ pub fn audit_action_meta_for(action: &str, locale: Locale) -> Option<AuditAction
         "MCP_AGENT_CREATE" => m(CoreMsg::AuditMcpAgentCreate, Mcp, false),
         "MCP_AGENT_UPDATE" => m(CoreMsg::AuditMcpAgentUpdate, Mcp, false),
         "MCP_AGENT_DELETE" => m(CoreMsg::AuditMcpAgentDelete, Mcp, true),
-        "MCP_AGENT_ROTATE_KEY" => m(CoreMsg::AuditMcpAgentRotateKey, Mcp, false),
+        "MCP_AGENT_ROTATE_KEY" | "MCP_AGENT_ROTATE" => {
+            m(CoreMsg::AuditMcpAgentRotateKey, Mcp, false)
+        }
+        "MCP_AGENT_FLAGS_UPDATE" => m(CoreMsg::AuditMcpAgentFlagsUpdate, Mcp, true),
+        "MCP_AGENT_GRANT_UPDATE" => m(CoreMsg::AuditMcpAgentGrantUpdate, Mcp, true),
+        "MCP_AGENT_PROD_GRANT" => m(CoreMsg::AuditMcpAgentProdGrant, Mcp, true),
         "MCP_CONFIG_UPDATE" => m(CoreMsg::AuditMcpConfigUpdate, Mcp, false),
+        "MCP_STATUS_UPDATE" => m(CoreMsg::AuditMcpStatusUpdate, Mcp, false),
         "MIGRATION_ARTIFACT_UPLOAD" => m(CoreMsg::AuditMigrationArtifactUpload, Data, false),
+        "MIGRATION_ARTIFACT_FROM_STORAGE" => {
+            m(CoreMsg::AuditMigrationArtifactFromStorage, Data, false)
+        }
+        "MIGRATION_ARTIFACT_DOWNLOAD" => m(CoreMsg::AuditMigrationArtifactDownload, Data, false),
         "MIGRATION_ARTIFACT_DELETE" => m(CoreMsg::AuditMigrationArtifactDelete, Data, true),
         "MIGRATION_ASSESS" => m(CoreMsg::AuditMigrationAssess, Schema, false),
         "MIGRATION_START" => m(CoreMsg::AuditMigrationStart, Data, true),
+        "MIGRATION_DIRECT" => m(CoreMsg::AuditMigrationDirect, Data, true),
+        "MIGRATION_EXPORT_ARTIFACT" => m(CoreMsg::AuditMigrationExportArtifact, Data, false),
+        "MIGRATION_IMPORT_ARTIFACT" => m(CoreMsg::AuditMigrationImportArtifact, Data, true),
         "MIGRATION_RETRY" => m(CoreMsg::AuditMigrationRetry, Data, true),
+        "MIGRATION_RETRY_FAILED" => m(CoreMsg::AuditMigrationRetryFailed, Data, true),
         "MIGRATION_CANCEL_REQUEST" => m(CoreMsg::AuditMigrationCancelRequest, Data, false),
         "MIGRATION_VERIFY" => m(CoreMsg::AuditMigrationVerify, Data, false),
         "MIGRATION_EXPORT_SUCCESS" => m(CoreMsg::AuditMigrationExportSuccess, Data, false),
@@ -1299,19 +1340,27 @@ pub fn audit_action_meta_for(action: &str, locale: Locale) -> Option<AuditAction
         "USER_DISABLE" => m(CoreMsg::AuditUserDisable, Security, true),
         "USER_PASSWORD_RESET" => m(CoreMsg::AuditUserPasswordReset, Security, true),
         "USER_ROLE_CHANGE" => m(CoreMsg::AuditUserRoleChange, Security, true),
-        "USER_GROUP_CREATE" => m(CoreMsg::AuditUserGroupCreate, Security, false),
-        "USER_GROUP_UPDATE" => m(CoreMsg::AuditUserGroupUpdate, Security, false),
-        "USER_GROUP_DELETE" => m(CoreMsg::AuditUserGroupDelete, Security, true),
+        "USER_GROUP_CREATE" | "GROUP_CREATE" => m(CoreMsg::AuditUserGroupCreate, Security, false),
+        "USER_GROUP_UPDATE" | "GROUP_UPDATE" => m(CoreMsg::AuditUserGroupUpdate, Security, false),
+        "USER_GROUP_DELETE" | "GROUP_DELETE" => m(CoreMsg::AuditUserGroupDelete, Security, true),
         "CONNECTION_ACCESS_UPDATE" => m(CoreMsg::AuditConnectionAccessUpdate, Security, true),
         "CONNECTION_ACCESS_DENIED" => m(CoreMsg::AuditConnectionAccessDenied, Security, true),
         "AUTH_LOGIN" => m(CoreMsg::AuditAuthLogin, Security, false),
         "AUTH_LOGIN_FAILED" => m(CoreMsg::AuditAuthLoginFailed, Security, true),
         "AUTH_LOGOUT" => m(CoreMsg::AuditAuthLogout, Security, false),
         "ACCESS_TOKEN_CREATE" => m(CoreMsg::AuditAccessTokenCreate, Security, false),
-        "ACCESS_TOKEN_UPDATE_SCOPE" => m(CoreMsg::AuditAccessTokenUpdateScope, Security, false),
+        "ACCESS_TOKEN_UPDATE_SCOPE" | "TOKEN_UPDATE_SCOPE" => {
+            m(CoreMsg::AuditAccessTokenUpdateScope, Security, false)
+        }
         "ACCESS_TOKEN_REVOKE" => m(CoreMsg::AuditAccessTokenRevoke, Security, true),
         "AUTHORIZATION_DENIED" => m(CoreMsg::AuditAuthorizationDenied, Security, true),
         "AUDIT_EXPORT" => m(CoreMsg::AuditAuditExport, Security, false),
+        "AUDIT_ALERT_TEST" => m(CoreMsg::AuditAlertTest, Security, false),
+        "ADMIN_BOOTSTRAP" => m(CoreMsg::AuditAdminBootstrap, Security, true),
+        "DRIVER_JAR_IMPORT" => m(CoreMsg::AuditDriverJarImport, Security, true),
+        "INTERRUPTED_JOBS_RECOVERED" => {
+            m(CoreMsg::AuditInterruptedJobsRecovered, Security, false)
+        }
         _ => None,
     }
 }
@@ -1449,7 +1498,13 @@ mod tests {
             );
         }
 
-        assert_eq!(KNOWN_AUDIT_ACTIONS.len(), 124);
+        assert_eq!(KNOWN_AUDIT_ACTIONS.len(), 147);
+        let unique: std::collections::HashSet<&str> = KNOWN_AUDIT_ACTIONS.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            KNOWN_AUDIT_ACTIONS.len(),
+            "KNOWN_AUDIT_ACTIONS must not contain duplicate entries"
+        );
         for &action in KNOWN_AUDIT_ACTIONS {
             let zh_cn = audit_action_meta_for(action, Locale::ZhCn).expect("zh-CN meta");
             let zh_tw = audit_action_meta_for(action, Locale::ZhTw).expect("zh-TW meta");
@@ -1460,6 +1515,72 @@ mod tests {
             assert_eq!(zh_cn.dangerous, en.dangerous);
             assert_trilingual_entry(action, zh_cn.label, zh_tw.label, en.label);
         }
+
+        // Cross-crate newly registered audit actions & alias compatibility
+        let expected_registered = [
+            ("DRIVER_JAR_IMPORT", AuditCategory::Security, true),
+            ("MCP_STATUS_UPDATE", AuditCategory::Mcp, false),
+            ("MCP_AGENT_ROTATE", AuditCategory::Mcp, false),
+            ("MCP_AGENT_FLAGS_UPDATE", AuditCategory::Mcp, true),
+            ("MCP_AGENT_GRANT_UPDATE", AuditCategory::Mcp, true),
+            ("MCP_AGENT_PROD_GRANT", AuditCategory::Mcp, true),
+            ("ADMIN_BOOTSTRAP", AuditCategory::Security, true),
+            ("AUDIT_ALERT_TEST", AuditCategory::Security, false),
+            ("INTERRUPTED_JOBS_RECOVERED", AuditCategory::Security, false),
+            ("SCHEMA_SNAPSHOT_DELETE", AuditCategory::Data, true),
+            ("RESTORE_CANCELLED", AuditCategory::Restore, false),
+            ("RESTORE_FAILED", AuditCategory::Restore, true),
+            ("GROUP_CREATE", AuditCategory::Security, false),
+            ("GROUP_UPDATE", AuditCategory::Security, false),
+            ("GROUP_DELETE", AuditCategory::Security, true),
+            ("TOKEN_UPDATE_SCOPE", AuditCategory::Security, false),
+            ("MIGRATION_ARTIFACT_FROM_STORAGE", AuditCategory::Data, false),
+            ("MIGRATION_ARTIFACT_DOWNLOAD", AuditCategory::Data, false),
+            ("MIGRATION_DIRECT", AuditCategory::Data, true),
+            ("MIGRATION_EXPORT_ARTIFACT", AuditCategory::Data, false),
+            ("MIGRATION_IMPORT_ARTIFACT", AuditCategory::Data, true),
+            ("MIGRATION_RETRY_FAILED", AuditCategory::Data, true),
+        ];
+        for (action, category, dangerous) in expected_registered {
+            assert!(
+                unique.contains(action),
+                "{action} must be present in KNOWN_AUDIT_ACTIONS"
+            );
+            for &loc in Locale::ALL {
+                let meta = audit_action_meta_for(action, loc)
+                    .unwrap_or_else(|| panic!("missing audit meta for {action} in {loc:?}"));
+                assert_eq!(meta.category, category, "{action} category");
+                assert_eq!(meta.dangerous, dangerous, "{action} dangerous flag");
+            }
+        }
+        assert_eq!(
+            audit_action_meta_for("DRIVER_JAR_IMPORT", Locale::ZhCn).unwrap().label,
+            "导入 JDBC 驱动 JAR"
+        );
+        assert_eq!(
+            audit_action_meta_for("DRIVER_JAR_IMPORT", Locale::ZhTw).unwrap().label,
+            "匯入 JDBC 驅動 JAR"
+        );
+        assert_eq!(
+            audit_action_meta_for("DRIVER_JAR_IMPORT", Locale::En).unwrap().label,
+            "Import JDBC Driver JAR"
+        );
+        assert_eq!(
+            audit_action_meta_for("MCP_STATUS_UPDATE", Locale::ZhCn).unwrap().label,
+            "切换 MCP 服务状态"
+        );
+        assert_eq!(
+            audit_action_meta_for("MCP_STATUS_UPDATE", Locale::ZhTw).unwrap().label,
+            "切換 MCP 服務狀態"
+        );
+        assert_eq!(
+            audit_action_meta_for("MCP_STATUS_UPDATE", Locale::En).unwrap().label,
+            "Update MCP Server Status"
+        );
+        assert_eq!(
+            audit_action_meta_for("UNKNOWN_FUTURE_AUDIT_ACTION", Locale::En),
+            None
+        );
 
         with_locale(Locale::En, || {
             assert_eq!(audit_action_meta("SQL_EXECUTE").unwrap().label, "Execute SQL");

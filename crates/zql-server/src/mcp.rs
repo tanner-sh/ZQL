@@ -1,4 +1,5 @@
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -8,18 +9,19 @@ use axum::Router;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use std::convert::Infallible;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use zql_core::{
     CellValue, ConnectionRequest, DbType, DriverMode, Environment, ErrorCode, ExecutionGuard,
-    McpAccessLevel, ZqlError, ZqlResult, SchemaObjectKind, ScriptEofAction, ScriptTransactionMode,
-    StatementKind, TableFilterRule, TableQuery, TableSortRule,
+    McpAccessLevel, PASSWORD_MASK, SchemaObjectKind, ScriptEofAction, ScriptTransactionMode,
+    SshAuthMode, SshTunnelConfig, StatementKind, TableFilterRule, TableQuery, TableSortRule,
+    ZqlError, ZqlResult,
 };
 use zql_dialects::{SqlClassifier, SqlSplitter};
 use zql_engine::{
     QueryExportRequest, SqlExecuteRequest, SqlPageRequest, TableDataRequest, TestConnectionRequest,
 };
 use zql_store::{McpAgentRecord, McpSettings, NewAuditEvent, SqlFileExecutionRecord};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -28,14 +30,18 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-use crate::api::{BackgroundScriptSpec, parse_export_format, spawn_background_script};
-use crate::auth::{ServerState, extract_bearer_token};
+use crate::api::{
+    BackgroundScriptSpec, ensure_connection_idle_for_change, parse_export_format,
+    spawn_background_script,
+};
+use crate::auth::{InflightMcpCall, ServerState, extract_bearer_token};
 use crate::i18n::mcp::{
     McpMsg, format_agent_conn_level_insufficient, format_agent_conn_mgmt_denied,
     format_agent_conn_unauthorized, format_agent_prod_denied, format_agent_script_cancel_denied,
     format_agent_script_query_denied, format_create_prod_confirm_required,
-    format_delete_confirm_mismatch, format_export_size_exceeded, format_invalid_environment,
-    format_invalid_eof_action, format_invalid_object_key, format_invalid_transaction_mode,
+    format_delete_confirm_mismatch, format_export_size_exceeded, format_invalid_browse_filters,
+    format_invalid_browse_sorts, format_invalid_environment, format_invalid_eof_action,
+    format_invalid_object_key, format_invalid_transaction_mode, format_mcp_unsupported_method,
     format_missing_required_int, format_missing_required_str, format_origin_not_allowed,
     format_sql_too_long, format_truncation_max_cell_chars, format_truncation_max_cells,
     format_truncation_max_text_chars, format_unknown_tool, format_unsupported_db_type,
@@ -58,14 +64,102 @@ pub fn mcp_router() -> Router<ServerState> {
     )
 }
 
-#[derive(Deserialize)]
-struct JsonRpcRequest {
-    #[allow(dead_code)]
-    jsonrpc: Option<String>,
+struct ParsedJsonRpcRequest {
     id: Option<Value>,
     method: String,
-    #[serde(default)]
     params: Value,
+}
+
+fn parse_jsonrpc_request(body: &[u8]) -> Result<ParsedJsonRpcRequest, Response> {
+    let raw: Value = serde_json::from_slice(body).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(jsonrpc_error(
+                Value::Null,
+                -32700,
+                McpMsg::JsonRpcParseError.text(),
+            )),
+        )
+            .into_response()
+    })?;
+    let Some(obj) = raw.as_object() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(jsonrpc_error(
+                Value::Null,
+                -32600,
+                McpMsg::JsonRpcInvalidRequest.text(),
+            )),
+        )
+            .into_response());
+    };
+    let id_for_err = obj
+        .get("id")
+        .filter(|v| matches!(v, Value::Null | Value::String(_) | Value::Number(_)))
+        .cloned()
+        .unwrap_or(Value::Null);
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(jsonrpc_error(
+                id_for_err,
+                -32600,
+                McpMsg::JsonRpcInvalidVersion.text(),
+            )),
+        )
+            .into_response());
+    }
+    let id = match obj.get("id") {
+        None => None,
+        Some(v @ (Value::Null | Value::String(_) | Value::Number(_))) => Some(v.clone()),
+        Some(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(jsonrpc_error(
+                    Value::Null,
+                    -32600,
+                    McpMsg::JsonRpcInvalidRequest.text(),
+                )),
+            )
+                .into_response());
+        }
+    };
+    let Some(method) = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(jsonrpc_error(
+                id.unwrap_or(Value::Null),
+                -32600,
+                McpMsg::JsonRpcInvalidRequest.text(),
+            )),
+        )
+            .into_response());
+    };
+    let params = match obj.get("params") {
+        None | Some(Value::Null) => Value::Null,
+        Some(v @ (Value::Object(_) | Value::Array(_))) => v.clone(),
+        Some(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(jsonrpc_error(
+                    id.unwrap_or(Value::Null),
+                    -32600,
+                    McpMsg::JsonRpcInvalidRequest.text(),
+                )),
+            )
+                .into_response());
+        }
+    };
+    Ok(ParsedJsonRpcRequest {
+        id,
+        method: method.to_string(),
+        params,
+    })
 }
 
 fn jsonrpc_ok(id: Value, result: Value) -> Value {
@@ -267,6 +361,17 @@ async fn handle_mcp_get(
         return mcp_http_error(err);
     }
 
+    let permit = match state.sse_permits.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return mcp_http_error(ZqlError::new(
+                429,
+                ErrorCode::AccessDenied,
+                McpMsg::McpSseTooManyConnections.text(),
+            ));
+        }
+    };
+
     let shutdown = state.shutdown_token.clone();
     let deadline = tokio::time::Instant::now() + state.sse_max_duration;
     let init_data = json!({
@@ -279,20 +384,27 @@ async fn handle_mcp_get(
     let first = futures::stream::once(async move {
         Ok::<Event, Infallible>(Event::default().event("ready").data(init_data))
     });
-    let rest = futures::stream::unfold((shutdown, deadline, false), |(shutdown, deadline, done)| async move {
-        if done {
-            return None;
-        }
-        tokio::select! {
-            _ = shutdown.cancelled() => None,
-            _ = tokio::time::sleep_until(deadline) => {
-                let ev = Event::default().event("timeout").data(
-                    json!({"reason":"stream_timeout","reconnect":true}).to_string()
-                );
-                Some((Ok::<Event, Infallible>(ev), (shutdown, deadline, true)))
+    let rest = futures::stream::unfold(
+        (shutdown, deadline, false, permit),
+        |(shutdown, deadline, done, permit)| async move {
+            if done {
+                drop(permit);
+                return None;
             }
-        }
-    });
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    drop(permit);
+                    None
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    let ev = Event::default().event("timeout").data(
+                        json!({"reason":"stream_timeout","reconnect":true}).to_string()
+                    );
+                    Some((Ok::<Event, Infallible>(ev), (shutdown, deadline, true, permit)))
+                }
+            }
+        },
+    );
     let stream = futures::StreamExt::chain(first, rest);
     Sse::new(stream)
         .keep_alive(
@@ -328,11 +440,16 @@ async fn handle_mcp_delete(
 async fn handle_mcp_post(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Json(req): Json<JsonRpcRequest>,
+    body: Bytes,
 ) -> Response {
     let (agent, settings) = match authenticate_mcp(&state, &headers) {
         Ok(pair) => pair,
         Err(err) => return mcp_http_error(err),
+    };
+
+    let req = match parse_jsonrpc_request(&body) {
+        Ok(parsed) => parsed,
+        Err(resp) => return resp,
     };
 
     let session_hdr = headers
@@ -342,7 +459,7 @@ async fn handle_mcp_post(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    // Handle notifications (no id) — all post-initialize traffic requires a valid Mcp-Session-Id.
+    // Handle notifications (no `id` field per JSON-RPC 2.0 / MCP Streamable HTTP).
     if req.method == "notifications/initialized" {
         if let Err(err) = require_mcp_session(&state, &agent, &settings, &session_hdr) {
             return mcp_http_error(err);
@@ -356,10 +473,26 @@ async fn handle_mcp_post(
         };
         if let Some(rid) = req.params.get("requestId") {
             let key = inflight_key(&agent.agent_id, Some(sid), rid);
-            if let Some(token) = state.mcp_inflight.lock().await.remove(&key) {
-                token.cancel();
+            let entries = state
+                .mcp_inflight
+                .lock()
+                .await
+                .get(&key)
+                .cloned()
+                .unwrap_or_default();
+            for entry in entries {
+                entry.cancel.cancel();
+                let _ = state.services.engine.executions.cancel(&entry.exec_id).await;
             }
-            let _ = state.services.engine.executions.cancel(&key).await;
+        }
+        return StatusCode::ACCEPTED.into_response();
+    }
+
+    // Any unknown notification (request without `id`) must be silently accepted (202, empty body)
+    // instead of returning a JSON-RPC error response.
+    if req.id.is_none() && req.method != "initialize" {
+        if let Err(err) = require_mcp_session(&state, &agent, &settings, &session_hdr) {
+            return mcp_http_error(err);
         }
         return StatusCode::ACCEPTED.into_response();
     }
@@ -368,7 +501,9 @@ async fn handle_mcp_post(
 
     match req.method.as_str() {
         "initialize" => {
-            let session = state.mcp_sessions.create(&agent.agent_id);
+            let session = state
+                .mcp_sessions
+                .create_with_ttl(&agent.agent_id, settings.session_ttl_minutes);
             let result = json!({
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {
@@ -426,12 +561,17 @@ async fn handle_mcp_post(
                 .unwrap_or_else(|| json!({}));
 
             let req_key = inflight_key(&agent.agent_id, Some(sid), &rpc_id);
+            let call_token = uuid::Uuid::new_v4();
+            let exec_id = format!("{req_key}\u{1f}{call_token}");
             let cancel = CancellationToken::new();
-            state
-                .mcp_inflight
-                .lock()
-                .await
-                .insert(req_key.clone(), cancel.clone());
+            {
+                let mut map = state.mcp_inflight.lock().await;
+                map.entry(req_key.clone()).or_default().push(InflightMcpCall {
+                    token: call_token,
+                    cancel: cancel.clone(),
+                    exec_id: exec_id.clone(),
+                });
+            }
 
             let started = Instant::now();
             let outcome = dispatch_mcp_tool(
@@ -440,11 +580,22 @@ async fn handle_mcp_post(
                 &settings,
                 tool_name,
                 &args,
-                &req_key,
+                &exec_id,
                 cancel,
             )
             .await;
-            state.mcp_inflight.lock().await.remove(&req_key);
+
+            // Remove only THIS call's unique token entry so concurrent duplicate `rpc_id`s
+            // never overwrite or prematurely drop each other's cancellation tokens.
+            {
+                let mut map = state.mcp_inflight.lock().await;
+                if let Some(entries) = map.get_mut(&req_key) {
+                    entries.retain(|e| e.token != call_token);
+                    if entries.is_empty() {
+                        map.remove(&req_key);
+                    }
+                }
+            }
 
             let elapsed_ms = started.elapsed().as_millis();
             let audit_conn_id = args.get("connectionId").and_then(Value::as_i64).or_else(|| {
@@ -493,7 +644,7 @@ async fn handle_mcp_post(
                 Json(jsonrpc_error(
                     rpc_id,
                     -32601,
-                    format!("Unsupported MCP method: {other}"),
+                    format_mcp_unsupported_method(other),
                 )),
             )
                 .into_response()
@@ -560,53 +711,197 @@ fn require_connection_management(agent: &McpAgentRecord) -> ZqlResult<()> {
     Ok(())
 }
 
-/// Prevent MCP agents from creating, updating, or probing connections pointing at ZQL's own
-/// internal SQLite metadata database (`<ZQL_HOME>/data/zql.db`) or secrets directory.
-fn reject_self_metadata_url(state: &ServerState, jdbc_url: &str) -> ZqlResult<()> {
-    let trimmed = jdbc_url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let raw_path = if let Some(rest) = lower.strip_prefix("jdbc:sqlite:") {
-        &trimmed[trimmed.len() - rest.len()..]
-    } else if let Some(rest) = lower.strip_prefix("sqlite://") {
-        &trimmed[trimmed.len() - rest.len()..]
-    } else if let Some(rest) = lower.strip_prefix("sqlite:") {
-        &trimmed[trimmed.len() - rest.len()..]
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn lexically_normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// Resolve absolute, relative, symlinked, or non-existent paths by canonicalizing the
+/// nearest existing ancestor directory and re-appending remaining lexical components.
+fn normalize_and_resolve_path(candidate: &Path) -> PathBuf {
+    let abs = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(candidate)
     } else {
+        candidate.to_path_buf()
+    };
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return canon;
+    }
+    let normalized = lexically_normalize_path(&abs);
+    if let Ok(canon) = std::fs::canonicalize(&normalized) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = normalized.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut resolved = canon_parent;
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        cur = parent;
+    }
+    normalized
+}
+
+fn path_is_within(path: &Path, dir: &Path) -> bool {
+    if path == dir || path.starts_with(dir) {
+        return true;
+    }
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        let p_comps: Vec<String> = path
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        let d_comps: Vec<String> = dir
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        if p_comps.len() >= d_comps.len() && p_comps[..d_comps.len()] == d_comps[..] {
+            return true;
+        }
+    }
+    false
+}
+
+/// Prevent MCP agents from creating, updating, or probing connections pointing at ZQL's own
+/// internal SQLite metadata directory (`<ZQL_HOME>/data/`, including `-wal`/`-shm`),
+/// `<ZQL_HOME>/secrets/`, or `<ZQL_HOME>/runtime/` — covering prefixed URLs, `file:` URIs,
+/// query strings, bare SQLite file paths, relative paths, and symlinks (P0-03).
+fn reject_self_metadata_url(state: &ServerState, db_type: DbType, jdbc_url: &str) -> ZqlResult<()> {
+    let trimmed = jdbc_url.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let extracted = if let Some(rest) = lower.strip_prefix("jdbc:sqlite:") {
+        Some(&trimmed[trimmed.len() - rest.len()..])
+    } else if let Some(rest) = lower.strip_prefix("sqlite://") {
+        Some(&trimmed[trimmed.len() - rest.len()..])
+    } else if let Some(rest) = lower.strip_prefix("sqlite:") {
+        Some(&trimmed[trimmed.len() - rest.len()..])
+    } else if let Some(rest) = lower.strip_prefix("jdbc:h2:") {
+        let orig_rest = trimmed[trimmed.len() - rest.len()..].trim();
+        let orig_rest_lower = orig_rest.to_ascii_lowercase();
+        if orig_rest_lower.starts_with("mem:")
+            || orig_rest_lower.starts_with("tcp:")
+            || orig_rest_lower.starts_with("ssl:")
+        {
+            None
+        } else {
+            let stripped = [
+                "file:",
+                "nio:",
+                "niomapped:",
+                "async:",
+                "retry:",
+                "cache:",
+            ]
+            .iter()
+            .find_map(|prefix| {
+                orig_rest_lower
+                    .strip_prefix(prefix)
+                    .map(|r| &orig_rest[orig_rest.len() - r.len()..])
+            })
+            .unwrap_or(orig_rest);
+            Some(stripped)
+        }
+    } else if db_type == DbType::Sqlite
+        || lower.starts_with("file:")
+        || (!lower.contains("://") && !lower.starts_with("jdbc:"))
+    {
+        Some(trimmed)
+    } else {
+        None
+    };
+
+    let Some(raw_path) = extracted else {
         return Ok(());
     };
-    let path_without_scheme = raw_path
-        .strip_prefix("file:")
-        .unwrap_or(raw_path)
-        .split('?')
+    let raw_path = raw_path.trim();
+    let raw_lower = raw_path.to_ascii_lowercase();
+    let without_file_scheme = if let Some(rest) = raw_lower.strip_prefix("file://localhost") {
+        &raw_path[raw_path.len() - rest.len()..]
+    } else if let Some(rest) = raw_lower.strip_prefix("file://") {
+        &raw_path[raw_path.len() - rest.len()..]
+    } else if let Some(rest) = raw_lower.strip_prefix("file:") {
+        &raw_path[raw_path.len() - rest.len()..]
+    } else {
+        raw_path
+    };
+    let without_query = without_file_scheme
+        .split(['?', '#', ';'])
         .next()
         .unwrap_or("")
         .trim();
-    if path_without_scheme.is_empty() || path_without_scheme.eq_ignore_ascii_case(":memory:") {
+    if without_query.is_empty() || without_query.eq_ignore_ascii_case(":memory:") {
         return Ok(());
     }
+    let decoded = percent_decode_path(without_query);
+    let candidate = PathBuf::from(decoded.trim());
+    let resolved = normalize_and_resolve_path(&candidate);
+
     let home = state.services.store.home();
     let db_path = home.db_path();
-    let data_dir = db_path.parent().map(Path::to_path_buf);
+    let data_dir = db_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.root().join("data"));
     let secrets_dir = home.root().join("secrets");
+    let runtime_dir = home.root().join("runtime");
 
-    let candidate = PathBuf::from(path_without_scheme);
-    let resolved = std::fs::canonicalize(&candidate).unwrap_or_else(|_| {
-        if let Some(parent) = candidate.parent()
-            && let Some(file_name) = candidate.file_name()
-            && let Ok(canon_parent) = std::fs::canonicalize(parent)
-        {
-            return canon_parent.join(file_name);
-        }
-        candidate.clone()
-    });
+    let canon_db = normalize_and_resolve_path(&db_path);
+    let canon_data = normalize_and_resolve_path(&data_dir);
+    let canon_secrets = normalize_and_resolve_path(&secrets_dir);
+    let canon_runtime = normalize_and_resolve_path(&runtime_dir);
 
-    let canon_db = std::fs::canonicalize(&db_path).unwrap_or(db_path);
-    let canon_data = data_dir.map(|d| std::fs::canonicalize(&d).unwrap_or(d));
-    let canon_secrets = std::fs::canonicalize(&secrets_dir).unwrap_or(secrets_dir);
-
-    if resolved == canon_db
-        || canon_data.as_ref().is_some_and(|d| resolved.starts_with(d))
-        || resolved.starts_with(&canon_secrets)
+    if path_is_within(&resolved, &canon_db)
+        || path_is_within(&resolved, &canon_data)
+        || path_is_within(&resolved, &canon_secrets)
+        || path_is_within(&resolved, &canon_runtime)
     {
         return Err(ZqlError::forbidden(
             ErrorCode::AccessDenied,
@@ -898,16 +1193,16 @@ async fn dispatch_mcp_tool(
             let page_size = opt_usize(args, "pageSize")
                 .unwrap_or(settings.table_page_size.max(1) as usize)
                 .clamp(1, settings.max_table_page_size.max(1) as usize);
-            let filters: Vec<TableFilterRule> = args
-                .get("filters")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
-            let sorts: Vec<TableSortRule> = args
-                .get("sorts")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
+            let filters: Vec<TableFilterRule> = match args.get("filters") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| ZqlError::bad_request(format_invalid_browse_filters(e)))?,
+            };
+            let sorts: Vec<TableSortRule> = match args.get("sorts") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| ZqlError::bad_request(format_invalid_browse_sorts(e)))?,
+            };
 
             let page = state
                 .services
@@ -966,25 +1261,43 @@ async fn dispatch_mcp_tool(
 
             let actor = format!("mcp:{}", agent.agent_id);
             let _exec_guard = state.track_execution(Some(exec_id), conn_id, &actor);
+            let timeout_secs = settings.query_timeout_seconds.max(1) as u64;
 
             let res = if offset > 0 {
-                state
-                    .services
-                    .engine
-                    .sql
-                    .query_page(&SqlPageRequest {
-                        connection_id: conn_id,
-                        sql: query.to_string(),
-                        schema_name,
-                        offset,
-                        page_size: max_rows,
-                        query: TableQuery::default(),
-                        params: None,
-                        execution_id: Some(exec_id.to_string()),
-                        production_confirmation: prod_confirm,
-                        actor: Some(actor),
-                    })
-                    .await?
+                let page_req = SqlPageRequest {
+                    connection_id: conn_id,
+                    sql: query.to_string(),
+                    schema_name,
+                    offset,
+                    page_size: max_rows,
+                    query: TableQuery::default(),
+                    params: None,
+                    execution_id: Some(exec_id.to_string()),
+                    production_confirmation: prod_confirm,
+                    actor: Some(actor),
+                };
+                let fut = state.services.engine.sql.query_page(&page_req);
+                tokio::pin!(fut);
+                tokio::select! {
+                    r = &mut fut => r?,
+                    _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {
+                        let _ = state.services.engine.executions.cancel(exec_id).await;
+                        let _ = tokio::time::timeout(Duration::from_millis(200), &mut fut).await;
+                        return Err(ZqlError::new(
+                            408,
+                            ErrorCode::SqlTimeout,
+                            McpMsg::McpQueryTimeout.text(),
+                        ));
+                    }
+                    _ = cancel.cancelled() => {
+                        let _ = state.services.engine.executions.cancel(exec_id).await;
+                        return Err(ZqlError::new(
+                            409,
+                            ErrorCode::SqlCancelled,
+                            McpMsg::ScriptPollCancelled.text(),
+                        ));
+                    }
+                }
             } else {
                 state
                     .services
@@ -996,7 +1309,7 @@ async fn dispatch_mcp_tool(
                             sql: query.to_string(),
                             schema_name,
                             max_rows: Some(max_rows),
-                            timeout_secs: Some(settings.query_timeout_seconds.max(1) as u64),
+                            timeout_secs: Some(timeout_secs),
                             execution_id: Some(exec_id.to_string()),
                             params: None,
                             production_confirmation: prod_confirm,
@@ -1079,33 +1392,65 @@ async fn dispatch_mcp_tool(
             check_sql_len(query, settings)?;
             let format = parse_export_format(fmt_raw)?;
             let profile = require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
+            let max_bytes = (settings.export_max_kilobytes.max(1) as usize) * 1024;
+            // Pre-export row ceiling based on byte cap for text formats (every text row takes >=2 bytes)
+            // so small export limits never buffer 100k rows unnecessarily before rejecting size.
+            let pre_export_row_cap = if format == zql_core::ExportFormat::Xlsx {
+                MCP_EXPORT_MAX_ROWS
+            } else {
+                (max_bytes / 2).saturating_add(1).clamp(1, MCP_EXPORT_MAX_ROWS)
+            };
             let max_rows = opt_usize(args, "maxRows")
-                .unwrap_or(MCP_EXPORT_MAX_ROWS)
-                .clamp(1, MCP_EXPORT_MAX_ROWS);
+                .unwrap_or(pre_export_row_cap)
+                .clamp(1, pre_export_row_cap);
             let prod_confirm = if profile.environment == Environment::Prod && agent.allow_production {
                 Some(profile.name.clone())
             } else {
                 None
             };
-
-            let artifact = state
+            if cancel.is_cancelled() {
+                return Err(ZqlError::new(
+                    409,
+                    ErrorCode::SqlCancelled,
+                    McpMsg::ScriptPollCancelled.text(),
+                ));
+            }
+            let actor = format!("mcp:{}", agent.agent_id);
+            let _exec_guard = state.track_execution(Some(exec_id), conn_id, &actor);
+            let export_req = QueryExportRequest {
+                connection_id: conn_id,
+                schema_name: opt_str(args, "schemaName").map(ToOwned::to_owned),
+                sql: query.to_string(),
+                format,
+                target_table: opt_str(args, "targetTableName").map(ToOwned::to_owned),
+                csv_bom: false,
+                max_rows: Some(max_rows),
+                production_confirmation: prod_confirm,
+                actor: Some(actor),
+            };
+            let timeout_secs = settings
+                .query_timeout_seconds
+                .max(settings.execute_timeout_seconds)
+                .max(1) as u64;
+            let export_fut = state
                 .services
                 .engine
                 .data_edit
-                .export_query(&QueryExportRequest {
-                    connection_id: conn_id,
-                    schema_name: opt_str(args, "schemaName").map(ToOwned::to_owned),
-                    sql: query.to_string(),
-                    format,
-                    target_table: opt_str(args, "targetTableName").map(ToOwned::to_owned),
-                    csv_bom: false,
-                    max_rows: Some(max_rows),
-                    production_confirmation: prod_confirm,
-                    actor: Some(format!("mcp:{}", agent.agent_id)),
-                })
-                .await?;
+                .export_query_cancellable(&export_req, cancel.clone());
+            tokio::pin!(export_fut);
+            let artifact = tokio::select! {
+                res = &mut export_fut => res?,
+                _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {
+                    cancel.cancel();
+                    let _ = tokio::time::timeout(Duration::from_millis(200), &mut export_fut).await;
+                    return Err(ZqlError::new(
+                        408,
+                        ErrorCode::SqlTimeout,
+                        McpMsg::McpQueryTimeout.text(),
+                    ));
+                }
+            };
 
-            let max_bytes = (settings.export_max_kilobytes.max(1) as usize) * 1024;
             if artifact.bytes.len() > max_bytes {
                 return Err(ZqlError::bad_request(format_export_size_exceeded(
                     artifact.bytes.len(),
@@ -1159,7 +1504,22 @@ async fn dispatch_mcp_tool(
                 .unwrap_or(settings.metadata_page_size.max(1) as usize)
                 .clamp(1, settings.max_metadata_page_size.max(1) as usize);
             let start = page.saturating_mul(page_size);
-            let items: Vec<_> = all.into_iter().skip(start).take(page_size).collect();
+            // Explicitly serialize every field including `subtype: null` per MCP contract (P1-2).
+            let items: Vec<Value> = all
+                .into_iter()
+                .skip(start)
+                .take(page_size)
+                .map(|o| {
+                    json!({
+                        "kind": o.kind,
+                        "schemaName": o.schema_name,
+                        "name": o.name,
+                        "status": o.status,
+                        "objectKey": o.object_key,
+                        "subtype": o.subtype,
+                    })
+                })
+                .collect();
             let has_more = start + items.len() < total;
             Ok(json!({
                 "connectionId": conn_id,
@@ -1228,6 +1588,8 @@ async fn dispatch_mcp_tool(
             let statement = arg_str(args, "statement")?;
             check_sql_len(statement, settings)?;
 
+            // Check agent authorization BEFORE looking up connection to prevent ID enumeration (P1-5).
+            let _granted = agent_access_level(agent, conn_id)?;
             let profile_probe = state.services.engine.get_connection(conn_id)?;
             let stmt_trimmed = statement.trim().trim_end_matches(';');
             let pre_parsed = (!stmt_trimmed.is_empty())
@@ -1294,6 +1656,19 @@ async fn dispatch_mcp_tool(
             let eof_raw = arg_str(args, "endOfFileAction")?;
             check_sql_len(script, settings)?;
 
+            // Authorize agent access & minimum write tier BEFORE querying DB connection (P1-5).
+            let granted = agent_access_level(agent, conn_id)?;
+            if granted < McpAccessLevel::DataWrite {
+                return Err(ZqlError::forbidden(
+                    ErrorCode::ConnectionAccessDenied,
+                    format_agent_conn_level_insufficient(
+                        &agent.agent_id,
+                        conn_id,
+                        granted,
+                        McpAccessLevel::DataWrite,
+                    ),
+                ));
+            }
             let profile_probe = state.services.engine.get_connection(conn_id)?;
             let spans = SqlSplitter::split(script, profile_probe.db_type, None);
             let mut needed = McpAccessLevel::DataWrite;
@@ -1392,14 +1767,31 @@ async fn dispatch_mcp_tool(
                 .unwrap_or(0)
                 .min(60);
 
-            let mut rec = state.services.store.get_sql_file_execution(task_id)?;
-            require_connection_level(state, agent, rec.connection_id, McpAccessLevel::ReadOnly)?;
-            if rec.owner_agent_id.as_deref() != Some(agent.agent_id.as_str()) {
+            // Prevent cross-agent task ID enumeration (404 vs 403): return uniform AccessDenied
+            // for both non-existent task IDs and tasks owned by other agents BEFORE checking connection scope.
+            if agent.connections.is_empty() {
                 return Err(ZqlError::forbidden(
                     ErrorCode::AccessDenied,
                     format_agent_script_query_denied(&agent.agent_id, task_id),
                 ));
             }
+            let mut rec = match state.services.store.get_sql_file_execution(task_id) {
+                Ok(r) if r.owner_agent_id.as_deref() == Some(agent.agent_id.as_str()) => r,
+                Ok(_) => {
+                    return Err(ZqlError::forbidden(
+                        ErrorCode::AccessDenied,
+                        format_agent_script_query_denied(&agent.agent_id, task_id),
+                    ));
+                }
+                Err(e) if e.code == ErrorCode::NotFound => {
+                    return Err(ZqlError::forbidden(
+                        ErrorCode::AccessDenied,
+                        format_agent_script_query_denied(&agent.agent_id, task_id),
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
+            require_connection_level(state, agent, rec.connection_id, McpAccessLevel::ReadOnly)?;
 
             if wait_secs > 0 && !is_script_terminal(&rec.status) {
                 let deadline = Instant::now() + Duration::from_secs(wait_secs);
@@ -1423,14 +1815,36 @@ async fn dispatch_mcp_tool(
         // 16. db_cancel_script
         "db_cancel_script" => {
             let task_id = arg_i64(args, "taskId")?;
-            let mut rec = state.services.store.get_sql_file_execution(task_id)?;
-            require_connection_level(state, agent, rec.connection_id, McpAccessLevel::DataWrite)?;
-            if rec.owner_agent_id.as_deref() != Some(agent.agent_id.as_str()) {
+            // Prevent cross-agent task ID enumeration (404 vs 403): check agent capability and
+            // ownership uniformly before exposing connection ID or task existence.
+            if !agent
+                .connections
+                .iter()
+                .any(|g| g.access_level >= McpAccessLevel::DataWrite)
+            {
                 return Err(ZqlError::forbidden(
                     ErrorCode::AccessDenied,
                     format_agent_script_cancel_denied(&agent.agent_id, task_id),
                 ));
             }
+            let rec = match state.services.store.get_sql_file_execution(task_id) {
+                Ok(r) if r.owner_agent_id.as_deref() == Some(agent.agent_id.as_str()) => r,
+                Ok(_) => {
+                    return Err(ZqlError::forbidden(
+                        ErrorCode::AccessDenied,
+                        format_agent_script_cancel_denied(&agent.agent_id, task_id),
+                    ));
+                }
+                Err(e) if e.code == ErrorCode::NotFound => {
+                    return Err(ZqlError::forbidden(
+                        ErrorCode::AccessDenied,
+                        format_agent_script_cancel_denied(&agent.agent_id, task_id),
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
+            require_connection_level(state, agent, rec.connection_id, McpAccessLevel::DataWrite)?;
+            state.services.store.request_sql_file_cancel(task_id)?;
             let mapped_op = state
                 .script_op_ids
                 .read()
@@ -1445,14 +1859,23 @@ async fn dispatch_mcp_tool(
                 .coordinator
                 .cancel(&format!("script:{task_id}"))
                 .await;
-            rec.cancel_requested = true;
-            if rec.status == "RUNNING" {
-                rec.status = "CANCELLED".into();
-                rec.phase = Some("CANCELLED".into());
-                rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
+            let _ = state
+                .services
+                .ops
+                .coordinator
+                .cancel(&format!("sqlfile:{task_id}"))
+                .await;
+            let mut latest = state.services.store.get_sql_file_execution(task_id)?;
+            if matches!(
+                latest.status.to_ascii_uppercase().as_str(),
+                "QUEUED" | "READY"
+            ) {
+                latest.status = "CANCELLED".into();
+                latest.phase = Some("CANCELLED".into());
+                latest.finished_at = Some(chrono::Utc::now().to_rfc3339());
+                let _ = state.services.store.update_sql_file_execution(&latest);
             }
-            let _ = state.services.store.update_sql_file_execution(&rec);
-            Ok(serialize_mcp_script_task(&rec))
+            Ok(serialize_mcp_script_task(&latest))
         }
 
         // 17. db_test_connection
@@ -1464,12 +1887,12 @@ async fn dispatch_mcp_tool(
                 state.services.engine.test_saved_connection(conn_id).await?
             } else {
                 let jdbc_url = arg_str(args, "jdbcUrl")?;
-                reject_self_metadata_url(state, jdbc_url)?;
                 let db_type = match opt_str(args, "dbType") {
                     Some(raw) => DbType::from_str(raw)
                         .map_err(|_| ZqlError::bad_request(format_unsupported_db_type(raw)))?,
                     None => infer_db_type_from_url(jdbc_url),
                 };
+                reject_self_metadata_url(state, db_type, jdbc_url)?;
                 let env_val = opt_str(args, "environment")
                     .map(parse_env)
                     .transpose()?
@@ -1513,9 +1936,9 @@ async fn dispatch_mcp_tool(
             let name = arg_str(args, "name")?;
             let db_type_raw = arg_str(args, "dbType")?;
             let jdbc_url = arg_str(args, "jdbcUrl")?;
-            reject_self_metadata_url(state, jdbc_url)?;
             let db_type = DbType::from_str(db_type_raw)
                 .map_err(|_| ZqlError::bad_request(format_unsupported_db_type(db_type_raw)))?;
+            reject_self_metadata_url(state, db_type, jdbc_url)?;
             let environment = opt_str(args, "environment")
                 .map(parse_env)
                 .transpose()?
@@ -1583,7 +2006,7 @@ async fn dispatch_mcp_tool(
                 "name": created.name,
                 "dbType": created.db_type,
                 "driverMode": created.driver_mode,
-                "jdbcUrl": created.jdbc_url,
+                "jdbcUrl": zql_engine::sanitize_jdbc_url_for_display(&created.jdbc_url),
                 "environment": created.environment,
                 "readonly": created.readonly,
                 "defaultSchema": created.default_schema,
@@ -1599,6 +2022,7 @@ async fn dispatch_mcp_tool(
             let conn_id = arg_i64(args, "connectionId")?;
             let existing =
                 require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
+            ensure_connection_idle_for_change(state, conn_id).await?;
             let next_env = opt_str(args, "environment")
                 .map(parse_env)
                 .transpose()?
@@ -1619,21 +2043,134 @@ async fn dispatch_mcp_tool(
                 ));
             }
 
+            let next_db_type = match opt_str(args, "dbType") {
+                Some(raw) => DbType::from_str(raw)
+                    .map_err(|_| ZqlError::bad_request(format_unsupported_db_type(raw)))?,
+                None => existing.db_type,
+            };
             let next_url = opt_str(args, "jdbcUrl")
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| existing.jdbc_url.clone());
             let next_username = opt_str(args, "username")
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| existing.username.clone());
-            reject_self_metadata_url(state, &next_url)?;
+            reject_self_metadata_url(state, next_db_type, &next_url)?;
+
+            // Hardened SSH credential guard (P0-02): parse optional `ssh` FIRST so any change to
+            // SSH enabled/host/port/username also triggers the DB password re-entry guard (prevents
+            // redirecting DB auth traffic through an attacker-controlled SSH bastion).
+            let mut ssh_target_changed = false;
+            let next_ssh = match args.get("ssh") {
+                None | Some(Value::Null) => None,
+                Some(raw_ssh) => {
+                    let mut ssh: SshTunnelConfig = serde_json::from_value(raw_ssh.clone())
+                        .map_err(|_| {
+                            ZqlError::bad_request(
+                                McpMsg::SshCredentialsRequiredOnHostOrUserChange.text(),
+                            )
+                        })?;
+                    let norm_port = |p: u16| if p == 0 { 22 } else { p };
+                    let norm_fp = |fp: &Option<String>| {
+                        fp.as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    };
+                    ssh_target_changed = ssh.enabled != existing.ssh.enabled
+                        || ssh.host.trim() != existing.ssh.host.trim()
+                        || ssh.username.trim() != existing.ssh.username.trim()
+                        || norm_port(ssh.port) != norm_port(existing.ssh.port)
+                        || (ssh.enabled
+                            && (ssh.skip_host_key_check != existing.ssh.skip_host_key_check
+                                || norm_fp(&ssh.server_fingerprint)
+                                    != norm_fp(&existing.ssh.server_fingerprint)));
+                    if ssh_target_changed && ssh.enabled {
+                        let valid_secret = |opt: &Option<String>| -> bool {
+                            opt.as_deref().is_some_and(|s| {
+                                !s.trim().is_empty()
+                                    && s != PASSWORD_MASK
+                                    && s.trim() != PASSWORD_MASK
+                            })
+                        };
+                        match ssh.auth_mode {
+                            SshAuthMode::Password => {
+                                if !valid_secret(&ssh.password) {
+                                    return Err(ZqlError::bad_request(
+                                        McpMsg::SshCredentialsRequiredOnHostOrUserChange.text(),
+                                    ));
+                                }
+                                // Explicitly clear other SSH secrets so old ciphertext is never retained.
+                                ssh.private_key = Some(String::new());
+                                ssh.passphrase = Some(String::new());
+                            }
+                            SshAuthMode::PrivateKey => {
+                                if !valid_secret(&ssh.private_key) {
+                                    return Err(ZqlError::bad_request(
+                                        McpMsg::SshCredentialsRequiredOnHostOrUserChange.text(),
+                                    ));
+                                }
+                                ssh.password = Some(String::new());
+                                if !valid_secret(&ssh.passphrase) {
+                                    ssh.passphrase = Some(String::new());
+                                }
+                            }
+                        }
+                    } else if ssh_target_changed && !ssh.enabled {
+                        // Disabling SSH clears stored SSH secrets rather than retaining stale ciphertexts.
+                        ssh.password = Some(String::new());
+                        ssh.private_key = Some(String::new());
+                        ssh.passphrase = Some(String::new());
+                    }
+                    Some(ssh)
+                }
+            };
 
             let url_changed = next_url != existing.jdbc_url;
             let user_changed = next_username != existing.username;
-            if (url_changed || user_changed) && args.get("password").and_then(Value::as_str).is_none() {
-                return Err(ZqlError::bad_request(
-                    McpMsg::PasswordRequiredOnUrlOrUserChange.text(),
-                ));
-            }
+            let db_type_changed = next_db_type != existing.db_type;
+            let clear_password = opt_bool(args, "clearPassword").unwrap_or(false);
+
+            // Hardened password re-entry guard (P0-02): when jdbcUrl, username, dbType, or SSH
+            // target changes, reject missing, empty, whitespace-only, or PASSWORD_MASK ("******")
+            // values so stored ciphertext can NEVER be silently retained and exfiltrated.
+            let next_password = if url_changed || user_changed || db_type_changed || ssh_target_changed {
+                if clear_password {
+                    Some(String::new())
+                } else {
+                    match args.get("password").and_then(Value::as_str) {
+                        Some(raw)
+                            if !raw.trim().is_empty()
+                                && raw != PASSWORD_MASK
+                                && raw.trim() != PASSWORD_MASK =>
+                        {
+                            Some(raw.to_string())
+                        }
+                        _ => {
+                            return Err(ZqlError::bad_request(
+                                McpMsg::PasswordMaskOrBlankForbiddenOnChange.text(),
+                            ));
+                        }
+                    }
+                }
+            } else if clear_password {
+                Some(String::new())
+            } else {
+                match args.get("password") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(raw)) if raw.is_empty() => Some(String::new()),
+                    Some(Value::String(raw))
+                        if raw == PASSWORD_MASK || raw.trim() == PASSWORD_MASK =>
+                    {
+                        None
+                    }
+                    Some(Value::String(raw)) => Some(raw.clone()),
+                    Some(_) => {
+                        return Err(ZqlError::bad_request(
+                            McpMsg::PasswordRequiredOnUrlOrUserChange.text(),
+                        ));
+                    }
+                }
+            };
 
             let next_name = opt_str(args, "name")
                 .map(ToOwned::to_owned)
@@ -1647,9 +2184,10 @@ async fn dispatch_mcp_tool(
                 }
                 let confirm = opt_str(args, "productionConfirmation");
                 if existing.environment == Environment::Prod {
+                    // Existing prod connection: confirm current connection name (allows renaming prod).
                     ExecutionGuard::check_production(&existing, confirm)?;
-                }
-                if next_env == Environment::Prod && confirm != Some(next_name.as_str()) {
+                } else if next_env == Environment::Prod && confirm != Some(next_name.as_str()) {
+                    // Promoting non-prod -> prod: confirm target prod connection name.
                     return Err(ZqlError::conflict(
                         ErrorCode::ProductionConfirmationRequired,
                         format_update_prod_confirm_required(&next_name),
@@ -1657,12 +2195,6 @@ async fn dispatch_mcp_tool(
                     .with_confirmation_text(&next_name));
                 }
             }
-
-            let next_db_type = match opt_str(args, "dbType") {
-                Some(raw) => DbType::from_str(raw)
-                    .map_err(|_| ZqlError::bad_request(format_unsupported_db_type(raw)))?,
-                None => existing.db_type,
-            };
 
             let next_driver_mode = match opt_str(args, "driverMode") {
                 Some(raw) => DriverMode::from_str(raw)
@@ -1680,7 +2212,7 @@ async fn dispatch_mcp_tool(
                 db_type: next_db_type,
                 jdbc_url: next_url,
                 username: next_username,
-                password: opt_str(args, "password").map(ToOwned::to_owned),
+                password: next_password,
                 environment: next_env,
                 readonly: next_readonly,
                 driver_mode: next_driver_mode,
@@ -1697,7 +2229,7 @@ async fn dispatch_mcp_tool(
                 description: opt_str(args, "description")
                     .map(ToOwned::to_owned)
                     .or(existing.description),
-                ssh: None,
+                ssh: next_ssh,
             };
 
             let updated = state
@@ -1710,7 +2242,7 @@ async fn dispatch_mcp_tool(
                 "name": updated.name,
                 "dbType": updated.db_type,
                 "driverMode": updated.driver_mode,
-                "jdbcUrl": updated.jdbc_url,
+                "jdbcUrl": zql_engine::sanitize_jdbc_url_for_display(&updated.jdbc_url),
                 "environment": updated.environment,
                 "readonly": updated.readonly,
                 "defaultSchema": updated.default_schema,
@@ -1726,6 +2258,7 @@ async fn dispatch_mcp_tool(
             let confirm_name = arg_str(args, "confirmName")?;
             let existing =
                 require_connection_level(state, agent, conn_id, McpAccessLevel::ReadOnly)?;
+            ensure_connection_idle_for_change(state, conn_id).await?;
             if confirm_name != existing.name {
                 return Err(ZqlError::conflict(
                     ErrorCode::DeleteConfirmationRequired,

@@ -71,6 +71,26 @@ zql_core::define_messages! {
             "已採用資料庫最新列資料並放棄衝突編輯",
             "Adopted latest database row and discarded conflicting edits"
         ),
+        StatusConflictAlreadyDeleted => (
+            "该行在数据库中已被删除，已清除本地待删除标记",
+            "該列在資料庫中已被刪除，已清除本機待刪除標記",
+            "Row was already deleted in the database; cleared pending delete"
+        ),
+        ErrExportMaxRowsInvalid => (
+            "最大导出行数必须为正整数（留空则使用默认上限）。",
+            "最大匯出列數必須為正整數（留空則使用預設上限）。",
+            "Max export rows must be a positive integer (leave blank for default)."
+        ),
+        ErrFilterEmptyColumn => (
+            "筛选条件的列名不能为空",
+            "篩選條件的欄位名稱不能為空",
+            "Filter column name cannot be empty"
+        ),
+        BtnCountFilteredRows => (
+            "统计筛选行数 COUNT(*)",
+            "統計篩選列數 COUNT(*)",
+            "Count Filtered COUNT(*)"
+        ),
         StagingStripHint => (
             "本地暂存变更尚未提交事务",
             "本機暫存變更尚未提交交易",
@@ -472,5 +492,75 @@ pub fn format_page_size_label(size: usize, locale: Locale) -> String {
         Locale::ZhCn => format!("每页 {size} 行"),
         Locale::ZhTw => format!("每頁 {size} 列"),
         Locale::En => format!("{size} / page"),
+    }
+}
+
+pub fn format_filtered_rows_status(table: &str, count: i64, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("{table} 筛选命中行数：{count} 行"),
+        Locale::ZhTw => format!("{table} 篩選符合列數：{count} 列"),
+        Locale::En => format!(
+            "{table} filtered total: {count} {}",
+            en_plural(count.unsigned_abs(), "row", "rows")
+        ),
+    }
+}
+
+pub fn format_filtered_count_recalc_label(count: i64, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("命中 {count} 行（重算）"),
+        Locale::ZhTw => format!("符合 {count} 列（重算）"),
+        Locale::En => format!(
+            "Matched {count} {} (Recount)",
+            en_plural(count.unsigned_abs(), "row", "rows")
+        ),
+    }
+}
+
+pub fn format_import_file_too_large(path: &str, size_mb: u64, limit_mb: u64, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!(
+            "导入文件过大（{path}：{size_mb} MB，上限 {limit_mb} MB），请拆分文件或使用大 SQL 文件后台执行。"
+        ),
+        Locale::ZhTw => format!(
+            "匯入檔案過大（{path}：{size_mb} MB，上限 {limit_mb} MB），請拆分檔案或使用大型 SQL 檔案背景執行。"
+        ),
+        Locale::En => format!(
+            "Import file is too large ({path}: {size_mb} MB, limit {limit_mb} MB). Split the file or run a background SQL file task."
+        ),
+    }
+}
+
+pub fn format_filter_invalid_val(col: &str, raw: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("筛选列「{col}」的值 \"{raw}\" 格式无效"),
+        Locale::ZhTw => format!("篩選欄位「{col}」的值 \"{raw}\" 格式無效"),
+        Locale::En => format!("Invalid filter value \"{raw}\" for column \"{col}\""),
+    }
+}
+
+pub fn format_filter_unknown_col(col: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("筛选列「{col}」不在当前表元数据中"),
+        Locale::ZhTw => format!("篩選欄位「{col}」不在目前資料表中繼資料中"),
+        Locale::En => format!("Filter column \"{col}\" does not exist in table metadata"),
+    }
+}
+
+pub fn format_prod_count_action(table: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("统计生产表 {table} 筛选行数 COUNT(*)"),
+        Locale::ZhTw => format!("統計正式資料表 {table} 篩選列數 COUNT(*)"),
+        Locale::En => format!("Count filtered rows COUNT(*) on production table {table}"),
+    }
+}
+
+pub fn format_prod_count_detail(table: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("将在生产环境对表 {table} 执行按当前筛选条件的 COUNT(*) 查询。"),
+        Locale::ZhTw => format!("將在正式環境對資料表 {table} 執行依目前篩選條件的 COUNT(*) 查詢。"),
+        Locale::En => format!(
+            "Will execute a filtered COUNT(*) query on production table {table}."
+        ),
     }
 }
