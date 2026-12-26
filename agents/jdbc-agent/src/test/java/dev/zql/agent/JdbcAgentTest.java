@@ -32,15 +32,19 @@ import java.time.OffsetDateTime;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -779,6 +783,9 @@ public class JdbcAgentTest {
                 I18n.jdbcConnectFailed(loc, "ORA-01017"),
                 I18n.routineNameEmpty(loc),
                 I18n.invalidRoutineName(loc, "bad"),
+                I18n.invalidBinaryParameter(loc, 1, "illegal base64"),
+                I18n.indexDdlFetchFailed(loc, "HR.IDX_CODE", "ORA-31603"),
+                I18n.indexDdlEmpty(loc, "HR.IDX_CODE"),
                 I18n.cellReadFailed(loc, 1, "SQLException"),
                 I18n.agentBusy(loc),
                 I18n.blobTooLarge(loc),
@@ -1884,6 +1891,825 @@ public class JdbcAgentTest {
         assertNotNull(oraIdxDdl);
         assertTrue(oraIdxDdl.contains("CREATE TABLE \"HR\".\"USERS\""), oraIdxDdl);
         assertTrue(oraIdxDdl.contains("CREATE UNIQUE INDEX \"HR\".\"USERS_BY_CODE\""), oraIdxDdl);
+    }
+
+    /**
+     * #20: Native binary parameter binding ({@code {"$zqlBytes": "..."}}) invokes {@code ps.setBytes},
+     * rejects malformed Base64 with BadRequest, emits {@code binaryCells} flat indices strictly for
+     * non-null binary values, and matches H2 BLOB (including empty X''), VARBINARY PK, and BINARY columns.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void binaryParameterBindingAndBinaryCellsFlatIndicesAcrossMockAndH2() throws Exception {
+        // 1. Mock PreparedStatement verifies ps.setBytes is invoked for both non-empty and empty $zqlBytes
+        List<byte[]> capturedBytes = new ArrayList<>();
+        AtomicBoolean stringOrObjectCalled = new AtomicBoolean(false);
+        PreparedStatement mockPs = (PreparedStatement) Proxy.newProxyInstance(
+            PreparedStatement.class.getClassLoader(),
+            new Class<?>[] {PreparedStatement.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "setBytes" -> {
+                    capturedBytes.add(((byte[]) args[1]).clone());
+                    yield null;
+                }
+                case "setString", "setObject" -> {
+                    stringOrObjectCalled.set(true);
+                    yield null;
+                }
+                case "executeLargeUpdate", "executeUpdate" -> 1L;
+                case "getWarnings" -> null;
+                case "clearWarnings", "setQueryTimeout", "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        Connection mockConn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "prepareStatement" -> mockPs;
+                case "getWarnings" -> null;
+                case "clearWarnings", "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        String mockSid = manager.registerSessionForTest("h2", mockConn, I18n.Locale.EN);
+        manager.dispatch("session.update", Map.of(
+            "sessionId", mockSid,
+            "sql", "UPDATE T SET A = ?, B = ?",
+            "params", List.of(
+                Map.of("$zqlBytes", Base64.getEncoder().encodeToString(new byte[] {(byte) 0xAB, (byte) 0xCD})),
+                Map.of("$zqlBytes", "")
+            )
+        ));
+        assertFalse(stringOrObjectCalled.get(), "$zqlBytes must bind via ps.setBytes, not setString/setObject");
+        assertEquals(2, capturedBytes.size());
+        assertArrayEquals(new byte[] {(byte) 0xAB, (byte) 0xCD}, capturedBytes.get(0));
+        assertArrayEquals(new byte[0], capturedBytes.get(1));
+
+        // 2. Malformed Base64 or non-string $zqlBytes throws BadRequest RpcException (-32602 / 400)
+        JdbcSessionManager.RpcException badBase64 = assertThrows(
+            JdbcSessionManager.RpcException.class,
+            () -> manager.dispatch("session.update", Map.of(
+                "sessionId", mockSid,
+                "sql", "UPDATE T SET A = ?",
+                "params", List.of(Map.of("$zqlBytes", "!!!not-valid-base64!!!"))
+            ))
+        );
+        assertEquals(-32602, badBase64.code);
+        assertEquals(400, badBase64.httpStatus);
+        assertTrue(badBase64.getMessage().contains("$zqlBytes"), badBase64.getMessage());
+
+        JdbcSessionManager.RpcException nonStringBytes = assertThrows(
+            JdbcSessionManager.RpcException.class,
+            () -> manager.dispatch("session.query", Map.of(
+                "sessionId", mockSid,
+                "sql", "SELECT 1 WHERE ? IS NOT NULL",
+                "params", List.of(Map.of("$zqlBytes", 12345))
+            ))
+        );
+        assertEquals(-32602, nonStringBytes.code);
+        assertEquals(400, nonStringBytes.httpStatus);
+
+        JdbcSessionManager.RpcException nullBytesVal = assertThrows(
+            JdbcSessionManager.RpcException.class,
+            () -> manager.dispatch("session.query", Map.of(
+                "sessionId", mockSid,
+                "sql", "SELECT 1 WHERE ? IS NOT NULL",
+                "params", List.of(Collections.singletonMap("$zqlBytes", null))
+            ))
+        );
+        assertEquals(-32602, nullBytesVal.code);
+        assertEquals(400, nullBytesVal.httpStatus);
+
+        // 3. Real H2 2.3.232: BLOB (non-empty, empty X'', NULL), VARBINARY PK, BINARY(2), and text '0xABCD'
+        String h2Sid = openH2Session();
+        manager.dispatch("session.update", Map.of(
+            "sessionId", h2Sid,
+            "sql", "CREATE TABLE BIN_ITEMS ("
+                + "PK_BIN VARBINARY(16) PRIMARY KEY, "
+                + "DATA_BLOB BLOB, "
+                + "FIXED_BIN BINARY(2), "
+                + "LABEL VARCHAR(32))"
+        ));
+
+        String pk1B64 = Base64.getEncoder().encodeToString(new byte[] {0x12, 0x34});
+        String pk2B64 = Base64.getEncoder().encodeToString(new byte[] {0x56, 0x78});
+        String pk3B64 = Base64.getEncoder().encodeToString(new byte[] {(byte) 0x9A, (byte) 0xBC});
+        String blobAbcdB64 = Base64.getEncoder().encodeToString(new byte[] {(byte) 0xAB, (byte) 0xCD});
+        String fixedCafeB64 = Base64.getEncoder().encodeToString(new byte[] {(byte) 0xCA, (byte) 0xFE});
+
+        // Insert via $zqlBytes (non-empty BLOB, empty BLOB "", NULL BLOB, VARBINARY PK, BINARY(2), and text '0xABCD')
+        manager.dispatch("session.update", Map.of(
+            "sessionId", h2Sid,
+            "sql", "INSERT INTO BIN_ITEMS (PK_BIN, DATA_BLOB, FIXED_BIN, LABEL) VALUES (?, ?, ?, ?)",
+            "params", List.of(
+                Map.of("$zqlBytes", pk1B64),
+                Map.of("$zqlBytes", blobAbcdB64),
+                Map.of("$zqlBytes", fixedCafeB64),
+                "0xABCD"
+            )
+        ));
+        manager.dispatch("session.update", Map.of(
+            "sessionId", h2Sid,
+            "sql", "INSERT INTO BIN_ITEMS (PK_BIN, DATA_BLOB, FIXED_BIN, LABEL) VALUES (?, ?, ?, ?)",
+            "params", Arrays.asList(
+                Map.of("$zqlBytes", pk2B64),
+                Map.of("$zqlBytes", ""),
+                null,
+                "empty-blob"
+            )
+        ));
+        manager.dispatch("session.update", Map.of(
+            "sessionId", h2Sid,
+            "sql", "INSERT INTO BIN_ITEMS (PK_BIN, DATA_BLOB, FIXED_BIN, LABEL) VALUES (?, ?, ?, ?)",
+            "params", Arrays.asList(
+                Map.of("$zqlBytes", pk3B64),
+                null,
+                null,
+                "null-blob"
+            )
+        ));
+
+        // Verify query result rows & binaryCells flat indices (4 columns x 3 rows):
+        // Row 0: [0=0x1234(bin), 1=0xabcd(bin), 2=0xcafe(bin), 3="0xABCD"(text!)] -> 0, 1, 2
+        // Row 1: [4=0x5678(bin), 5=0x(bin),     6=null,        7="empty-blob"]   -> 4, 5
+        // Row 2: [8=0x9abc(bin), 9=null,        10=null,       11="null-blob"]   -> 8
+        Map<String, Object> qRes = (Map<String, Object>) manager.dispatch("session.query", Map.of(
+            "sessionId", h2Sid,
+            "sql", "SELECT PK_BIN, DATA_BLOB, FIXED_BIN, LABEL FROM BIN_ITEMS ORDER BY PK_BIN"
+        ));
+        List<List<Object>> rows = (List<List<Object>>) qRes.get("rows");
+        assertEquals(3, rows.size());
+        assertEquals("0x1234", rows.get(0).get(0));
+        assertEquals("0xabcd", rows.get(0).get(1));
+        assertEquals("0xcafe", rows.get(0).get(2));
+        assertEquals("0xABCD", rows.get(0).get(3));
+        assertEquals("0x5678", rows.get(1).get(0));
+        assertEquals("0x", rows.get(1).get(1));
+        assertNull(rows.get(1).get(2));
+        assertEquals("0x9abc", rows.get(2).get(0));
+        assertNull(rows.get(2).get(1));
+        assertEquals(List.of(0, 1, 2, 4, 5, 8), qRes.get("binaryCells"));
+
+        // Plain non-binary query MUST omit binaryCells key completely
+        Map<String, Object> textOnly = (Map<String, Object>) manager.dispatch("session.query", Map.of(
+            "sessionId", h2Sid,
+            "sql", "SELECT LABEL FROM BIN_ITEMS ORDER BY PK_BIN"
+        ));
+        assertFalse(textOnly.containsKey("binaryCells"), "Non-binary query must omit binaryCells: " + textOnly);
+
+        // Exact matching via ps.setBytes on H2 BLOB (non-empty & empty X''), VARBINARY PK, and BINARY(2)
+        // Verify SELECT matching before DELETE as well
+        Map<String, Object> selBlob = (Map<String, Object>) manager.dispatch("session.query", Map.of(
+            "sessionId", h2Sid,
+            "sql", "SELECT LABEL FROM BIN_ITEMS WHERE DATA_BLOB = ?",
+            "params", List.of(Map.of("$zqlBytes", blobAbcdB64))
+        ));
+        assertEquals(List.of(List.of("0xABCD")), selBlob.get("rows"));
+
+        Map<String, Object> selEmptyBlob = (Map<String, Object>) manager.dispatch("session.query", Map.of(
+            "sessionId", h2Sid,
+            "sql", "SELECT LABEL FROM BIN_ITEMS WHERE DATA_BLOB = ?",
+            "params", List.of(Map.of("$zqlBytes", ""))
+        ));
+        assertEquals(List.of(List.of("empty-blob")), selEmptyBlob.get("rows"));
+
+        Map<String, Object> delNonEmptyBlob = (Map<String, Object>) manager.dispatch("session.update", Map.of(
+            "sessionId", h2Sid,
+            "sql", "DELETE FROM BIN_ITEMS WHERE PK_BIN = ? AND DATA_BLOB = ? AND FIXED_BIN = ?",
+            "params", List.of(
+                Map.of("$zqlBytes", pk1B64),
+                Map.of("$zqlBytes", blobAbcdB64),
+                Map.of("$zqlBytes", fixedCafeB64)
+            )
+        ));
+        assertEquals(1L, delNonEmptyBlob.get("affectedRows"));
+
+        Map<String, Object> delEmptyBlob = (Map<String, Object>) manager.dispatch("session.update", Map.of(
+            "sessionId", h2Sid,
+            "sql", "DELETE FROM BIN_ITEMS WHERE PK_BIN = ? AND DATA_BLOB = ?",
+            "params", List.of(
+                Map.of("$zqlBytes", pk2B64),
+                Map.of("$zqlBytes", "")
+            )
+        ));
+        assertEquals(1L, delEmptyBlob.get("affectedRows"));
+
+        // Verify empty VARBINARY PK insert/match/delete via $zqlBytes: ""
+        manager.dispatch("session.update", Map.of(
+            "sessionId", h2Sid,
+            "sql", "INSERT INTO BIN_ITEMS (PK_BIN, DATA_BLOB, FIXED_BIN, LABEL) VALUES (?, ?, ?, ?)",
+            "params", Arrays.asList(Map.of("$zqlBytes", ""), null, null, "empty-pk")
+        ));
+        Map<String, Object> delEmptyVarbinary = (Map<String, Object>) manager.dispatch("session.update", Map.of(
+            "sessionId", h2Sid,
+            "sql", "DELETE FROM BIN_ITEMS WHERE PK_BIN = ?",
+            "params", List.of(Map.of("$zqlBytes", ""))
+        ));
+        assertEquals(1L, delEmptyVarbinary.get("affectedRows"));
+
+        // JSON-RPC frame roundtrip via Main.handleFrame with $zqlBytes param & binaryCells output
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        PrintStream rpcOut = new PrintStream(baos, true, StandardCharsets.UTF_8);
+        String frame = JsonCodec.stringify(Map.of(
+            "jsonrpc", "2.0",
+            "id", 99,
+            "method", "session.query",
+            "params", Map.of(
+                "sessionId", h2Sid,
+                "sql", "SELECT LABEL, PK_BIN FROM BIN_ITEMS WHERE PK_BIN = ?",
+                "params", List.of(Map.of("$zqlBytes", pk3B64))
+            )
+        ));
+        Main.handleFrame(frame, manager, rpcOut);
+        Map<String, Object> rpcResp = (Map<String, Object>) JsonCodec.parse(baos.toString(StandardCharsets.UTF_8).trim());
+        Map<String, Object> rpcResult = (Map<String, Object>) rpcResp.get("result");
+        assertEquals(List.of(1L), rpcResult.get("binaryCells"));
+        List<List<Object>> rpcRows = (List<List<Object>>) rpcResult.get("rows");
+        assertEquals(List.of(List.of("null-blob", "0x9abc")), rpcRows);
+
+        // 4. Mock Types.OTHER returning byte[] and Blob still marks binaryCells accurately
+        AtomicInteger otherRow = new AtomicInteger(0);
+        ResultSetMetaData otherRmd = (ResultSetMetaData) Proxy.newProxyInstance(
+            ResultSetMetaData.class.getClassLoader(),
+            new Class<?>[] {ResultSetMetaData.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getColumnCount" -> 3;
+                case "getColumnLabel", "getColumnName" -> "C" + args[0];
+                case "getColumnTypeName" -> "OTHER";
+                case "getColumnType" -> Types.OTHER;
+                case "isNullable" -> ResultSetMetaData.columnNullable;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        Blob otherBlob = (Blob) Proxy.newProxyInstance(
+            Blob.class.getClassLoader(),
+            new Class<?>[] {Blob.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "length" -> 1L;
+                case "getBinaryStream" -> new ByteArrayInputStream(new byte[] {0x7F});
+                case "free" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        ResultSet otherRs = (ResultSet) Proxy.newProxyInstance(
+            ResultSet.class.getClassLoader(),
+            new Class<?>[] {ResultSet.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getMetaData" -> otherRmd;
+                case "next" -> otherRow.incrementAndGet() == 1;
+                case "getObject" -> switch ((Integer) args[0]) {
+                    case 1 -> "0x1122";
+                    case 2 -> new byte[] {0x01, 0x02};
+                    case 3 -> otherBlob;
+                    default -> null;
+                };
+                case "wasNull" -> false;
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        Statement otherSt = (Statement) Proxy.newProxyInstance(
+            Statement.class.getClassLoader(),
+            new Class<?>[] {Statement.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "execute" -> true;
+                case "getResultSet" -> otherRs;
+                case "getMoreResults" -> false;
+                case "getLargeUpdateCount", "getUpdateCount" -> -1L;
+                case "clearWarnings", "setQueryTimeout", "setMaxRows", "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        Connection otherConn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "createStatement" -> otherSt;
+                case "clearWarnings", "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        String otherSid = manager.registerSessionForTest("oracle", otherConn, I18n.Locale.EN);
+        Map<String, Object> otherRes = (Map<String, Object>) manager.dispatch(
+            "session.query", Map.of("sessionId", otherSid, "sql", "SELECT 1")
+        );
+        assertEquals(List.of(1, 2), otherRes.get("binaryCells"));
+    }
+
+    /**
+     * #04: Generic JDBC inspectDdl propagates real getIndexInfo permission/SQL errors instead of returning
+     * an incomplete table DDL, while still tolerating drivers that genuinely do not support getIndexInfo.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void genericJdbcInspectDdlPropagatesRealIndexErrorsAndAllowsUnsupportedDrivers() throws Exception {
+        // 1. Real SQL/permission error in getIndexInfo MUST propagate out of inspectDdl
+        DatabaseMetaData permDeniedMd = (DatabaseMetaData) Proxy.newProxyInstance(
+            DatabaseMetaData.class.getClassLoader(),
+            new Class<?>[] {DatabaseMetaData.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getSearchStringEscape" -> "\\";
+                case "getTables" -> strictOrderedResultSet(
+                    Map.of("TABLE_NAME", 3),
+                    List.of(Map.of("TABLE_NAME", "ITEMS"))
+                );
+                case "getPrimaryKeys" -> strictOrderedResultSet(
+                    Map.of("COLUMN_NAME", 4, "PK_NAME", 6),
+                    List.of(Map.of("COLUMN_NAME", "ID", "PK_NAME", "PK_ITEMS"))
+                );
+                case "getColumns" -> strictOrderedResultSet(
+                    Map.of(
+                        "COLUMN_NAME", 4,
+                        "TYPE_NAME", 6,
+                        "COLUMN_SIZE", 7,
+                        "DECIMAL_DIGITS", 9,
+                        "NULLABLE", 11,
+                        "REMARKS", 12,
+                        "COLUMN_DEF", 13,
+                        "IS_AUTOINCREMENT", 23
+                    ),
+                    List.of(Map.of(
+                        "COLUMN_NAME", "ID",
+                        "TYPE_NAME", "INTEGER",
+                        "COLUMN_SIZE", 10,
+                        "DECIMAL_DIGITS", 0,
+                        "NULLABLE", DatabaseMetaData.columnNoNulls,
+                        "IS_AUTOINCREMENT", "NO"
+                    ))
+                );
+                case "getIndexInfo" -> throw new SQLException("permission denied for relation pg_index", "42501");
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        Connection permDeniedConn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getMetaData" -> permDeniedMd;
+                case "getSchema" -> "PUBLIC";
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        String permSid = manager.registerSessionForTest("h2", permDeniedConn, I18n.Locale.EN);
+        JdbcSessionManager.RpcException ddlErr = assertThrows(
+            JdbcSessionManager.RpcException.class,
+            () -> manager.dispatch("session.inspect_ddl", Map.of(
+                "sessionId", permSid,
+                "namespace", "PUBLIC",
+                "objectName", "ITEMS",
+                "objectType", "TABLE"
+            ))
+        );
+        assertEquals(-32000, ddlErr.code);
+        assertTrue(ddlErr.getMessage().contains("permission denied for relation pg_index"), ddlErr.getMessage());
+
+        // 2. Driver genuinely not supporting getIndexInfo (SQLFeatureNotSupportedException) still returns CREATE TABLE DDL
+        DatabaseMetaData unsupportedMd = (DatabaseMetaData) Proxy.newProxyInstance(
+            DatabaseMetaData.class.getClassLoader(),
+            new Class<?>[] {DatabaseMetaData.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getSearchStringEscape" -> "\\";
+                case "getTables" -> strictOrderedResultSet(
+                    Map.of("TABLE_NAME", 3),
+                    List.of(Map.of("TABLE_NAME", "ITEMS"))
+                );
+                case "getPrimaryKeys" -> strictOrderedResultSet(
+                    Map.of("COLUMN_NAME", 4, "PK_NAME", 6),
+                    List.of(Map.of("COLUMN_NAME", "ID", "PK_NAME", "PK_ITEMS"))
+                );
+                case "getColumns" -> strictOrderedResultSet(
+                    Map.of(
+                        "COLUMN_NAME", 4,
+                        "TYPE_NAME", 6,
+                        "COLUMN_SIZE", 7,
+                        "DECIMAL_DIGITS", 9,
+                        "NULLABLE", 11,
+                        "REMARKS", 12,
+                        "COLUMN_DEF", 13,
+                        "IS_AUTOINCREMENT", 23
+                    ),
+                    List.of(Map.of(
+                        "COLUMN_NAME", "ID",
+                        "TYPE_NAME", "INTEGER",
+                        "COLUMN_SIZE", 10,
+                        "DECIMAL_DIGITS", 0,
+                        "NULLABLE", DatabaseMetaData.columnNoNulls,
+                        "IS_AUTOINCREMENT", "NO"
+                    ))
+                );
+                case "getIndexInfo" -> throw new SQLFeatureNotSupportedException("getIndexInfo unsupported");
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        Connection unsupportedConn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getMetaData" -> unsupportedMd;
+                case "getSchema" -> "PUBLIC";
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        String unsupSid = manager.registerSessionForTest("h2", unsupportedConn, I18n.Locale.EN);
+        Map<String, Object> unsupRes = (Map<String, Object>) manager.dispatch("session.inspect_ddl", Map.of(
+            "sessionId", unsupSid,
+            "namespace", "PUBLIC",
+            "objectName", "ITEMS",
+            "objectType", "TABLE"
+        ));
+        String unsupDdl = (String) unsupRes.get("ddl");
+        assertNotNull(unsupDdl);
+        assertTrue(unsupDdl.contains("CREATE TABLE \"PUBLIC\".\"ITEMS\""), unsupDdl);
+    }
+
+    /**
+     * #04: Oracle inspectDdl propagates ALL_INDEXES / USER_INDEXES query errors as well as
+     * DBMS_METADATA.GET_DDL('INDEX', ...) failures and blank results, while preserving TABLE fallback.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void oracleInspectDdlPropagatesIndexQueryAndGetDdlErrorsWhileKeepingTableFallback() throws Exception {
+        // Case 1: ALL_INDEXES fails with ORA-01031 -> inspectDdl MUST throw RpcException (not swallow!)
+        Connection allIndexesFailConn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "prepareStatement" -> {
+                    String sql = (String) args[0];
+                    if (sql.contains("ALL_INDEXES")) {
+                        yield Proxy.newProxyInstance(
+                            PreparedStatement.class.getClassLoader(),
+                            new Class<?>[] {PreparedStatement.class},
+                            (p2, m2, a2) -> switch (m2.getName()) {
+                                case "executeQuery" -> throw new SQLException("ORA-01031: insufficient privileges on ALL_INDEXES", "42000");
+                                case "setString", "setNull", "close" -> null;
+                                default -> defaultReturn(m2.getReturnType());
+                            }
+                        );
+                    }
+                    yield fakeOracleSingleStringPs("CREATE TABLE \"HR\".\"USERS\" (\"ID\" NUMBER PRIMARY KEY)");
+                }
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        String sid1 = manager.registerSessionForTest("oracle", allIndexesFailConn, I18n.Locale.EN);
+        JdbcSessionManager.RpcException err1 = assertThrows(
+            JdbcSessionManager.RpcException.class,
+            () -> manager.dispatch("session.inspect_ddl", Map.of(
+                "sessionId", sid1,
+                "namespace", "HR",
+                "objectName", "USERS",
+                "objectType", "TABLE"
+            ))
+        );
+        assertEquals(-32000, err1.code);
+        assertTrue(err1.getMessage().contains("ORA-01031"), err1.getMessage());
+
+        // Case 2: GET_DDL('INDEX', ...) fails with ORA-31603 -> MUST throw RpcException containing index name + root cause
+        Connection idxDdlFailConn = fakeOracleTableWithIndexDdlBehavior("HR", "USERS_BY_CODE", true, null);
+        String sid2 = manager.registerSessionForTest("oracle", idxDdlFailConn, I18n.Locale.EN);
+        JdbcSessionManager.RpcException err2 = assertThrows(
+            JdbcSessionManager.RpcException.class,
+            () -> manager.dispatch("session.inspect_ddl", Map.of(
+                "sessionId", sid2,
+                "namespace", "HR",
+                "objectName", "USERS",
+                "objectType", "TABLE"
+            ))
+        );
+        assertEquals(-32000, err2.code);
+        assertTrue(err2.getMessage().contains("USERS_BY_CODE"), err2.getMessage());
+        assertTrue(err2.getMessage().contains("ORA-31603"), err2.getMessage());
+
+        // Case 3: GET_DDL('INDEX', ...) returns blank string -> MUST throw RpcException containing index name
+        Connection idxDdlBlankConn = fakeOracleTableWithIndexDdlBehavior("HR", "USERS_BY_CODE", false, "   ");
+        String sid3 = manager.registerSessionForTest("oracle", idxDdlBlankConn, I18n.Locale.EN);
+        JdbcSessionManager.RpcException err3 = assertThrows(
+            JdbcSessionManager.RpcException.class,
+            () -> manager.dispatch("session.inspect_ddl", Map.of(
+                "sessionId", sid3,
+                "namespace", "HR",
+                "objectName", "USERS",
+                "objectType", "TABLE"
+            ))
+        );
+        assertEquals(-32000, err3.code);
+        assertTrue(err3.getMessage().contains("USERS_BY_CODE"), err3.getMessage());
+
+        // Case 3b: GET_DDL('INDEX', ...) returns null -> MUST throw RpcException containing index name
+        Connection idxDdlNullConn = fakeOracleTableWithIndexDdlBehavior("HR", "USERS_BY_CODE", false, null);
+        String sid3b = manager.registerSessionForTest("oracle", idxDdlNullConn, I18n.Locale.EN);
+        JdbcSessionManager.RpcException err3b = assertThrows(
+            JdbcSessionManager.RpcException.class,
+            () -> manager.dispatch("session.inspect_ddl", Map.of(
+                "sessionId", sid3b,
+                "namespace", "HR",
+                "objectName", "USERS",
+                "objectType", "TABLE"
+            ))
+        );
+        assertEquals(-32000, err3b.code);
+        assertTrue(err3b.getMessage().contains("USERS_BY_CODE"), err3b.getMessage());
+
+        // Case 3c: USER_INDEXES fails (when namespace is null) -> MUST throw RpcException (not swallow)
+        Connection userIndexesFailConn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getSchema", "getCatalog" -> null;
+                case "prepareStatement" -> {
+                    String sql = (String) args[0];
+                    if (sql.contains("USER_INDEXES")) {
+                        yield Proxy.newProxyInstance(
+                            PreparedStatement.class.getClassLoader(),
+                            new Class<?>[] {PreparedStatement.class},
+                            (p2, m2, a2) -> switch (m2.getName()) {
+                                case "executeQuery" -> throw new SQLException("ORA-00942: USER_INDEXES denied", "42000");
+                                case "setString", "setNull", "close" -> null;
+                                default -> defaultReturn(m2.getReturnType());
+                            }
+                        );
+                    }
+                    yield fakeOracleSingleStringPs("CREATE TABLE \"USERS\" (\"ID\" NUMBER PRIMARY KEY)");
+                }
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        String sid3c = manager.registerSessionForTest("oracle", userIndexesFailConn, I18n.Locale.EN);
+        JdbcSessionManager.RpcException err3c = assertThrows(
+            JdbcSessionManager.RpcException.class,
+            () -> manager.dispatch("session.inspect_ddl", Map.of(
+                "sessionId", sid3c,
+                "objectName", "USERS",
+                "objectType", "TABLE"
+            ))
+        );
+        assertEquals(-32000, err3c.code);
+        assertTrue(err3c.getMessage().contains("ORA-00942"), err3c.getMessage());
+
+        // Case 4: TABLE probe fails due to missing DBMS_METADATA privilege -> falls back to generic JDBC path
+        DatabaseMetaData fallbackMd = (DatabaseMetaData) Proxy.newProxyInstance(
+            DatabaseMetaData.class.getClassLoader(),
+            new Class<?>[] {DatabaseMetaData.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getSearchStringEscape" -> "\\";
+                case "getTables" -> strictOrderedResultSet(
+                    Map.of("TABLE_NAME", 3),
+                    List.of(Map.of("TABLE_NAME", "USERS"))
+                );
+                case "getPrimaryKeys" -> strictOrderedResultSet(
+                    Map.of("COLUMN_NAME", 4, "PK_NAME", 6),
+                    List.of(Map.of("COLUMN_NAME", "ID", "PK_NAME", "PK_USERS"))
+                );
+                case "getColumns" -> strictOrderedResultSet(
+                    Map.of(
+                        "COLUMN_NAME", 4,
+                        "TYPE_NAME", 6,
+                        "COLUMN_SIZE", 7,
+                        "DECIMAL_DIGITS", 9,
+                        "NULLABLE", 11,
+                        "REMARKS", 12,
+                        "COLUMN_DEF", 13,
+                        "IS_AUTOINCREMENT", 23
+                    ),
+                    List.of(
+                        Map.of(
+                            "COLUMN_NAME", "ID",
+                            "TYPE_NAME", "NUMBER",
+                            "COLUMN_SIZE", 10,
+                            "DECIMAL_DIGITS", 0,
+                            "NULLABLE", DatabaseMetaData.columnNoNulls,
+                            "IS_AUTOINCREMENT", "NO"
+                        ),
+                        Map.of(
+                            "COLUMN_NAME", "CODE",
+                            "TYPE_NAME", "VARCHAR2",
+                            "COLUMN_SIZE", 64,
+                            "DECIMAL_DIGITS", 0,
+                            "NULLABLE", DatabaseMetaData.columnNullable,
+                            "IS_AUTOINCREMENT", "NO"
+                        )
+                    )
+                );
+                case "getIndexInfo" -> strictOrderedResultSet(
+                    Map.of("NON_UNIQUE", 4, "INDEX_NAME", 6, "TYPE", 7, "ORDINAL_POSITION", 8, "COLUMN_NAME", 9),
+                    List.of(Map.of(
+                        "NON_UNIQUE", false,
+                        "INDEX_NAME", "USERS_BY_CODE",
+                        "TYPE", DatabaseMetaData.tableIndexOther,
+                        "ORDINAL_POSITION", (short) 1,
+                        "COLUMN_NAME", "CODE"
+                    ))
+                );
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        Connection tableFallbackConn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "prepareStatement" -> Proxy.newProxyInstance(
+                    PreparedStatement.class.getClassLoader(),
+                    new Class<?>[] {PreparedStatement.class},
+                    (p2, m2, a2) -> switch (m2.getName()) {
+                        case "executeQuery" -> throw new SQLException("ORA-31603: insufficient privileges for DBMS_METADATA", "99999");
+                        case "setString", "setNull", "close" -> null;
+                        default -> defaultReturn(m2.getReturnType());
+                    }
+                );
+                case "getMetaData" -> fallbackMd;
+                case "getSchema" -> "HR";
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+        String sid4 = manager.registerSessionForTest("oracle", tableFallbackConn, I18n.Locale.EN);
+        Map<String, Object> fallbackRes = (Map<String, Object>) manager.dispatch("session.inspect_ddl", Map.of(
+            "sessionId", sid4,
+            "namespace", "HR",
+            "objectName", "USERS",
+            "objectType", "TABLE"
+        ));
+        String fallbackDdl = (String) fallbackRes.get("ddl");
+        assertNotNull(fallbackDdl);
+        assertTrue(fallbackDdl.contains("CREATE TABLE \"HR\".\"USERS\""), fallbackDdl);
+        assertTrue(fallbackDdl.contains("CREATE UNIQUE INDEX \"USERS_BY_CODE\" ON \"HR\".\"USERS\" (\"CODE\");"), fallbackDdl);
+    }
+
+    /**
+     * #05: Narrowed primary-key backing index detection does not misclassify user-defined unique
+     * indexes like {@code primary_email} as {@code primaryKeyBacking = true}.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void primaryEmailUniqueIndexIsNotMisclassifiedAsPrimaryKeyBacking() throws Exception {
+        assertTrue(JdbcSessionManager.isPrimaryKeyBackingIndex("PRIMARY", true, Set.of()));
+        assertTrue(JdbcSessionManager.isPrimaryKeyBackingIndex("primary", true, Set.of()));
+        assertTrue(JdbcSessionManager.isPrimaryKeyBackingIndex("PRIMARY_KEY_4", true, Set.of()));
+        assertTrue(JdbcSessionManager.isPrimaryKeyBackingIndex("PRIMARY_KEY_4_1", true, Set.of()));
+        assertTrue(JdbcSessionManager.isPrimaryKeyBackingIndex("PK_EMP", true, Set.of("PK_EMP")));
+        assertFalse(JdbcSessionManager.isPrimaryKeyBackingIndex("primary_email", true, Set.of("CONSTRAINT_1")));
+        assertFalse(JdbcSessionManager.isPrimaryKeyBackingIndex("PRIMARY_EMAIL", true, Set.of("CONSTRAINT_1")));
+        assertFalse(JdbcSessionManager.isPrimaryKeyBackingIndex("PRIMARY_CODE", true, Set.of()));
+        assertFalse(JdbcSessionManager.isPrimaryKeyBackingIndex("PRIMARY_KEY_LOOKUP", false, Set.of()));
+
+        // Real H2 2.3.232 verification: inspectIndexes + inspectDdl keep primary_email as standalone unique index
+        String h2Sid = openH2Session();
+        manager.dispatch("session.update", Map.of(
+            "sessionId", h2Sid,
+            "sql", "CREATE TABLE EMAIL_ACCOUNTS (ID INT PRIMARY KEY, EMAIL VARCHAR(128))"
+        ));
+        manager.dispatch("session.update", Map.of(
+            "sessionId", h2Sid,
+            "sql", "CREATE UNIQUE INDEX primary_email ON EMAIL_ACCOUNTS (EMAIL)"
+        ));
+
+        Map<String, Object> idxRes = (Map<String, Object>) manager.dispatch("session.inspect_indexes", Map.of(
+            "sessionId", h2Sid,
+            "namespace", "PUBLIC",
+            "table", "EMAIL_ACCOUNTS"
+        ));
+        List<Map<String, Object>> indexes = (List<Map<String, Object>>) idxRes.get("indexes");
+        Map<String, Object> emailIdx = indexes.stream()
+            .filter(i -> "PRIMARY_EMAIL".equalsIgnoreCase(String.valueOf(i.get("name"))))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("Expected PRIMARY_EMAIL in indexes: " + indexes));
+        assertEquals(Boolean.TRUE, emailIdx.get("unique"));
+        assertEquals(Boolean.FALSE, emailIdx.get("primaryKeyBacking"));
+
+        boolean hasPkBacking = indexes.stream()
+            .anyMatch(i -> Boolean.TRUE.equals(i.get("primaryKeyBacking")));
+        assertTrue(hasPkBacking, "Expected H2 PK backing index to remain marked primaryKeyBacking=true: " + indexes);
+
+        Map<String, Object> ddlRes = (Map<String, Object>) manager.dispatch("session.inspect_ddl", Map.of(
+            "sessionId", h2Sid,
+            "namespace", "PUBLIC",
+            "objectName", "EMAIL_ACCOUNTS",
+            "objectType", "TABLE"
+        ));
+        String ddl = (String) ddlRes.get("ddl");
+        assertNotNull(ddl);
+        assertTrue(
+            ddl.contains("CREATE UNIQUE INDEX \"PRIMARY_EMAIL\" ON \"PUBLIC\".\"EMAIL_ACCOUNTS\" (\"EMAIL\");"),
+            "inspectDdl must retain primary_email unique index: " + ddl
+        );
+    }
+
+    private static PreparedStatement fakeOracleSingleStringPs(String value) {
+        return (PreparedStatement) Proxy.newProxyInstance(
+            PreparedStatement.class.getClassLoader(),
+            new Class<?>[] {PreparedStatement.class},
+            (p2, m2, a2) -> switch (m2.getName()) {
+                case "executeQuery" -> {
+                    AtomicInteger r = new AtomicInteger(-1);
+                    yield Proxy.newProxyInstance(
+                        ResultSet.class.getClassLoader(),
+                        new Class<?>[] {ResultSet.class},
+                        (p3, m3, a3) -> switch (m3.getName()) {
+                            case "next" -> r.incrementAndGet() == 0;
+                            case "getObject" -> value;
+                            case "close" -> null;
+                            default -> defaultReturn(m3.getReturnType());
+                        }
+                    );
+                }
+                case "setString", "setNull", "close" -> null;
+                default -> defaultReturn(m2.getReturnType());
+            }
+        );
+    }
+
+    private static Connection fakeOracleTableWithIndexDdlBehavior(
+        String owner,
+        String indexName,
+        boolean throwOnIndexDdl,
+        String indexDdlValue
+    ) {
+        return (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "prepareStatement" -> {
+                    String sql = (String) args[0];
+                    if (sql.contains("ALL_INDEXES")) {
+                        AtomicInteger idxRow = new AtomicInteger(-1);
+                        ResultSet idxRs = (ResultSet) Proxy.newProxyInstance(
+                            ResultSet.class.getClassLoader(),
+                            new Class<?>[] {ResultSet.class},
+                            (p2, m2, a2) -> switch (m2.getName()) {
+                                case "next" -> idxRow.incrementAndGet() == 0;
+                                case "getString" -> ((Integer) a2[0]) == 1 ? owner : indexName;
+                                case "close" -> null;
+                                default -> defaultReturn(m2.getReturnType());
+                            }
+                        );
+                        yield Proxy.newProxyInstance(
+                            PreparedStatement.class.getClassLoader(),
+                            new Class<?>[] {PreparedStatement.class},
+                            (p2, m2, a2) -> switch (m2.getName()) {
+                                case "executeQuery" -> idxRs;
+                                case "setString", "setNull", "close" -> null;
+                                default -> defaultReturn(m2.getReturnType());
+                            }
+                        );
+                    }
+                    AtomicReference<String> objTypeArg = new AtomicReference<>();
+                    yield Proxy.newProxyInstance(
+                        PreparedStatement.class.getClassLoader(),
+                        new Class<?>[] {PreparedStatement.class},
+                        (p2, m2, a2) -> switch (m2.getName()) {
+                            case "setString" -> {
+                                if ((Integer) a2[0] == 1) {
+                                    objTypeArg.set((String) a2[1]);
+                                }
+                                yield null;
+                            }
+                            case "executeQuery" -> {
+                                if ("INDEX".equals(objTypeArg.get())) {
+                                    if (throwOnIndexDdl) {
+                                        throw new SQLException(
+                                            "ORA-31603: object \"" + indexName + "\" of type INDEX not found",
+                                            "99999"
+                                        );
+                                    }
+                                    AtomicInteger r = new AtomicInteger(-1);
+                                    yield Proxy.newProxyInstance(
+                                        ResultSet.class.getClassLoader(),
+                                        new Class<?>[] {ResultSet.class},
+                                        (p3, m3, a3) -> switch (m3.getName()) {
+                                            case "next" -> r.incrementAndGet() == 0;
+                                            case "getObject" -> indexDdlValue;
+                                            case "close" -> null;
+                                            default -> defaultReturn(m3.getReturnType());
+                                        }
+                                    );
+                                }
+                                AtomicInteger r = new AtomicInteger(-1);
+                                yield Proxy.newProxyInstance(
+                                    ResultSet.class.getClassLoader(),
+                                    new Class<?>[] {ResultSet.class},
+                                    (p3, m3, a3) -> switch (m3.getName()) {
+                                        case "next" -> r.incrementAndGet() == 0;
+                                        case "getObject" -> "CREATE TABLE \"HR\".\"USERS\" (\"ID\" NUMBER PRIMARY KEY)";
+                                        case "close" -> null;
+                                        default -> defaultReturn(m3.getReturnType());
+                                    }
+                                );
+                            }
+                            case "setNull", "close" -> null;
+                            default -> defaultReturn(m2.getReturnType());
+                        }
+                    );
+                }
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
     }
 
     private static ResultSet strictOrderedResultSet(

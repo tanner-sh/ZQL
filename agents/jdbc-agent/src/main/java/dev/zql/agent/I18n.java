@@ -313,6 +313,30 @@ public final class I18n {
         };
     }
 
+    public static String invalidBinaryParameter(Locale locale, int paramIndex, String detail) {
+        return switch (safe(locale)) {
+            case ZH_CN -> "第 " + paramIndex + " 个二进制参数（$zqlBytes）无效：" + detail;
+            case ZH_TW -> "第 " + paramIndex + " 個二進位參數（$zqlBytes）無效：" + detail;
+            case EN -> "Invalid binary parameter ($zqlBytes) at index " + paramIndex + ": " + detail;
+        };
+    }
+
+    public static String indexDdlFetchFailed(Locale locale, String indexName, String detail) {
+        return switch (safe(locale)) {
+            case ZH_CN -> "获取索引「" + indexName + "」的 DDL 失败：" + detail;
+            case ZH_TW -> "取得索引「" + indexName + "」的 DDL 失敗：" + detail;
+            case EN -> "Failed to fetch DDL for index \"" + indexName + "\": " + detail;
+        };
+    }
+
+    public static String indexDdlEmpty(Locale locale, String indexName) {
+        return switch (safe(locale)) {
+            case ZH_CN -> "获取索引「" + indexName + "」的 DDL 返回空结果";
+            case ZH_TW -> "取得索引「" + indexName + "」的 DDL 傳回空結果";
+            case EN -> "DBMS_METADATA.GET_DDL returned empty DDL for index \"" + indexName + "\"";
+        };
+    }
+
     public static String cellReadFailed(Locale locale, int columnIndex, String errorType) {
         return switch (safe(locale)) {
             case ZH_CN -> "第 " + columnIndex + " 列数据读取失败（" + errorType + "）";

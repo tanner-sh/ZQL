@@ -25,6 +25,7 @@ import java.time.OffsetDateTime;
 import java.time.OffsetTime;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -316,13 +317,14 @@ public final class JdbcSessionManager {
                         ps.setMaxRows(safeMaxRowsLimit(maxRows));
                     }
                     clearWarningsQuietly(ps);
-                    bindParameters(ps, bindParams);
+                    bindParameters(ps, bindParams, locale);
                     holder.activeStatements.put(requestId, ps);
                     hasResultSet = ps.execute();
                 }
 
                 List<Map<String, Object>> columns = new ArrayList<>();
                 List<List<Object>> rows = new ArrayList<>();
+                List<Integer> binaryCells = null;
                 long affectedRows = 0;
                 boolean hasMore = false;
                 boolean primaryPopulated = false;
@@ -334,6 +336,7 @@ public final class JdbcSessionManager {
                             ResultSetPayload primary = readResultSetPayload(rs, maxRows, null, locale);
                             columns = primary.columns;
                             rows = primary.rows;
+                            binaryCells = primary.binaryCells;
                             hasMore = primary.hasMore;
                             primaryPopulated = true;
                         }
@@ -360,6 +363,7 @@ public final class JdbcSessionManager {
                                 if (!primaryPopulated) {
                                     columns = payload.columns;
                                     rows = payload.rows;
+                                    binaryCells = payload.binaryCells;
                                     hasMore = payload.hasMore;
                                     primaryPopulated = true;
                                 } else {
@@ -382,6 +386,9 @@ public final class JdbcSessionManager {
                 Map<String, Object> out = new LinkedHashMap<>();
                 out.put("columns", columns);
                 out.put("rows", rows);
+                if (binaryCells != null && !binaryCells.isEmpty()) {
+                    out.put("binaryCells", binaryCells);
+                }
                 out.put("affectedRows", affectedRows);
                 out.put("hasMore", hasMore);
                 out.put("warnings", warnings);
@@ -456,7 +463,7 @@ public final class JdbcSessionManager {
                     stmt = ps;
                     ps.setQueryTimeout(timeoutSecs);
                     clearWarningsQuietly(ps);
-                    bindParameters(ps, bindParams);
+                    bindParameters(ps, bindParams, locale);
                     holder.activeStatements.put(requestId, ps);
                     affected = Math.max(0, executeSafeLargeUpdate(ps));
                 }
@@ -886,7 +893,7 @@ public final class JdbcSessionManager {
                                 k,
                                 unique,
                                 idxType,
-                                pkNames.contains(k) || k.toUpperCase(Locale.ROOT).startsWith("PRIMARY")
+                                isPrimaryKeyBackingIndex(k, unique, pkNames)
                             )
                         );
                         item.orderedColumns.add(new OrderedColumn(ordinal, colName));
@@ -1066,43 +1073,42 @@ public final class JdbcSessionManager {
             ddl.append(");");
 
             // Append standalone non-PK indexes so logical backups & DDL inspection retain unique/secondary indexes.
-            try {
-                Map<String, Object> idxRes = inspectIndexes(Map.of(
-                    "sessionId", holder.sessionId,
-                    "namespace", ns == null ? "" : ns,
-                    "table", objectName
-                ), locale);
-                @SuppressWarnings("unchecked")
-                List<Map<String, Object>> indexes = (List<Map<String, Object>>) idxRes.get("indexes");
-                if (indexes != null) {
-                    for (Map<String, Object> idx : indexes) {
-                        if (Boolean.TRUE.equals(idx.get("primaryKeyBacking"))) {
-                            continue;
-                        }
-                        String idxName = blankToNull(str(idx.get("name")));
-                        @SuppressWarnings("unchecked")
-                        List<String> idxCols = (List<String>) idx.get("columns");
-                        if (idxName == null || idxCols == null || idxCols.isEmpty()) {
-                            continue;
-                        }
-                        boolean unique = Boolean.TRUE.equals(idx.get("unique"));
-                        List<String> quotedCols = new ArrayList<>(idxCols.size());
-                        for (String col : idxCols) {
-                            quotedCols.add("\"" + col.replace("\"", "\"\"") + "\"");
-                        }
-                        ddl.append('\n')
-                            .append(unique ? "CREATE UNIQUE INDEX " : "CREATE INDEX ")
-                            .append('"').append(idxName.replace("\"", "\"\"")).append('"')
-                            .append(" ON ");
-                        if (ns != null && !ns.isBlank()) {
-                            ddl.append('"').append(ns.replace("\"", "\"\"")).append("\".");
-                        }
-                        ddl.append('"').append(objectName.replace("\"", "\"\"")).append("\" (")
-                            .append(String.join(", ", quotedCols))
-                            .append(");");
+            // Real SQL/permission errors from getIndexInfo/getPrimaryKeys propagate out of inspectIndexes, while
+            // drivers genuinely lacking metadata support still return an empty list inside inspectIndexes.
+            Map<String, Object> idxRes = inspectIndexes(Map.of(
+                "sessionId", holder.sessionId,
+                "namespace", ns == null ? "" : ns,
+                "table", objectName
+            ), locale);
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> indexes = (List<Map<String, Object>>) idxRes.get("indexes");
+            if (indexes != null) {
+                for (Map<String, Object> idx : indexes) {
+                    if (Boolean.TRUE.equals(idx.get("primaryKeyBacking"))) {
+                        continue;
                     }
+                    String idxName = blankToNull(str(idx.get("name")));
+                    @SuppressWarnings("unchecked")
+                    List<String> idxCols = (List<String>) idx.get("columns");
+                    if (idxName == null || idxCols == null || idxCols.isEmpty()) {
+                        continue;
+                    }
+                    boolean unique = Boolean.TRUE.equals(idx.get("unique"));
+                    List<String> quotedCols = new ArrayList<>(idxCols.size());
+                    for (String col : idxCols) {
+                        quotedCols.add("\"" + col.replace("\"", "\"\"") + "\"");
+                    }
+                    ddl.append('\n')
+                        .append(unique ? "CREATE UNIQUE INDEX " : "CREATE INDEX ")
+                        .append('"').append(idxName.replace("\"", "\"\"")).append('"')
+                        .append(" ON ");
+                    if (ns != null && !ns.isBlank()) {
+                        ddl.append('"').append(ns.replace("\"", "\"\"")).append("\".");
+                    }
+                    ddl.append('"').append(objectName.replace("\"", "\"\"")).append("\" (")
+                        .append(String.join(", ", quotedCols))
+                        .append(");");
                 }
-            } catch (Throwable ignored) {
             }
 
             Map<String, Object> out = new LinkedHashMap<>();
@@ -1184,13 +1190,13 @@ public final class JdbcSessionManager {
                     RoutineParamSpec spec = callArgs.get(i);
                     int sqlIdx = i + 1 + offset;
                     switch (spec.mode) {
-                        case "IN" -> bindCallableInput(cs, sqlIdx, spec.value, resolveJdbcType(spec.sqlType, spec.jdbcType));
+                        case "IN" -> bindCallableInput(cs, sqlIdx, spec.value, resolveJdbcType(spec.sqlType, spec.jdbcType), locale);
                         case "OUT" -> registerOutParameterSafe(cs, sqlIdx, holder.dbType, spec.sqlType, spec.jdbcType);
                         case "INOUT" -> {
-                            bindCallableInput(cs, sqlIdx, spec.value, resolveJdbcType(spec.sqlType, spec.jdbcType));
+                            bindCallableInput(cs, sqlIdx, spec.value, resolveJdbcType(spec.sqlType, spec.jdbcType), locale);
                             registerOutParameterSafe(cs, sqlIdx, holder.dbType, spec.sqlType, spec.jdbcType);
                         }
-                        default -> bindCallableInput(cs, sqlIdx, spec.value, resolveJdbcType(spec.sqlType, spec.jdbcType));
+                        default -> bindCallableInput(cs, sqlIdx, spec.value, resolveJdbcType(spec.sqlType, spec.jdbcType), locale);
                     }
                 }
 
@@ -1558,7 +1564,10 @@ public final class JdbcSessionManager {
         }
 
         List<List<Object>> rows = new ArrayList<>();
+        List<Integer> binaryCells = null;
+        boolean[] cellIsBinary = new boolean[1];
         boolean hasMore = false;
+        int rowIndex = 0;
         while (rs.next()) {
             if (maxRows > 0 && rows.size() >= maxRows) {
                 hasMore = true;
@@ -1566,11 +1575,27 @@ public final class JdbcSessionManager {
             }
             List<Object> row = new ArrayList<>(colCount);
             for (int i = 1; i <= colCount; i++) {
-                row.add(decodeCell(rs, rmd, i, locale));
+                cellIsBinary[0] = false;
+                row.add(decodeCell(rs, rmd, i, locale, cellIsBinary));
+                if (cellIsBinary[0]) {
+                    if (binaryCells == null) {
+                        binaryCells = new ArrayList<>();
+                    }
+                    binaryCells.add(Math.toIntExact((long) rowIndex * colCount + (i - 1)));
+                }
             }
             rows.add(row);
+            rowIndex++;
         }
-        return new ResultSetPayload(name, columns, rows, 0L, hasMore, collectWarnings(safeMeta(rs::getWarnings, null)));
+        return new ResultSetPayload(
+            name,
+            columns,
+            rows,
+            binaryCells,
+            0L,
+            hasMore,
+            collectWarnings(safeMeta(rs::getWarnings, null))
+        );
     }
 
     private String tryFetchNativeDdl(
@@ -1590,12 +1615,12 @@ public final class JdbcSessionManager {
             // Try exact casing first (preserves quoted mixed/lower-case identifiers), then uppercase fallback.
             String resolvedName = objectName;
             String resolvedOwner = owner;
-            String nativeDdl = queryDbmsMetadataDdl(holder.conn, resolvedType, objectName, owner, locale);
+            String nativeDdl = queryDbmsMetadataDdl(holder.conn, resolvedType, objectName, owner, locale, false);
             if (nativeDdl == null || nativeDdl.isBlank()) {
                 String upperName = objectName.toUpperCase(Locale.ROOT);
                 String upperOwner = owner != null ? owner.toUpperCase(Locale.ROOT) : null;
                 if (!upperName.equals(objectName) || (owner != null && !owner.equals(upperOwner))) {
-                    nativeDdl = queryDbmsMetadataDdl(holder.conn, resolvedType, upperName, upperOwner, locale);
+                    nativeDdl = queryDbmsMetadataDdl(holder.conn, resolvedType, upperName, upperOwner, locale, false);
                     resolvedName = upperName;
                     resolvedOwner = upperOwner;
                 }
@@ -1675,15 +1700,31 @@ public final class JdbcSessionManager {
                     }
                 }
             }
-        } catch (Throwable ignored) {
-            return List.of();
+        } catch (SQLException e) {
+            logMetadataWarning(owner != null ? "ALL_INDEXES" : "USER_INDEXES", e);
+            throw e;
         }
         List<String> ddls = new ArrayList<>(idxRefs.size());
         for (String[] ref : idxRefs) {
-            String idxDdl = queryDbmsMetadataDdl(conn, "INDEX", ref[1], ref[0], locale);
-            if (idxDdl != null && !idxDdl.isBlank()) {
-                ddls.add(idxDdl.trim());
+            String idxOwner = ref[0];
+            String idxName = ref[1];
+            String idxDisplayName = idxOwner != null ? idxOwner + "." + idxName : idxName;
+            String idxDdl;
+            try {
+                idxDdl = queryDbmsMetadataDdl(conn, "INDEX", idxName, idxOwner, locale, true);
+            } catch (SQLException e) {
+                logMetadataWarning("DBMS_METADATA.GET_DDL(INDEX " + idxDisplayName + ")", e);
+                throw new SQLException(
+                    I18n.indexDdlFetchFailed(locale, idxDisplayName, cleanSqlError(e)),
+                    e.getSQLState(),
+                    e.getErrorCode(),
+                    e
+                );
             }
+            if (idxDdl == null || idxDdl.isBlank()) {
+                throw new SQLException(I18n.indexDdlEmpty(locale, idxDisplayName));
+            }
+            ddls.add(idxDdl.trim());
         }
         return ddls;
     }
@@ -1693,7 +1734,8 @@ public final class JdbcSessionManager {
         String objType,
         String objName,
         String owner,
-        I18n.Locale locale
+        I18n.Locale locale,
+        boolean propagateErrors
     ) throws SQLException {
         try (PreparedStatement ps = conn.prepareStatement("SELECT DBMS_METADATA.GET_DDL(?, ?, ?) FROM DUAL")) {
             ps.setString(1, objType);
@@ -1719,7 +1761,18 @@ public final class JdbcSessionManager {
             }
         } catch (LobValidationException lobEx) {
             throw lobEx;
-        } catch (Throwable ignored) {
+        } catch (SQLException sqlEx) {
+            if (propagateErrors) {
+                throw sqlEx;
+            }
+        } catch (Throwable err) {
+            if (propagateErrors) {
+                String msg = err.getMessage();
+                throw new SQLException(
+                    (msg != null && !msg.isBlank()) ? msg : err.getClass().getSimpleName(),
+                    err
+                );
+            }
         }
         return null;
     }
@@ -1914,13 +1967,23 @@ public final class JdbcSessionManager {
         }
     }
 
-    private static void bindCallableInput(CallableStatement cs, int sqlIdx, Object value, int jdbcType) throws SQLException {
+    private static void bindCallableInput(
+        CallableStatement cs,
+        int sqlIdx,
+        Object value,
+        int jdbcType,
+        I18n.Locale locale
+    ) throws SQLException, RpcException {
         if (value == null) {
             try {
                 cs.setNull(sqlIdx, jdbcType == Types.OTHER ? Types.VARCHAR : jdbcType);
             } catch (SQLException ignored) {
                 cs.setObject(sqlIdx, null);
             }
+            return;
+        }
+        if (value instanceof Map<?, ?> map && map.containsKey("$zqlBytes")) {
+            cs.setBytes(sqlIdx, decodeBytesParameter(map, sqlIdx, locale));
             return;
         }
         if (value instanceof Boolean b) {
@@ -2093,6 +2156,20 @@ public final class JdbcSessionManager {
             case DatabaseMetaData.functionColumnResult -> "RESULT";
             default -> "UNKNOWN";
         };
+    }
+
+    static boolean isPrimaryKeyBackingIndex(String indexName, boolean unique, Set<String> pkNames) {
+        if (indexName == null) {
+            return false;
+        }
+        if (pkNames != null && pkNames.contains(indexName)) {
+            return true;
+        }
+        if (!unique) {
+            return false;
+        }
+        String upper = indexName.toUpperCase(Locale.ROOT);
+        return "PRIMARY".equals(upper) || upper.startsWith("PRIMARY_KEY_");
     }
 
     private static String mapIndexType(short type) {
@@ -2422,7 +2499,13 @@ public final class JdbcSessionManager {
      * Type-preserving cell value decoder with timezone retention, TEMP LOB release,
      * and structured error propagation.
      */
-    private static Object decodeCell(ResultSet rs, ResultSetMetaData rmd, int idx, I18n.Locale locale) throws SQLException {
+    private static Object decodeCell(
+        ResultSet rs,
+        ResultSetMetaData rmd,
+        int idx,
+        I18n.Locale locale,
+        boolean[] cellIsBinary
+    ) throws SQLException {
         int jdbcType = rmd.getColumnType(idx);
         try {
             switch (jdbcType) {
@@ -2493,11 +2576,22 @@ public final class JdbcSessionManager {
                 }
                 case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY -> {
                     byte[] bytes = rs.getBytes(idx);
-                    return bytes == null ? null : toHex(bytes);
+                    if (bytes == null) {
+                        return null;
+                    }
+                    cellIsBinary[0] = true;
+                    return toHex(bytes);
                 }
                 case Types.BLOB -> {
                     Blob blob = rs.getBlob(idx);
-                    return blob == null ? null : readBlobHex(blob, locale);
+                    if (blob == null) {
+                        return null;
+                    }
+                    String hex = readBlobHex(blob, locale);
+                    if (hex != null) {
+                        cellIsBinary[0] = true;
+                    }
+                    return hex;
                 }
                 case Types.CLOB, Types.NCLOB -> {
                     Clob clob = rs.getClob(idx);
@@ -2525,13 +2619,18 @@ public final class JdbcSessionManager {
                         return formatTimestamp(ts);
                     }
                     if (obj instanceof byte[] bytes) {
+                        cellIsBinary[0] = true;
                         return toHex(bytes);
                     }
                     if (obj instanceof Clob clob) {
                         return readClobText(clob, locale);
                     }
                     if (obj instanceof Blob blob) {
-                        return readBlobHex(blob, locale);
+                        String hex = readBlobHex(blob, locale);
+                        if (hex != null) {
+                            cellIsBinary[0] = true;
+                        }
+                        return hex;
                     }
                     if (obj instanceof SQLXML xml) {
                         return readSqlXmlText(xml, locale);
@@ -2540,8 +2639,10 @@ public final class JdbcSessionManager {
                 }
             }
         } catch (LobValidationException lobEx) {
+            cellIsBinary[0] = false;
             throw lobEx;
         } catch (Throwable fallbackErr) {
+            cellIsBinary[0] = false;
             if (jdbcType == Types.BLOB || jdbcType == Types.CLOB || jdbcType == Types.NCLOB || jdbcType == Types.SQLXML) {
                 throw new SQLException(I18n.lobReadFailed(locale), fallbackErr);
             }
@@ -2571,7 +2672,30 @@ public final class JdbcSessionManager {
         return sb.toString();
     }
 
-    private static void bindParameters(PreparedStatement ps, List<?> params) throws SQLException {
+    private static byte[] decodeBytesParameter(Map<?, ?> map, int paramIdx, I18n.Locale locale) throws RpcException {
+        Object raw = map.get("$zqlBytes");
+        if (!(raw instanceof String encoded)) {
+            throw new RpcException(
+                -32602,
+                400,
+                I18n.invalidBinaryParameter(locale, paramIdx, "expected Base64 string")
+            );
+        }
+        if (encoded.isEmpty()) {
+            return new byte[0];
+        }
+        try {
+            return Base64.getDecoder().decode(encoded);
+        } catch (IllegalArgumentException ex) {
+            String detail = ex.getMessage() != null && !ex.getMessage().isBlank()
+                ? ex.getMessage()
+                : "invalid Base64";
+            throw new RpcException(-32602, 400, I18n.invalidBinaryParameter(locale, paramIdx, detail));
+        }
+    }
+
+    private static void bindParameters(PreparedStatement ps, List<?> params, I18n.Locale locale)
+        throws SQLException, RpcException {
         for (int i = 0; i < params.size(); i++) {
             Object v = params.get(i);
             int paramIdx = i + 1;
@@ -2594,6 +2718,8 @@ public final class JdbcSessionManager {
                         throw e;
                     }
                 }
+            } else if (v instanceof Map<?, ?> map && map.containsKey("$zqlBytes")) {
+                ps.setBytes(paramIdx, decodeBytesParameter(map, paramIdx, locale));
             } else if (v instanceof Boolean b) {
                 ps.setBoolean(paramIdx, b);
             } else if (v instanceof Long l) {
@@ -2957,6 +3083,7 @@ public final class JdbcSessionManager {
         final String name;
         final List<Map<String, Object>> columns;
         final List<List<Object>> rows;
+        final List<Integer> binaryCells;
         final long affectedRows;
         final boolean hasMore;
         final List<String> warnings;
@@ -2965,6 +3092,7 @@ public final class JdbcSessionManager {
             String name,
             List<Map<String, Object>> columns,
             List<List<Object>> rows,
+            List<Integer> binaryCells,
             long affectedRows,
             boolean hasMore,
             List<String> warnings
@@ -2972,6 +3100,7 @@ public final class JdbcSessionManager {
             this.name = name;
             this.columns = columns;
             this.rows = rows;
+            this.binaryCells = binaryCells;
             this.affectedRows = affectedRows;
             this.hasMore = hasMore;
             this.warnings = warnings;
@@ -2984,6 +3113,9 @@ public final class JdbcSessionManager {
             }
             m.put("columns", columns);
             m.put("rows", rows);
+            if (binaryCells != null && !binaryCells.isEmpty()) {
+                m.put("binaryCells", binaryCells);
+            }
             m.put("affectedRows", affectedRows);
             m.put("hasMore", hasMore);
             m.put("warnings", warnings);
