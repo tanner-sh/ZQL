@@ -382,6 +382,7 @@ const I18N = {
     msgSelectConnFirst: '请先创建并选择连接',
     msgSqlExecOk: '执行成功：影响 {rows} 行（{ms} ms）',
     msgSqlRowsSummary: '返回 {rows} 行 · {ms} ms',
+    msgSqlTruncatedHint: '结果已截断（仅展示前 {rows} 行；可添加 LIMIT 或缩小查询范围）',
     msgPatRevoked: '已吊销令牌',
     msgPatCreatedPrefix: '请立即保存令牌明文（仅展示一次）：',
     confirmDeleteUser: '确认删除用户 #{id}？',
@@ -490,6 +491,7 @@ const I18N = {
     msgSelectConnFirst: '請先建立並選擇連線',
     msgSqlExecOk: '執行成功：影響 {rows} 列（{ms} ms）',
     msgSqlRowsSummary: '回傳 {rows} 列 · {ms} ms',
+    msgSqlTruncatedHint: '結果已截斷（僅顯示前 {rows} 列；可加上 LIMIT 或縮小查詢範圍）',
     msgPatRevoked: '已撤銷權杖',
     msgPatCreatedPrefix: '請立即儲存權杖明文（僅顯示一次）：',
     confirmDeleteUser: '確認刪除使用者 #{id}？',
@@ -598,6 +600,7 @@ const I18N = {
     msgSelectConnFirst: 'Please create and select a connection first',
     msgSqlExecOk: 'Succeeded: {rows} {rowUnit} affected ({ms} ms)',
     msgSqlRowsSummary: 'Returned {rows} {rowUnit} · {ms} ms',
+    msgSqlTruncatedHint: 'Result truncated (showing first {rows} {rowUnit}; add LIMIT or narrow your query)',
     msgPatRevoked: 'Token revoked',
     msgPatCreatedPrefix: 'Save this token now (shown only once): ',
     confirmDeleteUser: 'Delete user #{id}?',
@@ -618,7 +621,10 @@ let mcpEnabled = false;
 let langPref = 'system';
 let activeLocale = 'en';
 let lastConns = null;
+let sqlRequestSeq = 0;
+let activeSqlController = null;
 let lastSqlResult = null;
+let lastSqlConnId = null;
 let lastSqlHistory = null;
 let lastTokens = null;
 let lastUsers = null;
@@ -700,6 +706,9 @@ function renderConnectionsTable() {
   const prev = sel.value;
   sel.innerHTML = lastConns.map(c => `<option value="${c.id}">#${c.id} ${esc(c.name)} (${esc(c.dbType)}/${esc(c.environment)}${c.readonly ? '/RO' : ''})</option>`).join('');
   if (prev) sel.value = prev;
+  if (lastSqlConnId !== null && Number(sel.value) !== lastSqlConnId) {
+    resetSqlResultState();
+  }
   document.getElementById('connList').innerHTML = `<table><thead><tr><th>${esc(t('thId'))}</th><th>${esc(t('thName'))}</th><th>${esc(t('thType'))}</th><th>${esc(t('thEnv'))}</th><th>${esc(t('thReadOnly'))}</th><th>${esc(t('thActions'))}</th></tr></thead><tbody>` +
     lastConns.map(c => `<tr><td>${c.id}</td><td>${esc(c.name)}</td><td>${esc(c.dbType)}</td><td>${esc(c.environment)}</td><td>${c.readonly ? esc(t('yes')) : esc(t('no'))}</td><td>` +
       `<button class="btn" onclick="testConn(${c.id})">${esc(t('btnTest'))}</button> ` +
@@ -806,11 +815,23 @@ async function api(path, opts = {}) {
   return resp.text();
 }
 
+function resetSqlResultState() {
+  sqlRequestSeq += 1;
+  if (activeSqlController) {
+    activeSqlController.abort();
+    activeSqlController = null;
+  }
+  lastSqlResult = null;
+  lastSqlConnId = null;
+  const el = document.getElementById('sqlResult');
+  if (el) el.innerHTML = '';
+}
+
 function clearSensitiveState() {
   csrfToken = null;
   mcpEnabled = false;
   lastConns = null;
-  lastSqlResult = null;
+  resetSqlResultState();
   lastSqlHistory = null;
   lastTokens = null;
   lastUsers = null;
@@ -904,13 +925,24 @@ function renderSqlTable(res) {
   const body = (res.rows || []).map(r => `<tr>${r.map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('');
   const count = (res.rows || []).length;
   const rowUnit = count === 1 ? 'row' : 'rows';
-  return `<div style="margin:6px 0;color:var(--muted)">${esc(t('msgSqlRowsSummary', { rows: count, rowUnit, ms: res.elapsedMs || 0 }))}</div><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+  const isTruncated = !!(res.truncated || res.hasMore);
+  const truncBanner = isTruncated
+    ? `<div class="msg" data-truncated="true" style="border-color:var(--warn);color:var(--warn);margin:6px 0">${esc(t('msgSqlTruncatedHint', { rows: count, rowUnit }))}</div>`
+    : '';
+  return `<div style="margin:6px 0;color:var(--muted)">${esc(t('msgSqlRowsSummary', { rows: count, rowUnit, ms: res.elapsedMs || 0 }))}</div>${truncBanner}<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
 }
 
 async function runSql(endpoint) {
   clearMsg();
-  const connId = Number(document.getElementById('sqlConn').value);
+  const connSelect = document.getElementById('sqlConn');
+  const connId = Number(connSelect.value);
   if (!connId) return showMsg(t('msgSelectConnFirst'), true);
+  const seq = ++sqlRequestSeq;
+  if (activeSqlController) {
+    activeSqlController.abort();
+  }
+  const controller = new AbortController();
+  activeSqlController = controller;
   const prod = document.getElementById('sqlProdConfirm').value.trim();
   const body = {
     connectionId: connId,
@@ -919,10 +951,27 @@ async function runSql(endpoint) {
     productionConfirmation: prod || null
   };
   try {
-    const res = await api(endpoint, {method: 'POST', body: JSON.stringify(body)});
+    const res = await api(endpoint, {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal: controller.signal
+    });
+    if (seq !== sqlRequestSeq || Number(connSelect.value) !== connId) return;
     lastSqlResult = res;
+    lastSqlConnId = connId;
     document.getElementById('sqlResult').innerHTML = renderSqlTable(res);
-  } catch (e) { showMsg(e.message, true); }
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    if (seq !== sqlRequestSeq || Number(connSelect.value) !== connId) return;
+    lastSqlResult = null;
+    lastSqlConnId = null;
+    document.getElementById('sqlResult').innerHTML = '';
+    showMsg(e.message, true);
+  } finally {
+    if (activeSqlController === controller) {
+      activeSqlController = null;
+    }
+  }
 }
 
 async function loadHistory() {
@@ -1013,6 +1062,10 @@ document.querySelectorAll('nav button').forEach(btn => {
   };
 });
 
+document.getElementById('sqlConn').onchange = () => {
+  clearMsg();
+  resetSqlResultState();
+};
 document.getElementById('btnSqlQuery').onclick = () => runSql('/api/sql/query');
 document.getElementById('btnSqlExec').onclick = () => runSql('/api/sql/execute');
 document.getElementById('btnSqlHistory').onclick = () => loadHistory().catch(e => showMsg(e.message, true));

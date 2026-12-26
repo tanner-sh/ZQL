@@ -8,7 +8,13 @@ use zql_core::{
 use zql_dialects::DialectRegistry;
 use zql_engine::{
     EngineHub, SqlExecuteRequest, SqlScriptRequest, TestConnectionRequest,
-    drivers::registry::{find_java_bin, find_jdbc_agent_jar},
+    drivers::{
+        ConnectParams,
+        agent::AgentSession,
+        registry::{
+            DriverIsolationPolicy, find_java_bin, find_jdbc_agent_jar, isolate_drivers_root,
+        },
+    },
 };
 use zql_store::{AppHome, CryptoService, Store};
 
@@ -69,10 +75,30 @@ fn build_isolated_hub(tag: &str) -> (EngineHub, PathBuf) {
 async fn jdbc_agent_reports_actionable_501_when_vendor_jar_missing() {
     let (hub, dir) = build_isolated_hub("missing-jar");
     let drivers_dir = hub.store.home().drivers_dir();
-    if find_java_bin(&drivers_dir).is_none() || find_jdbc_agent_jar(&drivers_dir).is_none() {
+    let Some(java_bin) = find_java_bin(&drivers_dir) else {
+        eprintln!(
+            "SKIPPED jdbc_agent_reports_actionable_501_when_vendor_jar_missing: Java 17+ runtime not found"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         return;
-    }
+    };
+    let Some(agent_jar) = find_jdbc_agent_jar(&drivers_dir) else {
+        eprintln!(
+            "SKIPPED jdbc_agent_reports_actionable_501_when_vendor_jar_missing: ZQL_JDBC_AGENT_JAR not configured"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+
+    // Disable automatic Maven Central downloads so this test deterministically verifies
+    // offline missing-driver diagnostics without touching the network.
+    let _iso = isolate_drivers_root(
+        &drivers_dir,
+        DriverIsolationPolicy {
+            isolate_from_host_env: false,
+            disable_auto_download: true,
+        },
+    );
 
     let resp = hub
         .test_draft_connection(&TestConnectionRequest {
@@ -90,7 +116,37 @@ async fn jdbc_agent_reports_actionable_501_when_vendor_jar_missing() {
         "msg={}",
         resp.message
     );
-    assert!(resp.message.contains("dm.internal:5236"), "msg={}", resp.message);
+    assert!(
+        resp.message.contains("dm.internal:5236"),
+        "msg={}",
+        resp.message
+    );
+
+    // Also verify the real JDBC Agent subprocess itself returns HTTP 501 when the
+    // vendor driver JAR is absent from `--drivers-dir`.
+    let agent_err = AgentSession::connect_jdbc(
+        &java_bin,
+        &agent_jar,
+        &hub.store.home().jdbc_drivers_dir(),
+        &[],
+        &ConnectParams {
+            db_type: DbType::Dameng,
+            jdbc_url: "jdbc:dm://dm.internal:5236".into(),
+            username: "SYSDBA".into(),
+            password: String::new(),
+            default_schema: None,
+            init_sql: None,
+            connect_timeout_secs: 5,
+            driver_mode: DriverMode::JdbcAgent,
+            drivers_dir: Some(drivers_dir.clone()),
+            readonly: true,
+        },
+    )
+    .await
+    .err()
+    .expect("missing vendor JAR must fail with actionable 501");
+    assert_eq!(agent_err.status, 501, "err={agent_err:?}");
+    assert_eq!(agent_err.code, ErrorCode::ConnectionTestFailed);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -100,17 +156,33 @@ async fn jdbc_agent_real_h2_end_to_end_query_metadata_tx_and_guard() {
     let (hub, dir) = build_isolated_hub("h2-e2e");
     let drivers_dir = hub.store.home().drivers_dir();
     let Some(_) = find_java_bin(&drivers_dir) else {
+        eprintln!(
+            "SKIPPED jdbc_agent_real_h2_end_to_end_query_metadata_tx_and_guard: Java 17+ runtime not found"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         return;
     };
     let Some(_) = find_jdbc_agent_jar(&drivers_dir) else {
+        eprintln!(
+            "SKIPPED jdbc_agent_real_h2_end_to_end_query_metadata_tx_and_guard: ZQL_JDBC_AGENT_JAR not configured"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         return;
     };
     let Some(h2_jar) = find_h2_jar_for_test() else {
+        eprintln!(
+            "SKIPPED jdbc_agent_real_h2_end_to_end_query_metadata_tx_and_guard: ZQL_TEST_H2_JAR not configured"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         return;
     };
+    let _iso = isolate_drivers_root(
+        &drivers_dir,
+        DriverIsolationPolicy {
+            isolate_from_host_env: false,
+            disable_auto_download: true,
+        },
+    );
 
     // Place H2 driver JAR into the isolated `<ZQL_HOME>/drivers/jdbc/` directory
     let dest_jar = hub

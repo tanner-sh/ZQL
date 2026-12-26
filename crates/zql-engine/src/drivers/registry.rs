@@ -6,8 +6,10 @@ use crate::i18n::drivers::{
     format_summary_jdbc_ready,
 };
 use super::{AgentProbeInfo, ConnectParams, agent::AgentSession, uses_postgres_wire_protocol};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{OnceLock, RwLock};
 use zql_core::{
     DbType, DriverMatrixEntry, DriverMode, DriverRuntimeOverview, DriverRuntimeStatus, DriverTier,
     ErrorCode, ZqlError, ZqlResult,
@@ -18,6 +20,72 @@ pub const ENV_DRIVERS_DIR: &str = "ZQL_DRIVERS_DIR";
 pub const ENV_JAVA_BIN: &str = "ZQL_JAVA_BIN";
 pub const ENV_JDBC_AGENT_JAR: &str = "ZQL_JDBC_AGENT_JAR";
 pub const ENV_JDBC_EXTRA_JARS: &str = "ZQL_JDBC_EXTRA_JARS";
+
+/// Per-directory discovery and download isolation policy for `drivers_root`.
+///
+/// Allows tests to validate missing-component and offline diagnostic paths
+/// concurrently without mutating process-wide environment variables or
+/// triggering live Maven/Adoptium network downloads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DriverIsolationPolicy {
+    /// Ignore host environment overrides (`ZQL_JDBC_AGENT_JAR`, `ZQL_JAVA_BIN`,
+    /// `ZQL_JDBC_EXTRA_JARS`, `ZQL_AGENT_BIN_*`) and executable-adjacent agent
+    /// bundles; inspect only artifacts inside `drivers_root`.
+    pub isolate_from_host_env: bool,
+    /// Reject automatic remote Maven/Adoptium downloads for this `drivers_root`.
+    pub disable_auto_download: bool,
+}
+
+/// RAII guard restoring default driver discovery for `root` on drop.
+pub struct DriverIsolationGuard {
+    root: PathBuf,
+}
+
+impl Drop for DriverIsolationGuard {
+    fn drop(&mut self) {
+        if let Some(map) = ISOLATION_POLICIES.get()
+            && let Ok(mut guard) = map.write()
+        {
+            guard.remove(&self.root);
+        }
+    }
+}
+
+static ISOLATION_POLICIES: OnceLock<RwLock<HashMap<PathBuf, DriverIsolationPolicy>>> =
+    OnceLock::new();
+
+/// Register a thread-safe isolation policy scoped exclusively to `root`.
+pub fn isolate_drivers_root(
+    root: impl Into<PathBuf>,
+    policy: DriverIsolationPolicy,
+) -> DriverIsolationGuard {
+    let root = root.into();
+    let map = ISOLATION_POLICIES.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(mut guard) = map.write() {
+        guard.insert(root.clone(), policy);
+    }
+    DriverIsolationGuard { root }
+}
+
+pub(crate) fn isolation_policy_for(drivers_root: &Path) -> DriverIsolationPolicy {
+    let Some(map) = ISOLATION_POLICIES.get() else {
+        return DriverIsolationPolicy::default();
+    };
+    let Ok(guard) = map.read() else {
+        return DriverIsolationPolicy::default();
+    };
+    if guard.is_empty() {
+        return DriverIsolationPolicy::default();
+    }
+    if let Some(policy) = guard.get(drivers_root) {
+        return *policy;
+    }
+    guard
+        .iter()
+        .find(|(root, _)| drivers_root.starts_with(root))
+        .map(|(_, policy)| *policy)
+        .unwrap_or_default()
+}
 
 /// Concrete execution route resolved from `ConnectParams` and local runtime capabilities.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,7 +121,8 @@ pub fn resolve_drivers_root(explicit: Option<&Path>) -> PathBuf {
 
 /// Locate a usable `java` executable (explicit env -> managed JRE -> JAVA_HOME -> PATH).
 pub fn find_java_bin(drivers_root: &Path) -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var(ENV_JAVA_BIN) {
+    let isolate = isolation_policy_for(drivers_root).isolate_from_host_env;
+    if !isolate && let Ok(explicit) = std::env::var(ENV_JAVA_BIN) {
         let p = PathBuf::from(explicit.trim());
         if p.is_file() {
             return Some(p);
@@ -140,7 +209,8 @@ fn supports_agent_java(line: &str) -> bool {
 
 /// Locate the generic `zql-jdbc-agent.jar` binary.
 pub fn find_jdbc_agent_jar(drivers_root: &Path) -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var(ENV_JDBC_AGENT_JAR) {
+    let isolate = isolation_policy_for(drivers_root).isolate_from_host_env;
+    if !isolate && let Ok(explicit) = std::env::var(ENV_JDBC_AGENT_JAR) {
         let p = PathBuf::from(explicit.trim());
         if p.is_file() {
             return Some(p);
@@ -152,7 +222,8 @@ pub fn find_jdbc_agent_jar(drivers_root: &Path) -> Option<PathBuf> {
         drivers_root.join("zql-jdbc-agent.jar"),
     ];
 
-    if let Ok(exe_path) = std::env::current_exe()
+    if !isolate
+        && let Ok(exe_path) = std::env::current_exe()
         && let Some(exe_dir) = exe_path.parent()
     {
         candidates.push(exe_dir.join("agents").join("zql-jdbc-agent.jar"));
@@ -168,22 +239,25 @@ pub fn find_jdbc_agent_jar(drivers_root: &Path) -> Option<PathBuf> {
 
 /// Locate an optional standalone native binary agent for `db_type` (Tier 2 extension slot).
 pub fn find_external_agent_bin(db_type: DbType, drivers_root: &Path) -> Option<PathBuf> {
-    let env_key = format!(
-        "ZQL_AGENT_BIN_{}",
-        db_type.code().to_ascii_uppercase().replace('-', "_")
-    );
-    if let Ok(explicit) = std::env::var(&env_key) {
-        let p = PathBuf::from(explicit.trim());
-        if p.is_file() {
-            return Some(p);
+    let isolate = isolation_policy_for(drivers_root).isolate_from_host_env;
+    if !isolate {
+        let env_key = format!(
+            "ZQL_AGENT_BIN_{}",
+            db_type.code().to_ascii_uppercase().replace('-', "_")
+        );
+        if let Ok(explicit) = std::env::var(&env_key) {
+            let p = PathBuf::from(explicit.trim());
+            if p.is_file() {
+                return Some(p);
+            }
         }
-    }
-    if db_type == DbType::OceanBaseOracle
-        && let Ok(explicit) = std::env::var("ZQL_AGENT_BIN_ORACLE")
-    {
-        let p = PathBuf::from(explicit.trim());
-        if p.is_file() {
-            return Some(p);
+        if db_type == DbType::OceanBaseOracle
+            && let Ok(explicit) = std::env::var("ZQL_AGENT_BIN_ORACLE")
+        {
+            let p = PathBuf::from(explicit.trim());
+            if p.is_file() {
+                return Some(p);
+            }
         }
     }
 
@@ -194,7 +268,8 @@ pub fn find_external_agent_bin(db_type: DbType, drivers_root: &Path) -> Option<P
     }
 
     let mut search_dirs = vec![drivers_root.join("agents"), drivers_root.to_path_buf()];
-    if let Ok(exe_path) = std::env::current_exe()
+    if !isolate
+        && let Ok(exe_path) = std::env::current_exe()
         && let Some(exe_dir) = exe_path.parent()
     {
         search_dirs.push(exe_dir.join("agents"));
@@ -259,7 +334,9 @@ pub fn collect_jdbc_jars(drivers_root: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    if let Ok(extra) = std::env::var(ENV_JDBC_EXTRA_JARS) {
+    if !isolation_policy_for(drivers_root).isolate_from_host_env
+        && let Ok(extra) = std::env::var(ENV_JDBC_EXTRA_JARS)
+    {
         for path in std::env::split_paths(&extra) {
             if path.is_file() && !jars.contains(&path) {
                 jars.push(path);
@@ -443,7 +520,9 @@ fn resolve_jdbc_route(
         ));
     };
 
-    let extra_jars = if let Ok(extra) = std::env::var(ENV_JDBC_EXTRA_JARS) {
+    let extra_jars = if !isolation_policy_for(drivers_root).isolate_from_host_env
+        && let Ok(extra) = std::env::var(ENV_JDBC_EXTRA_JARS)
+    {
         std::env::split_paths(&extra)
             .filter(|p| p.is_file())
             .collect()
@@ -816,6 +895,7 @@ mod tests {
         std::fs::write(&script, include_str!("../../../../agents/install_agents.sh")).unwrap();
         let install = |extra: &[&str]| {
             let output = Command::new("sh").arg(&script).arg("--skip-jdbc").args(extra)
+                .env_remove("CARGO_TARGET_DIR")
                 .env("PATH", format!("{}:/bin:/usr/bin", tools.display()))
                 .env("ZQL_HOME", &dir)
                 .output().unwrap();
@@ -981,6 +1061,30 @@ mod tests {
         assert_eq!(dm_entry.effective_mode, DriverMode::ExternalAgent);
         assert_eq!(dm_entry.status, DriverRuntimeStatus::Ready);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn drivers_root_isolation_guard_scopes_discovery_and_cleans_up_on_drop() {
+        let dir = std::env::temp_dir().join(format!("zql-drv-iso-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("agents")).unwrap();
+        {
+            let _guard = isolate_drivers_root(
+                &dir,
+                DriverIsolationPolicy {
+                    isolate_from_host_env: true,
+                    disable_auto_download: true,
+                },
+            );
+            assert!(isolation_policy_for(&dir).isolate_from_host_env);
+            assert!(isolation_policy_for(&dir).disable_auto_download);
+            assert!(find_jdbc_agent_jar(&dir).is_none());
+            // Placing an agent inside the isolated root itself is still discovered.
+            let local_jar = dir.join("agents").join("zql-jdbc-agent.jar");
+            std::fs::write(&local_jar, b"fake").unwrap();
+            assert_eq!(find_jdbc_agent_jar(&dir), Some(local_jar));
+        }
+        assert_eq!(isolation_policy_for(&dir), DriverIsolationPolicy::default());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -56,8 +56,11 @@ pub(super) fn parse_compilation_errors_value(raw: Option<&str>) -> Value {
     json!(s.lines().collect::<Vec<_>>())
 }
 
-pub(super) fn file_view(rec: &SqlFileExecutionRecord) -> Value {
-    let mut view = json!(ScriptTaskResponse::from(rec));
+pub(super) fn file_view_with_job(
+    rec: &SqlFileExecutionRecord,
+    cmd_job: Option<&zql_store::SqlCommandJobRecord>,
+) -> Value {
+    let mut view = json!(ScriptTaskResponse::from_record(rec, cmd_job));
     let errors = parse_compilation_errors_value(rec.compilation_errors.as_deref());
     let additional = json!({
         "connectionId": rec.connection_id,
@@ -90,6 +93,18 @@ pub(super) fn file_view(rec: &SqlFileExecutionRecord) -> Value {
         to.extend(from);
     }
     view
+}
+
+pub(super) fn file_view_with_store(
+    store: &zql_store::Store,
+    rec: &SqlFileExecutionRecord,
+) -> Value {
+    let cmd = store.sql_command_job(rec.id).ok().flatten();
+    file_view_with_job(rec, cmd.as_ref())
+}
+
+pub(super) fn file_view(rec: &SqlFileExecutionRecord) -> Value {
+    file_view_with_job(rec, None)
 }
 
 pub(super) async fn persist_script(
@@ -979,20 +994,63 @@ async fn execute_claimed_file_with_schema(
             .await;
     }
 
+    let mut commit_unknown = false;
     if use_tx {
-        if failed || cancel.is_cancelled() || eof_action == ScriptEofAction::Rollback {
+        if failed
+            || cancel.is_cancelled()
+            || rec.cancel_requested
+            || eof_action == ScriptEofAction::Rollback
+        {
             if let Err(err) = zql_ops::sql_file::rollback_script(session.as_ref(), &mut rec).await {
                 failed = true;
                 rec.message = Some(err.message);
             }
-        } else if let Err(err) = session.commit_transaction().await {
-            failed = true;
-            rec.message = Some(err.message);
-            rec.transaction_outcome = Some("COMMIT_FAILED".into());
         } else {
-            rec.commit_count += 1;
-            rec.last_commit_index = Some(stmt_done);
-            rec.transaction_outcome = Some("COMMITTED".into());
+            // Atomic commit handoff aligned with `restore.rs::finalize_restore_transaction`:
+            // transition `phase` to `COMMITTING` only when no cancellation has been persisted.
+            let entered_committing = store
+                .with_conn(|conn| {
+                    let affected = conn
+                        .execute(
+                            "UPDATE sql_file_execution SET phase = 'COMMITTING' \
+                             WHERE id = ?1 AND status = 'RUNNING' AND cancel_requested = 0",
+                            [rec.id],
+                        )
+                        .map_err(|e| ZqlError::internal(e.to_string()))?;
+                    Ok(affected == 1)
+                })
+                .unwrap_or(false);
+
+            if !entered_committing || cancel.is_cancelled() {
+                rec.cancel_requested = true;
+                if let Err(err) =
+                    zql_ops::sql_file::rollback_script(session.as_ref(), &mut rec).await
+                {
+                    failed = true;
+                    rec.message = Some(err.message);
+                }
+            } else {
+                rec.phase = Some("COMMITTING".into());
+                op_guard
+                    .update_progress(
+                        Some("COMMITTING"),
+                        processed_bytes.max(0) as u64,
+                        Some(file_size.max(1) as u64),
+                    )
+                    .await;
+                match session.commit_transaction().await {
+                    Ok(()) => {
+                        rec.commit_count += 1;
+                        rec.last_commit_index = Some(stmt_done);
+                        rec.transaction_outcome = Some("COMMITTED".into());
+                    }
+                    Err(err) => {
+                        commit_unknown = true;
+                        rec.message = Some(err.message);
+                        rec.transaction_outcome = Some("COMMIT_UNKNOWN".into());
+                    }
+                }
+            }
         }
     }
 
@@ -1004,12 +1062,18 @@ async fn execute_claimed_file_with_schema(
         serde_json::to_string(&collected_compile_errors).ok()
     };
     rec.processed_bytes = processed_bytes.min(file_size);
-    rec.statement_total = stmt_done + i64::from(failed);
+    rec.statement_total = rec.statement_total.max(stmt_done + failed_count);
     rec.statement_done = stmt_done;
-    rec.status = if (cancel.is_cancelled() || rec.cancel_requested)
+    rec.status = if rec.transaction_outcome.as_deref() == Some("COMMITTED") {
+        rec.cancel_requested = rec.cancel_requested || cancel.is_cancelled();
+        "SUCCESS".into()
+    } else if commit_unknown || rec.transaction_outcome.as_deref() == Some("COMMIT_UNKNOWN") {
+        rec.cancel_requested = rec.cancel_requested || cancel.is_cancelled();
+        "UNKNOWN".into()
+    } else if (cancel.is_cancelled() || rec.cancel_requested)
         && !matches!(
             rec.transaction_outcome.as_deref(),
-            Some("ROLLBACK_FAILED" | "COMMIT_FAILED")
+            Some("ROLLBACK_FAILED" | "COMMIT_FAILED" | "COMMIT_UNKNOWN")
         )
     {
         rec.cancel_requested = true;
@@ -1019,9 +1083,14 @@ async fn execute_claimed_file_with_schema(
     } else {
         "SUCCESS".into()
     };
-    rec.phase = Some("FINISHED".into());
+    rec.phase = Some(if rec.status == "UNKNOWN" {
+        "UNKNOWN".into()
+    } else if rec.status == "CANCELLED" {
+        "CANCELLED".into()
+    } else {
+        "FINISHED".into()
+    });
     rec.finished_at = Some(Utc::now().to_rfc3339());
-    let _ = store.update_sql_file_execution_checked(&rec);
     let _ = store.with_conn(|conn| {
         conn.execute(
             "UPDATE sql_command_job SET failed_count = ?1, first_failed_index = COALESCE(?2, first_failed_index), log_count = MAX(log_count, ?3) WHERE job_id = ?4",
@@ -1030,10 +1099,16 @@ async fn execute_claimed_file_with_schema(
         .map_err(|e| ZqlError::internal(e.to_string()))?;
         Ok(())
     });
+    let _ = store.update_sql_file_execution_checked(&rec);
     let audit_action = match rec.status.as_str() {
         "SUCCESS" => "SQL_FILE_SUCCESS",
         "CANCELLED" => "SQL_FILE_CANCELLED",
         _ => "SQL_FILE_FAILED",
+    };
+    let audit_detail = if let Some(ref outcome) = rec.transaction_outcome {
+        format!("schema={}, status={}, outcome={}", schema_name, rec.status, outcome)
+    } else {
+        format!("schema={}, status={}", schema_name, rec.status)
     };
     let _ = crate::security::append_audit_with_context(
         store,
@@ -1042,7 +1117,7 @@ async fn execute_claimed_file_with_schema(
             action: audit_action.into(),
             connection_id: Some(profile.id),
             target: Some(format!("connection:{} file:{}", profile.id, rec.file_name)),
-            detail: Some(format!("schema={}, status={}", schema_name, rec.status)),
+            detail: Some(audit_detail),
             ..Default::default()
         },
     );
@@ -1165,7 +1240,7 @@ pub(super) async fn post_command_window(
     Ok(Json(json!({
         "id": view.execution.id,
         "status": view.execution.status,
-        "job": file_view(&view.execution),
+        "job": file_view_with_job(&view.execution, Some(&view.job)),
         "command": view.job,
         "entries": view.logs,
     })))
@@ -1200,7 +1275,7 @@ pub(super) async fn list_files(
         .filter(|r| can_access_file(&s, &ctx, r))
         .skip(page.saturating_mul(size))
         .take(size + 1)
-        .map(file_view)
+        .map(|r| file_view_with_store(store, r))
         .collect();
     let more = items.len() > size;
     items.truncate(size);
@@ -1235,9 +1310,10 @@ pub(super) async fn command_log(
     let mut entries = store.list_sql_command_logs(id, q.after.unwrap_or(0).max(0), size + 1)?;
     let more = entries.len() > size;
     entries.truncate(size);
+    let cmd_job = store.sql_command_job(id)?;
     Ok(Json(json!({
-        "job": file_view(&rec),
-        "command": store.sql_command_job(id)?,
+        "job": file_view_with_job(&rec, cmd_job.as_ref()),
+        "command": cmd_job,
         "entries": entries,
         "hasMore": more
     })))

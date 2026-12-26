@@ -234,6 +234,84 @@ pub fn format_truncation_max_text_chars(max_text_chars: usize) -> String {
     }
 }
 
+pub fn format_truncation_row_exceeds_max_cells(row_cells: usize, max_cells: usize) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "单行包含 {row_cells} 个单元格，超出 MCP 单元格上限 ({max_cells})，无法返回完整行；请调高 maxResultCells 或减少查询列数。"
+        ),
+        Locale::ZhTw => format!(
+            "單列包含 {row_cells} 個儲存格，超出 MCP 儲存格上限 ({max_cells})，無法回傳完整列；請調高 maxResultCells 或減少查詢欄位數。"
+        ),
+        Locale::En => {
+            let row_unit = en_plural(row_cells, "cell", "cells");
+            let max_unit = en_plural(max_cells, "cell", "cells");
+            format!(
+                "A single row has {row_cells} {row_unit}, exceeding the MCP cell limit ({max_cells} {max_unit}); increase maxResultCells or select fewer columns."
+            )
+        }
+    }
+}
+
+pub fn format_truncation_row_exceeds_max_text_chars(
+    row_chars: usize,
+    max_text_chars: usize,
+) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "单行非文本列已占 {row_chars} 字符，超出 MCP 结果文本上限 ({max_text_chars} 字符)，无法在不失真前提下返回；请调高 maxResultTextChars 或减少查询列数。"
+        ),
+        Locale::ZhTw => format!(
+            "單列非文字欄已佔 {row_chars} 個字元，超出 MCP 結果文字上限 ({max_text_chars} 個字元)，無法在不失真前提下回傳；請調高 maxResultTextChars 或減少查詢欄位數。"
+        ),
+        Locale::En => {
+            let row_unit = en_plural(row_chars, "character", "characters");
+            let max_unit = en_plural(max_text_chars, "character", "characters");
+            format!(
+                "A single row's non-text values require {row_chars} {row_unit}, exceeding the MCP result text limit ({max_text_chars} {max_unit}); increase maxResultTextChars or select fewer columns."
+            )
+        }
+    }
+}
+
+pub fn format_truncation_cells_and_max_cells(max_cell_chars: usize, max_cells: usize) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "部分单元格超过上限 ({max_cell_chars} 字符) 已截断，且因达到 MCP 单元格上限 ({max_cells}) 省略了后续行"
+        ),
+        Locale::ZhTw => format!(
+            "部分儲存格超過上限 ({max_cell_chars} 個字元) 已截斷，且因已達 MCP 儲存格上限 ({max_cells}) 省略了後續列"
+        ),
+        Locale::En => {
+            let char_unit = en_plural(max_cell_chars, "character", "characters");
+            let cell_unit = en_plural(max_cells, "cell", "cells");
+            format!(
+                "Some cells exceeded the limit ({max_cell_chars} {char_unit}) and were truncated, and remaining rows were omitted due to the MCP cell limit ({max_cells} {cell_unit})"
+            )
+        }
+    }
+}
+
+pub fn format_truncation_cells_and_max_text_chars(
+    max_cell_chars: usize,
+    max_text_chars: usize,
+) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "部分单元格超过上限 ({max_cell_chars} 字符) 已截断，且因达到 MCP 结果文本上限 ({max_text_chars} 字符) 省略了后续行"
+        ),
+        Locale::ZhTw => format!(
+            "部分儲存格超過上限 ({max_cell_chars} 個字元) 已截斷，且因已達 MCP 結果文字上限 ({max_text_chars} 個字元) 省略了後續列"
+        ),
+        Locale::En => {
+            let cell_unit = en_plural(max_cell_chars, "character", "characters");
+            let text_unit = en_plural(max_text_chars, "character", "characters");
+            format!(
+                "Some cells exceeded the limit ({max_cell_chars} {cell_unit}) and were truncated, and remaining rows were omitted due to the MCP result text limit ({max_text_chars} {text_unit})"
+            )
+        }
+    }
+}
+
 pub fn format_export_size_exceeded(bytes: usize, max_kb: i32) -> String {
     match current_locale() {
         Locale::ZhCn => format!("导出结果大小（{bytes} 字节）超过 MCP 上限（{max_kb} KB）。"),

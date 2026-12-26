@@ -577,7 +577,7 @@ pub async fn handle_script_command(ctx: &CommandContext, action: &ScriptCommand)
                 task = poll_script_until_done(ctx, task, *poll_interval_ms).await?;
             }
             render_script_task(ctx, &task);
-            if *wait && task.is_unsuccessful() {
+            if *wait && is_script_task_unsuccessful(&task) {
                 return Err(CliError::execution(
                     "SCRIPT_EXECUTION_FAILED",
                     task.message
@@ -644,12 +644,12 @@ async fn handle_script_submit(ctx: &CommandContext, args: &ScriptSubmitArgs) -> 
         .request_json("/api/sql-file-executions/scripts", &opts)
         .await?;
 
-    if args.wait && !task.is_terminal() {
+    if args.wait && !is_script_task_terminal(&task) {
         task = poll_script_until_done(ctx, task, args.poll_interval_ms).await?;
     }
 
     render_script_task(ctx, &task);
-    if task.is_unsuccessful() {
+    if is_script_task_unsuccessful(&task) {
         return Err(CliError::execution(
             "SCRIPT_SUBMIT_FAILED",
             task.message
@@ -683,7 +683,7 @@ where
     let interval = Duration::from_millis(poll_interval_ms.clamp(100, 30_000));
     tokio::pin!(cancel_signal);
 
-    while !task.is_terminal() {
+    while !is_script_task_terminal(&task) {
         tokio::select! {
             _ = &mut cancel_signal => {
                 return Err(CliError::interrupted(
@@ -723,6 +723,14 @@ fn validate_script_task_id(id: &str, locale: Locale) -> CliResult<()> {
     Ok(())
 }
 
+fn is_script_task_terminal(task: &SqlFileTaskDto) -> bool {
+    task.is_terminal() || task.status.eq_ignore_ascii_case("UNKNOWN")
+}
+
+fn is_script_task_unsuccessful(task: &SqlFileTaskDto) -> bool {
+    task.is_unsuccessful() || task.status.eq_ignore_ascii_case("UNKNOWN")
+}
+
 fn render_script_task(ctx: &CommandContext, task: &SqlFileTaskDto) {
     let locale = ctx.locale();
     let is_table = ctx.format == OutputFormat::Table;
@@ -733,21 +741,42 @@ fn render_script_task(ctx: &CommandContext, task: &SqlFileTaskDto) {
             machine.to_string()
         }
     };
+    let unexecuted = task
+        .statement_total
+        .map(|total| (total - task.success_count - task.failed_count).max(0));
 
     let entries = vec![
         (key(CliMsg::ColId, "id"), json!(task.id)),
         (key(CliMsg::ColStatus, "status"), json!(task.status)),
         (key(CliMsg::ColPhase, "phase"), json!(task.phase)),
-        (key(CliMsg::ColStatementTotal, "statementTotal"), json!(task.statement_total)),
+        (
+            key(CliMsg::ColStatementTotal, "statementTotal"),
+            json!(task.statement_total),
+        ),
         (
             key(CliMsg::ColStatementCurrent, "statementCurrent"),
             json!(task.statement_current),
         ),
-        (key(CliMsg::ColSuccessCount, "successCount"), json!(task.success_count)),
-        (key(CliMsg::ColFailedCount, "failedCount"), json!(task.failed_count)),
+        (
+            key(CliMsg::ColSuccessCount, "successCount"),
+            json!(task.success_count),
+        ),
+        (
+            key(CliMsg::ColFailedCount, "failedCount"),
+            json!(task.failed_count),
+        ),
+        (
+            key(CliMsg::ColUnexecutedCount, "unexecutedCount"),
+            json!(unexecuted),
+        ),
         (key(CliMsg::ColMessage, "message"), json!(task.message)),
     ];
-    let raw = serde_json::to_value(task).ok();
+    let mut raw = serde_json::to_value(task).ok();
+    if let Some(obj) = raw.as_mut().and_then(Value::as_object_mut)
+        && let Some(u) = unexecuted
+    {
+        obj.insert("unexecutedCount".into(), json!(u));
+    }
     println!("{}", format_key_value(ctx.format, &entries, raw.as_ref()));
 }
 

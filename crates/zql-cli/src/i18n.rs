@@ -644,6 +644,7 @@ zql_core::define_messages! {
         ColStatementCurrent => ("当前语句", "目前陳述式", "Current Statement"),
         ColSuccessCount => ("成功数", "成功數", "Succeeded"),
         ColFailedCount => ("失败数", "失敗數", "Failed"),
+        ColUnexecutedCount => ("未执行数", "未執行數", "Unexecuted"),
         ColMessage => ("消息", "訊息", "Message"),
     }
 }

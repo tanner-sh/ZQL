@@ -14,7 +14,7 @@
 - **保护工作区与本机环境**：保留已有未提交修改；未经明确授权，不做破坏性 Git 操作（`reset --hard`、强推、删除未合并分支等）、不修改用户真实 `ZQL_HOME` 数据目录、不读写生产数据库、不随意升级依赖或打 tag 发布。
 - **安全门禁不可绕过（`ExecutionGuard`）**：任何涉及 SQL 执行、数据编辑、DDL、导入、恢复或迁移的入口（UI / HTTP API / CLI / MCP / 后台任务）均须经由 `zql-core::ExecutionGuard` 复核只读限制、`prod` 连接名精确确认与无顶层 `WHERE` 拦截；禁止仅靠前端按钮状态做防护。
 - **凭据、密钥与业务数据零泄露**：严禁把真实数据库密码、SSH 私钥、PAT（`zql_pat_*`）、MCP 密钥（`zql_mcp_*`）、主密钥材料、内网地址或真实业务数据写入日志、测试 fixture、截图、文档或提交。测试隔离目录必须使用临时路径并通过 `ZQL_HOME` 与 `ZQL_MASTER_KEY` 注入。
-- **纯 Rust 零外部原生依赖红线**：TLS 统一使用 `rustls` + `ring`，SQLite 使用 `rusqlite` `bundled`，禁止引入 OpenSSL、JVM、Node/Electron 或强制要求完整 Xcode 的构建依赖（现行已知上游例外：`tiberius 0.13.0` 间接启用 `tokio-rustls` 默认特性拉入 `aws-lc-rs`/`cmake`，已在 [TODO.md](TODO.md) 以 `BUG-26` 登记，待上游支持纯 `ring` 特性后移除；其余依赖不得新增非 `ring` TLS 或 `CMake` 依赖）。
+- **纯 Rust 零外部原生依赖红线**：TLS 统一使用 `rustls` + `ring`，SQLite 使用 `rusqlite` `bundled`，禁止引入 OpenSSL、JVM、Node/Electron 或强制要求完整 Xcode 的构建依赖（注：上游 `tiberius 0.13.0` 默认特性原会间接拉入 `aws-lc-rs`/`cmake`，当前已通过根 `Cargo.toml` `[patch.crates-io]` 与本地补丁 `patches/tiberius` 统一收敛至纯 `rustls` + `ring`，工作区依赖树不含 `aws-lc-rs`/`cmake`；[TODO.md](TODO.md) 中 `BUG-26` 保留跟踪，待上游原生支持纯 `ring` 特性后移除本地补丁；其余依赖均不得新增非 `ring` TLS 或 `CMake` 依赖）。
 - **测试诚信与反自评**：禁止通过删除/跳过失败测试、放宽断言、忽略退出码让检查变绿；Rust 检查保持 `cargo clippy --workspace --all-targets -- -D warnings`。单元测试通过不等于桌面宿主 UI 验收通过，也不可拿模拟/SQLite 测试冒充其他数据库驱动的实库验收。
 - **全中文规范与文档维护**：仓库文档、设计说明与 **Git 提交信息统一使用中文**。涉及架构、接口、CLI/MCP 工具或 UI 规范变化时，同步核对 [docs/README.md](docs/README.md) 与 [TODO.md](TODO.md)。
 

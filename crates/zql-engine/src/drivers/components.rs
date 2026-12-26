@@ -264,6 +264,13 @@ pub(super) async fn prepare_jdbc_components_with_progress(
             detail: Some(DriverMsg::ReusedLocalJdbcDriver.text().to_string()),
         });
     } else {
+        if super::registry::isolation_policy_for(drivers_root).disable_auto_download {
+            return Err(ZqlError::new(
+                501,
+                ErrorCode::ConnectionTestFailed,
+                format_no_trusted_download_source(db_type),
+            ));
+        }
         let artifact = default_maven_artifact(db_type).ok_or_else(|| {
             ZqlError::new(
                 424,
@@ -289,6 +296,16 @@ pub(super) async fn prepare_jdbc_components_with_progress(
                 detail: Some(DriverMsg::ReusedLocalCharsetExt.text().to_string()),
             });
             continue;
+        }
+        if super::registry::isolation_policy_for(drivers_root).disable_auto_download {
+            if allow_companion_failure {
+                continue;
+            }
+            return Err(ZqlError::new(
+                501,
+                ErrorCode::ConnectionTestFailed,
+                format_no_trusted_download_source(db_type),
+            ));
         }
         match download_maven_with_progress(client, &companion, drivers_root, progress).await {
             Ok(state) => states.push(state),
@@ -497,6 +514,13 @@ pub(super) async fn ensure_jre_with_progress(
 ) -> ZqlResult<PathBuf> {
     if let Some(existing) = crate::drivers::registry::find_java_bin(drivers_root) {
         return Ok(existing);
+    }
+    if super::registry::isolation_policy_for(drivers_root).disable_auto_download {
+        return Err(ZqlError::new(
+            501,
+            ErrorCode::ConnectionTestFailed,
+            DriverMsg::ComponentFileNotFoundShort.text(),
+        ));
     }
     let os = if cfg!(target_os = "macos") {
         "mac"

@@ -1686,7 +1686,7 @@ async fn update_connection(
         state
             .services
             .engine
-            .update_connection(id, &req, &ctx.actor)
+            .update_connection_checked(id, &req, &ctx.actor)
             .await?,
     );
     Ok(Json(serde_json::to_value(updated).unwrap_or_else(|_| json!({}))))
@@ -2603,28 +2603,48 @@ struct ScriptTaskResponse {
     statement_current: i64,
     success_count: i64,
     failed_count: i64,
+    unexecuted_count: i64,
     message: Option<String>,
 }
 
-impl From<&SqlFileExecutionRecord> for ScriptTaskResponse {
-    fn from(r: &SqlFileExecutionRecord) -> Self {
-        let failed = if r.status.eq_ignore_ascii_case("FAILED")
-            || r.status.eq_ignore_ascii_case("PARTIAL_SUCCESS")
-        {
+impl ScriptTaskResponse {
+    fn from_record(
+        r: &SqlFileExecutionRecord,
+        command_job: Option<&zql_store::SqlCommandJobRecord>,
+    ) -> Self {
+        let failed = if let Some(cmd) = command_job {
+            cmd.failed_count.max(0)
+        } else if r.status.eq_ignore_ascii_case("PARTIAL_SUCCESS") {
             (r.statement_total - r.statement_done).max(1)
+        } else if r.status.eq_ignore_ascii_case("FAILED") {
+            if r.failed_sql.is_some() || r.failed_start_line.is_some() {
+                1
+            } else {
+                0
+            }
         } else {
             0
         };
+        let success = r.statement_done.max(0);
+        let attempted = success.saturating_add(failed);
+        let unexecuted = (r.statement_total - attempted).max(0);
         Self {
             id: r.id,
             status: r.status.clone(),
             phase: r.phase.clone(),
             statement_total: Some(r.statement_total),
-            statement_current: r.statement_done,
-            success_count: r.statement_done,
+            statement_current: attempted,
+            success_count: success,
             failed_count: failed,
+            unexecuted_count: unexecuted,
             message: r.message.clone(),
         }
+    }
+}
+
+impl From<&SqlFileExecutionRecord> for ScriptTaskResponse {
+    fn from(r: &SqlFileExecutionRecord) -> Self {
+        Self::from_record(r, None)
     }
 }
 
@@ -2932,24 +2952,73 @@ async fn run_script(
                 bg_rec.phase = Some("CANCELLED".into());
                 bg_rec.message = Some(ApiMsg::ScriptCancelled.text().into());
             } else {
+                let mut commit_unknown = false;
+                let mut cancelled_before_commit = false;
                 if use_tx {
                     if eof_action == ScriptEofAction::Commit && !failed_any {
-                        if let Err(err) = session.commit_transaction().await {
-                            bg_rec.transaction_outcome = Some("COMMIT_FAILED".into());
-                            return Err(err);
+                        let entered_committing = services
+                            .store
+                            .with_conn(|conn| {
+                                let affected = conn
+                                    .execute(
+                                        "UPDATE sql_file_execution SET phase = 'COMMITTING' \
+                                         WHERE id = ?1 AND status = 'RUNNING' AND cancel_requested = 0",
+                                        [bg_rec.id],
+                                    )
+                                    .map_err(|e| ZqlError::internal(e.to_string()))?;
+                                Ok(affected == 1)
+                            })
+                            .unwrap_or(false);
+                        if !entered_committing || cancel.is_cancelled() {
+                            cancelled_before_commit = true;
+                            bg_rec.cancel_requested = true;
+                            zql_ops::sql_file::rollback_script(session.as_ref(), &mut bg_rec)
+                                .await?;
+                        } else {
+                            bg_rec.phase = Some("COMMITTING".into());
+                            op_guard
+                                .update_progress(
+                                    Some("COMMITTING"),
+                                    done as u64,
+                                    Some(spans.len() as u64),
+                                )
+                                .await;
+                            match session.commit_transaction().await {
+                                Ok(()) => {
+                                    bg_rec.commit_count += 1;
+                                    bg_rec.last_commit_index = Some(done);
+                                    bg_rec.transaction_outcome = Some("COMMITTED".into());
+                                    bg_rec.cancel_requested =
+                                        bg_rec.cancel_requested || cancel.is_cancelled();
+                                }
+                                Err(err) => {
+                                    commit_unknown = true;
+                                    bg_rec.transaction_outcome = Some("COMMIT_UNKNOWN".into());
+                                    bg_rec.message = Some(err.message);
+                                    bg_rec.cancel_requested =
+                                        bg_rec.cancel_requested || cancel.is_cancelled();
+                                }
+                            }
                         }
-                        bg_rec.commit_count += 1;
-                        bg_rec.transaction_outcome = Some("COMMITTED".into());
                     } else {
                         zql_ops::sql_file::rollback_script(session.as_ref(), &mut bg_rec).await?;
                     }
                 }
-                bg_rec.status = if failed_any {
-                    "PARTIAL_SUCCESS".into()
+                if cancelled_before_commit {
+                    bg_rec.status = "CANCELLED".into();
+                    bg_rec.phase = Some("CANCELLED".into());
+                    bg_rec.message = Some(ApiMsg::ScriptCancelled.text().into());
+                } else if commit_unknown {
+                    bg_rec.status = "UNKNOWN".into();
+                    bg_rec.phase = Some("UNKNOWN".into());
                 } else {
-                    "SUCCESS".into()
-                };
-                bg_rec.phase = Some("DONE".into());
+                    bg_rec.status = if failed_any {
+                        "PARTIAL_SUCCESS".into()
+                    } else {
+                        "SUCCESS".into()
+                    };
+                    bg_rec.phase = Some("DONE".into());
+                }
             }
             bg_rec.finished_at = Some(Utc::now().to_rfc3339());
             let _ = services.store.update_sql_file_execution(&bg_rec);
@@ -3202,7 +3271,10 @@ async fn post_script_submit(
     )
     .await?;
 
-    Ok((StatusCode::ACCEPTED, Json(file_view(&rec))))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(file_view_with_store(&state.services.store, &rec)),
+    ))
 }
 
 async fn get_script_status(
@@ -3216,7 +3288,7 @@ async fn get_script_status(
     check_file(&state, &ctx, &rec)?;
     // While `start_file` has accepted the job (202) and the spawned `execute_existing` task is
     // running off-thread preflight prior to `claim_sql_file_execution`, never regress status back
-    // to `READY` for polling callers.
+    // to `READY` for polling callers; likewise keep RUNNING while command-log sync finalizes.
     if rec.status == "READY"
         && state
             .claiming_sql_files
@@ -3226,8 +3298,16 @@ async fn get_script_status(
     {
         rec.status = "RUNNING".into();
         rec.phase = Some("PREPARING".into());
+    } else if state
+        .finalizing_sql_files
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&id)
+    {
+        rec.status = "RUNNING".into();
+        rec.phase = Some("EXECUTING".into());
     }
-    Ok(Json(file_view(&rec)))
+    Ok(Json(file_view_with_store(&state.services.store, &rec)))
 }
 
 async fn post_script_cancel(
@@ -3266,7 +3346,8 @@ async fn post_script_cancel(
         .coordinator
         .cancel(&format!("cmd:{id}"))
         .await;
-    Ok(Json(file_view(&state.services.store.get_sql_file_execution(id)?)))
+    let latest = state.services.store.get_sql_file_execution(id)?;
+    Ok(Json(file_view_with_store(&state.services.store, &latest)))
 }
 
 // ---------------------------------------------------------------------------

@@ -6,7 +6,7 @@
 
 ## 1. 工具链与隔离测试基线
 
-- **工具链**：Rust 稳定版（Edition `2024`；当前基线验证于 macOS arm64 / `rustc 1.100.1`），仅需 Command Line Tools，无需完整 Xcode 或系统 OpenSSL（注：因上游 `tiberius 0.13.0` 间接启用 `tokio-rustls` 默认特性拉入 `aws-lc-rs`/`aws-lc-sys`，当前全工作区首次编译仍需可用 `cmake`，已在 [TODO.md](../../TODO.md) 以 `BUG-26` 登记跟踪）。
+- **工具链**：Rust 稳定版（Edition `2024`；当前基线验证于 macOS arm64 / `rustc 1.100.1`），仅需 Command Line Tools，无需完整 Xcode、系统 OpenSSL 或 `cmake`（注：上游 `tiberius 0.13.0` 原会间接拉入 `aws-lc-rs`/`cmake`，当前已通过根 `Cargo.toml` `[patch.crates-io]` 与 `patches/tiberius` 本地补丁规避，全工作区依赖树已为纯 `rustls` + `ring`；[TODO.md](../../TODO.md) 中 `BUG-26` 保留跟踪待上游原生支持后移除补丁，必要时可用 `cargo tree --workspace --locked -e normal,build` 复核依赖树）。
 - **测试隔离红线**：任何需要读写本地元数据库、密钥或启动嵌入式服务的手动验证或冒烟命令，必须通过独立临时目录隔离，**禁止触碰用户真实默认 `ZQL_HOME`**：
 
 ```sh

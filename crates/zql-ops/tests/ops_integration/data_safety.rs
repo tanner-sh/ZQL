@@ -504,11 +504,37 @@ async fn native_mysql_append_refuses_before_client_receives_ddl() {
 
 #[tokio::test]
 async fn jdbc_h2_logical_backup_roundtrip_lob_boundaries_and_scoped_overwrite() {
-    let Some(jar) = std::env::var_os("ZQL_TEST_H2_JAR").map(PathBuf::from) else {
+    let Some(jar) = std::env::var_os("ZQL_TEST_H2_JAR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+    else {
+        eprintln!(
+            "SKIPPED jdbc_h2_logical_backup_roundtrip_lob_boundaries_and_scoped_overwrite: ZQL_TEST_H2_JAR not configured"
+        );
         return;
     };
     let env = TestEnv::new("h2-logical");
     let store = &env.services.store;
+    let drivers_dir = store.home().drivers_dir();
+    if zql_engine::drivers::registry::find_java_bin(&drivers_dir).is_none() {
+        eprintln!(
+            "SKIPPED jdbc_h2_logical_backup_roundtrip_lob_boundaries_and_scoped_overwrite: Java 17+ runtime not found"
+        );
+        return;
+    }
+    if zql_engine::drivers::registry::find_jdbc_agent_jar(&drivers_dir).is_none() {
+        eprintln!(
+            "SKIPPED jdbc_h2_logical_backup_roundtrip_lob_boundaries_and_scoped_overwrite: ZQL_JDBC_AGENT_JAR not configured"
+        );
+        return;
+    }
+    let _iso = zql_engine::drivers::registry::isolate_drivers_root(
+        &drivers_dir,
+        zql_engine::drivers::registry::DriverIsolationPolicy {
+            isolate_from_host_env: false,
+            disable_auto_download: true,
+        },
+    );
     std::fs::copy(
         &jar,
         store

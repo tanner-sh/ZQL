@@ -10,11 +10,12 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use std::convert::Infallible;
 use std::path::{Component, Path, PathBuf};
+use zql_core::codec::{CursorDirection, TableCursorCodec, TableCursorPayload};
 use zql_core::{
-    CellValue, ConnectionRequest, DbType, DriverMode, Environment, ErrorCode, ExecutionGuard,
-    McpAccessLevel, PASSWORD_MASK, SchemaObjectKind, ScriptEofAction, ScriptTransactionMode,
-    SshAuthMode, SshTunnelConfig, StatementKind, TableFilterRule, TableQuery, TableSortRule,
-    ZqlError, ZqlResult,
+    CellRowSource, CellValue, ConnectionRequest, DbType, DriverMode, Environment, ErrorCode,
+    ExecutionGuard, McpAccessLevel, PASSWORD_MASK, SchemaObjectKind, ScriptEofAction,
+    ScriptTransactionMode, SshAuthMode, SshTunnelConfig, StatementKind, TableFilterRule,
+    TableQuery, TableSortRule, ZqlError, ZqlResult,
 };
 use zql_dialects::{SqlClassifier, SqlSplitter};
 use zql_engine::{
@@ -43,8 +44,11 @@ use crate::i18n::mcp::{
     format_invalid_browse_sorts, format_invalid_environment, format_invalid_eof_action,
     format_invalid_object_key, format_invalid_transaction_mode, format_mcp_unsupported_method,
     format_missing_required_int, format_missing_required_str, format_origin_not_allowed,
-    format_sql_too_long, format_truncation_max_cell_chars, format_truncation_max_cells,
-    format_truncation_max_text_chars, format_unknown_tool, format_unsupported_db_type,
+    format_sql_too_long, format_truncation_cells_and_max_cells,
+    format_truncation_cells_and_max_text_chars, format_truncation_max_cell_chars,
+    format_truncation_max_cells, format_truncation_max_text_chars,
+    format_truncation_row_exceeds_max_cells, format_truncation_row_exceeds_max_text_chars,
+    format_unknown_tool, format_unsupported_db_type,
     format_unsupported_driver_mode, format_unsupported_object_kind,
     format_update_prod_confirm_required,
 };
@@ -950,75 +954,156 @@ fn opt_bool(args: &Value, key: &str) -> Option<bool> {
     args.get(key).and_then(Value::as_bool)
 }
 
+struct McpLimitResult {
+    rows: Vec<Vec<Value>>,
+    delivered_rows: usize,
+    rows_omitted: bool,
+    truncated: bool,
+    reason: Option<String>,
+}
+
 /// Apply MCP `max_result_cells`, `max_cell_text_chars`, and `max_result_text_chars` caps.
-/// Preserves explicit `null` values verbatim.
+/// Preserves explicit `null` values verbatim, counts text budgets in Unicode characters,
+/// enforces the total text budget on row 0 as well as subsequent rows, and supports
+/// tail-first selection when paging backwards via `prevCursor`.
 fn apply_mcp_result_limits<R: zql_core::CellRowSource + ?Sized>(
     rows: &R,
     col_count: usize,
     settings: &McpSettings,
-) -> (Vec<Vec<Value>>, bool, Option<String>) {
+    from_tail: bool,
+) -> McpLimitResult {
     let max_cells = settings.max_result_cells.max(1) as usize;
     let max_cell_chars = settings.max_cell_text_chars.max(1) as usize;
     let max_text_chars = settings.max_result_text_chars.max(1) as usize;
 
-    let mut out_rows = Vec::with_capacity(rows.row_len());
+    let total_rows = rows.row_len();
+    let mut out_rows = Vec::with_capacity(total_rows);
     let mut cell_total = 0usize;
     let mut char_total = 0usize;
-    let mut truncated = false;
+    let mut cell_truncated = false;
+    let mut rows_omitted = false;
     let mut reason: Option<String> = None;
 
-    for row_idx in 0..rows.row_len() {
+    for step in 0..total_rows {
+        let row_idx = if from_tail {
+            total_rows - 1 - step
+        } else {
+            step
+        };
         let row = rows.row_at(row_idx).unwrap_or(&[]);
-        if col_count > 0 && cell_total + col_count > max_cells {
-            truncated = true;
-            reason = Some(format_truncation_max_cells(max_cells));
+        let row_cells = row.len().max(col_count);
+        if col_count > 0 && cell_total + row_cells > max_cells {
+            rows_omitted = true;
+            reason = Some(if out_rows.is_empty() {
+                format_truncation_row_exceeds_max_cells(row_cells, max_cells)
+            } else if cell_truncated {
+                format_truncation_cells_and_max_cells(max_cell_chars, max_cells)
+            } else {
+                format_truncation_max_cells(max_cells)
+            });
             break;
         }
         let mut json_row = Vec::with_capacity(row.len());
         let mut row_chars = 0usize;
+        let mut non_string_chars = 0usize;
+        let mut row_cell_clipped = false;
         for cell in row {
             let v = match cell {
                 CellValue::Null => Value::Null,
                 CellValue::Bool(b) => {
-                    row_chars += if *b { 4 } else { 5 };
+                    let n = if *b { 4 } else { 5 };
+                    row_chars += n;
+                    non_string_chars += n;
                     Value::Bool(*b)
                 }
                 CellValue::Int(n) => {
-                    row_chars += n.to_string().len();
+                    let len = n.to_string().len();
+                    row_chars += len;
+                    non_string_chars += len;
                     json!(n)
                 }
                 CellValue::Float(f) => {
-                    row_chars += f.to_string().len();
+                    let len = f.to_string().len();
+                    row_chars += len;
+                    non_string_chars += len;
                     json!(f)
                 }
                 CellValue::String(s) => {
-                    if s.chars().count() > max_cell_chars {
+                    let char_len = s.chars().count();
+                    if char_len > max_cell_chars {
                         let clipped: String = s.chars().take(max_cell_chars).collect();
-                        row_chars += clipped.len();
-                        truncated = true;
-                        if reason.is_none() {
-                            reason = Some(format_truncation_max_cell_chars(max_cell_chars));
-                        }
+                        row_chars += max_cell_chars;
+                        row_cell_clipped = true;
                         Value::String(clipped)
                     } else {
-                        row_chars += s.len();
+                        row_chars += char_len;
                         Value::String(s.to_string())
                     }
                 }
             };
             json_row.push(v);
         }
-        if char_total + row_chars > max_text_chars && !out_rows.is_empty() {
-            truncated = true;
+        if char_total + row_chars > max_text_chars {
+            if !out_rows.is_empty() {
+                rows_omitted = true;
+                reason = Some(if cell_truncated {
+                    format_truncation_cells_and_max_text_chars(max_cell_chars, max_text_chars)
+                } else {
+                    format_truncation_max_text_chars(max_text_chars)
+                });
+                break;
+            }
+            // First row exceeds total text budget: clip string cells within the remaining
+            // Unicode character budget when non-text columns fit; otherwise omit the row
+            // cleanly with an actionable hint instead of silently violating the budget.
+            if non_string_chars > max_text_chars {
+                rows_omitted = true;
+                reason = Some(format_truncation_row_exceeds_max_text_chars(
+                    non_string_chars,
+                    max_text_chars,
+                ));
+                break;
+            }
+            let mut remaining_str = max_text_chars - non_string_chars;
+            let mut adjusted_chars = non_string_chars;
+            for v in &mut json_row {
+                if let Value::String(text) = v {
+                    let char_len = text.chars().count();
+                    if char_len > remaining_str {
+                        *text = text.chars().take(remaining_str).collect();
+                        adjusted_chars += remaining_str;
+                        remaining_str = 0;
+                    } else {
+                        adjusted_chars += char_len;
+                        remaining_str -= char_len;
+                    }
+                }
+            }
+            row_chars = adjusted_chars;
+            cell_truncated = true;
             reason = Some(format_truncation_max_text_chars(max_text_chars));
-            break;
+        } else if row_cell_clipped {
+            cell_truncated = true;
+            if reason.is_none() {
+                reason = Some(format_truncation_max_cell_chars(max_cell_chars));
+            }
         }
         char_total += row_chars;
-        cell_total += row.len().max(col_count);
+        cell_total += row_cells;
         out_rows.push(json_row);
     }
 
-    (out_rows, truncated, reason)
+    if from_tail {
+        out_rows.reverse();
+    }
+    let delivered_rows = out_rows.len();
+    McpLimitResult {
+        rows: out_rows,
+        delivered_rows,
+        rows_omitted,
+        truncated: rows_omitted || cell_truncated,
+        reason,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1204,6 +1289,11 @@ async fn dispatch_mcp_tool(
                     .map_err(|e| ZqlError::bad_request(format_invalid_browse_sorts(e)))?,
             };
 
+            let table_query = TableQuery {
+                filters,
+                sorts,
+                filter_logic: zql_core::FilterLogic::And,
+            };
             let page = state
                 .services
                 .engine
@@ -1213,31 +1303,124 @@ async fn dispatch_mcp_tool(
                     schema_name,
                     table_name: table_name.to_string(),
                     page_size: Some(page_size),
-                    cursor,
+                    cursor: cursor.clone(),
                     offset: None,
-                    query: TableQuery {
-                        filters,
-                        sorts,
-                        filter_logic: zql_core::FilterLogic::And,
-                    },
+                    query: table_query.clone(),
                     actor: Some(format!("mcp:{}", agent.agent_id)),
                 })
                 .await?;
 
-            let (rows, clipped, reason) =
-                apply_mcp_result_limits(&page.rows, page.columns.len(), settings);
+            let hmac_key = state.services.store.crypto().key_bytes();
+            let in_cursor = cursor
+                .as_deref()
+                .and_then(|token| TableCursorCodec::decode(token, hmac_key).ok());
+            let backwards = in_cursor.as_ref().is_some_and(|c| {
+                !c.boundary_values.is_empty() && c.direction == CursorDirection::Prev
+            });
+            let effective_offset = in_cursor.as_ref().and_then(|c| c.offset).unwrap_or(0);
+
+            let limit = apply_mcp_result_limits(&page.rows, page.columns.len(), settings, backwards);
+            let mut next_cursor = page.next_cursor;
+            let mut prev_cursor = page.prev_cursor;
+            let mut has_more = page.has_more;
+
+            if limit.rows_omitted {
+                if limit.delivered_rows == 0 {
+                    next_cursor = None;
+                    if backwards {
+                        prev_cursor = None;
+                    }
+                    has_more = false;
+                } else {
+                    let query_hash = format!(
+                        "{:x}",
+                        Sha256::digest(serde_json::to_vec(&table_query).unwrap_or_default())
+                    );
+                    let by_pk = table_query.sorts.is_empty() && !page.primary_keys.is_empty();
+                    let pk_indices: Vec<(String, usize)> = if by_pk {
+                        page.primary_keys
+                            .iter()
+                            .filter_map(|pk| {
+                                page.columns
+                                    .iter()
+                                    .position(|c| c.name.eq_ignore_ascii_case(pk))
+                                    .map(|idx| (pk.clone(), idx))
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let total_page_rows = page.rows.len();
+                    let (start_idx, end_idx) = if backwards {
+                        (total_page_rows - limit.delivered_rows, total_page_rows)
+                    } else {
+                        (0, limit.delivered_rows)
+                    };
+                    let keyset = by_pk
+                        && pk_indices.len() == page.primary_keys.len()
+                        && (start_idx..end_idx).all(|idx| {
+                            page.rows.row_at(idx).is_some_and(|row| {
+                                pk_indices
+                                    .iter()
+                                    .all(|(_, col_i)| row.get(*col_i).is_some_and(|v| !v.is_null()))
+                            })
+                        });
+                    let encode_cursor = |direction: CursorDirection, row_idx: usize, offset: usize| -> ZqlResult<String> {
+                        let boundary_values = if keyset {
+                            page.rows
+                                .row_at(row_idx)
+                                .map(|row| {
+                                    pk_indices
+                                        .iter()
+                                        .map(|(name, col_i)| (name.clone(), row[*col_i].clone()))
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        TableCursorCodec::encode(
+                            &TableCursorPayload {
+                                connection_id: conn_id,
+                                schema_name: page.schema_name.clone(),
+                                table_name: page.table_name.clone(),
+                                direction,
+                                query_hash: Some(query_hash.clone()),
+                                boundary_values,
+                                offset: Some(offset),
+                            },
+                            hmac_key,
+                        )
+                    };
+                    if backwards {
+                        prev_cursor = Some(encode_cursor(
+                            CursorDirection::Prev,
+                            start_idx,
+                            effective_offset.saturating_sub(limit.delivered_rows),
+                        )?);
+                    } else {
+                        has_more = true;
+                        next_cursor = Some(encode_cursor(
+                            CursorDirection::Next,
+                            end_idx - 1,
+                            effective_offset.saturating_add(limit.delivered_rows),
+                        )?);
+                    }
+                }
+            }
+
             Ok(json!({
                 "connectionId": conn_id,
                 "schemaName": page.schema_name,
                 "tableName": page.table_name,
                 "columns": page.columns,
-                "rows": rows,
+                "rows": limit.rows,
                 "primaryKeys": page.primary_keys,
-                "nextCursor": page.next_cursor,
-                "prevCursor": page.prev_cursor,
-                "hasMore": page.has_more,
-                "truncated": clipped,
-                "truncationReason": reason,
+                "nextCursor": next_cursor,
+                "prevCursor": prev_cursor,
+                "hasMore": has_more,
+                "truncated": limit.truncated,
+                "truncationReason": limit.reason,
                 "elapsedMs": page.elapsed_ms,
             }))
         }
@@ -1321,18 +1504,22 @@ async fn dispatch_mcp_tool(
                     .await?
             };
 
-            let (rows, clipped, reason) =
-                apply_mcp_result_limits(&res.rows, res.columns.len(), settings);
+            let limit = apply_mcp_result_limits(&res.rows, res.columns.len(), settings, false);
+            let has_more = if limit.rows_omitted && limit.delivered_rows == 0 {
+                false
+            } else {
+                res.has_more || limit.rows_omitted
+            };
             Ok(json!({
                 "connectionId": conn_id,
                 "columns": res.columns,
-                "rows": rows,
-                "rowCount": rows.len(),
+                "rows": limit.rows,
+                "rowCount": limit.delivered_rows,
                 "offset": res.offset,
                 "maxRows": max_rows,
-                "hasMore": res.has_more,
-                "truncated": clipped || res.has_more,
-                "truncationReason": reason,
+                "hasMore": has_more,
+                "truncated": limit.truncated || res.has_more,
+                "truncationReason": limit.reason,
                 "elapsedMs": res.elapsed_ms,
                 "warnings": res.warnings,
             }))
@@ -1368,18 +1555,19 @@ async fn dispatch_mcp_tool(
                     actor: Some(actor),
                 })
                 .await?;
-            let (rows, clipped, reason) = apply_mcp_result_limits(
+            let limit = apply_mcp_result_limits(
                 &explain.result.rows,
                 explain.result.columns.len(),
                 settings,
+                false,
             );
             Ok(json!({
                 "connectionId": conn_id,
                 "columns": explain.result.columns,
-                "rows": rows,
+                "rows": limit.rows,
                 "insights": explain.insights,
-                "truncated": clipped,
-                "truncationReason": reason,
+                "truncated": limit.truncated,
+                "truncationReason": limit.reason,
                 "elapsedMs": explain.result.elapsed_ms,
             }))
         }
@@ -1633,16 +1821,15 @@ async fn dispatch_mcp_tool(
                 )
                 .await?;
 
-            let (rows, clipped, reason) =
-                apply_mcp_result_limits(&res.rows, res.columns.len(), settings);
+            let limit = apply_mcp_result_limits(&res.rows, res.columns.len(), settings, false);
             Ok(json!({
                 "connectionId": conn_id,
                 "columns": res.columns,
-                "rows": rows,
+                "rows": limit.rows,
                 "affectedRows": res.affected_rows,
                 "elapsedMs": res.elapsed_ms,
-                "truncated": clipped || res.has_more,
-                "truncationReason": reason,
+                "truncated": limit.truncated || res.has_more,
+                "truncationReason": limit.reason,
                 "warnings": res.warnings,
                 "compilationErrors": res.compilation_errors,
             }))
@@ -2314,7 +2501,7 @@ fn serialize_mcp_script_task(r: &SqlFileExecutionRecord) -> Value {
 fn is_script_terminal(status: &str) -> bool {
     matches!(
         status.to_ascii_uppercase().as_str(),
-        "SUCCESS" | "COMPLETED" | "FAILED" | "CANCELLED" | "PARTIAL_SUCCESS"
+        "SUCCESS" | "COMPLETED" | "FAILED" | "CANCELLED" | "PARTIAL_SUCCESS" | "UNKNOWN"
     )
 }
 

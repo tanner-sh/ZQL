@@ -1185,6 +1185,13 @@ mod tests {
     #[tokio::test]
     async fn proprietary_drivers_return_clear_actionable_diagnostics() {
         let hub = make_hub();
+        let _iso = drivers::registry::isolate_drivers_root(
+            hub.store.home().drivers_dir(),
+            drivers::registry::DriverIsolationPolicy {
+                isolate_from_host_env: true,
+                disable_auto_download: true,
+            },
+        );
         let res = hub
             .test_draft_connection(&TestConnectionRequest {
                 db_type: DbType::Oracle,
@@ -1233,6 +1240,13 @@ mod tests {
     #[tokio::test]
     async fn prepare_driver_components_is_idempotent_for_native_and_clear_when_agent_missing() {
         let hub = make_hub();
+        let _iso = drivers::registry::isolate_drivers_root(
+            hub.store.home().drivers_dir(),
+            drivers::registry::DriverIsolationPolicy {
+                isolate_from_host_env: true,
+                disable_auto_download: true,
+            },
+        );
         let native_sqlite = hub
             .prepare_driver_components(DbType::Sqlite)
             .await

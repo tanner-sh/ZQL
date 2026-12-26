@@ -12,9 +12,9 @@ ZQL 面向数据库研发与运维场景，需要在桌面端、CLI、HTTP API �
 
 1. **采用纯 Rust（Edition 2024）+ GPUI（`gpui-kit 1.1.0`）构建全栈**：
    - 将领域模型、方言引擎、本地存储、驱动池、运维任务、嵌入式服务端、CLI 与原生桌面界面收敛为 12 个无环工作区 crate。
-   - 启用 `gpui-kit` 的 `gpui-pre`、`component`、`assets`、`tree-sitter` 特性（后续优化已用 `zql-ui-shell::sql_highlighter` 纯 Rust 11 方言增量状态机替代 `tree-sitter-sql` / `tree-sitter-sequel` 静态 C 语法表），依赖内置 `runtime_shaders`，保证 macOS 仅需 Command Line Tools 即可编译，无需完整 Xcode（GPUI 自身不依赖 CMake；全工作区当前仅因 `tiberius 0.13.0` 间接拉入 `aws-lc-rs`/`cmake` 存在上游临时例外，见下文与 [TODO.md](../../TODO.md) `BUG-26`）。
+   - 启用 `gpui-kit` 的 `gpui-pre`、`component`、`assets`、`tree-sitter` 特性（后续优化已用 `zql-ui-shell::sql_highlighter` 纯 Rust 11 方言增量状态机替代 `tree-sitter-sql` / `tree-sitter-sequel` 静态 C 语法表），依赖内置 `runtime_shaders`，保证 macOS 仅需 Command Line Tools 即可编译，无需完整 Xcode（GPUI 自身不依赖 CMake；上游 `tiberius 0.13.0` 原间接拉入的 `aws-lc-rs`/`cmake` 当前已由本地补丁 `patches/tiberius` 规避，见下文与 [TODO.md](../../TODO.md) `BUG-26`）。
 2. **严守零外部 C / OpenSSL / JVM / Node 原生依赖红线**：
-   - 全链路 TLS 统一以 `rustls` + `ring` 为标准（覆盖 PostgreSQL、MySQL、SQL Server、ClickHouse、FTPS、HTTP 客户端与 SSH 隧道）；现行已知上游例外为 `tiberius 0.13.0` 间接启用 `tokio-rustls` 默认特性拉入 `aws-lc-rs`/`cmake`，已在 [TODO.md](../../TODO.md) 以 `BUG-26` 登记跟踪，待上游支持纯 `ring` 特性后移除，其余依赖不得新增非 `ring` TLS 或 `CMake` 依赖。
+   - 全链路 TLS 统一以 `rustls` + `ring` 为标准（覆盖 PostgreSQL、MySQL、SQL Server、ClickHouse、FTPS、HTTP 客户端与 SSH 隧道）；上游 `tiberius 0.13.0` 原会间接启用 `tokio-rustls` 默认特性拉入 `aws-lc-rs`/`cmake`，当前已通过根 `Cargo.toml` `[patch.crates-io]` 与 `patches/tiberius` 本地补丁收敛至纯 `ring`，[TODO.md](../../TODO.md) 中 `BUG-26` 保留跟踪待上游原生支持纯 `ring` 特性后移除补丁，其余依赖不得新增非 `ring` TLS 或 `CMake` 依赖。
    - 本地元数据库采用 `rusqlite` 的 `bundled` 特性内嵌 SQLite。
    - Oracle、OceanBase Oracle 模式、达梦 DM8 与嵌入式 JVM H2 不在默认纯 Rust 构建中强塞专有 C/JVM 依赖；在保留完整方言能力的前提下，对未就绪驱动返回可操作的 HTTP `501` 诊断说明。
 3. **外部 AI 协作统一经由标准 MCP Server 接入**：
