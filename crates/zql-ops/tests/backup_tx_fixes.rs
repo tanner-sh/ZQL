@@ -930,3 +930,88 @@ async fn fix_28_audit_details_are_locale_neutral_across_all_locales() {
     let verify = env.services.store.verify_audit_chain().unwrap();
     assert_eq!(verify.status, AuditChainStatus::Valid);
 }
+
+#[tokio::test]
+async fn fix_07_backup_and_restore_sqlite_table_with_generated_columns() {
+    let env = TestEnv::new("fix07-gen-backup");
+    let (src, _) = env.create_sqlite_conn("src", Environment::Dev, false);
+    let (dst, _) = env.create_sqlite_conn("dst", Environment::Dev, false);
+
+    env.exec(
+        src,
+        "CREATE TABLE gen_items ( \
+            v_prefix TEXT GENERATED ALWAYS AS ('p-' || name) VIRTUAL, \
+            id INTEGER PRIMARY KEY, \
+            qty INTEGER NOT NULL, \
+            doubled INTEGER GENERATED ALWAYS AS (qty * 2) STORED, \
+            name TEXT NOT NULL \
+        )",
+    )
+    .await;
+    env.exec(
+        src,
+        "INSERT INTO gen_items (id, qty, name) VALUES (1, 5, 'alpha'), (2, 12, 'beta')",
+    )
+    .await;
+
+    let backup_svc = &env.services.ops.backup;
+    let task = backup_svc
+        .create_task(&sample_backup_req(src, None), "tester")
+        .unwrap();
+    let hist = backup_svc.run_task(task.id, "tester").await.unwrap();
+    assert_eq!(hist.status, "SUCCESS");
+
+    let sql_path = hist.file_path.as_deref().expect("backup file path");
+    let sql_text = std::fs::read_to_string(sql_path).expect("read backup sql");
+    assert!(
+        sql_text.contains("INSERT INTO"),
+        "expected logical backup INSERT statements: {sql_text}"
+    );
+    assert!(
+        !sql_text.contains("\"v_prefix\",") && !sql_text.contains(", \"doubled\""),
+        "generated columns must be omitted from INSERT column list: {sql_text}"
+    );
+
+    let restore_svc = &env.services.ops.restore;
+    let restore_job = restore_svc
+        .execute_restore(&RestoreStartRequest {
+            source_kind: "BACKUP".into(),
+            source_id: hist.id,
+            source_name: task.name.clone(),
+            source_file_path: sql_path.to_string(),
+            target_connection_id: dst,
+            conflict_mode: "SAFE".into(),
+            namespace_mapping: None,
+            production_confirmation: None,
+            actor: Some("tester".into()),
+        })
+        .await
+        .expect("restoring SQLite table with generated columns must succeed");
+    assert_eq!(restore_job.status, "SUCCESS");
+
+    let rows = env
+        .query(
+            dst,
+            "SELECT id, name, qty, v_prefix, doubled FROM gen_items ORDER BY id",
+        )
+        .await;
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                CellValue::Int(1),
+                CellValue::String("alpha".into()),
+                CellValue::Int(5),
+                CellValue::String("p-alpha".into()),
+                CellValue::Int(10),
+            ],
+            vec![
+                CellValue::Int(2),
+                CellValue::String("beta".into()),
+                CellValue::Int(12),
+                CellValue::String("p-beta".into()),
+                CellValue::Int(24),
+            ],
+        ]
+    );
+}

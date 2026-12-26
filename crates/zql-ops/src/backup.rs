@@ -603,10 +603,31 @@ impl BackupService {
                 // 元数据读取也要借连接，等 DDL 读取结束再借数据会话。
                 let pooled = self.engine.pools.borrow_for(profile).await?;
                 let qualified = dialect.qualified_name(schema, table);
-                let sqlite_cols = if profile.db_type == DbType::Sqlite {
+                let mut sqlite_cols = if profile.db_type == DbType::Sqlite {
                     pooled.session().inspect_columns(schema, table).await?
                 } else {
                     Vec::new()
+                };
+                sqlite_cols.retain(|c| !zql_engine::data_edit::is_generated_column(c));
+                let non_sqlite_projection: Option<String> = if profile.db_type != DbType::Sqlite {
+                    detail_opt.and_then(|d| {
+                        if d.columns
+                            .iter()
+                            .any(zql_engine::data_edit::is_generated_column)
+                        {
+                            let cols: Vec<String> = d
+                                .columns
+                                .iter()
+                                .filter(|c| !zql_engine::data_edit::is_generated_column(c))
+                                .map(|c| dialect.quote_identifier(&c.name))
+                                .collect();
+                            (!cols.is_empty()).then(|| cols.join(", "))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
                 };
                 let order_by_cols = build_backup_order_by_clause(
                     dialect.as_ref(),
@@ -638,13 +659,16 @@ impl BackupService {
                             "SELECT {projection} FROM {qualified} AS _zql_bak ORDER BY {prefixed_order}"
                         )
                     }
-                } else if order_by_cols.is_empty() {
-                    format!("SELECT * FROM {qualified}")
                 } else {
-                    format!(
-                        "SELECT * FROM {qualified} ORDER BY {}",
-                        order_by_cols.join(", ")
-                    )
+                    let projection = non_sqlite_projection.as_deref().unwrap_or("*");
+                    if order_by_cols.is_empty() {
+                        format!("SELECT {projection} FROM {qualified}")
+                    } else {
+                        format!(
+                            "SELECT {projection} FROM {qualified} ORDER BY {}",
+                            order_by_cols.join(", ")
+                        )
+                    }
                 };
 
                 export_table_rows_to_chunks(
@@ -1505,7 +1529,10 @@ fn build_backup_order_by_clause(
         let non_lob: Vec<String> = d
             .columns
             .iter()
-            .filter(|c| !crate::diff::is_binary_or_lob(&c.type_name))
+            .filter(|c| {
+                !crate::diff::is_binary_or_lob(&c.type_name)
+                    && !zql_engine::data_edit::is_generated_column(c)
+            })
             .map(|c| dialect.quote_identifier(&c.name))
             .collect();
         if !non_lob.is_empty() {

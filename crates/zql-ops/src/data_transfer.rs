@@ -248,6 +248,9 @@ impl DataTransferService {
         let mut folded_dst: HashMap<String, Vec<usize>> =
             HashMap::with_capacity(dst_detail.columns.len());
         for (idx, col) in dst_detail.columns.iter().enumerate() {
+            if zql_engine::data_edit::is_generated_column(col) {
+                continue;
+            }
             exact_dst.entry(col.name.as_str()).or_insert(idx);
             folded_dst
                 .entry(col.name.to_lowercase())
@@ -1553,6 +1556,36 @@ mod tests {
         assert_eq!(exact_both.matched_columns, vec!["id", "ID"]);
         assert!(
             DataTransferService::match_columns(&[make_col("Id")], None, &dst_mixed).is_err()
+        );
+
+        // Case 4: Target generated columns are excluded from INSERT matching and marked skipped
+        let mut dst_gen = sample_detail(
+            vec![
+                ("id", "INTEGER", true),
+                ("val", "INTEGER", false),
+                ("doubled", "INTEGER", false),
+                ("tripled", "INTEGER", false),
+            ],
+            vec!["id"],
+        );
+        dst_gen.columns[2].extra = Some("VIRTUAL GENERATED".into());
+        dst_gen.columns[3].extra = Some("STORED GENERATED".into());
+        let matched_gen = DataTransferService::match_columns(
+            &[
+                make_col("id"),
+                make_col("val"),
+                make_col("doubled"),
+                make_col("tripled"),
+            ],
+            None,
+            &dst_gen,
+        )
+        .unwrap();
+        assert_eq!(matched_gen.matched_indices, vec![0, 1]);
+        assert_eq!(matched_gen.matched_columns, vec!["id", "val"]);
+        assert_eq!(
+            matched_gen.skipped_source_columns,
+            vec!["doubled", "tripled"]
         );
     }
 

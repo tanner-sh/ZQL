@@ -496,12 +496,32 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            pooled
+                .session()
+                .execute_update(
+                    "CREATE TABLE other_items (x TEXT)",
+                    &[],
+                    10,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            pooled
+                .session()
+                .execute_update(
+                    "CREATE INDEX idx_bad ON other_items (x)",
+                    &[],
+                    10,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
         }
         // Prime metadata cache before alter
         let detail_before = metadata.object_detail(conn.id, Some("main"), "items").await.unwrap();
         assert_eq!(detail_before.columns.len(), 2);
 
-        // Statement #1 adds `note TEXT` (succeeds), Statement #2 creates an index on a nonexistent column (fails)
+        // Statement #1 adds `note TEXT` (succeeds), Statement #2 attempts to create a duplicate schema-wide index `idx_bad` (fails)
         let req = TableDesignRequest {
             schema_name: Some("main".into()),
             table_name: "items".into(),
@@ -540,7 +560,7 @@ mod tests {
             indexes: vec![IndexDesign {
                 name: "idx_bad".into(),
                 original_name: None,
-                columns: vec!["no_such_col".into()],
+                columns: vec!["name".into()],
                 unique: false,
             }],
             expected_structure_version: None,

@@ -2958,16 +2958,7 @@ async fn run_script(
                     if eof_action == ScriptEofAction::Commit && !failed_any {
                         let entered_committing = services
                             .store
-                            .with_conn(|conn| {
-                                let affected = conn
-                                    .execute(
-                                        "UPDATE sql_file_execution SET phase = 'COMMITTING' \
-                                         WHERE id = ?1 AND status = 'RUNNING' AND cancel_requested = 0",
-                                        [bg_rec.id],
-                                    )
-                                    .map_err(|e| ZqlError::internal(e.to_string()))?;
-                                Ok(affected == 1)
-                            })
+                            .mark_sql_file_execution_committing(bg_rec.id)
                             .unwrap_or(false);
                         if !entered_committing || cancel.is_cancelled() {
                             cancelled_before_commit = true;

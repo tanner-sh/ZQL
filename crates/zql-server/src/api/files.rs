@@ -1009,16 +1009,7 @@ async fn execute_claimed_file_with_schema(
             // Atomic commit handoff aligned with `restore.rs::finalize_restore_transaction`:
             // transition `phase` to `COMMITTING` only when no cancellation has been persisted.
             let entered_committing = store
-                .with_conn(|conn| {
-                    let affected = conn
-                        .execute(
-                            "UPDATE sql_file_execution SET phase = 'COMMITTING' \
-                             WHERE id = ?1 AND status = 'RUNNING' AND cancel_requested = 0",
-                            [rec.id],
-                        )
-                        .map_err(|e| ZqlError::internal(e.to_string()))?;
-                    Ok(affected == 1)
-                })
+                .mark_sql_file_execution_committing(rec.id)
                 .unwrap_or(false);
 
             if !entered_committing || cancel.is_cancelled() {

@@ -989,7 +989,8 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(imp.rows_imported, 2);
+        assert_eq!(imp.rows_imported, 1);
+        assert_eq!(imp.rows_skipped, 1);
         assert_eq!(hub.data_edit.count_rows(conn.id, None, "products", 10).await.unwrap(), 4);
 
         let _ = std::fs::remove_file(path);
