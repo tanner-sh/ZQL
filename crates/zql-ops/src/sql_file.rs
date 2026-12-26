@@ -1137,8 +1137,7 @@ impl SqlFileExecutionService {
         let use_tx = transaction_mode == ScriptTransactionMode::Script;
 
         let setup_res: ZqlResult<(_, _, StreamingSqlFileReader)> = async {
-            let (session, tunnel) = self.engine.pools.open_dedicated(profile.id).await?;
-            self.engine.pools.ensure_current(&profile)?;
+            let (session, tunnel) = self.engine.pools.open_dedicated_for(&profile).await?;
             if let Some(ns) = schema_name.filter(|ns| !ns.is_empty()) {
                 session.activate_namespace(ns).await?;
             }
@@ -1168,7 +1167,10 @@ impl SqlFileExecutionService {
                     action: "SQL_FILE_FAILED".into(),
                     connection_id: Some(profile.id),
                     target: Some(format!("connection:{} file:{}", profile.id, rec.file_name)),
-                    detail: rec.message.clone(),
+                    detail: Some(format!(
+                        "status=FAILED, phase=setup, errorCode={:?}",
+                        err.code
+                    )),
                     ..Default::default()
                 });
                 return Err(err);
@@ -1288,18 +1290,51 @@ impl SqlFileExecutionService {
 
         if use_tx {
             if failed || cancel.is_cancelled() || end_of_file_action == ScriptEofAction::Rollback {
+                if cancel.is_cancelled() {
+                    rec.cancel_requested = true;
+                }
+                let _ = self.store.update_sql_file_phase(rec.id, "ROLLING_BACK");
                 if let Err(err) = rollback_script(session.as_ref(), &mut rec).await {
                     failed = true;
                     rec.message = Some(err.message);
                 }
-            } else if let Err(err) = session.commit_transaction().await {
-                failed = true;
-                rec.message = Some(i18n::format_sql_file_commit_failed(&err.message));
-                rec.transaction_outcome = Some("COMMIT_FAILED".into());
             } else {
-                rec.commit_count += 1;
-                rec.last_commit_index = Some(stmt_done);
-                rec.transaction_outcome = Some("COMMITTED".into());
+                // Atomically claim COMMITTING phase only if cancel_requested == 0 in SQLite.
+                // Once committed (or ambiguous on COMMIT error), late cancellations MUST NOT
+                // overwrite the real transaction outcome with `CANCELLED`.
+                let entered_committing = self.store.mark_sql_file_execution_committing(rec.id)?;
+                if !entered_committing {
+                    rec.cancel_requested = true;
+                    let _ = self.store.update_sql_file_phase(rec.id, "ROLLING_BACK");
+                    if let Err(err) = rollback_script(session.as_ref(), &mut rec).await {
+                        failed = true;
+                        rec.message = Some(err.message);
+                    }
+                } else {
+                    rec.phase = Some("COMMITTING".into());
+                    op_guard
+                        .update_progress(
+                            Some("COMMITTING"),
+                            processed_bytes.max(0) as u64,
+                            Some(file_size.max(1) as u64),
+                        )
+                        .await;
+                    match session.commit_transaction().await {
+                        Ok(()) => {
+                            rec.commit_count += 1;
+                            rec.last_commit_index = Some(stmt_done);
+                            rec.transaction_outcome = Some("COMMITTED".into());
+                        }
+                        Err(err) => {
+                            failed = true;
+                            let base = i18n::format_sql_file_commit_failed(&err.message);
+                            rec.message = Some(
+                                crate::i18n::backup_restore::format_sql_file_commit_unknown(&base),
+                            );
+                            rec.transaction_outcome = Some("COMMIT_UNKNOWN".into());
+                        }
+                    }
+                }
             }
         }
 
@@ -1315,17 +1350,30 @@ impl SqlFileExecutionService {
         rec.processed_bytes = processed_bytes.min(file_size);
         rec.statement_total = stmt_done + i64::from(failed);
         rec.statement_done = stmt_done;
-        rec.phase = Some("FINISHED".into());
-        rec.finished_at = Some(Utc::now().to_rfc3339());
-        rec.status = if cancel.is_cancelled()
-            && !matches!(rec.transaction_outcome.as_deref(), Some("ROLLBACK_FAILED" | "COMMIT_FAILED"))
-        {
+        rec.cancel_requested = rec.cancel_requested || cancel.is_cancelled();
+        let outcome = rec.transaction_outcome.as_deref();
+        rec.status = if outcome == Some("COMMITTED") {
+            "SUCCESS".into()
+        } else if matches!(outcome, Some("COMMIT_UNKNOWN" | "COMMIT_FAILED")) {
+            "UNKNOWN".into()
+        } else if outcome == Some("ROLLBACK_FAILED") {
+            "FAILED".into()
+        } else if rec.cancel_requested {
             "CANCELLED".into()
         } else if failed {
             "FAILED".into()
         } else {
             "SUCCESS".into()
         };
+        rec.phase = Some(
+            if rec.status == "UNKNOWN" {
+                "UNKNOWN"
+            } else {
+                "FINISHED"
+            }
+            .into(),
+        );
+        rec.finished_at = Some(Utc::now().to_rfc3339());
         if rec.message.is_none() && rec.status == "SUCCESS" {
             rec.message = Some(i18n::format_sql_file_executed_statements(stmt_done));
         }
@@ -1354,7 +1402,13 @@ impl SqlFileExecutionService {
             action: audit_action.into(),
             connection_id: Some(profile.id),
             target: Some(format!("connection:{} file:{}", profile.id, rec.file_name)),
-            detail: rec.message.clone(),
+            detail: Some(format!(
+                "status={}, statementsDone={}, statementsTotal={}, outcome={}",
+                rec.status,
+                rec.statement_done,
+                rec.statement_total,
+                rec.transaction_outcome.as_deref().unwrap_or("NONE")
+            )),
             ..Default::default()
         });
 

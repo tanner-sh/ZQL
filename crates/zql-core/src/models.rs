@@ -1517,6 +1517,8 @@ pub struct BackupTask {
     pub cron: Option<String>,
     pub schedule_zone: Option<String>,
     pub retention_count: Option<i32>,
+    #[serde(default)]
+    pub retention_days: Option<i32>,
     pub storage_profile_id: Option<i64>,
     pub remote_path: Option<String>,
     pub enabled: bool,

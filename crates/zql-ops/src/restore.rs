@@ -537,18 +537,25 @@ impl RestoreService {
         let (checksum, overwrite_tables) = tokio::task::spawn_blocking(
             move || -> ZqlResult<(String, Option<Vec<RestoreTable>>)> {
                 zql_core::i18n::with_locale(locale, || {
-                    if is_binary_native || (unscoped_confirmed && !collect_overwrite_tables) {
+                    if use_native {
                         let (checksum, _) = compute_file_checksum_and_charset(&path_owned)?;
                         return Ok((checksum, None));
                     }
                     let dialect = dialects.dialect_for(scan_db_type, &scan_jdbc_url);
+                    let check_managed_tx = dialect.supports_transactions();
+                    if unscoped_confirmed && !collect_overwrite_tables && !check_managed_tx {
+                        let (checksum, _) = compute_file_checksum_and_charset(&path_owned)?;
+                        return Ok((checksum, None));
+                    }
                     scan_sql_restore_single_pass(
                         &path_owned,
                         scan_db_type,
                         dialect.as_ref(),
                         &scan_ns_map,
+                        conflict_mode,
                         !unscoped_confirmed,
                         collect_overwrite_tables,
+                        check_managed_tx,
                     )
                 })
             },
@@ -942,8 +949,7 @@ impl RestoreService {
         let ns_map = parse_namespace_mapping(req.namespace_mapping.as_deref());
         let is_legacy_skip = req.conflict_mode.eq_ignore_ascii_case("SKIP");
         let conflict_mode = parse_restore_conflict_mode(&req.conflict_mode);
-        let (session, _tunnel) = self.engine.pools.open_dedicated(profile.id).await?;
-        self.engine.pools.ensure_current(profile)?;
+        let (session, _tunnel) = self.engine.pools.open_dedicated_for(profile).await?;
 
         // If mapping targets a single explicit destination schema, activate it when supported
         let target_schema = if ns_map.len() == 1 {
@@ -999,6 +1005,7 @@ impl RestoreService {
         }
 
         let mut failure_msg: Option<String> = None;
+        let mut drops_done = 0usize;
         for drop_sql in &overwrite_drops {
             if cancel.is_cancelled() {
                 failure_msg = Some(BackupRestoreMsg::RestoreSqlCancelled.text().into());
@@ -1011,6 +1018,7 @@ impl RestoreService {
                 failure_msg = Some(i18n::format_restore_overwrite_drop_failed(&err.message));
                 break;
             }
+            drops_done += 1;
         }
 
         let (mut reader, _) = StreamingSqlFileReader::open(path, profile.db_type, None)?;
@@ -1033,6 +1041,36 @@ impl RestoreService {
             {
                 skipped_ddl += 1;
                 continue;
+            }
+            // Defense-in-depth: prevent embedded transaction control from breaking the managed
+            // restore transaction even if the SQL file changed on disk after preflight.
+            if use_tx {
+                let plain_insert = try_extract_insert_target_lexically(
+                    &effective_sql,
+                    profile.db_type,
+                    dialect.as_ref(),
+                    target_schema,
+                )
+                .is_some()
+                    && !contains_ascii_word_ignore_case(&effective_sql, b"COMMIT")
+                    && !contains_ascii_word_ignore_case(&effective_sql, b"ROLLBACK")
+                    && !contains_ascii_word_ignore_case(&effective_sql, b"BEGIN");
+                if !plain_insert {
+                    let parsed = zql_dialects::SqlClassifier::parse_statement(
+                        &effective_sql,
+                        profile.db_type,
+                    );
+                    if let Err(err) =
+                        zql_engine::sql::validate_managed_parsed(&parsed, profile.db_type)
+                    {
+                        failure_msg = Some(i18n::format_restore_stmt_failed(
+                            total_seen,
+                            stmt.start_line,
+                            &err.message,
+                        ));
+                        break;
+                    }
+                }
             }
             // Route row-returning statements (e.g. SELECT / SQLite PRAGMA) via execute_query (P2-8)
             let exec_res = if crate::statement_returns_rows(&effective_sql, profile.db_type) {
@@ -1072,8 +1110,14 @@ impl RestoreService {
         }
 
         if total_seen == 0 && failure_msg.is_none() {
-            if use_tx {
-                let _ = session.rollback_transaction().await;
+            if use_tx
+                && let Err(rb_err) = session.rollback_transaction().await
+            {
+                tracing::warn!(
+                    job_id = req.id,
+                    "Failed to roll back empty restore transaction: {}",
+                    rb_err.message
+                );
             }
             return Err(ZqlError::bad_request(
                 BackupRestoreMsg::RestoreNoExecutableSql.text(),
@@ -1103,6 +1147,18 @@ impl RestoreService {
             }
             .into();
             req.cancel_requested = cancel.is_cancelled();
+            if (cancel.is_cancelled() || failure_msg.is_some()) && (done > 0 || drops_done > 0) {
+                let cause = failure_msg.as_deref().unwrap_or_else(|| {
+                    if cancel.is_cancelled() {
+                        BackupRestoreMsg::RestoreSqlCancelled.text()
+                    } else {
+                        BackupRestoreMsg::RestoreRollbackUnknownFallback.text()
+                    }
+                });
+                failure_msg = Some(i18n::format_restore_non_transactional_partial(
+                    cause, done, drops_done,
+                ));
+            }
         }
 
         req.message = failure_msg.or_else(|| {
@@ -1163,7 +1219,20 @@ pub(crate) async fn finalize_restore_transaction(
 ) -> ZqlResult<()> {
     if cancel.is_cancelled() || failure_msg.is_some() {
         let _ = store.update_restore_phase(req.id, "ROLLING_BACK");
-        let _ = session.rollback_transaction().await;
+        if let Err(rb_err) = session.rollback_transaction().await {
+            req.status = "UNKNOWN".into();
+            req.phase = Some("UNKNOWN".into());
+            req.cancel_requested = cancel.is_cancelled();
+            let cause = failure_msg.as_deref().unwrap_or_else(|| {
+                if cancel.is_cancelled() {
+                    BackupRestoreMsg::RestoreSqlCancelled.text()
+                } else {
+                    BackupRestoreMsg::RestoreRollbackUnknownFallback.text()
+                }
+            });
+            *failure_msg = Some(i18n::format_restore_rollback_failed(cause, &rb_err.message));
+            return Ok(());
+        }
         req.status = if cancel.is_cancelled() {
             "CANCELLED"
         } else {
@@ -1178,7 +1247,16 @@ pub(crate) async fn finalize_restore_transaction(
     let entered_committing = store.mark_restore_job_committing(req.id)?;
     if !entered_committing {
         let _ = store.update_restore_phase(req.id, "ROLLING_BACK");
-        let _ = session.rollback_transaction().await;
+        if let Err(rb_err) = session.rollback_transaction().await {
+            req.status = "UNKNOWN".into();
+            req.phase = Some("UNKNOWN".into());
+            req.cancel_requested = true;
+            *failure_msg = Some(i18n::format_restore_rollback_failed(
+                BackupRestoreMsg::RestoreSqlCancelled.text(),
+                &rb_err.message,
+            ));
+            return Ok(());
+        }
         req.status = "CANCELLED".into();
         req.phase = Some("CANCELLED".into());
         req.cancel_requested = true;
@@ -1385,15 +1463,19 @@ fn extract_sql_target_tables(
 }
 
 /// Single-pass streaming restore preflight: computes the exact full-file SHA-256 digest while
-/// simultaneously enforcing `ExecutionGuard` unscoped-mutation checks and (for Overwrite mode)
-/// collecting target tables without re-reading the file or invoking `sqlparser` on plain `INSERT`s.
+/// simultaneously enforcing `ExecutionGuard` unscoped-mutation checks, managed-transaction
+/// boundary validation (rejecting embedded `BEGIN`/`COMMIT`/`ROLLBACK` before any drops/writes),
+/// and (for Overwrite mode) collecting target tables without invoking `sqlparser` on plain `INSERT`s.
+#[allow(clippy::too_many_arguments)]
 fn scan_sql_restore_single_pass(
     path: &Path,
     db_type: DbType,
     dialect: &dyn zql_dialects::DatabaseDialect,
     ns_map: &BTreeMap<String, String>,
+    conflict_mode: RestoreConflictMode,
     check_unscoped: bool,
     collect_overwrite_tables: bool,
+    check_managed_tx: bool,
 ) -> ZqlResult<(String, Option<Vec<RestoreTable>>)> {
     let default_schema = if ns_map.len() == 1 {
         ns_map.values().next().cloned()
@@ -1403,6 +1485,9 @@ fn scan_sql_restore_single_pass(
     let (mut reader, _) = StreamingSqlFileReader::open_with_checksum(path, db_type, None)?;
     let mut tables: Vec<RestoreTable> = Vec::new();
     let mut seen = BTreeMap::new();
+    let implicit_ddl = dialect.ddl_commits_implicitly();
+    let mut has_executed_ddl = false;
+    let mut deferred_tx_boundary_err: Option<ZqlError> = None;
 
     while let Some(stmt) = reader.next_statement()? {
         let effective = if ns_map.is_empty() {
@@ -1411,6 +1496,9 @@ fn scan_sql_restore_single_pass(
             std::borrow::Cow::Owned(apply_namespace_mapping(&stmt.sql, ns_map))
         };
 
+        let skipped_append_ddl =
+            conflict_mode == RestoreConflictMode::Append && is_skippable_append_ddl(&effective);
+
         let insert_target = try_extract_insert_target_lexically(
             &effective,
             db_type,
@@ -1418,15 +1506,29 @@ fn scan_sql_restore_single_pass(
             default_schema.as_deref(),
         );
 
-        if check_unscoped {
-            let safe_plain_insert = insert_target.is_some()
-                && !contains_ascii_word_ignore_case(&effective, b"DELETE")
-                && !contains_ascii_word_ignore_case(&effective, b"UPDATE")
-                && !contains_ascii_word_ignore_case(&effective, b"MERGE");
-            if !safe_plain_insert
-                && zql_dialects::SqlClassifier::classify(&effective, db_type).is_unscoped_mutation
-            {
+        let safe_plain_insert = insert_target.is_some()
+            && !contains_ascii_word_ignore_case(&effective, b"DELETE")
+            && !contains_ascii_word_ignore_case(&effective, b"UPDATE")
+            && !contains_ascii_word_ignore_case(&effective, b"MERGE")
+            && !contains_ascii_word_ignore_case(&effective, b"COMMIT")
+            && !contains_ascii_word_ignore_case(&effective, b"ROLLBACK")
+            && !contains_ascii_word_ignore_case(&effective, b"BEGIN");
+
+        if !safe_plain_insert && (check_unscoped || (check_managed_tx && !skipped_append_ddl)) {
+            let parsed = zql_dialects::SqlClassifier::parse_statement(&effective, db_type);
+            if check_unscoped && parsed.classified.is_unscoped_mutation {
                 ExecutionGuard::check_unscoped_mutations(&[effective.as_ref().to_owned()], false)?;
+            }
+            if check_managed_tx && !skipped_append_ddl {
+                if !implicit_ddl {
+                    zql_engine::sql::validate_managed_parsed(&parsed, db_type)?;
+                } else if parsed.classified.kind == StatementKind::Ddl {
+                    has_executed_ddl = true;
+                } else if deferred_tx_boundary_err.is_none()
+                    && let Err(err) = zql_engine::sql::validate_managed_parsed(&parsed, db_type)
+                {
+                    deferred_tx_boundary_err = Some(err);
+                }
             }
         }
 
@@ -1446,6 +1548,14 @@ fn scan_sql_restore_single_pass(
                 )?;
             }
         }
+    }
+
+    if check_managed_tx
+        && implicit_ddl
+        && !has_executed_ddl
+        && let Some(err) = deferred_tx_boundary_err
+    {
+        return Err(err);
     }
 
     let checksum = reader.finish_sha256()?.unwrap_or_default();
@@ -2261,6 +2371,8 @@ mod tests {
                 DbType::Sqlite,
                 sqlite.as_ref(),
                 &BTreeMap::new(),
+                RestoreConflictMode::Overwrite,
+                true,
                 true,
                 true,
             )
@@ -2281,8 +2393,10 @@ mod tests {
             DbType::Sqlite,
             sqlite.as_ref(),
             &BTreeMap::new(),
+            RestoreConflictMode::Safe,
             true,
             false,
+            true,
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::UnscopedMutationConfirmationRequired);
@@ -2401,6 +2515,7 @@ mod tests {
 
     struct MockCommitSession {
         fail_commit: bool,
+        fail_rollback: bool,
         cancel_during_commit: Option<tokio_util::sync::CancellationToken>,
         rolled_back: std::sync::atomic::AtomicBool,
         committed: std::sync::atomic::AtomicBool,
@@ -2458,7 +2573,11 @@ mod tests {
         async fn rollback_transaction(&self) -> ZqlResult<()> {
             self.rolled_back
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
+            if self.fail_rollback {
+                Err(ZqlError::internal("cannot rollback - no transaction is active"))
+            } else {
+                Ok(())
+            }
         }
         async fn current_namespace(&self) -> ZqlResult<Option<String>> {
             Ok(None)
@@ -2569,6 +2688,7 @@ mod tests {
 
         let sess1 = MockCommitSession {
             fail_commit: false,
+            fail_rollback: false,
             cancel_during_commit: None,
             rolled_back: std::sync::atomic::AtomicBool::new(false),
             committed: std::sync::atomic::AtomicBool::new(false),
@@ -2593,6 +2713,7 @@ mod tests {
         let cancel2 = tokio_util::sync::CancellationToken::new();
         let sess2 = MockCommitSession {
             fail_commit: false,
+            fail_rollback: false,
             cancel_during_commit: Some(cancel2.clone()),
             rolled_back: std::sync::atomic::AtomicBool::new(false),
             committed: std::sync::atomic::AtomicBool::new(false),
@@ -2610,6 +2731,7 @@ mod tests {
         let cancel3 = tokio_util::sync::CancellationToken::new();
         let sess3 = MockCommitSession {
             fail_commit: true,
+            fail_rollback: false,
             cancel_during_commit: Some(cancel3.clone()),
             rolled_back: std::sync::atomic::AtomicBool::new(false),
             committed: std::sync::atomic::AtomicBool::new(false),
@@ -2631,5 +2753,34 @@ mod tests {
         let persisted = store.get_restore_job(job3.id).unwrap();
         assert_eq!(persisted.status, "UNKNOWN");
         assert_eq!(persisted.phase.as_deref(), Some("UNKNOWN"));
+
+        // Case 4 (#02): Rollback error is NEVER silently swallowed -> lands in UNKNOWN with explicit warning
+        let mut job4 = make_test_restore_job(&store);
+        let sess4 = MockCommitSession {
+            fail_commit: false,
+            fail_rollback: true,
+            cancel_during_commit: None,
+            rolled_back: std::sync::atomic::AtomicBool::new(false),
+            committed: std::sync::atomic::AtomicBool::new(false),
+        };
+        let mut msg4 = Some("duplicate key violation".to_string());
+        finalize_restore_transaction(
+            &store,
+            &sess4,
+            &mut job4,
+            &tokio_util::sync::CancellationToken::new(),
+            None,
+            &mut msg4,
+        )
+        .await
+        .unwrap();
+        assert_eq!(job4.status, "UNKNOWN");
+        assert_eq!(job4.phase.as_deref(), Some("UNKNOWN"));
+        let rb_msg = msg4.expect("must report rollback failure");
+        assert!(rb_msg.contains("duplicate key violation"), "{rb_msg}");
+        assert!(
+            rb_msg.contains("cannot rollback"),
+            "must include driver rollback error: {rb_msg}"
+        );
     }
 }

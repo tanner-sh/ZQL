@@ -92,6 +92,9 @@ impl ScheduledQueryService {
         CronSchedule::parse(&req.cron)?;
         let tz = parse_timezone(req.schedule_zone.as_deref())?;
         let prod_confirmed = profile.environment == zql_core::Environment::Prod;
+        let confirmed_name = prod_confirmed.then(|| profile.name.clone());
+        let confirmed_fp = prod_confirmed
+            .then(|| zql_store::connection_confirmation_fingerprint(&profile));
 
         let saved = if let Some(id) = id {
             let mut task = self.store.get_scheduled_query(id)?;
@@ -120,6 +123,13 @@ impl ScheduledQueryService {
                 prod_confirmed,
             )?
         };
+        // Anchor confirmation explicitly to the exact `ConnectionProfile` verified above.
+        self.store.set_scheduled_query_confirmation_anchor(
+            saved.id,
+            prod_confirmed,
+            confirmed_name.as_deref(),
+            confirmed_fp.as_deref(),
+        )?;
         let actor = req.actor.as_deref().unwrap_or("desktop");
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
@@ -147,6 +157,28 @@ impl ScheduledQueryService {
         actor: &str,
     ) -> ZqlResult<ScheduledQueryRunRecord> {
         let profile = self.store.get_connection(task.connection_id)?;
+        let anchor = self.store.get_scheduled_query_confirmation_anchor(task.id)?;
+        let prod_confirm = if profile.environment == zql_core::Environment::Prod {
+            let current_fp = zql_store::connection_confirmation_fingerprint(&profile);
+            let anchor_matches = task.production_confirmed
+                && anchor.production_confirmed
+                && anchor.confirmed_connection_name.as_deref() == Some(profile.name.as_str())
+                && anchor.confirmed_config_fingerprint.as_deref() == Some(current_fp.as_str());
+            if !anchor_matches {
+                let _ = self.store.pause_scheduled_query_for_reconfirmation(task.id);
+                return Err(ZqlError::conflict(
+                    ErrorCode::ProductionConfirmationRequired,
+                    crate::i18n::backup_restore::format_scheduled_query_prod_reconfirm_required(
+                        &profile.name,
+                    ),
+                )
+                .with_confirmation_text(&profile.name));
+            }
+            Some(profile.name.clone())
+        } else {
+            None
+        };
+
         let format = ExportFormat::from_str(&task.export_format).unwrap_or(ExportFormat::Csv);
 
         let op_id = format!("sched_query:{}", task.id);
@@ -162,11 +194,6 @@ impl ScheduledQueryService {
             .await?;
 
         let started_at = Utc::now().to_rfc3339();
-        let prod_confirm = if task.production_confirmed {
-            Some(profile.name.clone())
-        } else {
-            None
-        };
 
         let task_dir = self.task_export_dir(task.id);
         let file_name = format!(
@@ -198,60 +225,93 @@ impl ScheduledQueryService {
             )
             .await;
 
-        let run = export_res
-            .and_then(|summary| {
+        let (run, audit_detail) = match export_res {
+            Ok(summary) => {
                 if op_guard.is_cancelled() {
                     let _ = std::fs::remove_file(&file_path);
-                    return Err(ZqlError::new(
-                        409,
-                        ErrorCode::SqlCancelled,
-                        CoordMsg::ScheduledQueryCancelled.text(),
-                    ));
-                }
-                if summary.truncated {
-                    return Err(ZqlError::bad_request(
-                        i18n::format_scheduled_query_row_limit_exceeded(
-                            summary.row_limit.unwrap_or(summary.row_count),
-                        ),
-                    ));
-                }
-
-                self.prune_old_files(&task_dir);
-
-                Ok(ScheduledQueryRunRecord {
-                    id: 0,
-                    task_id: task.id,
-                    connection_id: task.connection_id,
-                    task_name: task.name.clone(),
-                    status: "SUCCESS".into(),
-                    message: Some(i18n::format_scheduled_query_exported_rows(
-                        summary.row_count,
-                    )),
-                    started_at: started_at.clone(),
-                    finished_at: Some(Utc::now().to_rfc3339()),
-                    file_name: Some(file_name),
-                    file_path: Some(file_path.display().to_string()),
-                    file_size: Some(summary.byte_len as i64),
-                })
-            })
-            .unwrap_or_else(|err| ScheduledQueryRunRecord {
-                id: 0,
-                task_id: task.id,
-                connection_id: task.connection_id,
-                task_name: task.name.clone(),
-                status: if op_guard.is_cancelled() {
-                    "CANCELLED"
+                    (
+                        ScheduledQueryRunRecord {
+                            id: 0,
+                            task_id: task.id,
+                            connection_id: task.connection_id,
+                            task_name: task.name.clone(),
+                            status: "CANCELLED".into(),
+                            message: Some(CoordMsg::ScheduledQueryCancelled.text().into()),
+                            started_at,
+                            finished_at: Some(Utc::now().to_rfc3339()),
+                            file_name: None,
+                            file_path: None,
+                            file_size: None,
+                        },
+                        "status=CANCELLED, reason=cancelled".to_string(),
+                    )
+                } else if summary.truncated {
+                    let limit = summary.row_limit.unwrap_or(summary.row_count);
+                    (
+                        ScheduledQueryRunRecord {
+                            id: 0,
+                            task_id: task.id,
+                            connection_id: task.connection_id,
+                            task_name: task.name.clone(),
+                            status: "FAILED".into(),
+                            message: Some(i18n::format_scheduled_query_row_limit_exceeded(limit)),
+                            started_at,
+                            finished_at: Some(Utc::now().to_rfc3339()),
+                            file_name: None,
+                            file_path: None,
+                            file_size: None,
+                        },
+                        format!("status=FAILED, reason=row_limit_exceeded, limit={limit}"),
+                    )
                 } else {
-                    "FAILED"
+                    self.prune_old_files(&task_dir);
+                    (
+                        ScheduledQueryRunRecord {
+                            id: 0,
+                            task_id: task.id,
+                            connection_id: task.connection_id,
+                            task_name: task.name.clone(),
+                            status: "SUCCESS".into(),
+                            message: Some(i18n::format_scheduled_query_exported_rows(
+                                summary.row_count,
+                            )),
+                            started_at,
+                            finished_at: Some(Utc::now().to_rfc3339()),
+                            file_name: Some(file_name),
+                            file_path: Some(file_path.display().to_string()),
+                            file_size: Some(summary.byte_len as i64),
+                        },
+                        format!(
+                            "status=SUCCESS, format={}, rows={}, bytes={}",
+                            format.extension(),
+                            summary.row_count,
+                            summary.byte_len
+                        ),
+                    )
                 }
-                .into(),
-                message: Some(err.message),
-                started_at,
-                finished_at: Some(Utc::now().to_rfc3339()),
-                file_name: None,
-                file_path: None,
-                file_size: None,
-            });
+            }
+            Err(err) => {
+                let cancelled = op_guard.is_cancelled() || err.code == ErrorCode::SqlCancelled;
+                let status = if cancelled { "CANCELLED" } else { "FAILED" };
+                let detail = format!("status={status}, errorCode={:?}", err.code);
+                (
+                    ScheduledQueryRunRecord {
+                        id: 0,
+                        task_id: task.id,
+                        connection_id: task.connection_id,
+                        task_name: task.name.clone(),
+                        status: status.into(),
+                        message: Some(err.message),
+                        started_at,
+                        finished_at: Some(Utc::now().to_rfc3339()),
+                        file_name: None,
+                        file_path: None,
+                        file_size: None,
+                    },
+                    detail,
+                )
+            }
+        };
 
         let saved = self.store.insert_scheduled_query_run(&run)?;
         op_guard.finish();
@@ -264,7 +324,7 @@ impl ScheduledQueryService {
                 "connection:{} scheduled_query:{}",
                 task.connection_id, task.name
             )),
-            detail: saved.message.clone(),
+            detail: Some(audit_detail),
             ..Default::default()
         });
 

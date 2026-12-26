@@ -9,7 +9,7 @@ struct Migration {
 }
 
 /// Latest applied SQLite schema version persisted in `PRAGMA user_version` for O(1) startup checks.
-pub const LATEST_SCHEMA_VERSION: i64 = 4;
+pub const LATEST_SCHEMA_VERSION: i64 = 5;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -31,6 +31,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 4,
         name: "rbac_and_token_indexes",
         sql: RBAC_AND_TOKEN_INDEXES_SQL,
+    },
+    Migration {
+        version: 5,
+        name: "backup_retention_and_schedule_anchor",
+        sql: BACKUP_RETENTION_AND_SCHEDULE_ANCHOR_SQL,
     },
 ];
 
@@ -673,4 +678,10 @@ const RBAC_AND_TOKEN_INDEXES_SQL: &str = r#"
 CREATE UNIQUE INDEX IF NOT EXISTS idx_app_user_username_nocase ON app_user(LOWER(username));
 CREATE UNIQUE INDEX IF NOT EXISTS idx_app_access_token_secret_hash ON app_access_token(secret_hash);
 CREATE INDEX IF NOT EXISTS idx_mcp_agent_key_hash ON mcp_agent(key_hash);
+"#;
+
+const BACKUP_RETENTION_AND_SCHEDULE_ANCHOR_SQL: &str = r#"
+ALTER TABLE backup_task ADD COLUMN retention_days INTEGER;
+ALTER TABLE scheduled_query ADD COLUMN confirmed_connection_name TEXT;
+ALTER TABLE scheduled_query ADD COLUMN confirmed_config_fingerprint TEXT;
 "#;

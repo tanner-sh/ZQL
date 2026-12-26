@@ -25,7 +25,9 @@ use gpui_kit::{
 };
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use zql_core::i18n::{Locale, current_locale};
 use zql_core::{BackupTask, DbType, ErrorCode, RestoreConflictMode, ZqlError, ZqlResult};
@@ -146,6 +148,7 @@ pub fn parse_retention_count_for(raw: &str, locale: Locale) -> Result<Option<i32
         .ok_or_else(|| BackupMsg::ErrRetentionCountPositive.get(locale).into())
 }
 
+#[cfg(test)]
 /// Pure helper resolving per-task retention days strictly from persisted task map (with optional
 /// global env fallback) — NEVER reading an unrelated form input box (`P1-07`).
 pub(crate) fn resolve_task_retention_days(
@@ -160,10 +163,7 @@ pub(crate) fn resolve_task_retention_days(
         .or_else(|| env_fallback.filter(|&d| d > 0))
 }
 
-fn retention_days_store_path(store: &zql_store::Store) -> PathBuf {
-    store.home().data_dir().join("backup-retention-days.json")
-}
-
+#[cfg(test)]
 pub(crate) fn load_retention_days_store(path: &Path) -> HashMap<i64, u32> {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return HashMap::new();
@@ -178,6 +178,7 @@ pub(crate) fn load_retention_days_store(path: &Path) -> HashMap<i64, u32> {
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn save_retention_days_store(path: &Path, map: &HashMap<i64, u32>) -> ZqlResult<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| ZqlError::internal(e.to_string()))?;
@@ -902,8 +903,6 @@ impl BackupPanelView {
                 }
             },
         );
-        let persisted_retention_days =
-            load_retention_days_store(&retention_days_store_path(&services.store));
         let mut view = Self {
             services,
             app_state,
@@ -950,7 +949,7 @@ impl BackupPanelView {
                 InputState::new(window, cx)
                     .placeholder(BackupMsg::PlaceholderTaskRetentionDays.get(locale))
             }),
-            task_retention_days_map: persisted_retention_days,
+            task_retention_days_map: HashMap::new(),
             task_storage_id: None,
             task_storage_select,
             task_remote_path_input: cx.new(|cx| {
@@ -1243,8 +1242,17 @@ impl BackupPanelView {
         self.history = services.ops.backup.list_history(None, 200).unwrap_or_default();
         self.restore_jobs = list_restore_jobs(&services.store, 50).unwrap_or_default();
         self.storage_profiles = services.store.list_storage_profiles().unwrap_or_default();
-        self.task_retention_days_map =
-            load_retention_days_store(&retention_days_store_path(&services.store));
+        self.task_retention_days_map = self
+            .tasks
+            .iter()
+            .filter_map(|t| {
+                services
+                    .ops
+                    .backup
+                    .configured_retention_days(t)
+                    .map(|d| (t.id, d))
+            })
+            .collect();
         self.sync_storage_select(locale, window, cx);
         self.sync_task_method_select(locale, window, cx);
         self.detect_native_tools(window, cx);
@@ -1491,10 +1499,6 @@ impl BackupPanelView {
                 match this.services.ops.backup.delete_task(task_id, "desktop") {
                     Ok(()) => {
                         this.task_retention_days_map.remove(&task_id);
-                        let _ = save_retention_days_store(
-                            &retention_days_store_path(&this.services.store),
-                            &this.task_retention_days_map,
-                        );
                         if this.editing_task_id == Some(task_id) {
                             this.reset_task_form(window, cx);
                         }
@@ -1730,18 +1734,20 @@ impl BackupPanelView {
         let editing = self.editing_task_id;
         match self.services.ops.backup.save_task(editing, &req, "desktop") {
             Ok(task) => {
+                if let Err(err) = self
+                    .services
+                    .ops
+                    .backup
+                    .set_task_retention_days(task.id, retention_days.map(|d| d as i32))
+                {
+                    self.status_msg = Some((false, err.message));
+                    cx.notify();
+                    return;
+                }
                 if let Some(days) = retention_days {
                     self.task_retention_days_map.insert(task.id, days);
                 } else {
                     self.task_retention_days_map.remove(&task.id);
-                }
-                if let Err(err) = save_retention_days_store(
-                    &retention_days_store_path(&self.services.store),
-                    &self.task_retention_days_map,
-                ) {
-                    self.status_msg = Some((false, err.message));
-                    cx.notify();
-                    return;
                 }
                 self.status_msg = Some((
                     true,
@@ -1757,12 +1763,8 @@ impl BackupPanelView {
         }
     }
 
-    fn effective_retention_days_for_task(&self, task_id: i64) -> Option<u32> {
-        let env_days = std::env::var("ZQL_BACKUP_RETENTION_DAYS")
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .filter(|&d| d > 0);
-        resolve_task_retention_days(&self.task_retention_days_map, task_id, env_days)
+    fn effective_retention_days_for_task(&self, task: &BackupTask) -> Option<u32> {
+        self.services.ops.backup.effective_retention_days(task)
     }
 
     fn prune_task_retention(
@@ -1776,7 +1778,7 @@ impl BackupPanelView {
         }
         let locale = self.app_state.read(cx).locale();
         let keep_count = task.retention_count.filter(|&k| k > 0).map(|k| k as usize);
-        let retention_days = self.effective_retention_days_for_task(task.id);
+        let retention_days = self.effective_retention_days_for_task(task);
         if keep_count.is_none() && retention_days.is_none() {
             self.status_msg = Some((
                 false,
@@ -1823,14 +1825,6 @@ impl BackupPanelView {
         if self.busy {
             return;
         }
-        let keep_count = self
-            .tasks
-            .iter()
-            .find(|t| t.id == task_id)
-            .and_then(|t| t.retention_count)
-            .filter(|&k| k > 0)
-            .map(|k| k as usize);
-        let retention_days = self.effective_retention_days_for_task(task_id);
         self.busy = true;
         self.status_msg = None;
         cx.notify();
@@ -1838,17 +1832,11 @@ impl BackupPanelView {
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let res = run_on_tokio_result(async move {
-                let rec = services.ops.backup.run_task(task_id, "desktop").await?;
-                let pruned = if rec.status == "SUCCESS" && retention_days.is_some() {
-                    services
-                        .ops
-                        .backup
-                        .prune_retention(task_id, keep_count, retention_days)
-                        .await
-                } else {
-                    0
-                };
-                Ok::<_, zql_core::ZqlError>((rec, pruned))
+                services
+                    .ops
+                    .backup
+                    .run_task_with_prune_count(task_id, "desktop")
+                    .await
             })
             .await;
             update_weak(&weak, cx, |this, window, cx| {

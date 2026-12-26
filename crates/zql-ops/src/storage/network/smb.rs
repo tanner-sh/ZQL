@@ -67,7 +67,15 @@ impl Config {
                 base.push('/');
             }
             base.push_str(part);
-            let info = client.stat(&mut tree, &base).await.map_err(smb_error)?;
+            let info = client.stat(&mut tree, &base).await.map_err(|e| {
+                let mut mapped = smb_error(e);
+                // Missing configured base directory is a misconfigured/unreachable mount,
+                // never a confirmed missing backup file (404).
+                if mapped.status == 404 {
+                    mapped.status = 502;
+                }
+                mapped
+            })?;
             if !info.is_directory || info.is_link() {
                 return Err(failure(400, StorageMsg::SmbBasePathNotDir.text()));
             }

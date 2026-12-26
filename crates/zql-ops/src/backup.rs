@@ -12,7 +12,9 @@ use base64::Engine as _;
 use chrono::{Duration, Utc};
 use zql_core::cron_eval::CronSchedule;
 use zql_core::schema_export_order::{ExportOrderEdge, ExportOrderNode, order_schema_export};
-use zql_core::{BackupTask, CellValue, DbType, ErrorCode, ObjectDetail, ZqlError, ZqlResult};
+use zql_core::{
+    BackupTask, CellValue, DbType, ErrorCode, ObjectDetail, ResultColumn, ZqlError, ZqlResult,
+};
 use zql_dialects::DialectRegistry;
 use zql_engine::{QueryBatch, sanitize_jdbc_url_for_display, uses_postgres_wire_protocol, EngineHub};
 use zql_store::{BackupHistoryRecord, BackupTaskRequest, NewAuditEvent, Store};
@@ -143,6 +145,7 @@ impl BackupService {
     pub fn delete_task(&self, id: i64, actor: &str) -> ZqlResult<()> {
         let task = self.store.get_backup_task(id)?;
         self.store.delete_backup_task(id)?;
+        remove_legacy_retention_days_entry(&legacy_retention_days_path(&self.store), id);
         let _ = self.store.append_audit_log(&NewAuditEvent {
             actor: actor.into(),
             action: "BACKUP_TASK_DELETE".into(),
@@ -154,13 +157,73 @@ impl BackupService {
         Ok(())
     }
 
+    /// Persist per-task retention days in SQLite and clear any legacy sidecar JSON entry for the task.
+    pub fn set_task_retention_days(
+        &self,
+        task_id: i64,
+        retention_days: Option<i32>,
+    ) -> ZqlResult<BackupTask> {
+        let updated = self
+            .store
+            .set_backup_task_retention_days(task_id, retention_days)?;
+        remove_legacy_retention_days_entry(&legacy_retention_days_path(&self.store), task_id);
+        Ok(updated)
+    }
+
+    /// Return the per-task retention days configured directly on `task` (SQLite column first,
+    /// falling back to legacy `<home>/data/backup-retention-days.json` without env fallback).
+    pub fn configured_retention_days(&self, task: &BackupTask) -> Option<u32> {
+        if let Some(days) = task.retention_days.filter(|&d| d > 0) {
+            return Some(days as u32);
+        }
+        load_legacy_retention_days_map(&legacy_retention_days_path(&self.store))
+            .get(&task.id)
+            .copied()
+            .filter(|&d| d > 0)
+    }
+
+    /// Resolve effective retention days in authoritative priority order:
+    /// 1) `backup_task.retention_days` (SQLite)
+    /// 2) legacy `<home>/data/backup-retention-days.json` (read-only compatibility)
+    /// 3) `ZQL_BACKUP_RETENTION_DAYS` global environment variable fallback.
+    pub fn effective_retention_days(&self, task: &BackupTask) -> Option<u32> {
+        self.configured_retention_days(task).or_else(|| {
+            std::env::var("ZQL_BACKUP_RETENTION_DAYS")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .filter(|&d| d > 0)
+        })
+    }
+
+    /// Prune expired/excess backup history for `task_id` once using unified service-layer policy.
+    pub async fn prune_task_retention(&self, task_id: i64) -> ZqlResult<usize> {
+        let task = self.store.get_backup_task(task_id)?;
+        let keep_count = task.retention_count.filter(|&k| k > 0).map(|k| k as usize);
+        let retention_days = self.effective_retention_days(&task);
+        if keep_count.is_none() && retention_days.is_none() {
+            return Ok(0);
+        }
+        Ok(self.prune_retention(task.id, keep_count, retention_days).await)
+    }
+
     pub fn list_history(&self, task_id: Option<i64>, limit: usize) -> ZqlResult<Vec<BackupHistoryRecord>> {
         self.store.list_backup_history(task_id, limit)
     }
 
     /// Execute a backup task (logical SQL or native CLI tool), compute SHA-256, upload to remote storage if configured,
-    /// and prune old local backups according to `retention_count`.
+    /// and prune old backups once according to unified per-task + global retention policy.
     pub async fn run_task(&self, task_id: i64, actor: &str) -> ZqlResult<BackupHistoryRecord> {
+        let (rec, _) = self.run_task_with_prune_count(task_id, actor).await?;
+        Ok(rec)
+    }
+
+    /// Like [`Self::run_task`], also returning how many old backup entries were pruned by the
+    /// single service-layer retention pass.
+    pub async fn run_task_with_prune_count(
+        &self,
+        task_id: i64,
+        actor: &str,
+    ) -> ZqlResult<(BackupHistoryRecord, usize)> {
         self.execute_run(self.prepare_run(task_id).await?, actor).await
     }
 
@@ -243,7 +306,11 @@ impl BackupService {
         Ok(BackupRun {task, profile, op_id, guard:op_guard, history})
     }
 
-    async fn execute_run(&self, run: BackupRun, actor: &str) -> ZqlResult<BackupHistoryRecord> {
+    async fn execute_run(
+        &self,
+        run: BackupRun,
+        actor: &str,
+    ) -> ZqlResult<(BackupHistoryRecord, usize)> {
         let BackupRun {task, profile, op_id, guard:op_guard, mut history} = run;
         let cancel = op_guard.cancel_token();
         let backup_dir = self.store.home().backups_dir();
@@ -322,7 +389,10 @@ impl BackupService {
                                 action: "BACKUP_UPLOAD_FAILED".into(),
                                 connection_id: Some(task.connection_id),
                                 target: Some(format!("connection:{} backup:{}", task.connection_id, task.name)),
-                                detail: Some(up_err.message),
+                                detail: Some(format!(
+                                    "status=UPLOAD_FAILED, storageProfileId={sp_id}, errorCode={:?}",
+                                    up_err.code
+                                )),
                                 ..Default::default()
                             });
                         }
@@ -351,17 +421,17 @@ impl BackupService {
             ..Default::default()
         });
 
-        // Retention pruning across local files, remote storage, staging files, and DB history
+        // Retention pruning across local files, remote storage, staging files, and DB history.
+        // Always resolved centrally (task SQLite setting -> legacy JSON -> env fallback) and run once.
         let keep_count = task.retention_count.filter(|&k| k > 0).map(|k| k as usize);
-        let retention_days = std::env::var("ZQL_BACKUP_RETENTION_DAYS")
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .filter(|&d| d > 0);
-        if keep_count.is_some() || retention_days.is_some() {
-            let _ = self.prune_retention(task.id, keep_count, retention_days).await;
-        }
+        let retention_days = self.effective_retention_days(&task);
+        let pruned = if keep_count.is_some() || retention_days.is_some() {
+            self.prune_retention(task.id, keep_count, retention_days).await
+        } else {
+            0
+        };
 
-        Ok(saved)
+        Ok((saved, pruned))
     }
 
     async fn write_logical_sql_backup(
@@ -531,8 +601,7 @@ impl BackupService {
                     .unwrap_or_default();
 
                 // 元数据读取也要借连接，等 DDL 读取结束再借数据会话。
-                let pooled = self.engine.pools.borrow(profile.id).await?;
-                self.engine.pools.ensure_current(profile)?;
+                let pooled = self.engine.pools.borrow_for(profile).await?;
                 let qualified = dialect.qualified_name(schema, table);
                 let sqlite_cols = if profile.db_type == DbType::Sqlite {
                     pooled.session().inspect_columns(schema, table).await?
@@ -578,105 +647,20 @@ impl BackupService {
                     )
                 };
 
-                let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<QueryBatch>(4);
-                let db_type = profile.db_type;
-                let dialect_ref = dialect.as_ref();
-
-                let producer = pooled.session().query_batches(
+                export_table_rows_to_chunks(
+                    pooled.session().as_ref(),
+                    &chunk_tx,
                     &select_sql,
-                    &[],
-                    0,
+                    &qualified,
+                    sep,
+                    insert_batch_size,
                     BACKUP_STREAM_BATCH_ROWS,
-                    3600,
+                    profile.db_type,
+                    dialect.as_ref(),
+                    &declared_col_types,
                     cancel.clone(),
-                    batch_tx,
-                );
-                let consumer = async {
-                    let mut col_list: Option<String> = None;
-                    let mut wrote_any = false;
-                    while let Some(batch) = batch_rx.recv().await {
-                        if cancel.is_cancelled() {
-                            return Err(ZqlError::new(
-                                409,
-                                ErrorCode::SqlCancelled,
-                                BackupRestoreMsg::BackupCancelled.text(),
-                            ));
-                        }
-                        if batch.columns.is_empty() || batch.rows.is_empty() {
-                            continue;
-                        }
-                        let cols_str = col_list.get_or_insert_with(|| {
-                            batch
-                                .columns
-                                .iter()
-                                .map(|c| dialect_ref.quote_identifier(&c.label))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        });
-                        let mut out_buf = String::with_capacity(64 * 1024);
-                        for chunk in batch.rows.chunks(insert_batch_size) {
-                            out_buf.push_str("INSERT INTO ");
-                            out_buf.push_str(&qualified);
-                            out_buf.push_str(" (");
-                            out_buf.push_str(cols_str);
-                            out_buf.push_str(") VALUES ");
-                            for (r_idx, r) in chunk.iter().enumerate() {
-                                if r_idx > 0 {
-                                    out_buf.push_str(", ");
-                                }
-                                out_buf.push('(');
-                                for (i, col) in batch.columns.iter().enumerate() {
-                                    if i > 0 {
-                                        out_buf.push_str(", ");
-                                    }
-                                    let value = r.get(i).ok_or_else(|| {
-                                        ZqlError::internal(
-                                            BackupRestoreMsg::BackupRowMissingColumn.text(),
-                                        )
-                                    })?;
-                                    let effective_type = col
-                                        .type_name
-                                        .as_deref()
-                                        .filter(|t| !t.trim().is_empty())
-                                        .or_else(|| {
-                                            declared_col_types
-                                                .get(&col.label.to_ascii_lowercase())
-                                                .map(String::as_str)
-                                        });
-                                    let lit = backup_literal(
-                                        db_type,
-                                        effective_type,
-                                        value,
-                                        dialect_ref,
-                                    )?;
-                                    out_buf.push_str(&lit);
-                                }
-                                out_buf.push(')');
-                            }
-                            out_buf.push_str(sep);
-                            out_buf.push('\n');
-                            if out_buf.len() >= 128 * 1024 {
-                                send_chunk(
-                                    &chunk_tx,
-                                    std::mem::replace(&mut out_buf, String::with_capacity(64 * 1024)),
-                                )
-                                .await?;
-                            }
-                        }
-                        if !out_buf.is_empty() {
-                            send_chunk(&chunk_tx, out_buf).await?;
-                        }
-                        wrote_any = true;
-                    }
-                    if wrote_any {
-                        send_chunk(&chunk_tx, "\n".to_string()).await?;
-                    }
-                    Ok::<_, ZqlError>(())
-                };
-
-                let (prod_res, cons_res) = tokio::join!(producer, consumer);
-                cons_res?;
-                prod_res?;
+                )
+                .await?;
             }
 
             send_chunk(&chunk_tx, "-- End of ZQL Logical Backup\n".to_string()).await?;
@@ -1055,16 +1039,15 @@ impl BackupService {
     }
 
     /// Prune old backup history records according to both `keep_count` and `retention_days`,
-    /// removing local files, staging files, remote storage files, and database history rows.
+    /// scanning across all history pages via stable `id` keyset cursors and retaining history rows
+    /// whenever local or remote artifact deletion fails with a retryable error.
     pub async fn prune_retention(
         &self,
         task_id: i64,
         keep_count: Option<usize>,
         retention_days: Option<u32>,
     ) -> usize {
-        let Ok(history) = self.store.list_backup_history(Some(task_id), 1000) else {
-            return 0;
-        };
+        const PRUNE_SCAN_BATCH_SIZE: usize = 200;
         let cutoff = retention_days
             .filter(|&d| d > 0)
             .map(|d| Utc::now() - Duration::days(i64::from(d)));
@@ -1072,75 +1055,428 @@ impl BackupService {
         let backups_root = std::fs::canonicalize(self.store.home().backups_dir()).ok();
         let mut pruned = 0usize;
         let mut completed_seen = 0usize;
-        for old in history {
-            if matches!(
-                old.status.to_ascii_uppercase().as_str(),
-                "RUNNING" | "QUEUED"
-            ) {
-                continue;
-            }
-            // 上传失败时的本地文件会按暂存策略过期，不能占用正常备份名额。
-            let recoverable = old.status.eq_ignore_ascii_case("SUCCESS")
-                && !old.cancel_requested
-                && match old.upload_status.as_deref() {
-                    Some("UPLOADED") => old.remote_path.is_some(),
-                    None => old.file_path.as_deref().is_some_and(|p| Path::new(p).is_file()),
-                    _ => false,
-                };
-            if recoverable {
-                completed_seen += 1;
-            }
-            let exceeds_count = recoverable && keep_count.is_some_and(|keep| completed_seen > keep);
-            let exceeds_age = cutoff.is_some_and(|cut| {
-                let ts = old.finished_at.as_deref().unwrap_or(&old.started_at);
-                chrono::DateTime::parse_from_rfc3339(ts)
-                    .map(|dt| dt.with_timezone(&Utc) < cut)
-                    .unwrap_or(false)
-            });
-            if !exceeds_count && !exceeds_age {
-                continue;
-            }
+        let mut before_id: Option<i64> = None;
 
-            // Defense-in-depth (P2-15): only remove local backup/staging files confirmed inside `backups_dir`.
-            if let Some(p) = old.file_path.as_deref() {
-                remove_file_if_within_root(p, backups_root.as_deref());
+        loop {
+            let Ok(batch) = self.store.list_backup_history_before_id(
+                task_id,
+                before_id,
+                PRUNE_SCAN_BATCH_SIZE,
+            ) else {
+                break;
+            };
+            if batch.is_empty() {
+                break;
             }
-            if let Some(sp) = old.staging_file_path.as_deref() {
-                remove_file_if_within_root(sp, backups_root.as_deref());
-            }
-            if let (Some(sp_id), Some(rp)) = (old.storage_profile_id, old.remote_path.as_deref())
-                && let (Ok(profile), Ok(secrets)) = (
-                    self.store.get_storage_profile(sp_id),
-                    self.store.get_storage_profile_secrets(sp_id),
-                )
-                && let Ok(storage) = BackupStorageRegistry::for_profile(profile, secrets)
-                && let Err(err) = storage.delete(rp).await
-            {
-                tracing::warn!(
-                    task_id,
-                    history_id = old.id,
-                    "Retention cleanup failed to delete remote backup file: {}",
-                    err.message
-                );
-            }
-            if self.store.delete_backup_history(task_id, old.id).is_ok() {
-                pruned += 1;
+            before_id = batch.last().map(|r| r.id);
+
+            for old in batch {
+                if matches!(
+                    old.status.to_ascii_uppercase().as_str(),
+                    "RUNNING" | "QUEUED"
+                ) {
+                    continue;
+                }
+                // 上传失败时的本地文件会按暂存策略过期，不能占用正常备份名额。
+                let recoverable = old.status.eq_ignore_ascii_case("SUCCESS")
+                    && !old.cancel_requested
+                    && match old.upload_status.as_deref() {
+                        Some("UPLOADED") => old.remote_path.is_some(),
+                        None => old.file_path.as_deref().is_some_and(|p| Path::new(p).is_file()),
+                        _ => false,
+                    };
+                if recoverable {
+                    completed_seen += 1;
+                }
+                let exceeds_count =
+                    recoverable && keep_count.is_some_and(|keep| completed_seen > keep);
+                let exceeds_age = cutoff.is_some_and(|cut| {
+                    let ts = old.finished_at.as_deref().unwrap_or(&old.started_at);
+                    chrono::DateTime::parse_from_rfc3339(ts)
+                        .map(|dt| dt.with_timezone(&Utc) < cut)
+                        .unwrap_or(false)
+                });
+                if !exceeds_count && !exceeds_age {
+                    continue;
+                }
+
+                let mut cleanup_ok = true;
+
+                // Defense-in-depth (P2-15): only remove local backup/staging files confirmed inside `backups_dir`.
+                if let Some(p) = old.file_path.as_deref() {
+                    match remove_file_if_within_root(p, backups_root.as_deref()) {
+                        LocalRemoveOutcome::Removed | LocalRemoveOutcome::AlreadyMissing => {}
+                        LocalRemoveOutcome::OutOfScope => {
+                            tracing::warn!(
+                                task_id,
+                                history_id = old.id,
+                                "Retention cleanup refused to delete local backup file outside backups_dir"
+                            );
+                            cleanup_ok = false;
+                        }
+                        LocalRemoveOutcome::Failed(err) => {
+                            tracing::warn!(
+                                task_id,
+                                history_id = old.id,
+                                error = %err,
+                                "Retention cleanup failed to delete local backup file; keeping history for retry"
+                            );
+                            cleanup_ok = false;
+                        }
+                    }
+                }
+                if let Some(sp) = old.staging_file_path.as_deref() {
+                    match remove_file_if_within_root(sp, backups_root.as_deref()) {
+                        LocalRemoveOutcome::Removed | LocalRemoveOutcome::AlreadyMissing => {}
+                        LocalRemoveOutcome::OutOfScope => {
+                            tracing::warn!(
+                                task_id,
+                                history_id = old.id,
+                                "Retention cleanup refused to delete local staging file outside backups_dir"
+                            );
+                            cleanup_ok = false;
+                        }
+                        LocalRemoveOutcome::Failed(err) => {
+                            tracing::warn!(
+                                task_id,
+                                history_id = old.id,
+                                error = %err,
+                                "Retention cleanup failed to delete local staging file; keeping history for retry"
+                            );
+                            cleanup_ok = false;
+                        }
+                    }
+                }
+                if let (Some(sp_id), Some(rp)) = (old.storage_profile_id, old.remote_path.as_deref()) {
+                    let storage_res = self
+                        .store
+                        .get_storage_profile(sp_id)
+                        .and_then(|profile| {
+                            self.store
+                                .get_storage_profile_secrets(sp_id)
+                                .map(|secrets| (profile, secrets))
+                        })
+                        .and_then(|(profile, secrets)| {
+                            BackupStorageRegistry::for_profile(profile, secrets)
+                        });
+                    match storage_res {
+                        Ok(storage) => match storage.delete(rp).await {
+                            Ok(()) => {}
+                            Err(err) if crate::storage::is_storage_not_found(&err) => {
+                                tracing::info!(
+                                    task_id,
+                                    history_id = old.id,
+                                    "Remote backup file already missing; pruning history record"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    task_id,
+                                    history_id = old.id,
+                                    status = err.status,
+                                    code = ?err.code,
+                                    "Retention cleanup failed to delete remote backup file (keeping history for retry): {}",
+                                    err.message
+                                );
+                                cleanup_ok = false;
+                            }
+                        },
+                        Err(err) => {
+                            tracing::warn!(
+                                task_id,
+                                history_id = old.id,
+                                status = err.status,
+                                code = ?err.code,
+                                "Retention cleanup could not load remote storage profile (keeping history for retry): {}",
+                                err.message
+                            );
+                            cleanup_ok = false;
+                        }
+                    }
+                }
+
+                if cleanup_ok && self.store.delete_backup_history(task_id, old.id).is_ok() {
+                    pruned += 1;
+                }
             }
         }
         pruned
     }
 }
 
-fn remove_file_if_within_root(raw_path: &str, root_canon: Option<&Path>) {
+enum LocalRemoveOutcome {
+    Removed,
+    AlreadyMissing,
+    OutOfScope,
+    Failed(String),
+}
+
+fn remove_file_if_within_root(raw_path: &str, root_canon: Option<&Path>) -> LocalRemoveOutcome {
     let Some(root) = root_canon else {
-        return;
+        return match std::fs::symlink_metadata(raw_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => LocalRemoveOutcome::AlreadyMissing,
+            _ => LocalRemoveOutcome::Failed("backups_dir could not be resolved".into()),
+        };
     };
-    if let Ok(canon) = std::fs::canonicalize(raw_path)
-        && canon.is_file()
-        && canon.starts_with(root)
-    {
-        let _ = std::fs::remove_file(&canon);
+    let canon = match std::fs::canonicalize(raw_path) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return LocalRemoveOutcome::AlreadyMissing;
+        }
+        Err(e) => return LocalRemoveOutcome::Failed(e.to_string()),
+    };
+    if !canon.starts_with(root) {
+        return LocalRemoveOutcome::OutOfScope;
     }
+    if !canon.is_file() {
+        return LocalRemoveOutcome::Failed("target path is not a regular file".into());
+    }
+    match std::fs::remove_file(&canon) {
+        Ok(()) => LocalRemoveOutcome::Removed,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => LocalRemoveOutcome::AlreadyMissing,
+        Err(e) => LocalRemoveOutcome::Failed(e.to_string()),
+    }
+}
+
+fn legacy_retention_days_path(store: &Store) -> PathBuf {
+    store.home().data_dir().join("backup-retention-days.json")
+}
+
+fn load_legacy_retention_days_map(path: &Path) -> HashMap<i64, u32> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<HashMap<String, u32>>(&raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let id = k.parse::<i64>().ok()?;
+            (v > 0).then_some((id, v))
+        })
+        .collect()
+}
+
+fn remove_legacy_retention_days_entry(path: &Path, task_id: i64) {
+    if !path.is_file() {
+        return;
+    }
+    let mut map = load_legacy_retention_days_map(path);
+    if map.remove(&task_id).is_none() {
+        return;
+    }
+    let serializable: std::collections::BTreeMap<String, u32> = map
+        .into_iter()
+        .filter(|&(_, v)| v > 0)
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    if let Ok(payload) = serde_json::to_vec_pretty(&serializable) {
+        let tmp = path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4().simple()));
+        if std::fs::write(&tmp, &payload).is_ok() && std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn export_table_rows_to_chunks(
+    session: &dyn zql_engine::DbSession,
+    chunk_tx: &tokio::sync::mpsc::Sender<String>,
+    select_sql: &str,
+    qualified: &str,
+    sep: &str,
+    insert_batch_size: usize,
+    stream_batch_rows: usize,
+    db_type: DbType,
+    dialect_ref: &dyn zql_dialects::DatabaseDialect,
+    declared_col_types: &HashMap<String, String>,
+    cancel: CancellationToken,
+) -> ZqlResult<()> {
+    let page_size = stream_batch_rows.max(1);
+    if session.supports_streaming_batches() {
+        let (batch_tx, batch_rx) = tokio::sync::mpsc::channel::<QueryBatch>(4);
+        let table_cancel = cancel.child_token();
+        let producer = session.query_batches(
+            select_sql,
+            &[],
+            0,
+            page_size,
+            3600,
+            table_cancel.clone(),
+            batch_tx,
+        );
+        let consumer = async {
+            // Own `rx` inside consumer so any early error/cancel drops `rx` immediately,
+            // unblocking `producer`'s bounded channel send instead of deadlocking `join!`.
+            let mut rx = batch_rx;
+            let cons_res: ZqlResult<()> = async {
+                let mut col_list: Option<String> = None;
+                let mut wrote_any = false;
+                while let Some(batch) = rx.recv().await {
+                    if cancel.is_cancelled() {
+                        return Err(ZqlError::new(
+                            409,
+                            ErrorCode::SqlCancelled,
+                            BackupRestoreMsg::BackupCancelled.text(),
+                        ));
+                    }
+                    if batch.columns.is_empty() || batch.rows.is_empty() {
+                        continue;
+                    }
+                    emit_backup_insert_chunks(
+                        chunk_tx,
+                        qualified,
+                        sep,
+                        insert_batch_size,
+                        db_type,
+                        dialect_ref,
+                        declared_col_types,
+                        &batch.columns,
+                        &batch.rows,
+                        &mut col_list,
+                    )
+                    .await?;
+                    wrote_any = true;
+                }
+                if wrote_any {
+                    chunk_tx.send("\n".to_string()).await.map_err(|_| {
+                        ZqlError::internal(i18n::format_backup_write_file_failed("writer closed"))
+                    })?;
+                }
+                Ok(())
+            }
+            .await;
+            drop(rx);
+            if cons_res.is_err() {
+                table_cancel.cancel();
+            }
+            cons_res
+        };
+
+        let (prod_res, cons_res) = tokio::join!(producer, consumer);
+        cons_res?;
+        prod_res?;
+    } else {
+        // Non-streaming driver (ClickHouse / JDBC-Agent / Native-Agent): read in bounded pages
+        // so logical backups never materialize the entire table in memory.
+        let mut col_list: Option<String> = None;
+        let mut wrote_any = false;
+        let mut offset = 0usize;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(ZqlError::new(
+                    409,
+                    ErrorCode::SqlCancelled,
+                    BackupRestoreMsg::BackupCancelled.text(),
+                ));
+            }
+            let paged_sql = dialect_ref.page_query(select_sql, page_size, offset);
+            let mut qr = session
+                .execute_query(&paged_sql, &[], page_size, 3600, cancel.clone())
+                .await?;
+            crate::strip_pagination_helper_column(&mut qr, dialect_ref);
+            let page_len = qr.rows.len();
+            if page_len == 0 {
+                break;
+            }
+            if !qr.columns.is_empty() {
+                let rows = qr.rows.into_vec_rows();
+                emit_backup_insert_chunks(
+                    chunk_tx,
+                    qualified,
+                    sep,
+                    insert_batch_size,
+                    db_type,
+                    dialect_ref,
+                    declared_col_types,
+                    &qr.columns,
+                    &rows,
+                    &mut col_list,
+                )
+                .await?;
+                wrote_any = true;
+            }
+            if page_len < page_size {
+                break;
+            }
+            offset = offset.saturating_add(page_len);
+        }
+        if wrote_any {
+            chunk_tx.send("\n".to_string()).await.map_err(|_| {
+                ZqlError::internal(i18n::format_backup_write_file_failed("writer closed"))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_backup_insert_chunks(
+    chunk_tx: &tokio::sync::mpsc::Sender<String>,
+    qualified: &str,
+    sep: &str,
+    insert_batch_size: usize,
+    db_type: DbType,
+    dialect_ref: &dyn zql_dialects::DatabaseDialect,
+    declared_col_types: &HashMap<String, String>,
+    columns: &[ResultColumn],
+    rows: &[Vec<CellValue>],
+    col_list: &mut Option<String>,
+) -> ZqlResult<()> {
+    let cols_str = col_list.get_or_insert_with(|| {
+        columns
+            .iter()
+            .map(|c| dialect_ref.quote_identifier(&c.label))
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    let mut out_buf = String::with_capacity(64 * 1024);
+    for chunk in rows.chunks(insert_batch_size) {
+        out_buf.push_str("INSERT INTO ");
+        out_buf.push_str(qualified);
+        out_buf.push_str(" (");
+        out_buf.push_str(cols_str);
+        out_buf.push_str(") VALUES ");
+        for (r_idx, r) in chunk.iter().enumerate() {
+            if r_idx > 0 {
+                out_buf.push_str(", ");
+            }
+            out_buf.push('(');
+            for (i, col) in columns.iter().enumerate() {
+                if i > 0 {
+                    out_buf.push_str(", ");
+                }
+                let value = r.get(i).ok_or_else(|| {
+                    ZqlError::internal(BackupRestoreMsg::BackupRowMissingColumn.text())
+                })?;
+                let effective_type = col
+                    .type_name
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                    .or_else(|| {
+                        declared_col_types
+                            .get(&col.label.to_ascii_lowercase())
+                            .map(String::as_str)
+                    });
+                let lit = backup_literal(db_type, effective_type, value, dialect_ref)?;
+                out_buf.push_str(&lit);
+            }
+            out_buf.push(')');
+        }
+        out_buf.push_str(sep);
+        out_buf.push('\n');
+        if out_buf.len() >= 128 * 1024 {
+            let chunk_text = std::mem::replace(&mut out_buf, String::with_capacity(64 * 1024));
+            chunk_tx.send(chunk_text).await.map_err(|_| {
+                ZqlError::internal(i18n::format_backup_write_file_failed("writer closed"))
+            })?;
+        }
+    }
+    if !out_buf.is_empty() {
+        chunk_tx.send(out_buf).await.map_err(|_| {
+            ZqlError::internal(i18n::format_backup_write_file_failed("writer closed"))
+        })?;
+    }
+    Ok(())
 }
 
 fn build_backup_order_by_clause(
@@ -1613,10 +1949,212 @@ mod tests {
         std::fs::write(&outside_file, b"keep").unwrap();
 
         let root_canon = std::fs::canonicalize(root_dir.path()).unwrap();
-        remove_file_if_within_root(outside_file.to_str().unwrap(), Some(&root_canon));
+        assert!(matches!(
+            remove_file_if_within_root(outside_file.to_str().unwrap(), Some(&root_canon)),
+            LocalRemoveOutcome::OutOfScope
+        ));
         assert!(outside_file.exists(), "P2-15: must never delete file outside backups_dir");
 
-        remove_file_if_within_root(inside_file.to_str().unwrap(), Some(&root_canon));
+        assert!(matches!(
+            remove_file_if_within_root(inside_file.to_str().unwrap(), Some(&root_canon)),
+            LocalRemoveOutcome::Removed
+        ));
         assert!(!inside_file.exists(), "file inside backups_dir should be removed");
+
+        assert!(matches!(
+            remove_file_if_within_root(inside_file.to_str().unwrap(), Some(&root_canon)),
+            LocalRemoveOutcome::AlreadyMissing
+        ));
+    }
+
+    struct MockBackupSession {
+        streaming: bool,
+        total_rows: usize,
+        executed_sqls: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl zql_engine::DbSession for MockBackupSession {
+        async fn ping(&self) -> ZqlResult<()> { Ok(()) }
+        async fn server_info(&self) -> ZqlResult<zql_engine::DatabaseServerInfo> {
+            Ok(zql_engine::DatabaseServerInfo {
+                db_type: DbType::ClickHouse,
+                product_name: "Mock".into(),
+                product_version: "1.0".into(),
+                driver_name: "mock".into(),
+                current_namespace: None,
+                current_user: None,
+            })
+        }
+        fn supports_streaming_batches(&self) -> bool {
+            self.streaming
+        }
+        async fn query_batches(
+            &self,
+            _sql: &str,
+            _params: &[CellValue],
+            _max_rows: usize,
+            batch_size: usize,
+            _timeout_secs: u64,
+            cancel: CancellationToken,
+            tx: tokio::sync::mpsc::Sender<QueryBatch>,
+        ) -> ZqlResult<zql_engine::QueryBatchSummary> {
+            assert!(
+                self.streaming,
+                "non-streaming backup must paginate via execute_query instead of unbounded query_batches"
+            );
+            let cols = Arc::new(vec![ResultColumn {
+                key: "id".into(),
+                label: "id".into(),
+                type_name: Some("INTEGER".into()),
+                nullable: false,
+                source_table: None,
+                source_column: None,
+                editable: false,
+                remarks: None,
+            }]);
+            let mut sent = 0usize;
+            while sent < self.total_rows {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let end = (sent + batch_size.max(1)).min(self.total_rows);
+                let rows: Vec<Vec<CellValue>> =
+                    (sent..end).map(|i| vec![CellValue::Int((i + 1) as i64)]).collect();
+                if tx.send(QueryBatch { columns: cols.clone(), rows }).await.is_err() {
+                    break;
+                }
+                sent = end;
+            }
+            Ok(zql_engine::QueryBatchSummary {
+                columns: (*cols).clone(),
+                total_rows: sent as u64,
+                has_more: false,
+                warnings: vec![],
+            })
+        }
+        async fn execute_query(
+            &self,
+            sql: &str,
+            _params: &[CellValue],
+            max_rows: usize,
+            _timeout_secs: u64,
+            _cancel: CancellationToken,
+        ) -> ZqlResult<zql_engine::RawQueryResult> {
+            self.executed_sqls.lock().unwrap().push(sql.to_string());
+            let offset = sql
+                .rsplit("OFFSET ")
+                .next()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let limit = max_rows.max(1);
+            let cols = vec![ResultColumn {
+                key: "id".into(),
+                label: "id".into(),
+                type_name: Some("INTEGER".into()),
+                nullable: false,
+                source_table: None,
+                source_column: None,
+                editable: false,
+                remarks: None,
+            }];
+            let start = offset.min(self.total_rows);
+            let end = (start + limit).min(self.total_rows);
+            let mut rows = zql_core::CellRows::with_capacity(end - start, 1);
+            for i in start..end {
+                rows.push_row([CellValue::Int((i + 1) as i64)]);
+            }
+            Ok(zql_engine::RawQueryResult {
+                columns: cols,
+                rows,
+                affected_rows: 0,
+                has_more: end < self.total_rows,
+                warnings: vec![],
+                extra_result_sets: vec![],
+            })
+        }
+        async fn execute_update(&self, _sql: &str, _params: &[CellValue], _timeout_secs: u64, _cancel: CancellationToken) -> ZqlResult<i64> { Ok(0) }
+        async fn begin_transaction(&self) -> ZqlResult<()> { Ok(()) }
+        async fn commit_transaction(&self) -> ZqlResult<()> { Ok(()) }
+        async fn rollback_transaction(&self) -> ZqlResult<()> { Ok(()) }
+        async fn current_namespace(&self) -> ZqlResult<Option<String>> { Ok(None) }
+        async fn activate_namespace(&self, _namespace: &str) -> ZqlResult<()> { Ok(()) }
+        async fn list_namespaces(&self) -> ZqlResult<Vec<String>> { Ok(vec![]) }
+        async fn list_objects(&self, _namespace: Option<&str>) -> ZqlResult<Vec<zql_engine::RawObjectSummary>> { Ok(vec![]) }
+        async fn inspect_columns(&self, _namespace: Option<&str>, _table: &str) -> ZqlResult<Vec<zql_core::ColumnInfo>> { Ok(vec![]) }
+        async fn inspect_indexes(&self, _namespace: Option<&str>, _table: &str) -> ZqlResult<Vec<zql_core::IndexInfo>> { Ok(vec![]) }
+        async fn inspect_foreign_keys(&self, _namespace: Option<&str>, _table: &str) -> ZqlResult<Vec<zql_core::ForeignKeyInfo>> { Ok(vec![]) }
+        async fn inspect_ddl(&self, _namespace: Option<&str>, _object_name: &str) -> ZqlResult<Option<String>> { Ok(None) }
+    }
+
+    #[tokio::test]
+    async fn backup_non_streaming_driver_paginates_and_streaming_consumer_error_does_not_deadlock() {
+        let reg = DialectRegistry::default();
+        let ch = reg.dialect_for(DbType::ClickHouse, "");
+
+        // #30: Non-streaming driver must paginate in bounded pages rather than calling query_batches
+        let non_stream = MockBackupSession {
+            streaming: false,
+            total_rows: 7,
+            executed_sqls: std::sync::Mutex::new(Vec::new()),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(32);
+        export_table_rows_to_chunks(
+            &non_stream,
+            &tx,
+            "SELECT * FROM `items` ORDER BY `id`",
+            "`items`",
+            ";",
+            2,
+            3,
+            DbType::ClickHouse,
+            ch.as_ref(),
+            &HashMap::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        drop(tx);
+        let mut combined = String::new();
+        while let Some(chunk) = rx.recv().await {
+            combined.push_str(&chunk);
+        }
+        let queries = non_stream.executed_sqls.lock().unwrap().clone();
+        assert_eq!(queries.len(), 3, "7 rows at page_size=3 needs 3 pages: {queries:?}");
+        assert!(queries[0].contains("LIMIT 3 OFFSET 0"));
+        assert!(queries[1].contains("LIMIT 3 OFFSET 3"));
+        assert!(queries[2].contains("LIMIT 3 OFFSET 6"));
+        for i in 1..=7 {
+            assert!(combined.contains(&format!("({i})")), "missing row {i}: {combined}");
+        }
+
+        // #16: When writer channel closes mid-stream (e.g. disk full), consumer drops `batch_rx`
+        // and exits promptly instead of deadlocking the producer on bounded channel(4).
+        let stream_sess = MockBackupSession {
+            streaming: true,
+            total_rows: 500,
+            executed_sqls: std::sync::Mutex::new(Vec::new()),
+        };
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::channel::<String>(1);
+        drop(closed_rx);
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            export_table_rows_to_chunks(
+                &stream_sess,
+                &closed_tx,
+                "SELECT * FROM `items`",
+                "`items`",
+                ";",
+                1,
+                5,
+                DbType::ClickHouse,
+                ch.as_ref(),
+                &HashMap::new(),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("backup consumer failure must not deadlock producer");
+        assert!(res.is_err());
     }
 }

@@ -1,6 +1,6 @@
 use crate::{
     audit::{NewAuditEvent, append_audit_log_in_tx},
-    crypto::{ConfigArchiveCrypto, EncryptedConfigArchive},
+    crypto::{ConfigArchiveCrypto, EncryptedConfigArchive, hex_encode},
     db::{Store, bool_to_int, int_to_bool, sqlite_err},
     mcp_repo::{
         McpSettings, mcp_level_to_str, str_to_mcp_level, validate_mcp_agent_grants_in_tx,
@@ -10,6 +10,7 @@ use crate::{
 use chrono::Utc;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{collections::HashMap, str::FromStr};
 use zql_core::{
     ConnectionProfile, ConnectionRequest, DbType, DriverMode, Environment, ErrorCode,
@@ -410,6 +411,7 @@ impl Store {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(sqlite_err)?;
 
+        let old_profile = query_connection_by_id(&tx, id)?;
         let existing_secrets: (Option<String>, Option<String>, Option<String>, Option<String>) = tx
             .query_row(
                 "SELECT encrypted_password, ssh_encrypted_password, ssh_encrypted_private_key, ssh_encrypted_passphrase
@@ -511,9 +513,18 @@ impl Store {
         }
 
         let updated = query_connection_by_id(&tx, id)?;
+        let invalidated_schedules = invalidate_scheduled_queries_if_identity_changed(
+            &tx,
+            &old_profile,
+            &updated,
+            &now,
+        )?;
         tx.commit().map_err(sqlite_err)?;
         drop(conn);
         self.bump_connections_version();
+        if invalidated_schedules > 0 {
+            self.bump_schedule_revision();
+        }
         Ok(updated)
     }
 
@@ -939,6 +950,7 @@ impl Store {
         // can never silently bind to pre-existing local connections with the same name.
         let mut connection_name_to_id: HashMap<String, i64> = HashMap::new();
         let mut emitted_audits = Vec::new();
+        let mut invalidated_schedules = 0usize;
 
         {
             let mut conn = self.lock_conn()?;
@@ -961,6 +973,7 @@ impl Store {
                             summary.skipped += 1;
                         }
                         ConfigArchiveConflictStrategy::Overwrite => {
+                            let old_profile = query_connection_by_id(&tx, id)?;
                             // Archive Overwrite MUST replace credentials unconditionally (never
                             // retain stale secrets via `resolve_secret_update` when archive has `None`).
                             let enc_pw = encrypt_new_secret(self.crypto(), item.password.as_deref())?;
@@ -1010,6 +1023,13 @@ impl Store {
                                 ],
                             )
                             .map_err(|e| map_unique_conn_err(e, &orig_name))?;
+                            let new_profile = query_connection_by_id(&tx, id)?;
+                            invalidated_schedules += invalidate_scheduled_queries_if_identity_changed(
+                                &tx,
+                                &old_profile,
+                                &new_profile,
+                                &now,
+                            )?;
                             summary.updated += 1;
                             overwritten.push(id);
                             connection_name_to_id.insert(orig_name.clone(), id);
@@ -1242,6 +1262,9 @@ impl Store {
         if summary.imported > 0 || summary.updated > 0 || summary.renamed > 0 {
             self.bump_connections_version();
         }
+        if invalidated_schedules > 0 {
+            self.bump_schedule_revision();
+        }
         if summary.mcp_settings_imported || summary.mcp_origins_imported > 0 {
             self.bump_mcp_config_version();
         }
@@ -1252,7 +1275,68 @@ impl Store {
     }
 }
 
-fn query_connection_by_id(
+/// Deterministic SHA-256 fingerprint of a connection's identity, target endpoint, environment,
+/// and SSH tunnel target. Used to bind scheduled production confirmations so renaming, redirecting,
+/// or changing environment invalidates stale confirmations while harmless metadata edits do not.
+pub fn connection_confirmation_fingerprint(profile: &ConnectionProfile) -> String {
+    let ssh_enabled = if profile.ssh.enabled { "1" } else { "0" };
+    let ssh_port = if profile.ssh.port == 0 {
+        22u16
+    } else {
+        profile.ssh.port
+    }
+    .to_string();
+    let fields: [&str; 8] = [
+        profile.name.trim(),
+        profile.db_type.code(),
+        profile.jdbc_url.trim(),
+        profile.username.trim(),
+        env_to_str(profile.environment),
+        ssh_enabled,
+        profile.ssh.host.trim(),
+        &ssh_port,
+    ];
+    let mut hasher = Sha256::new();
+    for field in fields {
+        let bytes = field.as_bytes();
+        hasher.update((bytes.len() as u32).to_be_bytes());
+        hasher.update(bytes);
+    }
+    hex_encode(&hasher.finalize())
+}
+
+fn invalidate_scheduled_queries_if_identity_changed(
+    tx: &Transaction<'_>,
+    old_profile: &ConnectionProfile,
+    new_profile: &ConnectionProfile,
+    now: &str,
+) -> ZqlResult<usize> {
+    if connection_confirmation_fingerprint(old_profile)
+        == connection_confirmation_fingerprint(new_profile)
+    {
+        return Ok(0);
+    }
+    if old_profile.environment != Environment::Prod && new_profile.environment != Environment::Prod
+    {
+        return Ok(0);
+    }
+    let changed = tx
+        .execute(
+            "UPDATE scheduled_query
+             SET enabled = 0,
+                 production_confirmed = 0,
+                 confirmed_connection_name = NULL,
+                 confirmed_config_fingerprint = NULL,
+                 updated_at = ?1
+             WHERE connection_id = ?2
+               AND (enabled != 0 OR production_confirmed != 0 OR confirmed_connection_name IS NOT NULL OR confirmed_config_fingerprint IS NOT NULL)",
+            params![now, new_profile.id],
+        )
+        .map_err(sqlite_err)?;
+    Ok(changed)
+}
+
+pub(crate) fn query_connection_by_id(
     conn: &rusqlite::Connection,
     id: i64,
 ) -> ZqlResult<ConnectionProfile> {
@@ -1712,5 +1796,210 @@ mod regression_tests {
             store.verify_audit_chain().unwrap().status,
             crate::audit::AuditChainStatus::Valid
         );
+    }
+
+    #[test]
+    fn v5_retention_days_cursor_schedule_anchor_and_sql_file_committing_handoff() {
+        let store = Store::open_in_memory("v5-store-fixes-key").unwrap();
+        let conn = store
+            .create_connection(&ConnectionRequest {
+                name: "prod-orders".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: "jdbc:sqlite:/tmp/prod-orders.db".into(),
+                username: String::new(),
+                password: None,
+                environment: Environment::Prod,
+                readonly: false,
+                driver_mode: DriverMode::Auto,
+                group_name: None,
+                tags: None,
+                default_schema: Some("main".into()),
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+
+        // 1. Backup task retention_days persistence & keyset cursor pagination
+        let task = store
+            .create_backup_task(&crate::BackupTaskRequest {
+                name: "daily".into(),
+                connection_id: conn.id,
+                scope: "DATABASE".into(),
+                backup_method: "LOGICAL".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(task.retention_days, None);
+        assert!(store.set_backup_task_retention_days(task.id, Some(0)).is_err());
+        let updated = store
+            .set_backup_task_retention_days(task.id, Some(45))
+            .unwrap();
+        assert_eq!(updated.retention_days, Some(45));
+        assert_eq!(store.get_backup_task(task.id).unwrap().retention_days, Some(45));
+
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            let rec = store
+                .insert_backup_history(&crate::BackupHistoryRecord {
+                    id: 0,
+                    task_id: task.id,
+                    connection_id: conn.id,
+                    status: "SUCCESS".into(),
+                    message: Some(format!("run-{i}")),
+                    file_path: None,
+                    remote_path: None,
+                    storage_profile_id: None,
+                    staging_file_path: None,
+                    upload_status: None,
+                    file_size: Some(1),
+                    checksum_sha256: None,
+                    cancel_requested: false,
+                    started_at: Utc::now().to_rfc3339(),
+                    finished_at: Some(Utc::now().to_rfc3339()),
+                })
+                .unwrap();
+            ids.push(rec.id);
+        }
+        let page1 = store
+            .list_backup_history_before_id(task.id, None, 2)
+            .unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0].id, ids[4]);
+        assert_eq!(page1[1].id, ids[3]);
+        // Delete row from page1 and scan next page -> cursor never skips or duplicates
+        store.delete_backup_history(task.id, ids[3]).unwrap();
+        let page2 = store
+            .list_backup_history_before_id(task.id, Some(page1[1].id), 2)
+            .unwrap();
+        assert_eq!(page2.len(), 2);
+        assert_eq!(page2[0].id, ids[2]);
+        assert_eq!(page2[1].id, ids[1]);
+
+        // 2. Scheduled query confirmation anchor invalidates on rename/redirect, survives metadata edit
+        let sq = store
+            .create_scheduled_query(
+                conn.id,
+                "export-orders",
+                "SELECT 1",
+                "csv",
+                "0 * * * *",
+                "UTC",
+                true,
+                true,
+            )
+            .unwrap();
+        let anchor = store.get_scheduled_query_confirmation_anchor(sq.id).unwrap();
+        assert!(anchor.enabled && anchor.production_confirmed);
+        assert_eq!(anchor.confirmed_connection_name.as_deref(), Some("prod-orders"));
+        assert_eq!(
+            anchor.confirmed_config_fingerprint.as_deref(),
+            Some(connection_confirmation_fingerprint(&conn).as_str())
+        );
+
+        // Description-only change preserves enabled & anchor
+        store
+            .update_connection(
+                conn.id,
+                &ConnectionRequest {
+                    name: "prod-orders".into(),
+                    db_type: DbType::Sqlite,
+                    jdbc_url: "jdbc:sqlite:/tmp/prod-orders.db".into(),
+                    username: String::new(),
+                    password: None,
+                    environment: Environment::Prod,
+                    readonly: false,
+                    driver_mode: DriverMode::Auto,
+                    group_name: None,
+                    tags: Some("tier1".into()),
+                    default_schema: Some("main".into()),
+                    init_sql: None,
+                    description: Some("harmless note".into()),
+                    ssh: None,
+                },
+            )
+            .unwrap();
+        let after_meta = store.get_scheduled_query_confirmation_anchor(sq.id).unwrap();
+        assert!(after_meta.enabled && after_meta.production_confirmed);
+
+        // Rename pauses task & clears confirmation anchor
+        store
+            .update_connection(
+                conn.id,
+                &ConnectionRequest {
+                    name: "prod-orders-renamed".into(),
+                    db_type: DbType::Sqlite,
+                    jdbc_url: "jdbc:sqlite:/tmp/prod-orders.db".into(),
+                    username: String::new(),
+                    password: None,
+                    environment: Environment::Prod,
+                    readonly: false,
+                    driver_mode: DriverMode::Auto,
+                    group_name: None,
+                    tags: None,
+                    default_schema: Some("main".into()),
+                    init_sql: None,
+                    description: None,
+                    ssh: None,
+                },
+            )
+            .unwrap();
+        let after_rename = store.get_scheduled_query_confirmation_anchor(sq.id).unwrap();
+        assert!(!after_rename.enabled);
+        assert!(!after_rename.production_confirmed);
+        assert_eq!(after_rename.confirmed_connection_name, None);
+        assert_eq!(after_rename.confirmed_config_fingerprint, None);
+
+        // 3. SQL file committing handoff race: cancel before committing wins; once committing, phase holds
+        let file1 = store
+            .create_sql_file_execution(&crate::SqlFileExecutionRecord {
+                connection_id: conn.id,
+                connection_name: "prod-orders-renamed".into(),
+                target_db_type: "sqlite".into(),
+                file_name: "a.sql".into(),
+                file_path: "/tmp/a.sql".into(),
+                file_size: 10,
+                checksum_sha256: "abc".into(),
+                detected_charset: "UTF-8".into(),
+                transaction_mode: "SCRIPT".into(),
+                end_of_file_action: "COMMIT".into(),
+                status: "RUNNING".into(),
+                phase: Some("EXECUTING".into()),
+                actor: "tester".into(),
+                created_at: Utc::now().to_rfc3339(),
+                ..Default::default()
+            })
+            .unwrap();
+        store.request_sql_file_cancel(file1.id).unwrap();
+        assert!(
+            !store.mark_sql_file_execution_committing(file1.id).unwrap(),
+            "cancel persisted before COMMITTING must prevent entering COMMITTING"
+        );
+
+        let file2 = store
+            .create_sql_file_execution(&crate::SqlFileExecutionRecord {
+                connection_id: conn.id,
+                connection_name: "prod-orders-renamed".into(),
+                target_db_type: "sqlite".into(),
+                file_name: "b.sql".into(),
+                file_path: "/tmp/b.sql".into(),
+                file_size: 10,
+                checksum_sha256: "def".into(),
+                detected_charset: "UTF-8".into(),
+                transaction_mode: "SCRIPT".into(),
+                end_of_file_action: "COMMIT".into(),
+                status: "RUNNING".into(),
+                phase: Some("EXECUTING".into()),
+                actor: "tester".into(),
+                created_at: Utc::now().to_rfc3339(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(store.mark_sql_file_execution_committing(file2.id).unwrap());
+        store.request_sql_file_cancel(file2.id).unwrap();
+        let reloaded = store.get_sql_file_execution(file2.id).unwrap();
+        assert_eq!(reloaded.phase.as_deref(), Some("COMMITTING"));
+        assert!(reloaded.cancel_requested);
     }
 }

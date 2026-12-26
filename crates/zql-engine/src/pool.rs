@@ -326,13 +326,27 @@ impl PoolRegistry {
     /// Borrow a pooled database session for `connection_id`.
     pub async fn borrow(&self, connection_id: i64) -> ZqlResult<PooledSession> {
         let entry = self.get_or_create_entry(connection_id).await?;
-        entry.waiting_count.fetch_add(1, Ordering::Relaxed);
+        self.borrow_from_entry(entry).await
+    }
+
+    /// Borrow a pooled database session while verifying `connection_id` still matches `expected`.
+    pub async fn borrow_for(&self, expected: &ConnectionProfile) -> ZqlResult<PooledSession> {
+        self.ensure_current(expected)?;
+        let entry = self.get_or_create_entry(expected.id).await?;
+        self.ensure_current(expected)?;
+        let session = self.borrow_from_entry(entry).await?;
+        self.ensure_current(expected)?;
+        Ok(session)
+    }
+
+    async fn borrow_from_entry(&self, entry: Arc<PoolEntry>) -> ZqlResult<PooledSession> {
+        let waiting_guard = WaitingGuard::new(entry.waiting_count.clone());
         let permit_res = tokio::time::timeout(
             std::time::Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
             entry.semaphore.clone().acquire_owned(),
         )
         .await;
-        entry.waiting_count.fetch_sub(1, Ordering::Relaxed);
+        drop(waiting_guard);
 
         let permit = match permit_res {
             Ok(Ok(p)) => p,
@@ -391,6 +405,17 @@ impl PoolRegistry {
         })
     }
 
+    /// Open a dedicated unpooled session while verifying the connection still matches `expected`.
+    pub async fn open_dedicated_for(
+        &self,
+        expected: &ConnectionProfile,
+    ) -> ZqlResult<(Arc<dyn DbSession>, Option<Arc<SshTunnelGuard>>)> {
+        self.ensure_current(expected)?;
+        let res = self.open_dedicated(expected.id).await?;
+        self.ensure_current(expected)?;
+        Ok(res)
+    }
+
     /// Open a dedicated unpooled session (used by manual transactions, scripts, imports, and restores
     /// so TX state never leaks into the pool). Reuses the pool entry's live SSH tunnel whenever
     /// healthy to avoid redundant 200-1000ms SSH handshakes.
@@ -427,17 +452,19 @@ impl PoolRegistry {
             Err(err) if err.code == ErrorCode::RemotePoolExhausted => {
                 // All max_pools slots are actively occupied by other connections: fall back to a
                 // standalone tunnel/connection so dedicated operations are not blocked by max_pools.
+                let ver = self.store.connections_version();
                 let profile = self.store.get_connection(connection_id)?;
                 let secrets = self.store.get_connection_secrets(connection_id)?;
+                self.ensure_current_since(&profile, ver)?;
                 let (params, tunnel) = build_connect_params(
                     &profile,
                     &secrets,
                     Some(self.store.home().drivers_dir()),
                 )
                 .await?;
-                self.ensure_current(&profile)?;
+                self.ensure_current_since(&profile, ver)?;
                 let sess = open_session(&params).await?;
-                self.ensure_current(&profile)?;
+                self.ensure_current_since(&profile, ver)?;
                 Ok((sess, tunnel.map(Arc::new)))
             }
             Err(err) => Err(err),
@@ -615,6 +642,24 @@ impl PoolRegistry {
             maximum_pool_size: self.max_pool_size(),
             pools,
         }
+    }
+}
+
+/// RAII guard keeping `PoolEntry::waiting_count` exact even if an async borrow is cancelled/dropped.
+struct WaitingGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl WaitingGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter }
+    }
+}
+
+impl Drop for WaitingGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -827,6 +872,52 @@ mod tests {
             .await;
         assert_eq!(reaped_sess_final, 1);
         assert_eq!(reaped_pools_final, 1);
+        assert_eq!(pools.overview().await.active_pools, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_borrow_releases_waiting_count_and_allows_idle_reap() {
+        let store = Arc::new(Store::open_in_memory("pool-wait-cancel-key").unwrap());
+        store.update_remote_pool_settings(1).unwrap();
+        let conn = store
+            .create_connection(&ConnectionRequest {
+                name: "wait-cancel-sqlite".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: "jdbc:sqlite::memory:".into(),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: DriverMode::Auto,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+
+        let pools = PoolRegistry::new(store);
+        let held = pools.borrow(conn.id).await.unwrap();
+        for _ in 0..3 {
+            let timed_out = tokio::time::timeout(
+                Duration::from_millis(40),
+                pools.borrow(conn.id),
+            )
+            .await;
+            assert!(timed_out.is_err());
+        }
+        assert_eq!(pools.overview().await.pools[0].waiting, 0);
+
+        drop(held);
+        assert_eq!(pools.overview().await.pools[0].waiting, 0);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let (reaped_sess, reaped_pools) = pools
+            .reap_idle(Duration::from_millis(10), Duration::from_millis(15))
+            .await;
+        assert_eq!(reaped_sess, 1);
+        assert_eq!(reaped_pools, 1);
         assert_eq!(pools.overview().await.active_pools, 0);
     }
 }

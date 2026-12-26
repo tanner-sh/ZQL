@@ -176,6 +176,11 @@ zql_core::define_messages! {
             "提交結果未知，請先人工核對目標資料庫狀態，切勿盲目重試。",
             "Commit outcome is unknown; inspect target database state manually before retrying and do not blindly retry."
         ),
+        RestoreRollbackUnknownFallback => (
+            "恢复执行失败",
+            "還原執行失敗",
+            "Restore execution failed"
+        ),
     }
 }
 
@@ -812,6 +817,93 @@ pub(crate) fn format_restore_unreliable_target(line: i64) -> String {
         Locale::ZhTw => format!("第 {line} 行無法可靠確認還原目標，已拒絕自動刪除資料表。"),
         Locale::En => format!(
             "Cannot reliably determine restore target at line {line}; automatic DROP TABLE was rejected."
+        ),
+    }
+}
+
+pub(crate) fn format_restore_rollback_failed(cause: &str, err: impl Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "{cause}。事务回滚失败（{err}），目标库可能已生效或处于无法确认状态，请先人工核对目标库数据，切勿盲目重试！"
+        ),
+        Locale::ZhTw => format!(
+            "{cause}。交易回滾失敗（{err}），目標資料庫可能已生效或處於無法確認狀態，請先人工核對目標資料庫資料，切勿盲目重試！"
+        ),
+        Locale::En => format!(
+            "{cause}. Transaction rollback failed ({err}); changes may already have taken effect or remain in an unconfirmed state. Inspect the target database manually and do NOT blindly retry."
+        ),
+    }
+}
+
+pub(crate) fn format_restore_non_transactional_partial(
+    cause: &str,
+    done: usize,
+    dropped: usize,
+) -> String {
+    match current_locale() {
+        Locale::ZhCn => {
+            if dropped > 0 {
+                format!(
+                    "{cause}。当前恢复未在单一事务内执行（目标方言不支持事务或含隐式提交 DDL）：此前已删除 {dropped} 张表并执行 {done} 条语句，均已生效且无法自动回滚。"
+                )
+            } else {
+                format!(
+                    "{cause}。当前恢复未在单一事务内执行（目标方言不支持事务或含隐式提交 DDL）：此前已执行 {done} 条语句，均已生效且无法自动回滚。"
+                )
+            }
+        }
+        Locale::ZhTw => {
+            if dropped > 0 {
+                format!(
+                    "{cause}。目前還原未在單一交易內執行（目標方言不支援交易或含隱式提交 DDL）：先前已刪除 {dropped} 張資料表並執行 {done} 條陳述式，皆已生效且無法自動回滾。"
+                )
+            } else {
+                format!(
+                    "{cause}。目前還原未在單一交易內執行（目標方言不支援交易或含隱式提交 DDL）：先前已執行 {done} 條陳述式，皆已生效且無法自動回滾。"
+                )
+            }
+        }
+        Locale::En => {
+            if dropped > 0 {
+                format!(
+                    "{cause}. Restore ran outside a single transaction (target dialect lacks transaction support or executes implicit-commit DDL): {dropped} dropped {} and {done} executed {} already took effect and cannot be rolled back automatically.",
+                    en_plural(dropped, "table", "tables"),
+                    en_plural(done, "statement", "statements")
+                )
+            } else {
+                format!(
+                    "{cause}. Restore ran outside a single transaction (target dialect lacks transaction support or executes implicit-commit DDL): {done} executed {} already took effect and cannot be rolled back automatically.",
+                    en_plural(done, "statement", "statements")
+                )
+            }
+        }
+    }
+}
+
+pub(crate) fn format_sql_file_commit_unknown(cause: impl Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "{cause}。事务提交结果未知（UNKNOWN），目标库可能已提交部分或全部变更，请先人工核对目标库状态，切勿盲目重试！"
+        ),
+        Locale::ZhTw => format!(
+            "{cause}。交易提交結果未知（UNKNOWN），目標資料庫可能已提交部分或全部變更，請先人工核對目標資料庫狀態，切勿盲目重試！"
+        ),
+        Locale::En => format!(
+            "{cause}. Transaction commit outcome is UNKNOWN; the target database may already have committed changes. Inspect the target database manually and do NOT blindly retry."
+        ),
+    }
+}
+
+pub(crate) fn format_scheduled_query_prod_reconfirm_required(conn_name: &str) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!(
+            "生产连接「{conn_name}」的配置已发生变化（改名、目标地址变更或环境切换），定时导出任务已自动暂停，请重新输入连接名确认后再启用或运行。"
+        ),
+        Locale::ZhTw => format!(
+            "正式連線「{conn_name}」的設定已發生變更（重新命名、目標位址變更或環境切換），排程匯出任務已自動暫停，請重新輸入連線名稱確認後再啟用或執行。"
+        ),
+        Locale::En => format!(
+            "Production connection \"{conn_name}\" configuration changed (renamed, redirected, or environment updated). The scheduled export task has been paused; re-confirm with the exact connection name before enabling or running it."
         ),
     }
 }

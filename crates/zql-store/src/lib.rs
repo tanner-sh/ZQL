@@ -22,6 +22,7 @@ pub use audit::{
 pub use connections::{
     ConfigArchiveConflictStrategy, ConfigArchiveExportOptions, ConfigArchiveImportOptions,
     ConfigArchiveImportSummary, ConnectionSecrets, RemotePoolSettings,
+    connection_confirmation_fingerprint,
 };
 pub use crypto::{
     ConfigArchiveCrypto, ConfigArchiveHeader, CryptoService, DISABLE_KEYCHAIN_ENV_VAR,
@@ -38,10 +39,10 @@ pub use mcp_repo::{
 pub use ops_repo::{
     BackupHistoryRecord, BackupTaskRequest, INTERRUPTED_JOB_RECOVERY_MESSAGE,
     InterruptedRecoveryReport, MigrationArtifactRecord, MigrationItemRecord, MigrationJobRecord,
-    RestoreJobRecord, RestoreUploadRecord, ScheduledQueryRecord, ScheduledQueryRunRecord,
-    SchemaSnapshotCaptureResult, SchemaSnapshotRecord, SchemaSnapshotTargetRecord,
-    StorageProfileRecord, StorageProfileRequest, StorageProfileSecrets,
-    interrupted_job_recovery_message,
+    RestoreJobRecord, RestoreUploadRecord, ScheduledQueryConfirmationAnchor, ScheduledQueryRecord,
+    ScheduledQueryRunRecord, SchemaSnapshotCaptureResult, SchemaSnapshotRecord,
+    SchemaSnapshotTargetRecord, StorageProfileRecord, StorageProfileRequest,
+    StorageProfileSecrets, interrupted_job_recovery_message,
 };
 pub use preferences::{
     MAX_RECENT_COMMANDS, MAX_RECENT_OBJECTS, ObjectRef, PreferencesStore, SqlSessionTab,

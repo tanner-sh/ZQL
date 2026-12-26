@@ -98,12 +98,32 @@ fn check_task(
     Ok(task)
 }
 
+fn deserialize_optional_nullable_i32<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<i32>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<i32>::deserialize(deserializer)?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct BackupTaskApiRequest {
+    #[serde(flatten)]
+    base: BackupTaskRequest,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_i32")]
+    retention_days: Option<Option<i32>>,
+}
+
 fn save(
     state: &ServerState,
     ctx: &AuthContext,
     id: Option<i64>,
-    mut req: BackupTaskRequest,
+    api_req: BackupTaskApiRequest,
 ) -> ApiResult<Json<Value>> {
+    let mut req = api_req.base;
+    let retention_days = api_req.retention_days;
     ctx.require_permissions(
         &state.services.store,
         req.connection_id,
@@ -112,6 +132,13 @@ fn save(
     if let Some(id) = id {
         check_task(state, ctx, id, true)?;
         ensure_idle(state, id)?;
+    }
+    if let Some(Some(days)) = retention_days
+        && days <= 0
+    {
+        return Err(
+            ZqlError::bad_request("Backup retentionDays must be a positive integer").into(),
+        );
     }
     if req
         .tool_path
@@ -136,15 +163,21 @@ fn save(
     {
         ctx.require_admin()?;
     }
-    Ok(Json(json!(
-        state.services.ops.backup.save_task(id, &req, &ctx.actor)?
-    )))
+    let mut saved = state.services.ops.backup.save_task(id, &req, &ctx.actor)?;
+    if let Some(days_opt) = retention_days {
+        saved = state
+            .services
+            .ops
+            .backup
+            .set_task_retention_days(saved.id, days_opt)?;
+    }
+    Ok(Json(json!(saved)))
 }
 
 pub(super) async fn post_backup_task(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Json(req): Json<BackupTaskRequest>,
+    Json(req): Json<BackupTaskApiRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     Ok((StatusCode::CREATED, save(&state, &ctx, None, req)?))
@@ -154,7 +187,7 @@ pub(super) async fn update_backup_task(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(id): Path<i64>,
-    Json(req): Json<BackupTaskRequest>,
+    Json(req): Json<BackupTaskApiRequest>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     save(&state, &ctx, Some(id), req)

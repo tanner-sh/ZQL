@@ -299,6 +299,15 @@ pub struct SchemaSnapshotTargetRecord {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct ScheduledQueryConfirmationAnchor {
+    pub enabled: bool,
+    pub production_confirmed: bool,
+    pub confirmed_connection_name: Option<String>,
+    pub confirmed_config_fingerprint: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ScheduledQueryRecord {
     pub id: i64,
     pub connection_id: i64,
@@ -745,7 +754,8 @@ impl Store {
                 "SELECT id, name, connection_id, scope, schema_name, table_name, backup_method,
                         tool_path, extra_args, native_connect_name, cron, schedule_zone,
                         retention_count, storage_profile_id, remote_path, enabled,
-                        last_status, last_message, last_file_path, last_file_size, last_run_at, created_at
+                        last_status, last_message, last_file_path, last_file_size, last_run_at,
+                        created_at, retention_days
                  FROM backup_task WHERE id = ?1",
                 params![id],
                 map_backup_task_row,
@@ -766,7 +776,8 @@ impl Store {
                 "SELECT id, name, connection_id, scope, schema_name, table_name, backup_method,
                         tool_path, extra_args, native_connect_name, cron, schedule_zone,
                         retention_count, storage_profile_id, remote_path, enabled,
-                        last_status, last_message, last_file_path, last_file_size, last_run_at, created_at
+                        last_status, last_message, last_file_path, last_file_size, last_run_at,
+                        created_at, retention_days
                  FROM backup_task
                  WHERE (?1 IS NULL OR connection_id = ?1)
                  ORDER BY id DESC",
@@ -781,6 +792,35 @@ impl Store {
             t.table_names = load_backup_task_tables(&conn, t.id)?;
         }
         Ok(tasks)
+    }
+
+    pub fn set_backup_task_retention_days(
+        &self,
+        task_id: i64,
+        retention_days: Option<i32>,
+    ) -> ZqlResult<BackupTask> {
+        if let Some(days) = retention_days
+            && days <= 0
+        {
+            return Err(ZqlError::bad_request(
+                "Backup retention days must be a positive integer",
+            ));
+        }
+        let changed = self
+            .lock_conn()?
+            .execute(
+                "UPDATE backup_task SET retention_days = ?1 WHERE id = ?2",
+                params![retention_days, task_id],
+            )
+            .map_err(sqlite_err)?;
+        if changed != 1 {
+            return Err(ZqlError::not_found(
+                ErrorCode::NotFound,
+                format!("Backup task {task_id} not found"),
+            ));
+        }
+        self.bump_schedule_revision();
+        self.get_backup_task(task_id)
     }
 
     pub fn set_backup_enabled(&self, id: i64, enabled: bool) -> ZqlResult<BackupTask> {
@@ -882,6 +922,53 @@ impl Store {
         limit: usize,
     ) -> ZqlResult<Vec<BackupHistoryRecord>> {
         self.backup_history_rows(task_id, None, None, limit, 0)
+    }
+
+    /// Keyset-paginated backup history query ordered newest-first (`id DESC`), scanning older rows
+    /// (`id < before_id`) stably even when entries are deleted between batches.
+    pub fn list_backup_history_before_id(
+        &self,
+        task_id: i64,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> ZqlResult<Vec<BackupHistoryRecord>> {
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, task_id, connection_id, status, message, file_path, remote_path,
+                        storage_profile_id, staging_file_path, upload_status, file_size,
+                        checksum_sha256, cancel_requested, started_at, finished_at
+                 FROM backup_history
+                 WHERE task_id = ?1 AND (?2 IS NULL OR id < ?2)
+                 ORDER BY id DESC
+                 LIMIT ?3",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(
+                params![task_id, before_id, clamp_sqlite_limit(limit, 10_001)],
+                |r| {
+                    Ok(BackupHistoryRecord {
+                        id: r.get(0)?,
+                        task_id: r.get(1)?,
+                        connection_id: r.get(2)?,
+                        status: r.get(3)?,
+                        message: r.get(4)?,
+                        file_path: r.get(5)?,
+                        remote_path: r.get(6)?,
+                        storage_profile_id: r.get(7)?,
+                        staging_file_path: r.get(8)?,
+                        upload_status: r.get(9)?,
+                        file_size: r.get(10)?,
+                        checksum_sha256: r.get(11)?,
+                        cancel_requested: int_to_bool(r.get(12)?),
+                        started_at: r.get(13)?,
+                        finished_at: r.get(14)?,
+                    })
+                },
+            )
+            .map_err(sqlite_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
     }
 
     pub fn get_backup_history(&self, id: i64) -> ZqlResult<BackupHistoryRecord> {
@@ -1572,11 +1659,21 @@ impl Store {
     ) -> ZqlResult<ScheduledQueryRecord> {
         let now = Utc::now().to_rfc3339();
         let conn = self.lock_conn()?;
+        let (confirmed_name, confirmed_fp) = if production_confirmed {
+            let profile = crate::connections::query_connection_by_id(&conn, connection_id)?;
+            (
+                Some(profile.name.clone()),
+                Some(crate::connections::connection_confirmation_fingerprint(&profile)),
+            )
+        } else {
+            (None, None)
+        };
         conn.execute(
             "INSERT INTO scheduled_query (
                 connection_id, name, sql_text, export_format, cron, schedule_zone,
-                enabled, production_confirmed, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                enabled, production_confirmed, confirmed_connection_name,
+                confirmed_config_fingerprint, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
             params![
                 connection_id,
                 name.trim(),
@@ -1586,6 +1683,8 @@ impl Store {
                 schedule_zone,
                 bool_to_int(enabled),
                 bool_to_int(production_confirmed),
+                confirmed_name.as_deref(),
+                confirmed_fp.as_deref(),
                 &now
             ],
         )
@@ -1613,13 +1712,39 @@ impl Store {
     }
 
     pub fn update_scheduled_query(&self, task: &ScheduledQueryRecord) -> ZqlResult<ScheduledQueryRecord> {
-        let changed = self.lock_conn()?.execute(
-            "UPDATE scheduled_query SET name=?1, sql_text=?2, export_format=?3, cron=?4,
-             schedule_zone=?5, enabled=?6, production_confirmed=?7, updated_at=?8
-             WHERE id=?9 AND connection_id=?10",
-            params![task.name.trim(), task.sql_text, task.export_format, task.cron, task.schedule_zone,
-                task.enabled, task.production_confirmed, Utc::now().to_rfc3339(), task.id, task.connection_id],
-        ).map_err(sqlite_err)?;
+        let changed = {
+            let conn = self.lock_conn()?;
+            let (confirmed_name, confirmed_fp) = if task.production_confirmed {
+                let profile = crate::connections::query_connection_by_id(&conn, task.connection_id)?;
+                (
+                    Some(profile.name.clone()),
+                    Some(crate::connections::connection_confirmation_fingerprint(&profile)),
+                )
+            } else {
+                (None, None)
+            };
+            conn.execute(
+                "UPDATE scheduled_query SET name=?1, sql_text=?2, export_format=?3, cron=?4,
+                 schedule_zone=?5, enabled=?6, production_confirmed=?7,
+                 confirmed_connection_name=?8, confirmed_config_fingerprint=?9, updated_at=?10
+                 WHERE id=?11 AND connection_id=?12",
+                params![
+                    task.name.trim(),
+                    task.sql_text,
+                    task.export_format,
+                    task.cron,
+                    task.schedule_zone,
+                    task.enabled,
+                    task.production_confirmed,
+                    confirmed_name.as_deref(),
+                    confirmed_fp.as_deref(),
+                    Utc::now().to_rfc3339(),
+                    task.id,
+                    task.connection_id
+                ],
+            )
+            .map_err(sqlite_err)?
+        };
         if changed == 0 {
             return Err(ZqlError::bad_request(
                 StoreMsg::ScheduledQueryNotFoundOrConnectionChanged.text(),
@@ -1627,6 +1752,86 @@ impl Store {
         }
         self.bump_schedule_revision();
         self.get_scheduled_query(task.id)
+    }
+
+    pub fn get_scheduled_query_confirmation_anchor(
+        &self,
+        id: i64,
+    ) -> ZqlResult<ScheduledQueryConfirmationAnchor> {
+        let conn = self.lock_read_conn()?;
+        conn.query_row(
+            "SELECT enabled, production_confirmed, confirmed_connection_name, confirmed_config_fingerprint
+             FROM scheduled_query WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(ScheduledQueryConfirmationAnchor {
+                    enabled: int_to_bool(r.get(0)?),
+                    production_confirmed: int_to_bool(r.get(1)?),
+                    confirmed_connection_name: r.get(2)?,
+                    confirmed_config_fingerprint: r.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(sqlite_err)?
+        .ok_or_else(|| {
+            ZqlError::not_found(ErrorCode::NotFound, format!("Scheduled query {id} not found"))
+        })
+    }
+
+    pub fn set_scheduled_query_confirmation_anchor(
+        &self,
+        id: i64,
+        production_confirmed: bool,
+        confirmed_connection_name: Option<&str>,
+        confirmed_config_fingerprint: Option<&str>,
+    ) -> ZqlResult<()> {
+        let changed = self
+            .lock_conn()?
+            .execute(
+                "UPDATE scheduled_query
+                 SET production_confirmed = ?1,
+                     confirmed_connection_name = ?2,
+                     confirmed_config_fingerprint = ?3,
+                     updated_at = ?4
+                 WHERE id = ?5",
+                params![
+                    bool_to_int(production_confirmed),
+                    confirmed_connection_name,
+                    confirmed_config_fingerprint,
+                    Utc::now().to_rfc3339(),
+                    id
+                ],
+            )
+            .map_err(sqlite_err)?;
+        if changed == 0 {
+            return Err(ZqlError::not_found(
+                ErrorCode::NotFound,
+                format!("Scheduled query {id} not found"),
+            ));
+        }
+        self.bump_schedule_revision();
+        Ok(())
+    }
+
+    pub fn pause_scheduled_query_for_reconfirmation(&self, id: i64) -> ZqlResult<()> {
+        let changed = self
+            .lock_conn()?
+            .execute(
+                "UPDATE scheduled_query
+                 SET enabled = 0,
+                     production_confirmed = 0,
+                     confirmed_connection_name = NULL,
+                     confirmed_config_fingerprint = NULL,
+                     updated_at = ?1
+                 WHERE id = ?2",
+                params![Utc::now().to_rfc3339(), id],
+            )
+            .map_err(sqlite_err)?;
+        if changed > 0 {
+            self.bump_schedule_revision();
+        }
+        Ok(())
     }
 
     pub fn set_scheduled_query_enabled(&self, id: i64, enabled: bool) -> ZqlResult<ScheduledQueryRecord> {
@@ -2230,6 +2435,7 @@ fn map_backup_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BackupTask> {
         cron: r.get(10)?,
         schedule_zone: r.get(11)?,
         retention_count: r.get(12)?,
+        retention_days: r.get(22)?,
         storage_profile_id: r.get(13)?,
         remote_path: r.get(14)?,
         enabled: int_to_bool(r.get(15)?),

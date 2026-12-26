@@ -53,6 +53,11 @@ pub(crate) fn storage_feature_disabled(
     }))
 }
 
+/// Returns `true` when a storage adapter error explicitly indicates the target file no longer exists.
+pub(crate) fn is_storage_not_found(err: &ZqlError) -> bool {
+    err.status == 404 || matches!(err.code, ErrorCode::NotFound | ErrorCode::ArtifactFileMissing)
+}
+
 #[derive(Clone, Debug)]
 pub struct RemoteFileMeta {
     pub name: String,
@@ -162,8 +167,16 @@ impl LocalBackupStorage {
         } else {
             base.join(candidate)
         };
-        let resolved = std::fs::canonicalize(&candidate)
-            .map_err(|e| ZqlError::bad_request(i18n::format_local_read_backup_failed(e)))?;
+        let resolved = std::fs::canonicalize(&candidate).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ZqlError::not_found(
+                    ErrorCode::ArtifactFileMissing,
+                    i18n::format_local_read_backup_failed(e),
+                )
+            } else {
+                ZqlError::bad_request(i18n::format_local_read_backup_failed(e))
+            }
+        })?;
         if !resolved.starts_with(&base) {
             return Err(ZqlError::forbidden(
                 ErrorCode::StorageConnectionFailed,
@@ -171,6 +184,56 @@ impl LocalBackupStorage {
             ));
         }
         Ok(resolved)
+    }
+
+    fn resolve_for_delete(&self, raw: &str) -> ZqlResult<PathBuf> {
+        let base = std::fs::canonicalize(&self.base_dir)
+            .map_err(|e| ZqlError::internal(i18n::format_local_canonicalize_dir_failed(e)))?;
+        let raw_path = Path::new(raw);
+        if raw_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(ZqlError::forbidden(
+                ErrorCode::StorageConnectionFailed,
+                StorageMsg::LocalPathOutsideDir.text(),
+            ));
+        }
+        let candidate = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            base.join(raw_path)
+        };
+        match std::fs::canonicalize(&candidate) {
+            Ok(resolved) => {
+                if !resolved.starts_with(&base) {
+                    return Err(ZqlError::forbidden(
+                        ErrorCode::StorageConnectionFailed,
+                        StorageMsg::LocalPathOutsideDir.text(),
+                    ));
+                }
+                Ok(resolved)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Verify the parent is inside `base` before reporting NotFound so out-of-scope
+                // paths still return 403 rather than 404.
+                let parent_in_scope = candidate
+                    .parent()
+                    .and_then(|p| std::fs::canonicalize(p).ok())
+                    .is_some_and(|p| p.starts_with(&base));
+                if !parent_in_scope {
+                    return Err(ZqlError::forbidden(
+                        ErrorCode::StorageConnectionFailed,
+                        StorageMsg::LocalPathOutsideDir.text(),
+                    ));
+                }
+                Err(ZqlError::not_found(
+                    ErrorCode::ArtifactFileMissing,
+                    i18n::format_local_delete_failed(e),
+                ))
+            }
+            Err(e) => Err(ZqlError::internal(i18n::format_local_delete_failed(e))),
+        }
     }
 }
 
@@ -235,12 +298,17 @@ impl BackupStorage for LocalBackupStorage {
     }
 
     async fn delete(&self, remote_path: &str) -> ZqlResult<()> {
-        let p = self.resolve_existing(remote_path)?;
-        if p.exists() {
-            tokio::fs::remove_file(p)
-                .await
-                .map_err(|e| ZqlError::internal(i18n::format_local_delete_failed(e)))?;
-        }
+        let p = self.resolve_for_delete(remote_path)?;
+        tokio::fs::remove_file(p).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ZqlError::not_found(
+                    ErrorCode::ArtifactFileMissing,
+                    i18n::format_local_delete_failed(e),
+                )
+            } else {
+                ZqlError::internal(i18n::format_local_delete_failed(e))
+            }
+        })?;
         Ok(())
     }
 
@@ -974,12 +1042,29 @@ impl BackupStorage for SftpBackupStorage {
         let sftp = self.connect().await?;
         Self::with_io_timeout(sftp.remove_file(&resolved))
             .await?
-            .map_err(|e| {
-                ZqlError::new(
+            .map_err(|e| match &e {
+                russh_sftp::client::error::Error::Status(st)
+                    if st.status_code == russh_sftp::protocol::StatusCode::NoSuchFile =>
+                {
+                    ZqlError::not_found(
+                        ErrorCode::ArtifactFileMissing,
+                        i18n::format_sftp_delete_failed(e),
+                    )
+                }
+                russh_sftp::client::error::Error::Status(st)
+                    if st.status_code == russh_sftp::protocol::StatusCode::PermissionDenied =>
+                {
+                    ZqlError::new(
+                        403,
+                        ErrorCode::StorageConnectionFailed,
+                        i18n::format_sftp_delete_failed(e),
+                    )
+                }
+                _ => ZqlError::new(
                     502,
                     ErrorCode::StorageConnectionFailed,
                     i18n::format_sftp_delete_failed(e),
-                )
+                ),
             })
     }
 
@@ -1403,6 +1488,42 @@ fn is_epsv_unsupported_err(err: &suppaftp::FtpError) -> bool {
                     | suppaftp::Status::CommandNotImplemented
                     | suppaftp::Status::NotAvailable
             )
+    )
+}
+
+#[cfg(feature = "storage-ftp")]
+fn classify_ftp_delete_error(err: suppaftp::FtpError) -> ZqlError {
+    if let suppaftp::FtpError::UnexpectedResponse(ref resp) = err
+        && resp.status == suppaftp::Status::FileUnavailable
+    {
+        let body = String::from_utf8_lossy(&resp.body).to_ascii_lowercase();
+        if body.contains("permission")
+            || body.contains("denied")
+            || body.contains("access")
+            || body.contains("forbidden")
+        {
+            return ZqlError::new(
+                403,
+                ErrorCode::StorageConnectionFailed,
+                i18n::format_ftp_delete_failed(err),
+            );
+        }
+        if body.contains("no such file")
+            || body.contains("not found")
+            || body.contains("does not exist")
+            || body.contains("doesn't exist")
+            || body.contains("cannot find")
+        {
+            return ZqlError::not_found(
+                ErrorCode::ArtifactFileMissing,
+                i18n::format_ftp_delete_failed(err),
+            );
+        }
+    }
+    ZqlError::new(
+        502,
+        ErrorCode::StorageConnectionFailed,
+        i18n::format_ftp_delete_failed(err),
     )
 }
 
@@ -1872,13 +1993,7 @@ impl BackupStorage for FtpBackupStorage {
         let mut ftp = self.connect(false).await?;
         Self::with_io_timeout(ftp.rm(&name))
             .await?
-            .map_err(|e| {
-                ZqlError::new(
-                    502,
-                    ErrorCode::StorageConnectionFailed,
-                    i18n::format_ftp_delete_failed(e),
-                )
-            })?;
+            .map_err(classify_ftp_delete_error)?;
         Self::best_effort_quit(&mut ftp).await;
         Ok(())
     }

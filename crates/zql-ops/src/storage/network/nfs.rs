@@ -104,7 +104,14 @@ impl Config {
                 conn,
             };
             for part in self.base.split('/').filter(|s| !s.is_empty()) {
-                let (dir, attr) = session.lookup(part).await?;
+                let (dir, attr) = session.lookup(part).await.map_err(|mut err| {
+                    // Missing configured export subdir is a storage config/mount error,
+                    // never a confirmed missing backup file (404).
+                    if err.status == 404 {
+                        err.status = 502;
+                    }
+                    err
+                })?;
                 if attr.type_ != ftype3::NF3DIR {
                     return Err(failure(400, StorageMsg::NfsBasePathNotDir.text()));
                 }

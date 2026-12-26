@@ -806,13 +806,45 @@ impl Store {
         let conn=self.lock_conn()?;
         conn.execute(
             "UPDATE sql_file_execution SET cancel_requested=1,
-              phase=CASE WHEN status='READY' THEN 'CANCELLED' ELSE phase END,
+              phase=CASE
+                WHEN status='READY' THEN 'CANCELLED'
+                WHEN UPPER(COALESCE(phase, ''))='COMMITTING' THEN phase
+                ELSE phase
+              END,
               finished_at=CASE WHEN status='READY' THEN ?2 ELSE finished_at END,
               status=CASE WHEN status='READY' THEN 'CANCELLED' ELSE status END
               WHERE id=?1 AND status IN ('RUNNING','READY')",
             params![id,Utc::now().to_rfc3339()]
         ).map_err(sqlite_err)?;
         Ok(())
+    }
+
+    /// Update the `phase` of a running SQL file execution (`ROLLING_BACK`, etc.).
+    pub fn update_sql_file_phase(&self, id: i64, phase: &str) -> ZqlResult<bool> {
+        let conn = self.lock_conn()?;
+        let affected = conn
+            .execute(
+                "UPDATE sql_file_execution SET phase = ?2
+                 WHERE id = ?1 AND status = 'RUNNING'",
+                params![id, phase.trim()],
+            )
+            .map_err(sqlite_err)?;
+        Ok(affected == 1)
+    }
+
+    /// Atomically transition a running SQL file execution into `COMMITTING` only when no
+    /// cancellation has been recorded (`cancel_requested = 0`). Returns `false` if cancellation
+    /// won the race so the caller must roll back instead of committing.
+    pub fn mark_sql_file_execution_committing(&self, id: i64) -> ZqlResult<bool> {
+        let conn = self.lock_conn()?;
+        let affected = conn
+            .execute(
+                "UPDATE sql_file_execution SET phase = 'COMMITTING'
+                 WHERE id = ?1 AND status = 'RUNNING' AND cancel_requested = 0",
+                params![id],
+            )
+            .map_err(sqlite_err)?;
+        Ok(affected == 1)
     }
 
     pub fn sql_command_job(&self, id:i64)->ZqlResult<Option<SqlCommandJobRecord>> {

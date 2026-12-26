@@ -223,6 +223,7 @@ impl RoutineInvocationService {
                     &req.name,
                     &history_sql,
                     elapsed_ms,
+                    err.code,
                     &err.message,
                     actor,
                 );
@@ -350,6 +351,7 @@ impl RoutineInvocationService {
                     &req.name,
                     &history_sql,
                     elapsed_ms,
+                    err.code,
                     &err.message,
                     actor,
                 );
@@ -502,6 +504,7 @@ impl RoutineInvocationService {
                     &req.name,
                     &history_sql,
                     elapsed_ms,
+                    err.code,
                     &err.message,
                     actor,
                 );
@@ -551,6 +554,7 @@ impl RoutineInvocationService {
         name: &str,
         history_sql: &str,
         elapsed_ms: u64,
+        error_code: zql_core::ErrorCode,
         error_message: &str,
         actor: &str,
     ) {
@@ -568,7 +572,7 @@ impl RoutineInvocationService {
             action: "OBJECT_INVOKE_FAILED".into(),
             connection_id: Some(connection_id),
             target: Some(format!("connection:{connection_id} {kind:?}:{name}")),
-            detail: Some(error_message.to_string()),
+            detail: Some(format!("elapsedMs={elapsed_ms}, errorCode={error_code:?}")),
             ..Default::default()
         });
     }
