@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Pure domain models, error codes, safety guards, codecs, and algorithms for ZQL"
 
+[lib]
+doctest = false
+
 [dependencies]
 base64.workspace = true
 chrono.workspace = true

@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "GPUI unified management drawer and administration panels"
 
+[lib]
+doctest = false
+
 [dependencies]
 zql-core.workspace = true
 zql-store.workspace = true

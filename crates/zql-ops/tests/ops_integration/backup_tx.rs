@@ -1,21 +1,18 @@
 //! Permanent regression tests for backup, restore, scheduled query, SQL file commit handoff,
-//! connection pool cancellation safety, and locale-neutral audit details
-//! (issues #02, #03, #06, #11, #25, #26, #27, #28).
+//! connection pool cancellation safety, and locale-neutral audit details.
+
+use super::{TestEnv, poll_until, sqlite_conn_req};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
 use tokio_util::sync::CancellationToken;
 use zql_core::i18n::{Locale, contains_cjk};
 use zql_core::{
-    CellValue, ConnectionRequest, DbType, DriverMode, Environment, ErrorCode, ExportFormat,
-    ScriptEofAction, ScriptTransactionMode,
+    CellValue, Environment, ErrorCode, ExportFormat, ScriptEofAction, ScriptTransactionMode,
 };
-use zql_ops::{
-    AppServices, RestoreStartRequest, ScheduledQueryCreateRequest, SqlFileSubmitRequest,
-};
+use zql_ops::{RestoreStartRequest, ScheduledQueryCreateRequest, SqlFileSubmitRequest};
 use zql_store::{
-    AppHome, AuditChainStatus, AuditLogQuery, BackupHistoryRecord, BackupTaskRequest,
-    CryptoService, StorageProfileRequest, Store,
+    AuditChainStatus, AuditLogQuery, BackupHistoryRecord, BackupTaskRequest,
+    StorageProfileRequest,
 };
 
 static RETENTION_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -48,89 +45,6 @@ impl Drop for EnvVarGuard {
                 None => std::env::remove_var(self.key),
             }
         }
-    }
-}
-
-struct TestEnv {
-    root: PathBuf,
-    services: Arc<AppServices>,
-}
-
-impl TestEnv {
-    fn new(prefix: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("zql-fix-{prefix}-{}", uuid::Uuid::new_v4()));
-        let home = AppHome::new(&root);
-        let crypto = Arc::new(CryptoService::new("backup-tx-fixes-test-master-key"));
-        let store = Arc::new(Store::open_with_crypto(home, crypto).expect("open test store"));
-        let services = AppServices::from_store(store);
-        Self { root, services }
-    }
-
-    fn create_sqlite_conn(&self, name: &str, env: Environment, readonly: bool) -> (i64, PathBuf) {
-        let db_path = self.root.join(format!("{name}.db"));
-        let conn = self
-            .services
-            .store
-            .create_connection(&sqlite_req(name, &db_path, env, readonly))
-            .expect("create sqlite connection");
-        (conn.id, db_path)
-    }
-
-    async fn exec(&self, conn_id: i64, sql: &str) {
-        let pooled = self
-            .services
-            .engine
-            .pools
-            .borrow(conn_id)
-            .await
-            .expect("borrow pool");
-        pooled
-            .session()
-            .execute_update(sql, &[], 30, CancellationToken::new())
-            .await
-            .expect("exec sql");
-    }
-
-    async fn query(&self, conn_id: i64, sql: &str) -> Vec<Vec<CellValue>> {
-        let pooled = self
-            .services
-            .engine
-            .pools
-            .borrow(conn_id)
-            .await
-            .expect("borrow pool");
-        pooled
-            .session()
-            .execute_query(sql, &[], 1000, 30, CancellationToken::new())
-            .await
-            .expect("query sql")
-            .rows
-            .into_vec_rows()
-    }
-}
-
-impl Drop for TestEnv {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
-fn sqlite_req(name: &str, path: &Path, env: Environment, readonly: bool) -> ConnectionRequest {
-    ConnectionRequest {
-        name: name.to_string(),
-        db_type: DbType::Sqlite,
-        jdbc_url: format!("jdbc:sqlite:{}", path.display()),
-        username: String::new(),
-        password: None,
-        environment: env,
-        readonly,
-        driver_mode: DriverMode::Auto,
-        group_name: None,
-        tags: None,
-        default_schema: Some("main".to_string()),
-        init_sql: None,
-        description: None,
-        ssh: None,
     }
 }
 
@@ -668,7 +582,7 @@ async fn fix_06_scheduled_query_invalidates_confirmation_on_rename_redirect_or_e
     assert!(task.enabled && task.production_confirmed);
 
     // 1. Harmless metadata edit (description only) must NOT disrupt normal scheduled execution.
-    let mut harmless = sqlite_req("oldname", &path_a, Environment::Prod, false);
+    let mut harmless = sqlite_conn_req("oldname", &path_a, Environment::Prod, false);
     harmless.description = Some("updated note".into());
     env.services
         .engine
@@ -681,7 +595,7 @@ async fn fix_06_scheduled_query_invalidates_confirmation_on_rename_redirect_or_e
     assert_eq!(ok_run.status, "SUCCESS");
 
     // 2. Rename connection -> task is immediately paused & old confirmation cleared; running fails with 409.
-    let renamed = sqlite_req("newname", &path_a, Environment::Prod, false);
+    let renamed = sqlite_conn_req("newname", &path_a, Environment::Prod, false);
     env.services
         .engine
         .update_connection_checked(conn_id, &renamed, "tester")
@@ -728,7 +642,7 @@ async fn fix_06_scheduled_query_invalidates_confirmation_on_rename_redirect_or_e
     );
 
     // 4. Redirecting `jdbc_url` while keeping the same name also pauses and invalidates confirmation.
-    let redirected = sqlite_req("newname", &path_b, Environment::Prod, false);
+    let redirected = sqlite_conn_req("newname", &path_b, Environment::Prod, false);
     env.services
         .engine
         .update_connection_checked(conn_id, &redirected, "tester")
@@ -759,7 +673,7 @@ async fn fix_06_scheduled_query_invalidates_confirmation_on_rename_redirect_or_e
         })
         .unwrap();
     assert!(dev_task.enabled);
-    let promoted = sqlite_req("promote-me", &dev_path, Environment::Prod, false);
+    let promoted = sqlite_conn_req("promote-me", &dev_path, Environment::Prod, false);
     env.services
         .engine
         .update_connection_checked(dev_id, &promoted, "tester")
@@ -806,19 +720,20 @@ async fn fix_11_sql_file_commit_outcome_survives_late_cancel_and_audits_truthful
     let services = env.services.clone();
     let job = tokio::spawn(async move { services.ops.sql_file.execute_file(&req).await.unwrap() });
 
-    // Wait until SQLite enters COMMIT wait (`-journal` exists and phase reaches COMMITTING).
+    // Wait deterministically until SQLite enters COMMIT wait (`-journal` exists and phase reaches COMMITTING).
     let mut journal = db_path.as_os_str().to_os_string();
     journal.push("-journal");
-    for _ in 0..150 {
-        if Path::new(&journal).exists() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(Path::new(&journal).exists());
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-
     let coord = &env.services.ops.coordinator;
+    let entered_commit = poll_until(2000, 5, || async {
+        if !Path::new(&journal).exists() {
+            return false;
+        }
+        let active = coord.active_tasks_for_connection(conn_id).await;
+        active.len() == 1 && active[0].phase.as_deref() == Some("COMMITTING")
+    })
+    .await;
+    assert!(entered_commit, "sql_file should reach COMMITTING phase while journal lock is held");
+
     let active = coord.active_tasks_for_connection(conn_id).await;
     assert_eq!(active.len(), 1);
     assert!(coord.cancel(&active[0].id).await);
@@ -863,7 +778,7 @@ async fn fix_25_pool_wait_cancellation_keeps_waiting_zero() {
     let pools = &env.services.engine.pools;
     let held = pools.borrow(conn_id).await.unwrap();
     let timed_out =
-        tokio::time::timeout(std::time::Duration::from_millis(70), pools.borrow(conn_id)).await;
+        tokio::time::timeout(std::time::Duration::from_millis(25), pools.borrow(conn_id)).await;
     assert!(timed_out.is_err());
     drop(held);
     let overview = pools.overview().await;

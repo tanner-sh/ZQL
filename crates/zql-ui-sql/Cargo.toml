@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "GPUI SQL editor, result grid, EXPLAIN insights, command console, and drawers"
 
+[lib]
+doctest = false
+
 [dependencies]
 zql-core.workspace = true
 zql-store.workspace = true

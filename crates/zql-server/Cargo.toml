@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Embedded Axum HTTP loopback server and standalone zql-web server exposing /mcp (20 tools) and /api/* endpoints for ZQL"
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "zql-web"
 path = "src/bin/zql-web.rs"

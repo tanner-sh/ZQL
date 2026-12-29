@@ -2692,14 +2692,14 @@ mod tests {
             .is_err()
         );
 
-        // DNS failure must Fail-Closed (RFC 2606 .invalid domain)
-        let dns_err = crate::audit::resolve_and_validate_webhook_addrs(
-            "nonexistent-zql-ssrf-test.invalid",
-            443,
-            false,
-        )
-        .await;
-        assert!(dns_err.is_err(), "DNS lookup failure must fail closed");
+        // DNS failure must Fail-Closed (syntactically unresolvable host fails immediately at getaddrinfo without slow upstream DNS timeout)
+        let dns_err = crate::audit::resolve_and_validate_webhook_addrs("invalid host", 443, false)
+            .await
+            .expect_err("DNS lookup failure must fail closed");
+        assert!(
+            dns_err.contains("DNS lookup failed"),
+            "expected DNS lookup failure message, got: {dns_err}"
+        );
 
         // Loopback IP literal rejected under default policy, allowed under allow_private=true
         assert!(

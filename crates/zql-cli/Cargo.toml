@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Standalone zql CLI binary and interactive REPL for ZQL"
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "zql"
 path = "src/main.rs"

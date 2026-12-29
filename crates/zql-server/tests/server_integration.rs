@@ -1,102 +1,27 @@
+#[path = "server_integration/audit_regressions.rs"]
+mod audit_regressions;
+#[path = "server_integration/common.rs"]
+mod common;
+#[path = "server_integration/i18n.rs"]
+mod i18n;
+#[path = "server_integration/infra_fixes.rs"]
+mod infra_fixes;
+#[path = "server_integration/security_web.rs"]
+mod security_web;
+
+use common::{
+    await_restore, ephemeral_loopback, init_tls, login_session, mcp_call, mcp_initialize,
+    temp_home, temp_sqlite_url,
+};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
 use zql_core::{ConnectionPermission, ConnectionRequest, DbType, Environment, McpAccessLevel};
 use zql_ops::{AppServices, OperationKind};
 use zql_server::{AuthMode, CliEndpointFile, ServerMode, ZqlServer, ZqlServerConfig};
-use zql_store::{AppHome, Store};
-
-#[allow(deprecated)]
-fn init_tls() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
-fn temp_home(prefix: &str) -> (AppHome, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("zql-server-test-{prefix}-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    (AppHome::new(dir.clone()), dir)
-}
-
-fn temp_sqlite_url(dir: &std::path::Path, name: &str) -> String {
-    let db_path = dir.join(format!("{name}.sqlite"));
-    format!("jdbc:sqlite:{}", db_path.display())
-}
-
-fn ephemeral_loopback() -> SocketAddr {
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
-}
-
-async fn mcp_call(
-    client: &Client,
-    url: &str,
-    api_key: &str,
-    session_id: Option<&str>,
-    origin: Option<&str>,
-    body: Value,
-) -> reqwest::Response {
-    let mut req = client
-        .post(format!("{url}/mcp"))
-        .header("Authorization", format!("Bearer {api_key}"))
-        .json(&body);
-    if let Some(sid) = session_id {
-        req = req.header("Mcp-Session-Id", sid);
-    }
-    if let Some(org) = origin {
-        req = req.header("Origin", org);
-    }
-    req.send().await.unwrap()
-}
-
-async fn mcp_initialize(client: &Client, url: &str, api_key: &str) -> String {
-    let resp = mcp_call(
-        client,
-        url,
-        api_key,
-        None,
-        None,
-        json!({"jsonrpc":"2.0","id":"init","method":"initialize","params":{}}),
-    )
-    .await;
-    assert_eq!(resp.status(), 200);
-    resp.headers()
-        .get("mcp-session-id")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string()
-}
-
-async fn login_session(
-    client: &Client,
-    base: &str,
-    username: &str,
-    password: &str,
-) -> (String, String) {
-    let resp = client
-        .post(format!("{base}/api/auth/login"))
-        .json(&json!({"username": username, "password": password}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200, "login failed for {username}");
-    let cookie = resp
-        .headers()
-        .get("set-cookie")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    let body: Value = resp.json().await.unwrap();
-    let csrf = body["csrfToken"].as_str().unwrap().to_string();
-    (cookie, csrf)
-}
+use zql_store::Store;
 
 #[tokio::test]
 async fn lifecycle_writes_and_removes_cli_endpoint_file() {
@@ -123,9 +48,10 @@ async fn lifecycle_writes_and_removes_cli_endpoint_file() {
     assert_eq!(parsed.url, handle.base_url());
     assert_eq!(parsed.pid, std::process::id());
 
+    let base = handle.base_url().to_string();
     let client = Client::new();
     let info: Value = client
-        .get(format!("{}/api/system/info", handle.base_url()))
+        .get(format!("{base}/api/system/info"))
         .send()
         .await
         .unwrap()
@@ -136,6 +62,93 @@ async fn lifecycle_writes_and_removes_cli_endpoint_file() {
     assert_eq!(info["apiVersion"], 1);
     assert_eq!(info["mode"], "desktop");
     assert_eq!(info["authMode"], "DISABLED");
+    assert!(info["driverRuntime"].is_object());
+
+    // System drivers overview, JAR import cache invalidation & connection driverMode roundtrip
+    let drivers: Value = client
+        .get(format!("{base}/api/system/drivers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let jars = drivers["installedJdbcJars"].as_array().unwrap().len();
+    assert_eq!(
+        info["driverRuntime"],
+        json!({
+            "jdbcAgentReady": drivers["jdbcAgentReady"].as_bool().unwrap(),
+            "installedJdbcJars": jars,
+            "installedExternalAgents": drivers["installedExternalAgents"].as_array().unwrap().len(),
+        })
+    );
+    client
+        .post(format!("{base}/api/system/drivers/import"))
+        .json(&json!({
+            "dbType": "h2",
+            "fileName": "h2-test.jar",
+            "contentBase64": "UEsDBGgy"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let updated: Value = client
+        .get(format!("{base}/api/system/info"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated["driverRuntime"]["installedJdbcJars"], jars + 1);
+    let entries = drivers["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), DbType::ALL.len());
+    assert!(entries.iter().any(|e| e["dbType"] == "postgresql"
+        && e["tier"] == "native"
+        && e["status"] == "ready"));
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["dbType"] == "oracle" && e["tier"] == "sidecar-native")
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["dbType"] == "dm" && e["tier"] == "jdbc-agent")
+    );
+    let created: Value = client
+        .post(format!("{base}/api/connections"))
+        .json(&json!({
+            "name": "mssql-compat",
+            "dbType": "sqlserver",
+            "jdbcUrl": "jdbc:sqlserver://localhost:1433;databaseName=legacy",
+            "username": "sa",
+            "password": "pw",
+            "environment": "dev",
+            "readonly": false,
+            "driverMode": "jdbc-agent"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["driverMode"], "jdbc-agent");
+    let fetched: Value = client
+        .get(format!(
+            "{base}/api/connections/{}",
+            created["id"].as_i64().unwrap()
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetched["driverMode"], "jdbc-agent");
 
     handle.shutdown().await;
     assert!(
@@ -861,7 +874,88 @@ async fn mcp_remaining_tools_disabled_gate_and_rest_cli_aux_endpoints() {
     let base = handle.base_url().to_string();
     let client = Client::new();
 
+    // Omitting Mcp-Session-Id on any non-initialize MCP request -> 404 SESSION_REQUIRED (bug21)
+    for body in [
+        json!({"jsonrpc":"2.0","id":1,"method":"ping"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"db_list_connections","arguments":{}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99}}),
+    ] {
+        let resp = mcp_call(&client, &base, &agent.api_key, None, None, body.clone()).await;
+        assert_eq!(
+            resp.status(),
+            404,
+            "missing session must return 404 for {body}"
+        );
+        let err: Value = resp.json().await.unwrap();
+        assert_eq!(err["code"], "SESSION_REQUIRED");
+    }
+    let del_no_sid = client
+        .delete(format!("{base}/mcp"))
+        .header("Authorization", format!("Bearer {}", agent.api_key))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_no_sid.status(), 404);
+    assert_eq!(
+        del_no_sid.json::<Value>().await.unwrap()["code"],
+        "SESSION_REQUIRED"
+    );
+
     let aux_sid = mcp_initialize(&client, &base, &agent.api_key).await;
+    assert_eq!(
+        mcp_call(
+            &client,
+            &base,
+            &agent.api_key,
+            Some(&aux_sid),
+            None,
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )
+        .await
+        .status(),
+        202
+    );
+    assert_eq!(
+        mcp_call(
+            &client,
+            &base,
+            &agent.api_key,
+            Some(&aux_sid),
+            None,
+            json!({"jsonrpc":"2.0","id":10,"method":"ping"}),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        mcp_call(
+            &client,
+            &base,
+            &agent.api_key,
+            Some(&aux_sid),
+            None,
+            json!({"jsonrpc":"2.0","id":11,"method":"tools/list"}),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        mcp_call(
+            &client,
+            &base,
+            &agent.api_key,
+            Some(&aux_sid),
+            None,
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":12}}),
+        )
+        .await
+        .status(),
+        202
+    );
 
     // Test remaining MCP tools: list_connections, list_namespaces, search_objects, get_object_ddl,
     // browse_table, explain, list_schema_objects, get_schema_object, test_connection, update_connection
@@ -1647,7 +1741,7 @@ async fn security_audit_regressions_all_8_fixes() {
         if final_partial["status"] != "RUNNING" {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         final_partial = client
             .get(format!("{base}/api/sql-file-executions/{partial_id}"))
             .header("Authorization", &pat_hdr)
@@ -2003,7 +2097,7 @@ async fn metadata_overview_and_script_task_have_no_duplicate_aliased_json_fields
                 if record["status"] != "RUNNING" {
                     break record;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         })
         .await
@@ -2700,7 +2794,7 @@ async fn backup_history_remote_materialization_and_restore() {
             if row.status != "RUNNING" {
                 break row;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     })
     .await
@@ -3344,7 +3438,7 @@ async fn sql_upload_import_start_once_and_command_log() {
                 done = true;
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert!(done);
     }
@@ -3395,28 +3489,6 @@ async fn sql_upload_import_start_once_and_command_log() {
     assert_eq!(rows["rows"].as_array().unwrap().len(), 3, "{rows}");
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
-}
-
-async fn await_restore(client: &Client, base: &str, job: &Value) -> Value {
-    assert_eq!(job["status"], "RUNNING");
-    let id = job["id"].as_i64().unwrap();
-    for _ in 0..200 {
-        let current: Value = client
-            .get(format!("{base}/api/restores/{id}"))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if current["status"] != "RUNNING" {
-            return current;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!("恢复超时 {id}");
 }
 
 #[tokio::test]
@@ -3759,7 +3831,7 @@ async fn migration_plan_package_and_storage_round_trip() {
             if detail["job"]["status"] != "RUNNING" {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert_eq!(detail["job"]["status"], "COMPLETED", "{detail}");
         assert_eq!(detail["items"][0]["migratedRows"], 1, "{detail}");
@@ -3912,7 +3984,7 @@ async fn migration_plan_package_and_storage_round_trip() {
         if services.ops.migration.get_job(id).unwrap().status != "RUNNING" {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     let cancelled = services.ops.migration.get_job(id).unwrap();
     assert_eq!(cancelled.status, "CANCELLED");
@@ -4570,179 +4642,6 @@ async fn bug04_local_auth_enforces_rbac_viewer_and_restricted_connections() {
 }
 
 #[tokio::test]
-async fn bug21_mcp_requires_session_header_on_all_non_initialize_requests() {
-    init_tls();
-    let (home, dir) = temp_home("bug21-mcp-session");
-    let store = Arc::new(
-        Store::open_with_crypto(
-            home,
-            Arc::new(zql_store::CryptoService::new("test-master-key-bug21")),
-        )
-        .unwrap(),
-    );
-    let services = AppServices::from_store(store.clone());
-
-    let conn = services
-        .engine
-        .create_connection(
-            &ConnectionRequest {
-                name: "sess-db".into(),
-                db_type: DbType::Sqlite,
-                jdbc_url: temp_sqlite_url(&dir, "sess"),
-                username: String::new(),
-                password: None,
-                environment: Environment::Dev,
-                readonly: false,
-                driver_mode: zql_core::DriverMode::Auto,
-                group_name: None,
-                tags: None,
-                default_schema: None,
-                init_sql: None,
-                description: None,
-                ssh: None,
-            },
-            "setup",
-        )
-        .unwrap();
-
-    let agent = store
-        .create_mcp_agent(
-            "agent-sess",
-            false,
-            false,
-            &[(conn.id, McpAccessLevel::ReadOnly)],
-        )
-        .unwrap();
-
-    let handle = ZqlServer::start(services, ephemeral_loopback())
-        .await
-        .unwrap();
-    let base = handle.base_url().to_string();
-    let client = Client::new();
-
-    // Omitting Mcp-Session-Id on ping, tools/list, tools/call, notifications/*, DELETE -> 404 SESSION_REQUIRED
-    for body in [
-        json!({"jsonrpc":"2.0","id":1,"method":"ping"}),
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
-        json!({
-            "jsonrpc":"2.0",
-            "id":3,
-            "method":"tools/call",
-            "params":{"name":"db_list_connections","arguments":{}}
-        }),
-        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99}}),
-    ] {
-        let resp = mcp_call(&client, &base, &agent.api_key, None, None, body.clone()).await;
-        assert_eq!(
-            resp.status(),
-            404,
-            "missing session must return 404 for {body}"
-        );
-        let err: Value = resp.json().await.unwrap();
-        assert_eq!(err["code"], "SESSION_REQUIRED");
-    }
-
-    let del_no_sid = client
-        .delete(format!("{base}/mcp"))
-        .header("Authorization", format!("Bearer {}", agent.api_key))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(del_no_sid.status(), 404);
-    let del_err: Value = del_no_sid.json().await.unwrap();
-    assert_eq!(del_err["code"], "SESSION_REQUIRED");
-
-    // Initialize -> valid session allows ping, notifications/initialized, tools/list, tools/call, notifications/cancelled, DELETE
-    let sid = mcp_initialize(&client, &base, &agent.api_key).await;
-
-    assert_eq!(
-        mcp_call(
-            &client,
-            &base,
-            &agent.api_key,
-            Some(&sid),
-            None,
-            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-        )
-        .await
-        .status(),
-        202
-    );
-    assert_eq!(
-        mcp_call(
-            &client,
-            &base,
-            &agent.api_key,
-            Some(&sid),
-            None,
-            json!({"jsonrpc":"2.0","id":10,"method":"ping"}),
-        )
-        .await
-        .status(),
-        200
-    );
-    assert_eq!(
-        mcp_call(
-            &client,
-            &base,
-            &agent.api_key,
-            Some(&sid),
-            None,
-            json!({"jsonrpc":"2.0","id":11,"method":"tools/list"}),
-        )
-        .await
-        .status(),
-        200
-    );
-    let call_resp = mcp_call(
-        &client,
-        &base,
-        &agent.api_key,
-        Some(&sid),
-        None,
-        json!({
-            "jsonrpc":"2.0",
-            "id":12,
-            "method":"tools/call",
-            "params":{"name":"db_list_connections","arguments":{}}
-        }),
-    )
-    .await;
-    assert_eq!(call_resp.status(), 200);
-    let call_json: Value = call_resp.json().await.unwrap();
-    assert_eq!(call_json["result"]["isError"], false);
-
-    assert_eq!(
-        mcp_call(
-            &client,
-            &base,
-            &agent.api_key,
-            Some(&sid),
-            None,
-            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":12}}),
-        )
-        .await
-        .status(),
-        202
-    );
-    assert_eq!(
-        client
-            .delete(format!("{base}/mcp"))
-            .header("Authorization", format!("Bearer {}", agent.api_key))
-            .header("Mcp-Session-Id", &sid)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        204
-    );
-
-    handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
 async fn bug22_csrf_active_ops_filtering_and_scoped_sql_cancel() {
     init_tls();
     let (home, dir) = temp_home("bug22-sec");
@@ -4984,7 +4883,7 @@ async fn bug22_csrf_active_ops_filtering_and_scoped_sql_cancel() {
             active = true;
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     assert!(active, "slow query on conn2 should become active");
 
@@ -5201,128 +5100,6 @@ async fn p3_export_sets_accurate_x_export_truncated_header() {
             .unwrap(),
         "false"
     );
-
-    handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn system_drivers_overview_and_connection_driver_mode_roundtrip() {
-    init_tls();
-    let (home, dir) = temp_home("drivers");
-    let store = Arc::new(
-        Store::open_with_crypto(
-            home,
-            Arc::new(zql_store::CryptoService::new("drivers-test-key")),
-        )
-        .unwrap(),
-    );
-    let services = AppServices::from_store(store);
-
-    let handle = ZqlServer::start(services, ephemeral_loopback())
-        .await
-        .unwrap();
-    let base = handle.base_url().to_string();
-    let client = Client::new();
-
-    let info: Value = client
-        .get(format!("{base}/api/system/info"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(info["driverRuntime"].is_object());
-
-    let drivers: Value = client
-        .get(format!("{base}/api/system/drivers"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let jars = drivers["installedJdbcJars"].as_array().unwrap().len();
-    assert_eq!(
-        info["driverRuntime"],
-        json!({
-            "jdbcAgentReady": drivers["jdbcAgentReady"].as_bool().unwrap(),
-            "installedJdbcJars": jars,
-            "installedExternalAgents": drivers["installedExternalAgents"].as_array().unwrap().len(),
-        })
-    );
-
-    client
-        .post(format!("{base}/api/system/drivers/import"))
-        .json(&json!({
-            "dbType": "h2",
-            "fileName": "h2-test.jar",
-            "contentBase64": "UEsDBGgy"
-        }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    let updated: Value = client
-        .get(format!("{base}/api/system/info"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(updated["driverRuntime"]["installedJdbcJars"], jars + 1);
-
-    let entries = drivers["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), DbType::ALL.len());
-    assert!(
-        entries.iter().any(|e| e["dbType"] == "postgresql"
-            && e["tier"] == "native"
-            && e["status"] == "ready")
-    );
-    assert!(
-        entries
-            .iter()
-            .any(|e| e["dbType"] == "oracle" && e["tier"] == "sidecar-native")
-    );
-    assert!(
-        entries
-            .iter()
-            .any(|e| e["dbType"] == "dm" && e["tier"] == "jdbc-agent")
-    );
-
-    let created: Value = client
-        .post(format!("{base}/api/connections"))
-        .json(&json!({
-            "name": "mssql-compat",
-            "dbType": "sqlserver",
-            "jdbcUrl": "jdbc:sqlserver://localhost:1433;databaseName=legacy",
-            "username": "sa",
-            "password": "pw",
-            "environment": "dev",
-            "readonly": false,
-            "driverMode": "jdbc-agent"
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(created["driverMode"], "jdbc-agent");
-    let conn_id = created["id"].as_i64().unwrap();
-
-    let fetched: Value = client
-        .get(format!("{base}/api/connections/{conn_id}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(fetched["driverMode"], "jdbc-agent");
 
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

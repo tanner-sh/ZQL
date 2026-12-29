@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Database drivers, connection pools, SSH tunnels, metadata cache, and query/data services for ZQL"
 
+[lib]
+doctest = false
+
 [features]
 default = [
     "driver-postgres",

@@ -1,142 +1,15 @@
-//! Permanent regression tests for server, MCP, script counting, and Web UI fixes
-//! (#11 HTTP SQL file late cancel, #14 MCP cursor after clipping, #15 MCP text char budget,
-//! #24 script statement counts, #31 Web UI stale-response & truncation guards).
-
+use super::common::{
+    TestEnv, ephemeral_loopback, loopback_client, mcp_call_with_lang as mcp_call, mcp_initialize,
+};
 use reqwest::Client;
 use serde_json::{Value, json};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use zql_core::i18n::{Locale, contains_cjk};
-use zql_core::{CellValue, ConnectionRequest, DbType, Environment, McpAccessLevel};
-use zql_ops::AppServices;
+use zql_core::{CellValue, McpAccessLevel};
 use zql_server::ZqlServer;
-use zql_store::{AppHome, AuditLogQuery, CryptoService, Store};
-
-fn loopback_client() -> Client {
-    #[allow(deprecated)]
-    let provider = rustls::crypto::ring::default_provider();
-    let _ = provider.install_default();
-    Client::builder().no_proxy().build().unwrap()
-}
-
-fn ephemeral_loopback() -> SocketAddr {
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
-}
-
-struct TestEnv {
-    root: PathBuf,
-    services: Arc<AppServices>,
-}
-
-impl TestEnv {
-    fn new(prefix: &str) -> Self {
-        let root =
-            std::env::temp_dir().join(format!("zql-srv-fix-{prefix}-{}", uuid::Uuid::new_v4()));
-        let home = AppHome::new(&root);
-        let crypto = Arc::new(CryptoService::new("server-infra-fix-test-master-key"));
-        let store = Arc::new(Store::open_with_crypto(home, crypto).expect("open test store"));
-        let services = AppServices::from_store(store);
-        Self { root, services }
-    }
-
-    fn create_sqlite_conn(&self, name: &str) -> (i64, PathBuf) {
-        let db_path = self.root.join(format!("{name}.db"));
-        let conn = self
-            .services
-            .store
-            .create_connection(&ConnectionRequest {
-                name: name.to_string(),
-                db_type: DbType::Sqlite,
-                jdbc_url: format!("jdbc:sqlite:{}", db_path.display()),
-                username: String::new(),
-                password: None,
-                environment: Environment::Dev,
-                readonly: false,
-                driver_mode: zql_core::DriverMode::Auto,
-                group_name: None,
-                tags: None,
-                default_schema: Some("main".to_string()),
-                init_sql: None,
-                description: None,
-                ssh: None,
-            })
-            .expect("create sqlite connection");
-        (conn.id, db_path)
-    }
-
-    async fn exec(&self, conn_id: i64, sql: &str) {
-        let pooled = self.services.engine.pools.borrow(conn_id).await.unwrap();
-        pooled
-            .session()
-            .execute_update(sql, &[], 30, CancellationToken::new())
-            .await
-            .unwrap();
-    }
-
-    async fn query(&self, conn_id: i64, sql: &str) -> Vec<Vec<CellValue>> {
-        let pooled = self.services.engine.pools.borrow(conn_id).await.unwrap();
-        pooled
-            .session()
-            .execute_query(sql, &[], 1000, 30, CancellationToken::new())
-            .await
-            .unwrap()
-            .rows
-            .into_vec_rows()
-    }
-}
-
-impl Drop for TestEnv {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
-async fn mcp_call(
-    client: &Client,
-    base: &str,
-    api_key: &str,
-    session_id: Option<&str>,
-    lang: Option<&str>,
-    body: Value,
-) -> reqwest::Response {
-    let mut req = client
-        .post(format!("{base}/mcp"))
-        .header("Authorization", format!("Bearer {api_key}"))
-        .json(&body);
-    if let Some(sid) = session_id {
-        req = req.header("Mcp-Session-Id", sid);
-    }
-    if let Some(l) = lang {
-        req = req.header("X-Zql-Lang", l);
-    }
-    req.send().await.unwrap()
-}
-
-async fn mcp_initialize(client: &Client, base: &str, api_key: &str) -> String {
-    let resp = mcp_call(
-        client,
-        base,
-        api_key,
-        None,
-        None,
-        json!({"jsonrpc":"2.0","id":"init","method":"initialize","params":{}}),
-    )
-    .await;
-    assert_eq!(resp.status(), 200);
-    resp.headers()
-        .get("mcp-session-id")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string()
-}
-
-// ---------------------------------------------------------------------------
-// #11: HTTP SQL file & background script late cancel during COMMIT
-// ---------------------------------------------------------------------------
+use zql_store::AuditLogQuery;
 
 #[tokio::test]
 async fn fix_11_http_sql_file_late_cancel_during_commit_preserves_committed_success_and_audit() {
@@ -200,7 +73,7 @@ async fn fix_11_http_sql_file_late_cancel_during_commit_preserves_committed_succ
             entered_committing = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(
         entered_committing,
@@ -238,7 +111,7 @@ async fn fix_11_http_sql_file_late_cancel_during_commit_preserves_committed_succ
         if !matches!(final_rec["status"].as_str(), Some("RUNNING" | "READY")) {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     handle.shutdown().await;
 
@@ -323,7 +196,7 @@ async fn fix_11_http_background_script_late_cancel_during_commit_preserves_succe
             entered_committing = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(
         entered_committing,
@@ -356,7 +229,7 @@ async fn fix_11_http_background_script_late_cancel_during_commit_preserves_succe
         if !matches!(final_rec["status"].as_str(), Some("RUNNING" | "READY")) {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     handle.shutdown().await;
 
@@ -856,7 +729,7 @@ async fn fix_24_script_counts_distinguish_failed_and_unexecuted_across_modes() {
         if stop_final["status"] != "RUNNING" {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
         stop_final = client
             .get(format!("{url}/{stop_id}"))
             .send()
@@ -939,7 +812,7 @@ async fn fix_24_script_counts_distinguish_failed_and_unexecuted_across_modes() {
         if cont_final["status"] != "RUNNING" {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
         cont_final = client
             .get(format!("{url}/{cont_id}"))
             .send()
@@ -981,7 +854,7 @@ async fn fix_24_script_counts_distinguish_failed_and_unexecuted_across_modes() {
         if tx_final["status"] != "RUNNING" {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
         tx_final = client
             .get(format!("{url}/{tx_id}"))
             .send()

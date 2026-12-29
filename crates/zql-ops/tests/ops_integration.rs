@@ -1,9 +1,15 @@
 //! End-to-end live SQLite integration tests for all 9 operational domains in `zql-ops`.
 
+#[path = "ops_integration/backup_tx.rs"]
+mod backup_tx;
 #[path = "ops_integration/data_safety.rs"]
 mod data_safety;
+#[path = "ops_integration/network_storage.rs"]
+mod network_storage;
 #[path = "ops_integration/runtime_regressions.rs"]
 mod runtime_regressions;
+#[path = "ops_integration/transfer_migration.rs"]
+mod transfer_migration;
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -25,6 +31,47 @@ use zql_ops::{
 };
 use zql_store::{AppHome, AuditLogQuery, BackupTaskRequest, CryptoService, Store};
 
+pub(crate) fn sqlite_conn_req(
+    name: &str,
+    path: &std::path::Path,
+    env: Environment,
+    readonly: bool,
+) -> ConnectionRequest {
+    ConnectionRequest {
+        name: name.to_string(),
+        db_type: DbType::Sqlite,
+        jdbc_url: format!("jdbc:sqlite:{}", path.display()),
+        username: String::new(),
+        password: None,
+        environment: env,
+        readonly,
+        driver_mode: zql_core::DriverMode::Auto,
+        group_name: None,
+        tags: None,
+        default_schema: Some("main".to_string()),
+        init_sql: None,
+        description: None,
+        ssh: None,
+    }
+}
+
+pub(crate) async fn poll_until<F, Fut>(timeout_ms: u64, step_ms: u64, mut cond: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        if cond().await {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(step_ms)).await;
+    }
+}
+
 struct TestEnv {
     root: PathBuf,
     services: Arc<AppServices>,
@@ -45,27 +92,16 @@ impl TestEnv {
         let conn = self
             .services
             .store
-            .create_connection(&ConnectionRequest {
-                name: name.to_string(),
-                db_type: DbType::Sqlite,
-                jdbc_url: format!("jdbc:sqlite:{}", db_path.display()),
-                username: String::new(),
-                password: None,
-                environment: env,
-                readonly,
-                driver_mode: zql_core::DriverMode::Auto,
-                group_name: None,
-                tags: None,
-                default_schema: Some("main".to_string()),
-                init_sql: None,
-                description: None,
-                ssh: None,
-            })
+            .create_connection(&sqlite_conn_req(name, &db_path, env, readonly))
             .expect("create sqlite connection");
         (conn.id, db_path)
     }
 
     async fn exec(&self, conn_id: i64, sql: &str) {
+        self.exec_result(conn_id, sql).await.expect("exec sql");
+    }
+
+    async fn exec_result(&self, conn_id: i64, sql: &str) -> zql_core::ZqlResult<i64> {
         let pooled = self
             .services
             .engine
@@ -77,7 +113,6 @@ impl TestEnv {
             .session()
             .execute_update(sql, &[], 30, CancellationToken::new())
             .await
-            .expect("exec sql");
     }
 
     async fn query(&self, conn_id: i64, sql: &str) -> Vec<Vec<CellValue>> {
@@ -90,7 +125,7 @@ impl TestEnv {
             .expect("borrow pool");
         pooled
             .session()
-            .execute_query(sql, &[], 1000, 30, CancellationToken::new())
+            .execute_query(sql, &[], 5000, 30, CancellationToken::new())
             .await
             .expect("query sql")
             .rows

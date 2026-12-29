@@ -1,15 +1,11 @@
-//! End-to-end security & MyDataDev regression tests for Wave 3 (`zql-server`).
-//!
-//! Covers all 4 P0s (P0-01..P0-04), all P1s (P1-1, P1-2, P1-4/P-01), all P2s (P1-3/P2-5, P1-5,
-//! P2-1, P2-3, P2-4, P2-7), MyDataDev regressions (R-11, R-17, R-18, R-19, R-20, P-04, P-10, P-11),
-//! and deep-dive hardening fixes.
-
+use super::common::{
+    ephemeral_loopback, init_tls, login_session, mcp_call as common_mcp_call,
+    mcp_initialize as mcp_init, sqlite_conn_req, temp_home, temp_sqlite_url,
+};
 use base64::Engine as _;
 use chrono::Utc;
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
-use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,74 +20,8 @@ use zql_server::{
     sweep_due_schedules,
 };
 use zql_store::{
-    AppHome, BackupTaskRequest, CryptoService, RestoreJobRecord, StorageProfileRequest, Store,
+    BackupTaskRequest, CryptoService, RestoreJobRecord, StorageProfileRequest, Store,
 };
-
-fn init_tls() {
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
-fn temp_home(prefix: &str) -> (AppHome, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("zql-w3-audit-{prefix}-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    (AppHome::new(dir.clone()), dir)
-}
-
-fn temp_sqlite_url(dir: &std::path::Path, name: &str) -> String {
-    format!("jdbc:sqlite:{}", dir.join(format!("{name}.db")).display())
-}
-
-fn ephemeral_loopback() -> SocketAddr {
-    "127.0.0.1:0".parse().unwrap()
-}
-
-fn sqlite_conn_req(name: &str, url: String, env: Environment, readonly: bool) -> ConnectionRequest {
-    ConnectionRequest {
-        name: name.to_string(),
-        db_type: DbType::Sqlite,
-        jdbc_url: url,
-        username: String::new(),
-        password: None,
-        environment: env,
-        readonly,
-        driver_mode: DriverMode::Auto,
-        group_name: None,
-        tags: None,
-        default_schema: None,
-        init_sql: None,
-        description: None,
-        ssh: None,
-    }
-}
-
-async fn login_session(
-    client: &Client,
-    base: &str,
-    username: &str,
-    password: &str,
-) -> (String, String) {
-    let resp = client
-        .post(format!("{base}/api/auth/login"))
-        .json(&json!({ "username": username, "password": password }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let cookie = resp
-        .headers()
-        .get("set-cookie")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    let body: Value = resp.json().await.unwrap();
-    let csrf = body["csrfToken"].as_str().unwrap().to_string();
-    (cookie, csrf)
-}
 
 async fn mcp_call(
     client: &Client,
@@ -100,32 +30,7 @@ async fn mcp_call(
     session_id: Option<&str>,
     body: Value,
 ) -> reqwest::Response {
-    let mut req = client
-        .post(format!("{base}/mcp"))
-        .header("Authorization", format!("Bearer {api_key}"))
-        .header("Content-Type", "application/json");
-    if let Some(sid) = session_id {
-        req = req.header("Mcp-Session-Id", sid);
-    }
-    req.json(&body).send().await.unwrap()
-}
-
-async fn mcp_init(client: &Client, base: &str, api_key: &str) -> String {
-    let resp = mcp_call(
-        client,
-        base,
-        api_key,
-        None,
-        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    resp.headers()
-        .get("mcp-session-id")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string()
+    common_mcp_call(client, base, api_key, session_id, None, body).await
 }
 
 #[tokio::test]
@@ -2011,7 +1916,7 @@ async fn p1_5_p2_1_p2_3_p2_7_auth_enumeration_web_headers_jdbc_redaction_schema_
         "leaked query password: {list_str}"
     );
     assert!(
-        list_str.contains("dev-sql.db"),
+        list_str.contains("dev-sql.sqlite"),
         "clean sqlite URL must be preserved"
     );
 
@@ -2093,8 +1998,8 @@ async fn p1_5_p2_1_p2_3_p2_7_auth_enumeration_web_headers_jdbc_redaction_schema_
     assert_eq!(start_bad.status(), StatusCode::ACCEPTED);
     // Poll until finished -> must fail because activate_namespace("nonexistent_ns") fails on SQLite
     let mut final_status = String::new();
-    for _ in 0..30 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    for _ in 0..300 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
         let st: Value = client
             .get(format!("{base}/api/sql-file-executions/{bad_file_id}"))
             .header("Cookie", &admin_cookie)
@@ -2143,8 +2048,8 @@ async fn p1_5_p2_1_p2_3_p2_7_auth_enumeration_web_headers_jdbc_redaction_schema_
         StatusCode::ACCEPTED
     );
     let mut ok_job_val = Value::Null;
-    for _ in 0..30 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    for _ in 0..300 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
         let st: Value = client
             .get(format!("{base}/api/sql-file-executions/{ok_file_id}"))
             .header("Cookie", &admin_cookie)
@@ -2435,8 +2340,8 @@ async fn p2_4_p2_5_r11_mcp_protocol_sse_cap_and_connection_busy_guard() {
     drop(sse2);
     // Allow server to observe closed TCP connections and release semaphore permits
     let mut recovered = false;
-    for _ in 0..30 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    for _ in 0..300 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
         let probe = client
             .get(format!("{base}/api/restores/operations/stream"))
             .send()

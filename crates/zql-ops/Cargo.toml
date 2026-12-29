@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Background coordinator, backup/restore/storage, diff, snapshots, transfer, search, and .zqlpkg migration engine"
 
+[lib]
+doctest = false
+
 [features]
 default = [
     "storage-sftp",

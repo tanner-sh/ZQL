@@ -110,6 +110,71 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 [patch.crates-io]
 tiberius = { path = "patches/tiberius" }
 
+# 开发与测试配置：为高频密码学（Argon2 / PBKDF2 21万次迭代 / SHA-256 / AES-GCM）与压缩热点依赖开启 O3，
+# 避免 `cargo test` 在 debug 未优化模式下浪费数十秒在密码学与压缩计算上，同时保持本仓 crate 编译速度不变。
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.pbkdf2]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.hmac]
+opt-level = 3
+
+[profile.dev.package.digest]
+opt-level = 3
+
+[profile.dev.package.block-buffer]
+opt-level = 3
+
+[profile.dev.package.crypto-common]
+opt-level = 3
+
+[profile.dev.package.generic-array]
+opt-level = 3
+
+[profile.dev.package.hybrid-array]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.cipher]
+opt-level = 3
+
+[profile.dev.package.aead]
+opt-level = 3
+
+[profile.dev.package.ctr]
+opt-level = 3
+
+[profile.dev.package.ghash]
+opt-level = 3
+
+[profile.dev.package.polyval]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.ring]
+opt-level = 3
+
 # 分层发行配置：
 # - 全局默认 opt-level = "z" 优先收敛二进制体量与冷启动耗时（含 I/O 主导的 zql-server Axum 路由层，避免 -O3 泛型内联膨胀）
 # - 含大量控制流与编排逻辑的 sqlparser / zql-engine / zql-ops 采用 opt-level = "s" 兼顾体积与执行效率

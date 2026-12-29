@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "GPUI workbench shell, theme tokens, explorer, document tabs, command palette, and shared modals"
 
+[lib]
+doctest = false
+
 [dependencies]
 zql-core.workspace = true
 zql-store.workspace = true

@@ -567,7 +567,11 @@ mod tests {
     fn test_store() -> (Store, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("zql-ui-mgmt-rt-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let store = Store::open(AppHome::new(&dir)).expect("open store");
+        let store = Store::open_with_crypto(
+            AppHome::new(&dir),
+            std::sync::Arc::new(zql_store::CryptoService::new("ui-mgmt-rt-test-key")),
+        )
+        .expect("open store");
         (store, dir)
     }
 

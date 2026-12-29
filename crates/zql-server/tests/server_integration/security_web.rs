@@ -1,98 +1,19 @@
+use super::common::{
+    ephemeral_loopback, init_tls, login_session, login_with_headers, sqlite_conn_req, temp_home,
+    temp_sqlite_url,
+};
 use reqwest::Client;
 use serde_json::{Value, json};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
-use uuid::Uuid;
-use zql_core::{ConnectionPermission, ConnectionRequest, DbType, Environment, McpAccessLevel};
+use zql_core::{ConnectionPermission, Environment, McpAccessLevel};
 use zql_ops::{AppServices, OperationKind};
 use zql_server::{
     AuthMode, LoginRateLimiter, ServerMode, TrustedProxies, ZqlServer, ZqlServerConfig,
     ZqlServerOptions, bootstrap_initial_admin,
 };
-use zql_store::{AppHome, CryptoService, Store};
-
-#[allow(deprecated)]
-fn init_tls() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
-fn temp_home(prefix: &str) -> (AppHome, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("zql-w3-{prefix}-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    (AppHome::new(dir.clone()), dir)
-}
-
-fn temp_sqlite_url(dir: &std::path::Path, name: &str) -> String {
-    format!(
-        "jdbc:sqlite:{}",
-        dir.join(format!("{name}.sqlite")).display()
-    )
-}
-
-fn ephemeral_loopback() -> SocketAddr {
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
-}
-
-fn sqlite_conn_req(name: &str, url: String, env: Environment, readonly: bool) -> ConnectionRequest {
-    ConnectionRequest {
-        name: name.into(),
-        db_type: DbType::Sqlite,
-        jdbc_url: url,
-        username: String::new(),
-        password: None,
-        environment: env,
-        readonly,
-        driver_mode: zql_core::DriverMode::Auto,
-        group_name: None,
-        tags: None,
-        default_schema: None,
-        init_sql: None,
-        description: None,
-        ssh: None,
-    }
-}
-
-async fn login_with_headers(
-    client: &Client,
-    base: &str,
-    username: &str,
-    password: &str,
-    extra_headers: &[(&str, &str)],
-) -> reqwest::Response {
-    let mut req = client
-        .post(format!("{base}/api/auth/login"))
-        .json(&json!({"username": username, "password": password}));
-    for (k, v) in extra_headers {
-        req = req.header(*k, *v);
-    }
-    req.send().await.unwrap()
-}
-
-async fn login_session(
-    client: &Client,
-    base: &str,
-    username: &str,
-    password: &str,
-) -> (String, String) {
-    let resp = login_with_headers(client, base, username, password, &[]).await;
-    assert_eq!(resp.status(), 200, "login failed for {username}");
-    let cookie = resp
-        .headers()
-        .get("set-cookie")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    let body: Value = resp.json().await.unwrap();
-    let csrf = body["csrfToken"].as_str().unwrap().to_string();
-    (cookie, csrf)
-}
+use zql_store::{CryptoService, Store};
 
 async fn mcp_call(
     client: &Client,
@@ -1118,7 +1039,7 @@ async fn new_endpoints_archive_commands_metadata_split_pool_resize_utf16_sql_and
             assert!(st["transaction"]["commitCount"].as_i64().unwrap() >= 1);
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
     // 6. Data transfer two-stage prepare -> READY task
@@ -1204,7 +1125,7 @@ async fn sse_hardening_backup_restore_permission_timeout_dedup_and_shutdown() {
                 auth_mode: AuthMode::Local,
                 write_cli_endpoint: false,
             },
-            sse_max_duration: Some(Duration::from_millis(250)),
+            sse_max_duration: Some(Duration::from_millis(120)),
             ..Default::default()
         },
     )

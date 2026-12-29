@@ -1,95 +1,22 @@
-//! Integration tests for request-level locale middleware, concurrency isolation,
-//! `Accept-Language` resolution, MCP protocol contracts, audit chain stability,
-//! embedded Web UI trilingual delivery, and `zql-web` `--lang`/`ZQL_LANG` CLI.
-
+use super::common::{
+    ephemeral_loopback, init_tls, login_session, sqlite_conn_req, temp_home, temp_sqlite_url,
+};
 use axum::routing::get;
 use axum::{Router, middleware};
 use reqwest::Client;
 use serde_json::{Value, json};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
-use uuid::Uuid;
 use zql_core::i18n::{Locale, contains_cjk, current_locale};
-use zql_core::{ConnectionRequest, DbType, Environment, McpAccessLevel};
+use zql_core::{Environment, McpAccessLevel};
 use zql_ops::AppServices;
 use zql_server::i18n::api::ApiMsg;
 use zql_server::i18n::auth::AuthMsg;
 use zql_server::i18n::mcp::McpMsg;
 use zql_server::i18n::web::WebMsg;
 use zql_server::{AuthMode, ServerMode, ServerState, ZqlServer, ZqlServerConfig, ZqlServerOptions};
-use zql_store::{AppHome, AuditChainStatus, AuditLogQuery, CryptoService, Store};
-
-#[allow(deprecated)]
-fn init_tls() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
-fn temp_home(prefix: &str) -> (AppHome, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("zql-i18n-{prefix}-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    (AppHome::new(dir.clone()), dir)
-}
-
-fn temp_sqlite_url(dir: &std::path::Path, name: &str) -> String {
-    format!(
-        "jdbc:sqlite:{}",
-        dir.join(format!("{name}.sqlite")).display()
-    )
-}
-
-fn ephemeral_loopback() -> SocketAddr {
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
-}
-
-fn sqlite_conn_req(name: &str, url: String, env: Environment, readonly: bool) -> ConnectionRequest {
-    ConnectionRequest {
-        name: name.into(),
-        db_type: DbType::Sqlite,
-        jdbc_url: url,
-        username: String::new(),
-        password: None,
-        environment: env,
-        readonly,
-        driver_mode: zql_core::DriverMode::Auto,
-        group_name: None,
-        tags: None,
-        default_schema: None,
-        init_sql: None,
-        description: None,
-        ssh: None,
-    }
-}
-
-async fn login_session(
-    client: &Client,
-    base: &str,
-    username: &str,
-    password: &str,
-) -> (String, String) {
-    let resp = client
-        .post(format!("{base}/api/auth/login"))
-        .json(&json!({"username": username, "password": password}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200, "login failed for {username}");
-    let cookie = resp
-        .headers()
-        .get("set-cookie")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    let body: Value = resp.json().await.unwrap();
-    let csrf = body["csrfToken"].as_str().unwrap().to_string();
-    (cookie, csrf)
-}
+use zql_store::{AuditChainStatus, AuditLogQuery, CryptoService, Store};
 
 /// 1. Concurrent requests across `.await` boundaries on a single-threaded Tokio runtime
 ///    must strictly keep their own `X-Zql-Lang` without any crosstalk.

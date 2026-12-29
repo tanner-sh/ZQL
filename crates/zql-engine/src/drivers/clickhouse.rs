@@ -1106,6 +1106,10 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
         let captured_bg = captured.clone();
+        let slow_seen = std::sync::Arc::new(tokio::sync::Notify::new());
+        let slow_seen_bg = slow_seen.clone();
+        let kill_seen = std::sync::Arc::new(tokio::sync::Notify::new());
+        let kill_seen_bg = kill_seen.clone();
 
         let server = tokio::spawn(async move {
             loop {
@@ -1113,17 +1117,51 @@ mod tests {
                     break;
                 };
                 let cap = captured_bg.clone();
+                let slow_notify = slow_seen_bg.clone();
+                let kill_notify = kill_seen_bg.clone();
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
-                    let n = socket.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let mut raw = Vec::with_capacity(1024);
+                    let mut tmp = [0u8; 1024];
+                    let mut expected_total: Option<usize> = None;
+                    while let Ok(n) = socket.read(&mut tmp).await {
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if expected_total.is_none()
+                            && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let body_start = hdr_end + 4;
+                            let hdr = String::from_utf8_lossy(&raw[..hdr_end]);
+                            let content_len = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(body_start + content_len);
+                        }
+                        if let Some(total) = expected_total
+                            && raw.len() >= total
+                        {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw).to_string();
                     cap.lock().await.push(req.clone());
                     if req.contains("SELECT sleep(10)") {
+                        slow_notify.notify_one();
                         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                         let _ = socket
                             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
                             .await;
                     } else {
+                        if req.contains("KILL QUERY WHERE query_id = 'zql_") {
+                            kill_notify.notify_one();
+                        }
                         let _ = socket
                             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n1\n")
                             .await;
@@ -1149,7 +1187,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let cancel_bg = cancel.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            slow_seen.notified().await;
             cancel_bg.cancel();
         });
         let err = sess
@@ -1158,8 +1196,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::SqlCancelled);
 
-        // Give the background KILL QUERY request a brief window to arrive
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        // Wait deterministically for the background KILL QUERY request to arrive
+        tokio::time::timeout(std::time::Duration::from_secs(2), kill_seen.notified())
+            .await
+            .expect("KILL QUERY should arrive promptly after cancel");
         server.abort();
 
         let reqs = captured.lock().await;

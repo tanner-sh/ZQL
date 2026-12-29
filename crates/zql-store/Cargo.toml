@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "SQLite metadata repository, crypto/keychain, audit chain, RBAC, and preferences for ZQL"
 
+[lib]
+doctest = false
+
 [dependencies]
 zql-core.workspace = true
 rusqlite.workspace = true

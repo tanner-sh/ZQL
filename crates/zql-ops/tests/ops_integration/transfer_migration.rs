@@ -1,11 +1,9 @@
-//! Permanent regression tests for transfer, migration, and data diff fixes
-//! covering review items #01, #05, #08, #13, #16, #17, #18 (transfer), #19, #21, #22, #23, and #30.
+//! Permanent regression tests for transfer, migration, package bounds, and data diff.
 
-use std::path::PathBuf;
+use super::{TestEnv, poll_until, sqlite_conn_req};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio_util::sync::CancellationToken;
 use zql_core::{
     CellValue, ConnectionRequest, DbType, DriverMode, Environment, ErrorCode, ImportConflictMode,
 };
@@ -13,126 +11,14 @@ use zql_ops::migration::package::{
     MAX_PART_BYTES, MAX_PART_ROWS, MAX_ZQLB_CELL_BYTES, MAX_ZQLB_COLUMNS,
 };
 use zql_ops::{
-    AppServices, DataDiffRequest, DataTransferRequest, DirectMigrationRequest,
-    ExportArtifactRequest, ImportArtifactRequest, MigrationAssessRequest, MigrationConflictMode,
-    MigrationOptions, PackageSchema, RowDigestAccumulator, VerificationLevel, ZqlPackageReader,
-    ZqlPackageWriter, ZqlbCell, ZqlbPartWriter,
+    DataDiffRequest, DataTransferRequest, DirectMigrationRequest, ExportArtifactRequest,
+    ImportArtifactRequest, MigrationAssessRequest, MigrationConflictMode, MigrationOptions,
+    PackageSchema, RowDigestAccumulator, VerificationLevel, ZqlPackageReader, ZqlPackageWriter,
+    ZqlbCell, ZqlbPartWriter,
 };
-use zql_store::{AppHome, CryptoService, Store};
 
-struct TestEnv {
-    root: PathBuf,
-    services: Arc<AppServices>,
-}
-
-impl TestEnv {
-    fn new(prefix: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "zql-transfer-mig-fix-{prefix}-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let home = AppHome::new(&root);
-        let crypto = Arc::new(CryptoService::new("transfer-migration-fix-test-key"));
-        let store = Arc::new(Store::open_with_crypto(home, crypto).expect("open test store"));
-        let services = AppServices::from_store(store);
-        Self { root, services }
-    }
-
-    fn create_sqlite_conn(&self, name: &str, env: Environment, readonly: bool) -> (i64, PathBuf) {
-        let db_path = self.root.join(format!("{name}.db"));
-        let conn = self
-            .services
-            .store
-            .create_connection(&ConnectionRequest {
-                name: name.to_string(),
-                db_type: DbType::Sqlite,
-                jdbc_url: format!("jdbc:sqlite:{}", db_path.display()),
-                username: String::new(),
-                password: None,
-                environment: env,
-                readonly,
-                driver_mode: DriverMode::Auto,
-                group_name: None,
-                tags: None,
-                default_schema: Some("main".to_string()),
-                init_sql: None,
-                description: None,
-                ssh: None,
-            })
-            .expect("create sqlite connection");
-        (conn.id, db_path)
-    }
-
-    async fn exec(&self, conn_id: i64, sql: &str) {
-        let pooled = self
-            .services
-            .engine
-            .pools
-            .borrow(conn_id)
-            .await
-            .expect("borrow pool");
-        pooled
-            .session()
-            .execute_update(sql, &[], 30, CancellationToken::new())
-            .await
-            .expect("exec sql");
-    }
-
-    async fn exec_result(&self, conn_id: i64, sql: &str) -> zql_core::ZqlResult<i64> {
-        let pooled = self
-            .services
-            .engine
-            .pools
-            .borrow(conn_id)
-            .await
-            .expect("borrow pool");
-        pooled
-            .session()
-            .execute_update(sql, &[], 30, CancellationToken::new())
-            .await
-    }
-
-    async fn query(&self, conn_id: i64, sql: &str) -> Vec<Vec<CellValue>> {
-        let pooled = self
-            .services
-            .engine
-            .pools
-            .borrow(conn_id)
-            .await
-            .expect("borrow pool");
-        pooled
-            .session()
-            .execute_query(sql, &[], 5000, 30, CancellationToken::new())
-            .await
-            .expect("query sql")
-            .rows
-            .into_vec_rows()
-    }
-}
-
-impl Drop for TestEnv {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
-fn sqlite_conn_req(name: &str, path: &std::path::Path) -> ConnectionRequest {
-    ConnectionRequest {
-        name: name.into(),
-        db_type: DbType::Sqlite,
-        jdbc_url: format!("jdbc:sqlite:{}", path.display()),
-        username: String::new(),
-        password: None,
-        environment: Environment::Dev,
-        readonly: false,
-        driver_mode: DriverMode::Auto,
-        group_name: None,
-        tags: None,
-        default_schema: Some("main".to_string()),
-        init_sql: None,
-        description: None,
-        ssh: None,
-    }
+fn sqlite_dev_req(name: &str, path: &std::path::Path) -> ConnectionRequest {
+    sqlite_conn_req(name, path, Environment::Dev, false)
 }
 
 fn transfer_req(src: i64, dst: i64, mode: ImportConflictMode) -> DataTransferRequest {
@@ -180,22 +66,17 @@ async fn fix_01_direct_transfer_registers_before_wait_and_rejects_target_swap() 
             .await
     });
 
-    let mut waiting = false;
-    for _ in 0..150 {
-        waiting = e
-            .services
+    let waiting = poll_until(1500, 5, || async {
+        e.services
             .engine
             .pools
             .overview()
             .await
             .pools
             .iter()
-            .any(|p| p.waiting > 0);
-        if waiting {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+            .any(|p| p.waiting > 0)
+    })
+    .await;
     assert!(waiting, "transfer should be waiting on source pool");
     // Both source and target MUST already be tracked in coordinator while waiting on metadata/pool.
     assert!(
@@ -219,7 +100,7 @@ async fn fix_01_direct_transfer_registers_before_wait_and_rejects_target_swap() 
     // transfer MUST detect the snapshot change before writing a single row.
     e.services
         .engine
-        .update_connection_checked(d, &sqlite_conn_req("dst", &alt_path), "tester")
+        .update_connection_checked(d, &sqlite_dev_req("dst", &alt_path), "tester")
         .await
         .unwrap();
     drop(held);
@@ -266,22 +147,17 @@ async fn fix_01_prepare_transfer_registers_before_wait_and_rejects_target_swap()
             .await
     });
 
-    let mut waiting = false;
-    for _ in 0..150 {
-        waiting = e
-            .services
+    let waiting = poll_until(1500, 5, || async {
+        e.services
             .engine
             .pools
             .overview()
             .await
             .pools
             .iter()
-            .any(|p| p.waiting > 0);
-        if waiting {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+            .any(|p| p.waiting > 0)
+    })
+    .await;
     assert!(waiting);
     assert!(
         e.services
@@ -294,7 +170,7 @@ async fn fix_01_prepare_transfer_registers_before_wait_and_rejects_target_swap()
 
     e.services
         .engine
-        .update_connection_checked(d, &sqlite_conn_req("dst", &alt_path), "tester")
+        .update_connection_checked(d, &sqlite_dev_req("dst", &alt_path), "tester")
         .await
         .unwrap();
     drop(held);
@@ -475,90 +351,167 @@ async fn fix_05_unique_index_creation_failure_blocks_completed_and_records_non_u
 }
 
 // ============================================================================
-// #08 + #17: Duplicate/ambiguous column mapping rejection & target metadata spelling
+// #08 + #17: Duplicate/ambiguous column mapping, target spelling & colon aliases
 // ============================================================================
 
 #[tokio::test]
-async fn fix_08_duplicate_destination_mapping_rejected_in_direct_and_staged_transfer() {
-    let e = TestEnv::new("fix08");
+async fn transfer_column_mapping_spelling_and_colon_aliases() {
+    let e = TestEnv::new("transfer-mapping");
     let (s, _) = e.create_sqlite_conn("src", Environment::Dev, false);
     let (d, _) = e.create_sqlite_conn("dst", Environment::Dev, false);
-    e.exec(s, "CREATE TABLE items (a INTEGER, b INTEGER)").await;
-    e.exec(s, "INSERT INTO items VALUES (1, 2)").await;
-    e.exec(d, "CREATE TABLE dest (id INTEGER PRIMARY KEY)")
-        .await;
 
+    // 1. Duplicate destination mapping rejected in both direct & staged transfer
+    e.exec(s, "CREATE TABLE dup_items (a INTEGER, b INTEGER)")
+        .await;
+    e.exec(s, "INSERT INTO dup_items VALUES (1, 2), (3, 4)")
+        .await;
+    e.exec(d, "CREATE TABLE dup_dest (id INTEGER PRIMARY KEY)")
+        .await;
     for sql in [
-        "SELECT a AS id, b AS id FROM items",
-        "SELECT a AS id, b AS ID FROM items",
+        "SELECT a AS id, b AS id FROM dup_items",
+        "SELECT a AS id, b AS ID FROM dup_items",
     ] {
         let mut req = transfer_req(s, d, ImportConflictMode::Insert);
         req.source_table = None;
         req.source_sql = Some(sql.into());
-
-        let direct_err = e
-            .services
-            .ops
-            .data_transfer
-            .transfer(&req)
-            .await
-            .expect_err("direct transfer must reject duplicate target mapping");
-        assert_eq!(direct_err.code, ErrorCode::BadRequest);
+        req.target_table = "dup_dest".into();
         assert_eq!(
-            e.query(d, "SELECT COUNT(*) FROM dest").await[0][0],
+            e.services
+                .ops
+                .data_transfer
+                .transfer(&req)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest
+        );
+        assert_eq!(
+            e.query(d, "SELECT COUNT(*) FROM dup_dest").await[0][0],
             CellValue::Int(0)
         );
-
-        let staged_err = e
-            .services
-            .ops
-            .data_transfer
-            .prepare_transfer(&req)
-            .await
-            .expect_err("staged transfer must reject duplicate target mapping");
-        assert_eq!(staged_err.code, ErrorCode::BadRequest);
+        assert_eq!(
+            e.services
+                .ops
+                .data_transfer
+                .prepare_transfer(&req)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest
+        );
     }
-}
 
-#[tokio::test]
-async fn fix_17_transfer_preserves_target_column_spelling_in_direct_and_staged_sql() {
-    let e = TestEnv::new("fix17");
-    let (s, _) = e.create_sqlite_conn("src", Environment::Dev, false);
-    let (d, _) = e.create_sqlite_conn("dst", Environment::Dev, false);
+    // 2. Preserve target metadata uppercase column spelling in direct & staged SQL
     e.exec(s, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
         .await;
     e.exec(s, "INSERT INTO items VALUES (1, 'alpha')").await;
-    // Target table uses uppercase column names (mirrors H2 / Oracle / DM metadata casing)
     e.exec(d, "CREATE TABLE DEST (ID INTEGER PRIMARY KEY, NAME TEXT)")
         .await;
-
-    let mut req = transfer_req(s, d, ImportConflictMode::Upsert);
-    req.target_table = "DEST".into();
-
+    let mut spell_req = transfer_req(s, d, ImportConflictMode::Upsert);
+    spell_req.target_table = "DEST".into();
     let staged = e
         .services
         .ops
         .data_transfer
-        .prepare_transfer(&req)
+        .prepare_transfer(&spell_req)
         .await
         .unwrap();
     assert_eq!(staged.matched_columns, vec!["ID", "NAME"]);
     let script = std::fs::read_to_string(&staged.file_path).unwrap();
-    assert!(
-        script.contains(r#"("ID", "NAME")"#),
-        "staged SQL must quote target metadata spelling: {script}"
-    );
+    assert!(script.contains(r#"("ID", "NAME")"#), "script: {script}");
     assert!(
         script.contains(r#"ON CONFLICT ("ID") DO UPDATE SET "NAME" = EXCLUDED."NAME""#),
-        "conflict clause must also use target metadata spelling: {script}"
+        "script: {script}"
     );
-
-    let direct = e.services.ops.data_transfer.transfer(&req).await.unwrap();
+    let direct = e
+        .services
+        .ops
+        .data_transfer
+        .transfer(&spell_req)
+        .await
+        .unwrap();
     assert_eq!(direct.matched_columns, vec!["ID", "NAME"]);
     assert_eq!(direct.rows_transferred, 1);
     assert_eq!(
         e.query(d, "SELECT ID, NAME FROM DEST").await,
         vec![vec![CellValue::Int(1), CellValue::from("alpha")]]
+    );
+
+    // 3. Same-DB SQLite transfer rejects duplicate aliases while allowing legitimate colon aliases
+    e.exec(s, "CREATE TABLE same_dest (id INTEGER PRIMARY KEY)")
+        .await;
+    e.exec(
+        s,
+        r#"CREATE TABLE colon_dest ("id" INTEGER PRIMARY KEY, "a:1" INTEGER)"#,
+    )
+    .await;
+    e.exec(
+        s,
+        r#"CREATE TABLE id_colon_dest ("id" INTEGER PRIMARY KEY, "id:1" INTEGER)"#,
+    )
+    .await;
+    for sql in [
+        "SELECT a AS id, b AS id FROM dup_items",
+        "SELECT a AS id, b AS id FROM dup_items LIMIT 1",
+    ] {
+        let mut req = transfer_req(s, s, ImportConflictMode::Insert);
+        req.source_table = None;
+        req.source_sql = Some(sql.into());
+        req.target_table = "same_dest".into();
+        assert_eq!(
+            e.services
+                .ops
+                .data_transfer
+                .transfer(&req)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::BadRequest
+        );
+        assert!(e.query(s, "SELECT id FROM same_dest").await.is_empty());
+    }
+    let mut colon_req = transfer_req(s, s, ImportConflictMode::Insert);
+    colon_req.source_table = None;
+    colon_req.source_sql =
+        Some(r#"SELECT a AS "id", b AS "a:1" FROM dup_items ORDER BY a LIMIT 2"#.into());
+    colon_req.target_table = "colon_dest".into();
+    assert_eq!(
+        e.services
+            .ops
+            .data_transfer
+            .transfer(&colon_req)
+            .await
+            .unwrap()
+            .rows_transferred,
+        2
+    );
+    assert_eq!(
+        e.query(s, r#"SELECT "id", "a:1" FROM colon_dest ORDER BY "id""#)
+            .await,
+        vec![
+            vec![CellValue::Int(1), CellValue::Int(2)],
+            vec![CellValue::Int(3), CellValue::Int(4)],
+        ]
+    );
+    let mut id_colon_req = transfer_req(s, s, ImportConflictMode::Insert);
+    id_colon_req.source_table = None;
+    id_colon_req.source_sql =
+        Some(r#"SELECT a AS "id", b AS "id:1" FROM dup_items ORDER BY a LIMIT 1"#.into());
+    id_colon_req.target_table = "id_colon_dest".into();
+    assert_eq!(
+        e.services
+            .ops
+            .data_transfer
+            .transfer(&id_colon_req)
+            .await
+            .unwrap()
+            .rows_transferred,
+        1
+    );
+    assert_eq!(
+        e.query(s, r#"SELECT "id", "id:1" FROM id_colon_dest"#)
+            .await,
+        vec![vec![CellValue::Int(1), CellValue::Int(2)]]
     );
 }
 
@@ -764,64 +717,41 @@ async fn fix_16_staging_bad_mapping_returns_promptly_and_cleans_up() {
 }
 
 // ============================================================================
-// #18 (transfer path): Conflict SKIP counts actual written & skipped rows
+// #18 + #19: Conflict SKIP exact counts & same-SQLite LIMIT/OFFSET multipage transfer
 // ============================================================================
 
 #[tokio::test]
-async fn fix_18_transfer_skip_counts_actual_written_and_skipped_rows() {
-    let e = TestEnv::new("fix18");
+async fn transfer_skip_counts_and_paged_limit_offset() {
+    let e = TestEnv::new("transfer-skip-paged");
     let (s, _) = e.create_sqlite_conn("src", Environment::Dev, false);
     let (d, _) = e.create_sqlite_conn("dst", Environment::Dev, false);
-    e.exec(s, "CREATE TABLE items (id INTEGER PRIMARY KEY)")
+
+    // 1. Cross-connection & same-connection SKIP exact read/written/skipped counts
+    e.exec(s, "CREATE TABLE skip_items (id INTEGER PRIMARY KEY)")
         .await;
     e.exec(d, "CREATE TABLE dest (id INTEGER PRIMARY KEY)")
         .await;
-    e.exec(s, "INSERT INTO items VALUES (1), (2)").await;
+    e.exec(s, "INSERT INTO skip_items VALUES (1), (2)").await;
     e.exec(d, "INSERT INTO dest VALUES (1)").await;
-
-    let res = e
-        .services
-        .ops
-        .data_transfer
-        .transfer(&transfer_req(s, d, ImportConflictMode::Skip))
-        .await
-        .unwrap();
+    let mut skip_req = transfer_req(s, d, ImportConflictMode::Skip);
+    skip_req.source_table = Some("skip_items".into());
+    let res = e.services.ops.data_transfer.transfer(&skip_req).await.unwrap();
     assert_eq!(
         e.query(d, "SELECT COUNT(*) FROM dest").await[0][0],
         CellValue::Int(2)
     );
-    assert_eq!(res.rows_transferred, 1);
-    assert_eq!(res.rows_read, 2);
-    assert_eq!(res.rows_skipped, 1);
-    assert!(res.count_exact);
+    assert_eq!((res.rows_transferred, res.rows_read, res.rows_skipped, res.count_exact), (1, 2, 1, true));
 
-    // Same-SQLite connection path also reports exact counts
     e.exec(s, "CREATE TABLE dest_local (id INTEGER PRIMARY KEY)")
         .await;
     e.exec(s, "INSERT INTO dest_local VALUES (1)").await;
     let mut same_req = transfer_req(s, s, ImportConflictMode::Skip);
+    same_req.source_table = Some("skip_items".into());
     same_req.target_table = "dest_local".into();
-    let res_same = e
-        .services
-        .ops
-        .data_transfer
-        .transfer(&same_req)
-        .await
-        .unwrap();
-    assert_eq!(res_same.rows_transferred, 1);
-    assert_eq!(res_same.rows_read, 2);
-    assert_eq!(res_same.rows_skipped, 1);
-    assert!(res_same.count_exact);
-}
+    let res_same = e.services.ops.data_transfer.transfer(&same_req).await.unwrap();
+    assert_eq!((res_same.rows_transferred, res_same.rows_read, res_same.rows_skipped, res_same.count_exact), (1, 2, 1, true));
 
-// ============================================================================
-// #19: Same-SQLite transfer wraps user source_sql with LIMIT/OFFSET cleanly across 1 & multiple pages
-// ============================================================================
-
-#[tokio::test]
-async fn fix_19_same_sqlite_transfer_handles_limited_and_offset_and_multipage_queries() {
-    let e = TestEnv::new("fix19");
-    let (s, _) = e.create_sqlite_conn("src", Environment::Dev, false);
+    // 2. Same-SQLite source_sql with LIMIT 1 and multipage LIMIT/OFFSET (> 1000 rows)
     e.exec(s, "CREATE TABLE items (id INTEGER PRIMARY KEY)")
         .await;
     e.exec(
@@ -829,38 +759,23 @@ async fn fix_19_same_sqlite_transfer_handles_limited_and_offset_and_multipage_qu
         "WITH RECURSIVE x(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM x WHERE n<1300) INSERT INTO items SELECT n FROM x",
     )
     .await;
-
-    // Case 1: Single-page query with LIMIT 1
-    e.exec(s, "CREATE TABLE dst1 (id INTEGER PRIMARY KEY)")
-        .await;
+    e.exec(s, "CREATE TABLE dst1 (id INTEGER PRIMARY KEY)").await;
     let mut req1 = transfer_req(s, s, ImportConflictMode::Insert);
     req1.source_table = None;
     req1.source_sql = Some("SELECT id FROM items ORDER BY id LIMIT 1".into());
     req1.target_table = "dst1".into();
-    let res1 = e.services.ops.data_transfer.transfer(&req1).await.unwrap();
-    assert_eq!(res1.rows_transferred, 1);
-    assert_eq!(
-        e.query(s, "SELECT id FROM dst1").await,
-        vec![vec![CellValue::Int(1)]]
-    );
+    assert_eq!(e.services.ops.data_transfer.transfer(&req1).await.unwrap().rows_transferred, 1);
+    assert_eq!(e.query(s, "SELECT id FROM dst1").await, vec![vec![CellValue::Int(1)]]);
 
-    // Case 2: Multi-page query (> 1000 rows) with ORDER BY + LIMIT + OFFSET
-    e.exec(s, "CREATE TABLE dst2 (id INTEGER PRIMARY KEY)")
-        .await;
+    e.exec(s, "CREATE TABLE dst2 (id INTEGER PRIMARY KEY)").await;
     let mut req2 = transfer_req(s, s, ImportConflictMode::Insert);
     req2.source_table = None;
     req2.source_sql = Some("SELECT id FROM items ORDER BY id LIMIT 1150 OFFSET 50".into());
     req2.target_table = "dst2".into();
-    let res2 = e.services.ops.data_transfer.transfer(&req2).await.unwrap();
-    assert_eq!(res2.rows_transferred, 1150);
+    assert_eq!(e.services.ops.data_transfer.transfer(&req2).await.unwrap().rows_transferred, 1150);
     assert_eq!(
-        e.query(s, "SELECT COUNT(*), MIN(id), MAX(id) FROM dst2")
-            .await,
-        vec![vec![
-            CellValue::Int(1150),
-            CellValue::Int(51),
-            CellValue::Int(1200)
-        ]]
+        e.query(s, "SELECT COUNT(*), MIN(id), MAX(id) FROM dst2").await,
+        vec![vec![CellValue::Int(1150), CellValue::Int(51), CellValue::Int(1200)]]
     );
 }
 
@@ -1741,92 +1656,5 @@ async fn fix_07_generated_columns_preserved_in_direct_and_artifact_migration_and
     assert!(
         !cross.tables[0].blocking_issues.is_empty(),
         "cross-dialect generated columns must report blocking issues"
-    );
-}
-
-#[tokio::test]
-async fn fix_08_sqlite_same_db_transfer_rejects_duplicate_aliases_and_allows_colon_columns() {
-    let e = TestEnv::new("fix08-same-sqlite");
-    let (db, _) = e.create_sqlite_conn("same", Environment::Dev, false);
-
-    e.exec(db, "CREATE TABLE items (a INTEGER, b INTEGER)")
-        .await;
-    e.exec(db, "INSERT INTO items VALUES (1, 2), (3, 4)").await;
-    e.exec(db, "CREATE TABLE dest (id INTEGER PRIMARY KEY)")
-        .await;
-    e.exec(
-        db,
-        r#"CREATE TABLE colon_dest ("id" INTEGER PRIMARY KEY, "a:1" INTEGER)"#,
-    )
-    .await;
-    e.exec(
-        db,
-        r#"CREATE TABLE id_colon_dest ("id" INTEGER PRIMARY KEY, "id:1" INTEGER)"#,
-    )
-    .await;
-
-    // 1. Duplicate alias in same-DB SQLite transfer MUST be rejected before any write
-    for sql in [
-        "SELECT a AS id, b AS id FROM items",
-        "SELECT a AS id, b AS id FROM items LIMIT 1",
-    ] {
-        let mut req = transfer_req(db, db, ImportConflictMode::Insert);
-        req.source_table = None;
-        req.source_sql = Some(sql.into());
-        let err = e
-            .services
-            .ops
-            .data_transfer
-            .transfer(&req)
-            .await
-            .expect_err("duplicate aliases must be rejected on same-db SQLite transfer");
-        assert_eq!(err.code, ErrorCode::BadRequest);
-        assert!(
-            e.query(db, "SELECT id FROM dest").await.is_empty(),
-            "target must remain empty after duplicate alias rejection"
-        );
-    }
-
-    // 2. Legitimate colon-containing column aliases MUST NOT be falsely flagged
-    let mut colon_req = transfer_req(db, db, ImportConflictMode::Insert);
-    colon_req.source_table = None;
-    colon_req.source_sql =
-        Some(r#"SELECT a AS "id", b AS "a:1" FROM items ORDER BY a LIMIT 2"#.into());
-    colon_req.target_table = "colon_dest".into();
-    let res = e
-        .services
-        .ops
-        .data_transfer
-        .transfer(&colon_req)
-        .await
-        .unwrap();
-    assert_eq!(res.rows_transferred, 2);
-    assert_eq!(
-        e.query(db, r#"SELECT "id", "a:1" FROM colon_dest ORDER BY "id""#)
-            .await,
-        vec![
-            vec![CellValue::Int(1), CellValue::Int(2)],
-            vec![CellValue::Int(3), CellValue::Int(4)],
-        ]
-    );
-
-    // 3. Legitimate `"id"` + `"id:1"` pair MUST also transfer cleanly without confusion
-    let mut id_colon_req = transfer_req(db, db, ImportConflictMode::Insert);
-    id_colon_req.source_table = None;
-    id_colon_req.source_sql =
-        Some(r#"SELECT a AS "id", b AS "id:1" FROM items ORDER BY a LIMIT 1"#.into());
-    id_colon_req.target_table = "id_colon_dest".into();
-    let res2 = e
-        .services
-        .ops
-        .data_transfer
-        .transfer(&id_colon_req)
-        .await
-        .unwrap();
-    assert_eq!(res2.rows_transferred, 1);
-    assert_eq!(
-        e.query(db, r#"SELECT "id", "id:1" FROM id_colon_dest"#)
-            .await,
-        vec![vec![CellValue::Int(1), CellValue::Int(2)]]
     );
 }
