@@ -1,6 +1,6 @@
 # ZQL 文档索引
 
-产品原则见根目录 [PRODUCT.md](../PRODUCT.md)，仓库开发与 Agent 规范见 [AGENTS.md](../AGENTS.md)，对外上手与环境变量见 [README.md](../README.md)，动态事项见 [TODO.md](../TODO.md)。
+产品原则见根目录 [PRODUCT.md](../PRODUCT.md)，仓库开发与 Agent 规范见 [AGENTS.md](../AGENTS.md)，面向使用者的产品介绍与下载上手见 [README.md](../README.md)，源码构建、发行打包与环境变量配置见 [开发、打包与高级配置指南](development.md)，动态事项见 [TODO.md](../TODO.md)。
 
 > **阅读与证据规则**：代码实现状态、自动化单测/集成测试结果、真实桌面窗口或外部数据库实测属于三类不同结论；历史基线与审查文档不代表当前工作树已全部验收。文档与实现冲突时，以当前代码与测试为准，并同步修正或标明过期内容。
 
