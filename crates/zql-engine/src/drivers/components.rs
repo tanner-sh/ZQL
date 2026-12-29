@@ -15,11 +15,14 @@ use crate::i18n::drivers::{
     format_download_component_http_failed, format_downloading_component,
     format_downloading_component_progress, format_extension_label, format_fetch_java_info_failed,
     format_flush_download_staging_failed, format_flush_temp_component_file_failed,
-    format_imported_jdbc_driver, format_install_java_failed, format_jre_create_dir_failed,
-    format_jre_create_extract_dir_failed, format_jre_create_parent_dir_failed,
-    format_jre_extract_file_failed, format_jre_invalid_zip, format_jre_open_archive_failed,
-    format_jre_read_path_failed, format_jre_read_tar_entry_failed, format_jre_read_tar_failed,
-    format_jre_read_zip_entry_failed, format_jre_write_file_failed, format_labeled_sha256_mismatch,
+    format_imported_jdbc_driver, format_install_java_failed, format_jre_copy_dir_failed,
+    format_jre_create_dir_failed, format_jre_create_extract_dir_failed,
+    format_jre_create_parent_dir_failed, format_jre_extract_file_failed, format_jre_invalid_zip,
+    format_jre_java_version_too_old, format_jre_open_archive_failed,
+    format_jre_probe_exec_failed, format_jre_probe_unrecognized, format_jre_read_path_failed,
+    format_jre_read_tar_entry_failed, format_jre_read_tar_failed,
+    format_jre_read_zip_entry_failed, format_jre_write_current_marker_failed,
+    format_jre_write_file_failed, format_labeled_sha256_mismatch,
     format_maven_charset_ext_installed, format_maven_driver_installed,
     format_no_trusted_download_source, format_open_component_file_failed,
     format_parse_java_info_failed, format_persist_download_staging_failed,
@@ -30,11 +33,13 @@ use crate::i18n::drivers::{
 };
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tar::Archive;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zip::ZipArchive;
 use zql_core::{
@@ -42,6 +47,13 @@ use zql_core::{
     ErrorCode, ZqlError, ZqlResult,
 };
 use zql_store::AppHome;
+
+/// Maximum compressed JRE/JDK archive size accepted for offline import (300 MiB).
+pub const MAX_JRE_ARCHIVE_BYTES: u64 = 300 * 1024 * 1024;
+/// Maximum total extracted/copied bytes for a single JRE/JDK runtime (1 GiB).
+pub const MAX_JRE_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum file/directory entry count for a single JRE/JDK runtime.
+pub const MAX_JRE_ENTRY_COUNT: usize = 30_000;
 
 /// A pinned Maven Central artifact used for a JDBC driver.
 ///
@@ -329,13 +341,155 @@ fn safe_archive_path(path: &Path) -> bool {
     !path.is_absolute()
         && !path
             .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir))
+            .any(|component| matches!(component, Component::ParentDir | Component::Prefix(_)))
+}
+
+fn check_cancelled(cancel: Option<&CancellationToken>) -> ZqlResult<()> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(ZqlError::bad_request(DriverMsg::JreImportCancelled.text()));
+    }
+    Ok(())
+}
+
+/// Verify lexically that a relative symlink at `entry_rel` pointing to `link_target`
+/// never escapes `destination`.
+fn symlink_target_stays_within_root(entry_rel: &Path, link_target: &Path) -> bool {
+    if link_target.is_absolute() {
+        return false;
+    }
+    let mut depth: usize = 0;
+    if let Some(parent) = entry_rel.parent() {
+        for comp in parent.components() {
+            match comp {
+                Component::Normal(_) => depth += 1,
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+            }
+        }
+    }
+    for comp in link_target.components() {
+        match comp {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
+fn copy_with_budget<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    total_bytes: &mut u64,
+    limit: u64,
+    cancel: Option<&CancellationToken>,
+) -> ZqlResult<()> {
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        check_cancelled(cancel)?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(|err| ZqlError::internal(format_jre_extract_file_failed(err)))?;
+        if n == 0 {
+            break;
+        }
+        *total_bytes = total_bytes.saturating_add(n as u64);
+        if *total_bytes > limit {
+            return Err(ZqlError::new(
+                422,
+                ErrorCode::ArtifactAccessDenied,
+                DriverMsg::JreExtractedTooLarge.text(),
+            ));
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|err| ZqlError::internal(format_jre_write_file_failed(err)))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn apply_safe_unix_mode(path: &Path, raw_mode: Option<u32>, relative: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let is_bin_child = relative
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        == Some("bin");
+    let is_helper = relative
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "jspawnhelper" || n == "jexec");
+    let base = match raw_mode {
+        Some(m) => {
+            let masked = m & 0o777;
+            if masked == 0 { 0o644 } else { masked }
+        }
+        None => 0o644,
+    };
+    // Ensure executables under `bin/` and JDK launch helpers remain runnable even when the
+    // archive was created on Windows or by a ZIP packer that defaults Unix mode to `0644`.
+    let mode = if is_bin_child || is_helper {
+        base | 0o755
+    } else {
+        base
+    };
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+}
+
+#[cfg(not(unix))]
+fn apply_safe_unix_mode(_path: &Path, _raw_mode: Option<u32>, _relative: &Path) {}
+
+#[cfg(unix)]
+fn create_deferred_symlinks(destination: &Path, symlinks: Vec<(PathBuf, PathBuf)>) -> ZqlResult<()> {
+    for (rel, target) in symlinks {
+        let output = destination.join(&rel);
+        if let Some(parent) = output.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| ZqlError::internal(format_jre_create_parent_dir_failed(err)))?;
+        }
+        if output.symlink_metadata().is_ok() {
+            let _ = fs::remove_file(&output);
+        }
+        std::os::unix::fs::symlink(&target, &output)
+            .map_err(|err| ZqlError::internal(format_jre_extract_file_failed(err)))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_deferred_symlinks(
+    _destination: &Path,
+    _symlinks: Vec<(PathBuf, PathBuf)>,
+) -> ZqlResult<()> {
+    Ok(())
+}
+
+/// Returns `true` when `name` ends with a supported JRE archive extension (`.zip`, `.tar.gz`, `.tgz`).
+pub fn is_supported_jre_archive_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.ends_with(".zip") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz")
 }
 
 fn extract_jre_archive_file(
     archive_path: &Path,
     archive_name: &str,
     destination: &Path,
+) -> ZqlResult<()> {
+    extract_jre_archive_file_with_cancel(archive_path, archive_name, destination, None)
+}
+
+fn extract_jre_archive_file_with_cancel(
+    archive_path: &Path,
+    archive_name: &str,
+    destination: &Path,
+    cancel: Option<&CancellationToken>,
 ) -> ZqlResult<()> {
     fs::create_dir_all(destination)
         .map_err(|err| ZqlError::internal(format_jre_create_extract_dir_failed(err)))?;
@@ -346,7 +500,12 @@ fn extract_jre_archive_file(
             format_jre_open_archive_failed(archive_path.display(), err),
         )
     })?;
-    if archive_name.ends_with(".zip") {
+    let lower_name = archive_name.trim().to_ascii_lowercase();
+    let mut entry_count: usize = 0;
+    let mut total_bytes: u64 = 0;
+    let mut deferred_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+    if lower_name.ends_with(".zip") {
         let mut archive = ZipArchive::new(BufReader::with_capacity(64 * 1024, archive_file))
             .map_err(|err| {
                 ZqlError::new(
@@ -356,6 +515,15 @@ fn extract_jre_archive_file(
                 )
             })?;
         for index in 0..archive.len() {
+            check_cancelled(cancel)?;
+            entry_count += 1;
+            if entry_count > MAX_JRE_ENTRY_COUNT {
+                return Err(ZqlError::new(
+                    422,
+                    ErrorCode::ArtifactAccessDenied,
+                    DriverMsg::JreTooManyEntries.text(),
+                ));
+            }
             let mut entry = archive.by_index(index).map_err(|err| {
                 ZqlError::new(
                     422,
@@ -377,7 +545,27 @@ fn extract_jre_archive_file(
                     DriverMsg::JreUnsafeArchivePath.text(),
                 ));
             }
-            let output = destination.join(relative);
+            let unix_mode = entry.unix_mode();
+            let is_symlink = unix_mode.is_some_and(|m| (m & 0o170000) == 0o120000);
+            if is_symlink {
+                let mut target_buf = String::new();
+                entry
+                    .by_ref()
+                    .take(4096)
+                    .read_to_string(&mut target_buf)
+                    .map_err(|err| ZqlError::internal(format_jre_extract_file_failed(err)))?;
+                let target = PathBuf::from(target_buf.trim());
+                if !symlink_target_stays_within_root(&relative, &target) {
+                    return Err(ZqlError::new(
+                        422,
+                        ErrorCode::ArtifactAccessDenied,
+                        DriverMsg::JreUnsafeArchivePath.text(),
+                    ));
+                }
+                deferred_symlinks.push((relative, target));
+                continue;
+            }
+            let output = destination.join(&relative);
             if entry.is_dir() {
                 fs::create_dir_all(&output)
                     .map_err(|err| ZqlError::internal(format_jre_create_dir_failed(err)))?;
@@ -389,13 +577,21 @@ fn extract_jre_archive_file(
                 }
                 let mut file = File::create(&output)
                     .map_err(|err| ZqlError::internal(format_jre_write_file_failed(err)))?;
-                std::io::copy(&mut entry, &mut file)
-                    .map_err(|err| ZqlError::internal(format_jre_extract_file_failed(err)))?;
+                copy_with_budget(
+                    &mut entry,
+                    &mut file,
+                    &mut total_bytes,
+                    MAX_JRE_EXTRACTED_BYTES,
+                    cancel,
+                )?;
+                drop(file);
+                apply_safe_unix_mode(&output, unix_mode, &relative);
             }
         }
+        create_deferred_symlinks(destination, deferred_symlinks)?;
         return Ok(());
     }
-    if archive_name.ends_with(".tar.gz") || archive_name.ends_with(".tgz") {
+    if lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz") {
         let decoder = GzDecoder::new(BufReader::with_capacity(64 * 1024, archive_file));
         let mut archive = Archive::new(decoder);
         for entry in archive.entries().map_err(|err| {
@@ -405,6 +601,15 @@ fn extract_jre_archive_file(
                 format_jre_read_tar_failed(err),
             )
         })? {
+            check_cancelled(cancel)?;
+            entry_count += 1;
+            if entry_count > MAX_JRE_ENTRY_COUNT {
+                return Err(ZqlError::new(
+                    422,
+                    ErrorCode::ArtifactAccessDenied,
+                    DriverMsg::JreTooManyEntries.text(),
+                ));
+            }
             let mut entry = entry.map_err(|err| {
                 ZqlError::new(
                     422,
@@ -429,20 +634,60 @@ fn extract_jre_archive_file(
                     DriverMsg::JreUnsafeArchivePath.text(),
                 ));
             }
-            let output = destination.join(path);
-            if let Some(parent) = output.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|err| ZqlError::internal(format_jre_create_parent_dir_failed(err)))?;
+            let entry_type = entry.header().entry_type();
+            if entry_type.is_symlink() {
+                let target = entry
+                    .link_name()
+                    .map_err(|err| {
+                        ZqlError::new(
+                            422,
+                            ErrorCode::ArtifactAccessDenied,
+                            format_jre_read_path_failed(err),
+                        )
+                    })?
+                    .map(|cow| cow.into_owned())
+                    .ok_or_else(|| {
+                        ZqlError::new(
+                            422,
+                            ErrorCode::ArtifactAccessDenied,
+                            DriverMsg::JreUnsafeArchivePath.text(),
+                        )
+                    })?;
+                if !symlink_target_stays_within_root(&path, &target) {
+                    return Err(ZqlError::new(
+                        422,
+                        ErrorCode::ArtifactAccessDenied,
+                        DriverMsg::JreUnsafeArchivePath.text(),
+                    ));
+                }
+                deferred_symlinks.push((path, target));
+                continue;
             }
-            if entry.header().entry_type().is_dir() {
+            let output = destination.join(&path);
+            if entry_type.is_dir() {
                 fs::create_dir_all(&output)
                     .map_err(|err| ZqlError::internal(format_jre_create_dir_failed(err)))?;
-            } else if entry.header().entry_type().is_file() {
-                entry
-                    .unpack(&output)
-                    .map_err(|err| ZqlError::internal(format_jre_extract_file_failed(err)))?;
+            } else if entry_type.is_file() {
+                if let Some(parent) = output.parent() {
+                    fs::create_dir_all(parent).map_err(|err| {
+                        ZqlError::internal(format_jre_create_parent_dir_failed(err))
+                    })?;
+                }
+                let raw_mode = entry.header().mode().ok();
+                let mut file = File::create(&output)
+                    .map_err(|err| ZqlError::internal(format_jre_write_file_failed(err)))?;
+                copy_with_budget(
+                    &mut entry,
+                    &mut file,
+                    &mut total_bytes,
+                    MAX_JRE_EXTRACTED_BYTES,
+                    cancel,
+                )?;
+                drop(file);
+                apply_safe_unix_mode(&output, raw_mode, &path);
             }
         }
+        create_deferred_symlinks(destination, deferred_symlinks)?;
         return Ok(());
     }
     Err(ZqlError::bad_request(
@@ -451,6 +696,10 @@ fn extract_jre_archive_file(
 }
 
 fn prune_superseded_jre_dirs(jre_root: &Path, keep_dir: &Path) {
+    prune_superseded_jre_dirs_inner(jre_root, keep_dir, false);
+}
+
+fn prune_superseded_jre_dirs_inner(jre_root: &Path, keep_dir: &Path, prune_immediately: bool) {
     let Ok(entries) = fs::read_dir(jre_root) else {
         return;
     };
@@ -460,8 +709,8 @@ fn prune_superseded_jre_dirs(jre_root: &Path, keep_dir: &Path) {
         if path == keep_dir || !path.is_dir() {
             continue;
         }
-        // Only remove broken/incomplete directories or older superseded JRE directories (>10s old)
-        // so concurrent in-flight installation directories are never touched.
+        // Only remove broken/incomplete directories, superseded directories (>10s old), or
+        // explicitly superseded siblings when invoked under the installation lock.
         let broken = find_java_executable(&path).is_none();
         let older = entry
             .metadata()
@@ -469,35 +718,451 @@ fn prune_superseded_jre_dirs(jre_root: &Path, keep_dir: &Path) {
             .and_then(|m| m.modified().ok())
             .and_then(|mtime| now.duration_since(mtime).ok())
             .is_some_and(|age| age.as_secs() >= 10);
-        if broken || older {
+        if prune_immediately || broken || older {
             let _ = fs::remove_dir_all(&path);
         }
     }
 }
 
 fn find_java_executable(root: &Path) -> Option<PathBuf> {
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let entries = fs::read_dir(&dir).ok()?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            if path.file_name().and_then(|name| name.to_str())
-                == Some(if cfg!(windows) { "java.exe" } else { "java" })
-                && path
-                    .parent()
-                    .and_then(Path::file_name)
-                    .and_then(|name| name.to_str())
-                    == Some("bin")
-            {
-                return Some(path);
-            }
+    super::registry::find_java_executable_in_tree(root)
+}
+
+fn write_managed_jre_current_marker(jre_root: &Path, dir_name: &str) -> ZqlResult<()> {
+    let temp = jre_root.join(format!(".current-{}.tmp", Uuid::new_v4()));
+    let mut file = File::create_new(&temp)
+        .map_err(|err| ZqlError::internal(format_jre_write_current_marker_failed(err)))?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(dir_name.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&temp);
+        return Err(ZqlError::internal(format_jre_write_current_marker_failed(
+            err,
+        )));
+    }
+    let dest = jre_root.join(super::registry::MANAGED_JRE_CURRENT_FILE);
+    if let Err(err) = fs::rename(&temp, &dest) {
+        let _ = fs::remove_file(&temp);
+        return Err(ZqlError::internal(format_jre_write_current_marker_failed(
+            err,
+        )));
+    }
+    Ok(())
+}
+
+fn sanitize_jre_version_dir_name(version: &str) -> String {
+    let cleaned: String = version
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-' | '_'))
+        .take(32)
+        .collect();
+    let trimmed = cleaned.trim_start_matches('.');
+    let base = if trimmed.is_empty() { "17" } else { trimmed };
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
+    format!("{base}-{suffix}")
+}
+
+fn verify_staged_java_17(java_bin: &Path) -> ZqlResult<(String, String)> {
+    match super::registry::probe_java_version_detailed(java_bin) {
+        Ok(super::registry::JavaProbeOutcome::Supported { banner, version }) => {
+            Ok((banner, version))
+        }
+        Ok(super::registry::JavaProbeOutcome::TooOld { banner, major }) => Err(ZqlError::new(
+            422,
+            ErrorCode::ArtifactFileMissing,
+            format_jre_java_version_too_old(major, &banner),
+        )),
+        Ok(super::registry::JavaProbeOutcome::Unrecognized { detail }) => Err(ZqlError::new(
+            422,
+            ErrorCode::ArtifactFileMissing,
+            format_jre_probe_unrecognized(&detail),
+        )),
+        Err(err) => Err(ZqlError::new(
+            422,
+            ErrorCode::ArtifactFileMissing,
+            format_jre_probe_exec_failed(err),
+        )),
+    }
+}
+
+fn commit_staged_jre(
+    extracted: &Path,
+    drivers_root: &Path,
+    source_sha256: Option<String>,
+    detail: String,
+) -> ZqlResult<DriverComponentState> {
+    let java = find_java_executable(extracted).ok_or_else(|| {
+        ZqlError::new(
+            422,
+            ErrorCode::ArtifactFileMissing,
+            DriverMsg::JavaArchiveMissingExecutable.text(),
+        )
+    })?;
+    let (banner, version_token) = verify_staged_java_17(&java)?;
+    let relative = java
+        .strip_prefix(extracted)
+        .unwrap_or_else(|_| Path::new("bin/java"))
+        .to_path_buf();
+
+    let jre_root = managed_jre_dir(drivers_root);
+    fs::create_dir_all(&jre_root)
+        .map_err(|err| ZqlError::internal(format_create_java_dir_failed(err)))?;
+    let dir_name = sanitize_jre_version_dir_name(&version_token);
+    let version_dir = jre_root.join(&dir_name);
+    fs::rename(extracted, &version_dir)
+        .map_err(|err| ZqlError::internal(format_install_java_failed(err)))?;
+    write_managed_jre_current_marker(&jre_root, &dir_name)?;
+    prune_superseded_jre_dirs_inner(&jre_root, &version_dir, true);
+    super::summary::component_installed();
+
+    let installed_java = version_dir.join(relative);
+    if !installed_java.is_file() {
+        return Err(ZqlError::internal(
+            DriverMsg::JavaExecutableMissingAfterInstall.text(),
+        ));
+    }
+    Ok(DriverComponentState {
+        component_id: "managed-jre-17".into(),
+        version: Some(banner),
+        kind: DriverComponentKind::ManagedJre,
+        status: DriverComponentStatus::Ready,
+        path: Some(installed_java.display().to_string()),
+        sha256: source_sha256,
+        detail: Some(detail),
+    })
+}
+
+/// Resolve the effective JRE/JDK root inside a user-selected directory before copying any files.
+///
+/// Accepts `<dir>/bin/java`, `<dir>/Contents/Home/bin/java` (macOS `.jdk`), or a single-level
+/// wrapper folder containing either layout. Rejects selecting `bin/` directly or unrelated trees
+/// without performing a deep filesystem crawl.
+fn locate_jre_copy_root(canonical_source: &Path) -> ZqlResult<PathBuf> {
+    let exe = if cfg!(windows) { "java.exe" } else { "java" };
+    if canonical_source.join("bin").join(exe).is_file()
+        || canonical_source
+            .join("Contents")
+            .join("Home")
+            .join("bin")
+            .join(exe)
+            .is_file()
+    {
+        return Ok(canonical_source.to_path_buf());
+    }
+    // User selected the `bin` folder directly instead of the JRE/JDK root.
+    if canonical_source.join(exe).is_file() {
+        return Err(ZqlError::bad_request(
+            DriverMsg::JreSelectedBinDirInsteadOfRoot.text(),
+        ));
+    }
+    // Support archives unpacked into a wrapper folder (`selected/<jdk-17-...>/bin/java`).
+    let mut children: Vec<PathBuf> = fs::read_dir(canonical_source)
+        .map_err(|err| {
+            ZqlError::new(
+                404,
+                ErrorCode::ArtifactFileMissing,
+                format_jre_copy_dir_failed(canonical_source.display(), err),
+            )
+        })?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    children.sort();
+    for child in children {
+        if child.join("bin").join(exe).is_file()
+            || child
+                .join("Contents")
+                .join("Home")
+                .join("bin")
+                .join(exe)
+                .is_file()
+        {
+            return Ok(child);
         }
     }
-    None
+    Err(ZqlError::new(
+        422,
+        ErrorCode::ArtifactFileMissing,
+        DriverMsg::JreDirectoryMissingExecutable.text(),
+    ))
+}
+
+fn copy_jre_directory_tree(
+    src_root: &Path,
+    dst_root: &Path,
+    cancel: Option<&CancellationToken>,
+) -> ZqlResult<()> {
+    let canonical_root = fs::canonicalize(src_root)
+        .map_err(|err| ZqlError::internal(format_jre_copy_dir_failed(src_root.display(), err)))?;
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut entry_count: usize = 0;
+    let mut total_bytes: u64 = 0;
+
+    fn walk(
+        dir: &Path,
+        dst_dir: &Path,
+        canonical_root: &Path,
+        visited_dirs: &mut HashSet<PathBuf>,
+        entry_count: &mut usize,
+        total_bytes: &mut u64,
+        cancel: Option<&CancellationToken>,
+    ) -> ZqlResult<()> {
+        check_cancelled(cancel)?;
+        let canonical_dir = fs::canonicalize(dir)
+            .map_err(|err| ZqlError::internal(format_jre_copy_dir_failed(dir.display(), err)))?;
+        if !visited_dirs.insert(canonical_dir) {
+            return Ok(());
+        }
+        fs::create_dir_all(dst_dir)
+            .map_err(|err| ZqlError::internal(format_jre_create_dir_failed(err)))?;
+
+        let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+            .map_err(|err| ZqlError::internal(format_jre_copy_dir_failed(dir.display(), err)))?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        entries.sort();
+
+        for src_path in entries {
+            check_cancelled(cancel)?;
+            *entry_count += 1;
+            if *entry_count > MAX_JRE_ENTRY_COUNT {
+                return Err(ZqlError::new(
+                    422,
+                    ErrorCode::ArtifactAccessDenied,
+                    DriverMsg::JreTooManyEntries.text(),
+                ));
+            }
+            let Some(file_name) = src_path.file_name() else {
+                continue;
+            };
+            let dst_path = dst_dir.join(file_name);
+            let sym_meta = fs::symlink_metadata(&src_path).map_err(|err| {
+                ZqlError::internal(format_jre_copy_dir_failed(src_path.display(), err))
+            })?;
+
+            if sym_meta.file_type().is_symlink() {
+                // Dereference regular-file symlinks (e.g. distro `lib/security/cacerts`) into
+                // self-contained files; only follow directory symlinks that stay inside `src_root`.
+                let Ok(target_meta) = fs::metadata(&src_path) else {
+                    continue;
+                };
+                if target_meta.is_dir() {
+                    if let Ok(canon_target) = fs::canonicalize(&src_path)
+                        && canon_target.starts_with(canonical_root)
+                    {
+                        walk(
+                            &src_path,
+                            &dst_path,
+                            canonical_root,
+                            visited_dirs,
+                            entry_count,
+                            total_bytes,
+                            cancel,
+                        )?;
+                    }
+                    continue;
+                }
+                if !target_meta.is_file() {
+                    continue;
+                }
+                let mut reader = File::open(&src_path).map_err(|err| {
+                    ZqlError::internal(format_jre_copy_dir_failed(src_path.display(), err))
+                })?;
+                let mut writer = File::create(&dst_path)
+                    .map_err(|err| ZqlError::internal(format_jre_write_file_failed(err)))?;
+                copy_with_budget(
+                    &mut reader,
+                    &mut writer,
+                    total_bytes,
+                    MAX_JRE_EXTRACTED_BYTES,
+                    cancel,
+                )?;
+                drop(writer);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = target_meta.permissions().mode();
+                    let rel = src_path.strip_prefix(canonical_root).unwrap_or(&src_path);
+                    apply_safe_unix_mode(&dst_path, Some(mode), rel);
+                }
+                continue;
+            }
+
+            if sym_meta.is_dir() {
+                walk(
+                    &src_path,
+                    &dst_path,
+                    canonical_root,
+                    visited_dirs,
+                    entry_count,
+                    total_bytes,
+                    cancel,
+                )?;
+            } else if sym_meta.is_file() {
+                let mut reader = File::open(&src_path).map_err(|err| {
+                    ZqlError::internal(format_jre_copy_dir_failed(src_path.display(), err))
+                })?;
+                let mut writer = File::create(&dst_path)
+                    .map_err(|err| ZqlError::internal(format_jre_write_file_failed(err)))?;
+                copy_with_budget(
+                    &mut reader,
+                    &mut writer,
+                    total_bytes,
+                    MAX_JRE_EXTRACTED_BYTES,
+                    cancel,
+                )?;
+                drop(writer);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = sym_meta.permissions().mode();
+                    let rel = src_path.strip_prefix(canonical_root).unwrap_or(&src_path);
+                    apply_safe_unix_mode(&dst_path, Some(mode), rel);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    walk(
+        &canonical_root,
+        dst_root,
+        &canonical_root,
+        &mut visited_dirs,
+        &mut entry_count,
+        &mut total_bytes,
+        cancel,
+    )
+}
+
+/// Import a user-supplied local JRE/JDK archive (`.tar.gz`, `.tgz`, or `.zip`) into ZQL's
+/// private managed JRE directory after verifying Java 17+ execution in staging.
+pub fn import_jre_archive(
+    source: &Path,
+    drivers_root: &Path,
+    expected_sha256: Option<&str>,
+) -> ZqlResult<DriverComponentState> {
+    import_jre_archive_with_progress(source, drivers_root, expected_sha256, None, None)
+}
+
+pub(super) fn import_jre_archive_with_progress(
+    source: &Path,
+    drivers_root: &Path,
+    expected_sha256: Option<&str>,
+    progress: Progress<'_>,
+    cancel: Option<&CancellationToken>,
+) -> ZqlResult<DriverComponentState> {
+    check_cancelled(cancel)?;
+    let name = safe_file_name(source)?.to_string_lossy().into_owned();
+    if !source.is_file() || !is_supported_jre_archive_name(&name) {
+        return Err(ZqlError::bad_request(DriverMsg::JreSelectArchiveFile.text()));
+    }
+    let meta = fs::metadata(source).map_err(|err| {
+        ZqlError::new(
+            404,
+            ErrorCode::ArtifactFileMissing,
+            format_jre_open_archive_failed(source.display(), err),
+        )
+    })?;
+    if meta.len() == 0 {
+        return Err(ZqlError::bad_request(DriverMsg::JreSelectArchiveFile.text()));
+    }
+    if meta.len() > MAX_JRE_ARCHIVE_BYTES {
+        return Err(ZqlError::new(
+            413,
+            ErrorCode::ArtifactFileMissing,
+            DriverMsg::JreArchiveTooLarge.text(),
+        ));
+    }
+
+    let digest = sha256_file(source)?;
+    if let Some(expected) = expected_sha256 {
+        verify_component_file(source, expected)?;
+    }
+    check_cancelled(cancel)?;
+
+    let staging = staging_dir(drivers_root).join(format!("jre-import-{}", Uuid::new_v4()));
+    fs::create_dir_all(&staging)
+        .map_err(|err| ZqlError::internal(format_create_java_staging_dir_failed(err)))?;
+    let _cleanup = StagingDir(&staging);
+    let extracted = staging.join("extracted");
+
+    report(progress, DriverMsg::JreExtractingArchive.text());
+    extract_jre_archive_file_with_cancel(source, &name, &extracted, cancel)?;
+    check_cancelled(cancel)?;
+
+    report(progress, DriverMsg::JreVerifyingJava17.text());
+    commit_staged_jre(
+        &extracted,
+        drivers_root,
+        Some(digest),
+        DriverMsg::ImportedPrivateJavaRuntimeArchive
+            .text()
+            .to_string(),
+    )
+}
+
+/// Import a user-selected already-extracted JRE/JDK directory by copying it into ZQL's
+/// private managed JRE directory and verifying Java 17+ execution in staging.
+pub fn import_jre_directory(
+    source: &Path,
+    drivers_root: &Path,
+) -> ZqlResult<DriverComponentState> {
+    import_jre_directory_with_progress(source, drivers_root, None, None)
+}
+
+pub(super) fn import_jre_directory_with_progress(
+    source: &Path,
+    drivers_root: &Path,
+    progress: Progress<'_>,
+    cancel: Option<&CancellationToken>,
+) -> ZqlResult<DriverComponentState> {
+    check_cancelled(cancel)?;
+    if !source.is_dir() {
+        return Err(ZqlError::bad_request(DriverMsg::JreSelectDirectory.text()));
+    }
+    let canonical_source = fs::canonicalize(source).map_err(|err| {
+        ZqlError::new(
+            404,
+            ErrorCode::ArtifactFileMissing,
+            format_jre_copy_dir_failed(source.display(), err),
+        )
+    })?;
+    let canonical_drivers =
+        fs::canonicalize(drivers_root).unwrap_or_else(|_| drivers_root.to_path_buf());
+    if canonical_drivers.starts_with(&canonical_source) {
+        return Err(ZqlError::bad_request(
+            DriverMsg::JreDirectoryCannotContainDriversDir.text(),
+        ));
+    }
+
+    let copy_root = locate_jre_copy_root(&canonical_source)?;
+    let staging = staging_dir(drivers_root).join(format!("jre-dir-{}", Uuid::new_v4()));
+    fs::create_dir_all(&staging)
+        .map_err(|err| ZqlError::internal(format_create_java_staging_dir_failed(err)))?;
+    let _cleanup = StagingDir(&staging);
+    let extracted = staging.join("extracted");
+
+    report(progress, DriverMsg::JreCopyingDirectory.text());
+    copy_jre_directory_tree(&copy_root, &extracted, cancel)?;
+    check_cancelled(cancel)?;
+
+    report(progress, DriverMsg::JreVerifyingJava17.text());
+    commit_staged_jre(
+        &extracted,
+        drivers_root,
+        None,
+        DriverMsg::ImportedPrivateJavaRuntimeDirectory
+            .text()
+            .to_string(),
+    )
 }
 
 /// Download and install the latest Java 17 JRE selected by Adoptium's API.
@@ -648,17 +1313,17 @@ pub(super) async fn ensure_jre_with_progress(
         )
     })?;
     let jre_root = managed_jre_dir(drivers_root);
-    let version_dir = jre_root.join(version);
-    // 保留已存在的目录，避免覆盖另一个安装任务的结果。
-    let version_dir = if version_dir.exists() {
-        jre_root.join(format!("{version}-{}", Uuid::new_v4()))
+    let dir_name = if jre_root.join(version).exists() {
+        format!("{version}-{}", &Uuid::new_v4().simple().to_string()[..8])
     } else {
-        version_dir
+        version.to_string()
     };
+    let version_dir = jre_root.join(&dir_name);
     fs::create_dir_all(&jre_root)
         .map_err(|err| ZqlError::internal(format_create_java_dir_failed(err)))?;
     fs::rename(&extracted, &version_dir)
         .map_err(|err| ZqlError::internal(format_install_java_failed(err)))?;
+    write_managed_jre_current_marker(&jre_root, &dir_name)?;
     prune_superseded_jre_dirs(&jre_root, &version_dir);
     super::summary::component_installed();
     let relative = java
@@ -1376,6 +2041,235 @@ mod tests {
             !stale_broken.exists(),
             "stale broken JRE sibling dir must be pruned"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    fn write_mock_java_script(path: &Path, version_banner: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let body = format!("#!/bin/sh\necho '{}' >&2\n", version_banner);
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn build_mock_jre_zip(zip_path: &Path, entry_path: &str, version_banner: &str, with_unix_mode: bool) {
+        let mut zip = zip::ZipWriter::new(File::create(zip_path).unwrap());
+        let opts = if with_unix_mode {
+            zip::write::SimpleFileOptions::default().unix_permissions(0o755)
+        } else {
+            zip::write::SimpleFileOptions::default()
+        };
+        zip.start_file(entry_path, opts).unwrap();
+        let body = format!("#!/bin/sh\necho '{}' >&2\n", version_banner);
+        zip.write_all(body.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[cfg(unix)]
+    fn build_mock_jre_tar_gz(tar_gz_path: &Path, entry_path: &str, version_banner: &str, symlink: Option<(&str, &str)>) {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let file = File::create(tar_gz_path).unwrap();
+        let enc = GzEncoder::new(file, Compression::default());
+        let mut builder = tar::Builder::new(enc);
+        let body = format!("#!/bin/sh\necho '{}' >&2\n", version_banner);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, entry_path, body.as_bytes())
+            .unwrap();
+        if let Some((link_path, link_target)) = symlink {
+            let mut lhdr = tar::Header::new_gnu();
+            lhdr.set_entry_type(tar::EntryType::Symlink);
+            lhdr.set_size(0);
+            lhdr.set_mode(0o777);
+            lhdr.set_cksum();
+            builder.append_link(&mut lhdr, link_path, link_target).unwrap();
+        }
+        let enc = builder.into_inner().unwrap();
+        enc.finish().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn imports_jre_zip_restores_exec_bit_and_becomes_offline_ready() {
+        let dir = tempdir();
+        let drivers = dir.join("drivers");
+        fs::create_dir_all(drivers.join("agents")).unwrap();
+        fs::write(drivers.join("agents/zql-jdbc-agent.jar"), b"PK\x03\x04agent").unwrap();
+        let _iso = super::super::registry::isolate_drivers_root(
+            &drivers,
+            super::super::registry::DriverIsolationPolicy {
+                isolate_from_host_env: true,
+                disable_auto_download: true,
+            },
+        );
+
+        // Omit unix permissions to mimic Windows-created ZIPs; `bin/java` must still become executable.
+        let zip_path = dir.join("temurin-17-jre.zip");
+        build_mock_jre_zip(
+            &zip_path,
+            "jdk-17.0.15-jre/bin/java",
+            r#"openjdk version "17.0.15" 2025-04-15"#,
+            false,
+        );
+        let state = import_jre_archive(&zip_path, &drivers, None).unwrap();
+        assert_eq!(state.kind, DriverComponentKind::ManagedJre);
+        assert_eq!(state.status, DriverComponentStatus::Ready);
+        assert!(state.version.as_deref().unwrap().contains("17.0.15"));
+        assert!(drivers.join("jre").join("current").is_file());
+
+        // Import H2 JAR offline too -> overview must report H2 as Ready with Managed Java source.
+        let h2_src = dir.join("h2-offline.jar");
+        let mut jar = zip::ZipWriter::new(File::create(&h2_src).unwrap());
+        jar.start_file("org/h2/Driver.class", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        jar.finish().unwrap();
+        import_local_driver(&h2_src, &drivers).unwrap();
+
+        let ov = super::super::registry::inspect_driver_overview(Some(&drivers));
+        assert!(ov.jdbc_agent_ready);
+        assert_eq!(ov.java_source, Some(zql_core::JavaRuntimeSource::Managed));
+        let h2 = ov.entries.iter().find(|e| e.db_type == DbType::H2).unwrap();
+        assert_eq!(h2.status, zql_core::DriverRuntimeStatus::Ready);
+
+        // Upgrading to Java 21 must deterministically switch the active JRE via `current`.
+        let zip21 = dir.join("temurin-21-jre.zip");
+        build_mock_jre_zip(
+            &zip21,
+            "jdk-21.0.4-jre/Contents/Home/bin/java",
+            r#"openjdk version "21.0.4" 2024-07-16 LTS"#,
+            true,
+        );
+        let state21 = import_jre_archive(&zip21, &drivers, None).unwrap();
+        assert!(state21.version.as_deref().unwrap().contains("21.0.4"));
+        let ov2 = super::super::registry::inspect_driver_overview(Some(&drivers));
+        assert!(ov2.java_version.as_deref().unwrap().contains("21.0.4"));
+
+        // Attempting to import Java 8 must fail and preserve Java 21 intact.
+        let zip8 = dir.join("jdk-8.zip");
+        build_mock_jre_zip(
+            &zip8,
+            "jdk1.8.0_202/bin/java",
+            r#"java version "1.8.0_202""#,
+            true,
+        );
+        let err = import_jre_archive(&zip8, &drivers, None).unwrap_err();
+        assert_eq!(err.status, 422);
+        let ov3 = super::super::registry::inspect_driver_overview(Some(&drivers));
+        assert!(ov3.java_version.as_deref().unwrap().contains("21.0.4"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn imports_jre_tar_gz_and_blocks_escaping_symlinks() {
+        let dir = tempdir();
+        let drivers = dir.join("drivers");
+        let _iso = super::super::registry::isolate_drivers_root(
+            &drivers,
+            super::super::registry::DriverIsolationPolicy {
+                isolate_from_host_env: true,
+                disable_auto_download: true,
+            },
+        );
+
+        let good_tgz = dir.join("temurin-17.tar.gz");
+        build_mock_jre_tar_gz(
+            &good_tgz,
+            "jdk-17.0.15/bin/java",
+            r#"openjdk version "17.0.15" 2025-04-15"#,
+            Some(("jdk-17.0.15/bin/javaw", "java")),
+        );
+        let state = import_jre_archive(&good_tgz, &drivers, None).unwrap();
+        assert_eq!(state.status, DriverComponentStatus::Ready);
+
+        let bad_tgz = dir.join("evil.tgz");
+        build_mock_jre_tar_gz(
+            &bad_tgz,
+            "jdk-17.0.15/bin/java",
+            r#"openjdk version "17.0.15" 2025-04-15"#,
+            Some(("jdk-17.0.15/escape", "../../../etc/passwd")),
+        );
+        let err = import_jre_archive(&bad_tgz, &drivers, None).unwrap_err();
+        assert_eq!(err.status, 422);
+        assert_eq!(err.code, ErrorCode::ArtifactAccessDenied);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn imports_extracted_jre_directory_variants_and_validates_inputs() {
+        let dir = tempdir();
+        let drivers = dir.join("drivers");
+        fs::create_dir_all(&drivers).unwrap();
+        let _iso = super::super::registry::isolate_drivers_root(
+            &drivers,
+            super::super::registry::DriverIsolationPolicy {
+                isolate_from_host_env: true,
+                disable_auto_download: true,
+            },
+        );
+
+        // 1. Standard `<dir>/bin/java`
+        let jre17 = dir.join("my-jdk-17");
+        write_mock_java_script(
+            &jre17.join("bin/java"),
+            r#"openjdk version "17.0.14" 2025-01-21"#,
+        );
+        let s1 = import_jre_directory(&jre17, &drivers).unwrap();
+        assert!(s1.version.as_deref().unwrap().contains("17.0.14"));
+
+        // 2. macOS `.jdk` bundle layout (`Contents/Home/bin/java`)
+        let mac_jdk = dir.join("temurin-21.jdk");
+        write_mock_java_script(
+            &mac_jdk.join("Contents/Home/bin/java"),
+            r#"openjdk version "21.0.5" 2024-10-15 LTS"#,
+        );
+        let s2 = import_jre_directory(&mac_jdk, &drivers).unwrap();
+        assert!(s2.version.as_deref().unwrap().contains("21.0.5"));
+
+        // 3. Single-level wrapper folder (`unpacked/jdk-17.0.15/bin/java`)
+        let wrapper = dir.join("unpacked");
+        write_mock_java_script(
+            &wrapper.join("jdk-17.0.15/bin/java"),
+            r#"openjdk version "17.0.15" 2025-04-15"#,
+        );
+        let s3 = import_jre_directory(&wrapper, &drivers).unwrap();
+        assert!(s3.version.as_deref().unwrap().contains("17.0.15"));
+
+        // 4. Selecting `bin/` directly is rejected with a clear 400 error
+        let err_bin = import_jre_directory(&jre17.join("bin"), &drivers).unwrap_err();
+        assert_eq!(err_bin.status, 400);
+
+        // 5. Selecting an ancestor containing `drivers_root` is rejected
+        let err_ancestor = import_jre_directory(&dir, &drivers).unwrap_err();
+        assert_eq!(err_ancestor.status, 400);
+
+        // 6. Selecting an unrelated directory without `bin/java` is rejected immediately
+        let empty = dir.join("empty-dir");
+        fs::create_dir_all(&empty).unwrap();
+        let err_missing = import_jre_directory(&empty, &drivers).unwrap_err();
+        assert_eq!(err_missing.status, 422);
+
+        // 7. Cancelled token aborts before touching existing managed JRE
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err_cancel =
+            import_jre_directory_with_progress(&jre17, &drivers, None, Some(&cancel)).unwrap_err();
+        assert_eq!(err_cancel.status, 400);
+        let ov = super::super::registry::inspect_driver_overview(Some(&drivers));
+        assert!(ov.java_version.as_deref().unwrap().contains("17.0.15"));
+
         let _ = fs::remove_dir_all(dir);
     }
 }

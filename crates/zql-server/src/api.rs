@@ -1,4 +1,5 @@
 use crate::auth::{CSRF_HEADER_NAME, ServerMode};
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -60,9 +61,9 @@ use crate::auth::{
 use crate::i18n::api::{
     ApiMsg, format_driver_import_invalid_base64, format_driver_overview_probe_failed,
     format_driver_staging_dir_failed, format_driver_staging_write_failed,
-    format_login_rate_limited, format_serialize_driver_overview_failed,
-    format_serialize_driver_state_failed, format_sql_script_op_title,
-    format_unsupported_export_format,
+    format_login_rate_limited, format_read_upload_stream_failed,
+    format_serialize_driver_overview_failed, format_serialize_driver_state_failed,
+    format_sql_script_op_title, format_unsupported_export_format,
 };
 use crate::i18n::with_locale_async;
 use crate::lifecycle::SERVER_VERSION;
@@ -82,6 +83,12 @@ pub fn api_router() -> Router<ServerState> {
             "/api/system/drivers/import",
             post(post_system_driver_import)
                 .layer(axum::extract::DefaultBodyLimit::max(180 * 1024 * 1024)),
+        )
+        .route(
+            "/api/system/drivers/jre/import",
+            post(post_system_jre_import).layer(axum::extract::DefaultBodyLimit::max(
+                zql_engine::drivers::components::MAX_JRE_ARCHIVE_BYTES as usize,
+            )),
         )
         .route("/api/auth/status", get(get_auth_status))
         .route("/api/auth/whoami", get(get_whoami))
@@ -549,6 +556,7 @@ fn redact_driver_overview_for_non_admin(
         Some(overview.drivers_dir.clone()),
         Some(overview.agents_dir.clone()),
         Some(overview.jdbc_drivers_dir.clone()),
+        Some(overview.managed_jre_dir.clone()),
         overview.java_bin.clone(),
         overview.jdbc_agent_jar.clone(),
     ]
@@ -568,6 +576,7 @@ fn redact_driver_overview_for_non_admin(
     overview.drivers_dir = "<redacted>".to_string();
     overview.agents_dir = "<redacted>".to_string();
     overview.jdbc_drivers_dir = "<redacted>".to_string();
+    overview.managed_jre_dir = "<redacted>".to_string();
     overview.java_bin = overview.java_bin.map(|_| "<redacted>".to_string());
     overview.jdbc_agent_jar = overview.jdbc_agent_jar.map(|p| {
         FsPath::new(&p)
@@ -760,6 +769,154 @@ async fn post_system_driver_import(
                 file_name,
                 bytes_len,
                 incoming_sha256
+            )),
+            ..Default::default()
+        },
+    );
+
+    Ok(Json(serde_json::to_value(imported).map_err(|err| {
+        ZqlError::internal(format_serialize_driver_state_failed(err))
+    })?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SystemJreImportQuery {
+    file_name: Option<String>,
+    expected_sha256: Option<String>,
+}
+
+fn validate_jre_archive_filename(raw: &str) -> Result<&str, ZqlError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 160
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || trimmed.contains(['/', '\\', '\0'])
+        || !zql_engine::drivers::components::is_supported_jre_archive_name(trimmed)
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+    {
+        return Err(ZqlError::bad_request(
+            ApiMsg::JreImportInvalidArchive.text(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+struct TempStagingDirGuard(std::path::PathBuf);
+
+impl Drop for TempStagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Stream-upload a JRE/JDK archive (`.tar.gz`, `.tgz`, or `.zip`) directly to staging and install
+/// it into `<ZQL_HOME>/drivers/jre` after verifying Java 17+ execution.
+async fn post_system_jre_import(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<SystemJreImportQuery>,
+    body: Body,
+) -> ApiResult<Json<Value>> {
+    use futures::StreamExt as _;
+    use tokio::io::AsyncWriteExt as _;
+
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_authenticated()?;
+    ctx.require_non_pat()?;
+    ctx.require_admin()?;
+
+    let raw_file_name = query
+        .file_name
+        .or_else(|| {
+            headers
+                .get("x-file-name")
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_default();
+    let file_name = validate_jre_archive_filename(&raw_file_name)?.to_string();
+
+    let expected_sha256 = query
+        .expected_sha256
+        .or_else(|| {
+            headers
+                .get("x-expected-sha256")
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned)
+        })
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let drivers_root = state.services.engine.store.home().drivers_dir();
+    let staged_dir = zql_engine::drivers::components::staging_dir(&drivers_root)
+        .join(format!("jre-upload-{}", Uuid::new_v4()));
+    tokio::fs::create_dir_all(&staged_dir)
+        .await
+        .map_err(|err| ZqlError::internal(format_driver_staging_dir_failed(err)))?;
+    let _cleanup = TempStagingDirGuard(staged_dir.clone());
+    let staged_file = staged_dir.join(&file_name);
+
+    let mut open_opts = tokio::fs::OpenOptions::new();
+    open_opts.create_new(true).write(true);
+    #[cfg(unix)]
+    open_opts.mode(0o600);
+    let mut file = open_opts
+        .open(&staged_file)
+        .await
+        .map_err(|err| ZqlError::internal(format_driver_staging_write_failed(err)))?;
+
+    let max_bytes = zql_engine::drivers::components::MAX_JRE_ARCHIVE_BYTES;
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+    let mut stream = body.into_data_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res
+            .map_err(|err| ZqlError::bad_request(format_read_upload_stream_failed(err)))?;
+        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+        if total_bytes > max_bytes {
+            drop(file);
+            return Err(ZqlError::new(
+                413,
+                ErrorCode::ArtifactFileMissing,
+                ApiMsg::JreImportTooLarge.text(),
+            )
+            .into());
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk)
+            .await
+            .map_err(|err| ZqlError::internal(format_driver_staging_write_failed(err)))?;
+    }
+    file.sync_all()
+        .await
+        .map_err(|err| ZqlError::internal(format_driver_staging_write_failed(err)))?;
+    drop(file);
+
+    if total_bytes == 0 {
+        return Err(ZqlError::bad_request(ApiMsg::JreImportEmpty.text()).into());
+    }
+
+    let incoming_sha256 = format!("{:x}", hasher.finalize());
+    let imported = state
+        .services
+        .engine
+        .import_jre_archive(staged_file, expected_sha256, None, None)
+        .await?;
+
+    let _ = crate::security::append_audit_with_context(
+        &state.services.store,
+        zql_store::NewAuditEvent {
+            actor: ctx.actor,
+            action: "DRIVER_JRE_IMPORT".into(),
+            connection_id: None,
+            target: Some(format!("driver:jre:{file_name}")),
+            detail: Some(format!(
+                "file={file_name}, bytes={total_bytes}, sha256={incoming_sha256}, version={}",
+                imported.version.as_deref().unwrap_or("unknown")
             )),
             ..Default::default()
         },

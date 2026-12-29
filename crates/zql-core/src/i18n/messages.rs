@@ -50,6 +50,12 @@ crate::define_messages! {
         DriverStatusMissingAgent => ("缺少代理包", "缺少代理套件", "Missing Agent Package"),
         DriverStatusMissingDriverJar => ("缺少厂商驱动 JAR", "缺少廠商驅動 JAR", "Missing Vendor Driver JAR"),
 
+        // JavaRuntimeSource labels
+        JavaSourceEnvVar => ("环境变量覆盖", "環境變數覆寫", "Env Override"),
+        JavaSourceManaged => ("ZQL 私有托管", "ZQL 私有託管", "ZQL Managed"),
+        JavaSourceJavaHome => ("JAVA_HOME", "JAVA_HOME", "JAVA_HOME"),
+        JavaSourcePath => ("系统 PATH", "系統 PATH", "System PATH"),
+
         // Environment labels
         EnvDev => ("开发", "開發", "Dev"),
         EnvTest => ("测试", "測試", "Test"),
@@ -350,6 +356,11 @@ crate::define_messages! {
         AuditAlertTest => ("测试审计告警推送", "測試稽核告警推播", "Test Audit Alert Webhook"),
         AuditAdminBootstrap => ("初始化管理员账号", "初始化管理員帳號", "Bootstrap Admin Account"),
         AuditDriverJarImport => ("导入 JDBC 驱动 JAR", "匯入 JDBC 驅動 JAR", "Import JDBC Driver JAR"),
+        AuditDriverJreImport => (
+            "导入 Java 运行时 (JRE)",
+            "匯入 Java 執行階段 (JRE)",
+            "Import Java Runtime (JRE)"
+        ),
         AuditInterruptedJobsRecovered => (
             "恢复异常中断的后台任务",
             "復原異常中斷的背景任務",

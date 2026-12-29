@@ -135,7 +135,9 @@
 
 桌面「导入 JAR」用系统文件选择器读取本地文件，根据包内驱动类识别厂商，文件名无法匹配时使用驱动前缀和摘要生成安装名。未识别到支持的驱动类时拒绝导入。仅应导入可信来源的驱动。
 
-用户也可以通过 `/api/system/drivers/import` 导入 JDBC JAR。导入文件先写入暂存目录，校验 JAR 格式与可选 SHA-256 后原子安装到 ZQL 驱动目录。Java 可执行文件通过绝对路径传给外置 Agent，JDBC 目录通过 `--drivers-dir` 传入，禁止修改 `PATH`、`JAVA_HOME` 或 `CLASSPATH`。
+离线环境下，桌面「驱动管理 → Java 运行时」支持「导入 JRE 压缩包」（`.tar.gz` / `.tgz` / `.zip`，上限 `300 MiB`，兼容完整 JDK 17+ 包）与「导入 JRE 目录」（支持 `<dir>/bin/java`、macOS `Contents/Home/bin/java` 及单层解包目录，拒绝直接选择 `bin/` 或包含驱动目录自身的祖先目录）。导入过程复用与自动下载共享的引擎安装锁并以 `OperationKind::DriverInstall` 登记后台任务（支持取消），在暂存目录完成受限配额（总计 `<= 1 GiB`、`<= 30,000` 条目、防路径穿越与越界软链、修复 ZIP 在 Unix 下丢失可执行位）解压或复制，并实测 `java -version` 为 Java 17+ 后再原子移入 `<ZQL_HOME>/drivers/jre/` 并更新 `current` 激活指针，随后自动失效驱动摘要缓存。
+
+用户也可以通过 `/api/system/drivers/import` 导入 JDBC JAR，或通过管理员专属流式端点 `POST /api/system/drivers/jre/import`（流式直写暂存文件、`fileName`/`X-File-Name` 与可选 `expectedSha256`/`X-Expected-Sha256`、禁止 PAT 且强制 CSRF，记录 `DRIVER_JRE_IMPORT` 审计事件）导入离线 JRE 压缩包。`GET /api/system/drivers` 返回 `javaSource`（`env-var`/`managed`/`java-home`/`path`）与 `managedJreDir`（非管理员脱敏为 `<redacted>`）。Java 可执行文件通过绝对路径传给外置 Agent，JDBC 目录通过 `--drivers-dir` 传入，禁止修改 `PATH`、`JAVA_HOME` 或 `CLASSPATH`。
 
 组件下载与导入失败时保留既有版本，不得静默切换到系统目录或未校验的任意 JAR。Oracle、达梦等厂商驱动的自动来源必须具备合法分发授权或企业镜像配置。
 
@@ -206,7 +208,7 @@
 - `sql query --page` 与单条 `sql exec --page` 使用只读分页入口。页码从 0 开始，由服务端先将页大小限定到 1–10000（默认 200），再计算偏移。显式 HTTP `offset` 仍优先。
 - `sql script submit --wait` 和 `sql script status --wait` 对 `PARTIAL_SUCCESS`、`FAILED` 和 `CANCELLED` 返回退出码 1，并保留任务明细。
 - 计划执行和重试请求分别传 `sourceProductionConfirmation` 和 `targetProductionConfirmation`。直迁请求的 `options` 使用 `sourceProductionConfirmation` 和原有的 `productionConfirmation`（目标）。
-- `zql-server` 提供 `/api/system/info`、`/api/system/drivers`、`/api/auth/*`、`/api/tokens*`、`/api/connections*`、`/api/sql/*`、`/api/sql-file-executions/*`、`/api/metadata/*`、`/api/data/table/export` 等 REST 端点。
+- `zql-server` 提供 `/api/system/info`、`/api/system/drivers`、`/api/system/drivers/import`、`/api/system/drivers/jre/import`、`/api/auth/*`、`/api/tokens*`、`/api/connections*`、`/api/sql/*`、`/api/sql-file-executions/*`、`/api/metadata/*`、`/api/data/table/export` 等 REST 端点。
 - `/api/system/info` 的 `driverRuntime` 只返回 JDBC 代理就绪状态、JDBC JAR 数和外部代理数。每个 `EngineHub` 对相同目录和配置复用摘要 5 秒，并发请求共用一次探测。进程内组件安装或导入成功后，下次请求立即重新探测。手动修改目录中的文件可能在下一次过期刷新后才反映到摘要。驱动详情接口和实际连接仍实时检查。
 - `zql` CLI（`crates/zql-cli/src/cli.rs`）提供 10 个顶层子命令：`repl`、`status`、`login`、`logout`、`profile`、`conn`、`sql`、`meta`、`export`、`api`。当显式传入 `--server` / `ZQL_SERVER` 时，仅可搭配 `ZQL_TOKEN`，**绝不继承命名 Profile 的保存凭据**。
 - **`zql` CLI 多语言与请求头联动**：支持全局 `--lang <LANG>` 与环境变量 `ZQL_LANG`（解析优先级：`--lang` → `ZQL_LANG` → `sys-locale` 探测，非中/英文兜底 `en`；无效显式值返回 `[INVALID_LOCALE]` 与退出码 `2`）。`--help`、交互式表格表头、REPL 帮助与二次确认引导随语种切换，子命令、flag、退出码、`[ERROR_CODE]` 与 JSON/NDJSON/CSV 键名保持英文机器契约不变；`ApiClient`（`crates/zql-cli/src/client.rs`）在全部探测、业务与取消请求中自动附带 `X-Zql-Lang` 与 `Accept-Language` 请求头。

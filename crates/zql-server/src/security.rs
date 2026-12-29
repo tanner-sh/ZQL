@@ -645,6 +645,8 @@ pub fn build_cors_layer(
         HeaderName::from_static(REQUEST_ID_HEADER),
         HeaderName::from_static("x-production-confirmation"),
         HeaderName::from_static("x-source-production-confirmation"),
+        HeaderName::from_static("x-file-name"),
+        HeaderName::from_static("x-expected-sha256"),
         HeaderName::from_static("mcp-session-id"),
         HeaderName::from_static("x-user"),
     ];

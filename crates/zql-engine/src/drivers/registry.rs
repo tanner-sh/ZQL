@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::{OnceLock, RwLock};
 use zql_core::{
     DbType, DriverMatrixEntry, DriverMode, DriverRuntimeOverview, DriverRuntimeStatus, DriverTier,
-    ErrorCode, ZqlError, ZqlResult,
+    ErrorCode, JavaRuntimeSource, ZqlError, ZqlResult,
 };
 use zql_store::AppHome;
 
@@ -20,6 +20,16 @@ pub const ENV_DRIVERS_DIR: &str = "ZQL_DRIVERS_DIR";
 pub const ENV_JAVA_BIN: &str = "ZQL_JAVA_BIN";
 pub const ENV_JDBC_AGENT_JAR: &str = "ZQL_JDBC_AGENT_JAR";
 pub const ENV_JDBC_EXTRA_JARS: &str = "ZQL_JDBC_EXTRA_JARS";
+/// File inside `<drivers_root>/jre/` recording the active managed JRE subdirectory name.
+pub const MANAGED_JRE_CURRENT_FILE: &str = "current";
+
+/// Detailed result of executing `<java> -version`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JavaProbeOutcome {
+    Supported { banner: String, version: String },
+    TooOld { banner: String, major: u32 },
+    Unrecognized { detail: String },
+}
 
 /// Per-directory discovery and download isolation policy for `drivers_root`.
 ///
@@ -119,44 +129,39 @@ pub fn resolve_drivers_root(explicit: Option<&Path>) -> PathBuf {
     std::env::temp_dir().join("zql-drivers")
 }
 
-/// Locate a usable `java` executable (explicit env -> managed JRE -> JAVA_HOME -> PATH).
-pub fn find_java_bin(drivers_root: &Path) -> Option<PathBuf> {
-    let isolate = isolation_policy_for(drivers_root).isolate_from_host_env;
-    if !isolate && let Ok(explicit) = std::env::var(ENV_JAVA_BIN) {
-        let p = PathBuf::from(explicit.trim());
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-
+/// Locate `bin/java` (or `bin/java.exe`) inside a JRE/JDK directory tree in a deterministic order.
+pub(crate) fn find_java_executable_in_tree(root: &Path) -> Option<PathBuf> {
     let exe = if cfg!(windows) { "java.exe" } else { "java" };
-
-    // Optional managed JRE under `<drivers_root>/jre/bin/java`
-    let managed_candidates = [
-        drivers_root.join("jre").join("bin").join(exe),
-        drivers_root
-            .join("jre")
-            .join("Contents")
-            .join("Home")
-            .join("bin")
-            .join(exe),
-    ];
-    for candidate in managed_candidates {
-        if candidate.is_file() {
-            return Some(candidate);
+    for direct in [
+        root.join("bin").join(exe),
+        root.join("Contents").join("Home").join("bin").join(exe),
+    ] {
+        if direct.is_file() {
+            return Some(direct);
         }
     }
-    let mut pending = vec![drivers_root.join("jre")];
-    while let Some(dir) = pending.pop() {
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> =
+        std::collections::VecDeque::from([(root.to_path_buf(), 0)]);
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth > 6 {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path.file_name().and_then(|name| name.to_str())
-                == Some(if cfg!(windows) { "java.exe" } else { "java" })
+        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for path in children {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                queue.push_back((path, depth + 1));
+            } else if meta.is_file()
+                && path.file_name().and_then(|name| name.to_str()) == Some(exe)
                 && path
                     .parent()
                     .and_then(|parent| parent.file_name())
@@ -167,49 +172,183 @@ pub fn find_java_bin(drivers_root: &Path) -> Option<PathBuf> {
             }
         }
     }
+    None
+}
 
-    if let Ok(java_home) = std::env::var("JAVA_HOME") {
+fn read_managed_jre_current_dir(jre_root: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(jre_root.join(MANAGED_JRE_CURRENT_FILE)).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains(['/', '\\', '\0'])
+    {
+        return None;
+    }
+    let candidate = jre_root.join(trimmed);
+    candidate.is_dir().then_some(candidate)
+}
+
+/// Locate a ZQL-managed JRE binary under `<drivers_root>/jre` deterministically.
+pub fn find_managed_java_bin(drivers_root: &Path) -> Option<PathBuf> {
+    let jre_root = drivers_root.join("jre");
+    if !jre_root.is_dir() {
+        return None;
+    }
+    // 1. Honor the explicit `current` pointer file when present and valid.
+    if let Some(active_dir) = read_managed_jre_current_dir(&jre_root)
+        && let Some(java) = find_java_executable_in_tree(&active_dir)
+    {
+        return Some(java);
+    }
+
+    let exe = if cfg!(windows) { "java.exe" } else { "java" };
+    // 2. Direct `<drivers_root>/jre/bin/java` or macOS `<drivers_root>/jre/Contents/Home/bin/java`.
+    for direct in [
+        jre_root.join("bin").join(exe),
+        jre_root.join("Contents").join("Home").join("bin").join(exe),
+    ] {
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+
+    // 3. Scan managed version subdirectories deterministically (newest mtime first, then name desc).
+    let Ok(entries) = std::fs::read_dir(&jre_root) else {
+        return None;
+    };
+    let mut subdirs: Vec<(std::time::SystemTime, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((mtime, name, path))
+        })
+        .collect();
+    subdirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, dir) in subdirs {
+        if let Some(java) = find_java_executable_in_tree(&dir) {
+            return Some(java);
+        }
+    }
+    None
+}
+
+/// Locate a usable `java` executable and report where it was discovered
+/// (`ZQL_JAVA_BIN` -> managed JRE -> `JAVA_HOME` -> `PATH`).
+pub fn find_java_bin_with_source(drivers_root: &Path) -> Option<(PathBuf, JavaRuntimeSource)> {
+    let isolate = isolation_policy_for(drivers_root).isolate_from_host_env;
+    if !isolate && let Ok(explicit) = std::env::var(ENV_JAVA_BIN) {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some((p, JavaRuntimeSource::EnvVar));
+        }
+    }
+
+    if let Some(managed) = find_managed_java_bin(drivers_root) {
+        return Some((managed, JavaRuntimeSource::Managed));
+    }
+
+    let exe = if cfg!(windows) { "java.exe" } else { "java" };
+
+    if !isolate && let Ok(java_home) = std::env::var("JAVA_HOME") {
         let trimmed = java_home.trim();
         if !trimmed.is_empty() {
             let candidate = PathBuf::from(trimmed).join("bin").join(exe);
             if candidate.is_file() && probe_java_version(&candidate).is_some() {
-                return Some(candidate);
+                return Some((candidate, JavaRuntimeSource::JavaHome));
             }
         }
     }
 
-    if let Some(path_var) = std::env::var_os("PATH") {
+    if !isolate && let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(exe);
             if candidate.is_file() && probe_java_version(&candidate).is_some() {
-                return Some(candidate);
+                return Some((candidate, JavaRuntimeSource::Path));
             }
         }
     }
     None
 }
 
-/// Probe the first banner line from `java -version`.
-pub fn probe_java_version(java_bin: &Path) -> Option<String> {
-    let out = Command::new(java_bin).arg("-version").output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
+/// Locate a usable `java` executable (explicit env -> managed JRE -> JAVA_HOME -> PATH).
+pub fn find_java_bin(drivers_root: &Path) -> Option<PathBuf> {
+    find_java_bin_with_source(drivers_root).map(|(p, _)| p)
+}
+
+/// Probe `java -version` with detailed classification (Java 17+ / too old / unrecognized).
+pub fn probe_java_version_detailed(java_bin: &Path) -> Result<JavaProbeOutcome, std::io::Error> {
+    let out = Command::new(java_bin).arg("-version").output()?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    stderr
+    let combined: Vec<&str> = stderr
         .lines()
         .chain(stdout.lines())
         .map(str::trim)
-        .find(|line| supports_agent_java(line))
-        .map(ToString::to_string)
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    if out.status.success() {
+        for line in &combined {
+            if let Some((major, version)) = parse_java_version_line(line) {
+                if major >= 17 {
+                    return Ok(JavaProbeOutcome::Supported {
+                        banner: (*line).to_string(),
+                        version,
+                    });
+                }
+                return Ok(JavaProbeOutcome::TooOld {
+                    banner: (*line).to_string(),
+                    major,
+                });
+            }
+        }
+    }
+
+    let snippet = combined
+        .first()
+        .copied()
+        .map(|s| s.chars().take(160).collect::<String>())
+        .unwrap_or_else(|| format!("exit {}", out.status));
+    Ok(JavaProbeOutcome::Unrecognized { detail: snippet })
 }
 
+/// Probe the first banner line from `java -version` when it reports Java 17 or newer.
+pub fn probe_java_version(java_bin: &Path) -> Option<String> {
+    match probe_java_version_detailed(java_bin).ok()? {
+        JavaProbeOutcome::Supported { banner, .. } => Some(banner),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_java_version_line(line: &str) -> Option<(u32, String)> {
+    let (_, rest) = line.split_once("version \"")?;
+    let raw_version = rest.split('"').next()?.trim();
+    if raw_version.is_empty() {
+        return None;
+    }
+    let mut parts = raw_version.split(['.', '-', '+', '_']);
+    let first = parts.next()?.parse::<u32>().ok()?;
+    let major = if first == 1 {
+        parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(1)
+    } else {
+        first
+    };
+    Some((major, raw_version.to_string()))
+}
+
+#[cfg(test)]
 fn supports_agent_java(line: &str) -> bool {
-    line.split_once("version \"")
-        .and_then(|(_, version)| version.split(['.', '-', '"', '+']).next())
-        .and_then(|major| major.parse::<u32>().ok())
-        .is_some_and(|major| major >= 17)
+    parse_java_version_line(line).is_some_and(|(major, _)| major >= 17)
 }
 
 /// Locate the generic `zql-jdbc-agent.jar` binary.
@@ -654,8 +793,12 @@ pub fn inspect_driver_overview(explicit_drivers_dir: Option<&Path>) -> DriverRun
     let drivers_root = resolve_drivers_root(explicit_drivers_dir);
     let agents_dir = drivers_root.join("agents");
     let jdbc_dir = drivers_root.join("jdbc");
+    let managed_jre_dir = drivers_root.join("jre");
 
-    let java_bin = find_java_bin(&drivers_root);
+    let (java_bin, java_source) = match find_java_bin_with_source(&drivers_root) {
+        Some((bin, src)) => (Some(bin), Some(src)),
+        None => (None, None),
+    };
     let java_version = java_bin.as_deref().and_then(probe_java_version);
     let jdbc_agent_jar = find_jdbc_agent_jar(&drivers_root);
     let jdbc_agent_ready = java_bin.is_some() && jdbc_agent_jar.is_some();
@@ -786,8 +929,10 @@ pub fn inspect_driver_overview(explicit_drivers_dir: Option<&Path>) -> DriverRun
         drivers_dir: drivers_root.display().to_string(),
         agents_dir: agents_dir.display().to_string(),
         jdbc_drivers_dir: jdbc_dir.display().to_string(),
+        managed_jre_dir: managed_jre_dir.display().to_string(),
         java_bin: java_bin.map(|p| p.display().to_string()),
         java_version,
+        java_source,
         jdbc_agent_jar: jdbc_agent_jar.map(|p| p.display().to_string()),
         jdbc_agent_ready,
         installed_jdbc_jars,

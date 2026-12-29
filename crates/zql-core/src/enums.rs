@@ -249,6 +249,44 @@ pub enum DriverRuntimeStatus {
     MissingDriverJar,
 }
 
+/// Source of the active Java runtime detected by ZQL.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum JavaRuntimeSource {
+    /// Explicitly configured via `ZQL_JAVA_BIN` environment variable.
+    EnvVar,
+    /// Private managed JRE stored under `<ZQL_HOME>/drivers/jre`.
+    Managed,
+    /// Discovered via `JAVA_HOME`.
+    JavaHome,
+    /// Discovered on system `PATH`.
+    Path,
+}
+
+impl JavaRuntimeSource {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::EnvVar => "env-var",
+            Self::Managed => "managed",
+            Self::JavaHome => "java-home",
+            Self::Path => "path",
+        }
+    }
+
+    pub const fn label_for(&self, locale: Locale) -> &'static str {
+        match self {
+            Self::EnvVar => CoreMsg::JavaSourceEnvVar.get(locale),
+            Self::Managed => CoreMsg::JavaSourceManaged.get(locale),
+            Self::JavaHome => CoreMsg::JavaSourceJavaHome.get(locale),
+            Self::Path => CoreMsg::JavaSourcePath.get(locale),
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        self.label_for(current_locale())
+    }
+}
+
 /// Kind of an installable external driver component.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "kebab-case")]
@@ -1197,6 +1235,7 @@ pub const KNOWN_AUDIT_ACTIONS: &[&str] = &[
     "AUDIT_ALERT_TEST",
     "ADMIN_BOOTSTRAP",
     "DRIVER_JAR_IMPORT",
+    "DRIVER_JRE_IMPORT",
     "INTERRUPTED_JOBS_RECOVERED",
 ];
 
@@ -1364,6 +1403,7 @@ pub fn audit_action_meta_for(action: &str, locale: Locale) -> Option<AuditAction
         "AUDIT_ALERT_TEST" => m(CoreMsg::AuditAlertTest, Security, false),
         "ADMIN_BOOTSTRAP" => m(CoreMsg::AuditAdminBootstrap, Security, true),
         "DRIVER_JAR_IMPORT" => m(CoreMsg::AuditDriverJarImport, Security, true),
+        "DRIVER_JRE_IMPORT" => m(CoreMsg::AuditDriverJreImport, Security, true),
         "INTERRUPTED_JOBS_RECOVERED" => m(CoreMsg::AuditInterruptedJobsRecovered, Security, false),
         _ => None,
     }
@@ -1509,7 +1549,7 @@ mod tests {
             );
         }
 
-        assert_eq!(KNOWN_AUDIT_ACTIONS.len(), 147);
+        assert_eq!(KNOWN_AUDIT_ACTIONS.len(), 148);
         let unique: std::collections::HashSet<&str> = KNOWN_AUDIT_ACTIONS.iter().copied().collect();
         assert_eq!(
             unique.len(),
@@ -1530,6 +1570,7 @@ mod tests {
         // Cross-crate newly registered audit actions & alias compatibility
         let expected_registered = [
             ("DRIVER_JAR_IMPORT", AuditCategory::Security, true),
+            ("DRIVER_JRE_IMPORT", AuditCategory::Security, true),
             ("MCP_STATUS_UPDATE", AuditCategory::Mcp, false),
             ("MCP_AGENT_ROTATE", AuditCategory::Mcp, false),
             ("MCP_AGENT_FLAGS_UPDATE", AuditCategory::Mcp, true),
@@ -1585,6 +1626,24 @@ mod tests {
                 .unwrap()
                 .label,
             "Import JDBC Driver JAR"
+        );
+        assert_eq!(
+            audit_action_meta_for("DRIVER_JRE_IMPORT", Locale::ZhCn)
+                .unwrap()
+                .label,
+            "导入 Java 运行时 (JRE)"
+        );
+        assert_eq!(
+            audit_action_meta_for("DRIVER_JRE_IMPORT", Locale::ZhTw)
+                .unwrap()
+                .label,
+            "匯入 Java 執行階段 (JRE)"
+        );
+        assert_eq!(
+            audit_action_meta_for("DRIVER_JRE_IMPORT", Locale::En)
+                .unwrap()
+                .label,
+            "Import Java Runtime (JRE)"
         );
         assert_eq!(
             audit_action_meta_for("MCP_STATUS_UPDATE", Locale::ZhCn)

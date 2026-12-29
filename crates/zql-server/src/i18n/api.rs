@@ -27,6 +27,21 @@ zql_core::define_messages! {
             "已匯入的 JDBC 驅動程式數量或總容量已達上限。",
             "Installed JDBC driver count or total storage quota exceeded."
         ),
+        JreImportInvalidArchive => (
+            "导入文件必须是 .tar.gz、.tgz 或 .zip，且文件名不能包含目录。",
+            "匯入檔案必須是 .tar.gz、.tgz 或 .zip，且檔名不能包含目錄。",
+            "Imported JRE file must be a .tar.gz, .tgz, or .zip archive and the file name must not contain directory separators."
+        ),
+        JreImportTooLarge => (
+            "JRE 压缩包超过 300 MiB 导入限制。",
+            "JRE 壓縮檔超過 300 MiB 匯入限制。",
+            "JRE archive exceeds the 300 MiB import limit."
+        ),
+        JreImportEmpty => (
+            "上传的 JRE 压缩包不能为空。",
+            "上傳的 JRE 壓縮檔不能為空。",
+            "Uploaded JRE archive cannot be empty."
+        ),
         ConnectionHasActiveTransaction => (
             "该连接存在未关闭的活跃手动事务，请先提交或回滚后再操作。",
             "此連線存在未關閉的活躍手動交易，請先提交或回復後再操作。",

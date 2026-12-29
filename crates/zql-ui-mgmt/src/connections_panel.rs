@@ -3,8 +3,8 @@ use crate::i18n::connections::{
     format_connection_deleted, format_connection_saved, format_copied_dir_path,
     format_delete_connection_description, format_delete_connection_title, format_driver_jar_list,
     format_driver_missing_companions, format_driver_missing_primary, format_edit_connection_header,
-    format_imported_jdbc_driver, format_install_jdbc_driver_task, format_native_builtin_pill,
-    is_driver_or_501_diagnostic_message,
+    format_imported_jdbc_driver, format_imported_jre_runtime, format_install_jdbc_driver_task,
+    format_native_builtin_pill, is_driver_or_501_diagnostic_message,
 };
 use crate::runtime::{
     connection_has_saved_password, request_confirmation, run_blocking_on_tokio, run_on_tokio,
@@ -37,7 +37,7 @@ use std::sync::Arc;
 use zql_core::i18n::{Locale, current_locale};
 use zql_core::{
     ConnectionProfile, ConnectionRequest, DbType, DriverMode, DriverRuntimeOverview, Environment,
-    ErrorCode, PASSWORD_MASK, SshAuthMode, SshTunnelConfig, ZqlError, ZqlResult,
+    ErrorCode, JavaRuntimeSource, PASSWORD_MASK, SshAuthMode, SshTunnelConfig, ZqlError, ZqlResult,
 };
 use zql_engine::TestConnectionRequest;
 use zql_engine::drivers::components::{
@@ -53,7 +53,7 @@ use zql_ui_shell::{
     ThemeMode, ThemeTokens, ToneSelectItem, WorkbenchEvent, action_bar, centered_content,
     connection_avatar, connection_avatar_with_dot, connection_env_badge, control_well_bg,
     db_type_badge_for, db_type_icon, db_type_monogram, field_label, flat_row, form_cell, form_row,
-    form_section, inline_feedback_banner, is_staging_tags, labeled_field,
+    form_section, inline_feedback_banner, inline_spinner, is_staging_tags, labeled_field,
     labeled_field_with_action, matched_text, mono_code_badge, neutral_badge, panel_toolbar,
     readonly_badge_for, selection_rail, settings_card, styled_form_select, tinted_badge,
     zql_icon_button,
@@ -790,6 +790,12 @@ enum ConnPanelTab {
     Drivers,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JreImportKind {
+    Archive,
+    Directory,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ConnectionFormSnapshot {
     db_type: DbType,
@@ -835,6 +841,7 @@ pub struct ConnectionsPanelView {
     driver_return_tab: ConnPanelTab,
     driver_refreshing: bool,
     driver_install: Option<(DbType, String)>,
+    jre_import_phase: Option<String>,
     driver_errors: std::collections::HashMap<DbType, String>,
     driver_importing: bool,
     driver_feedback: Option<(bool, String)>,
@@ -1193,6 +1200,7 @@ impl ConnectionsPanelView {
             driver_return_tab: ConnPanelTab::List,
             driver_refreshing: false,
             driver_install: None,
+            jre_import_phase: None,
             driver_errors: Default::default(),
             driver_importing: false,
             driver_feedback: None,
@@ -1735,7 +1743,10 @@ impl ConnectionsPanelView {
     }
 
     fn driver_busy(&self) -> bool {
-        self.driver_install.is_some() || self.driver_importing || self.driver_refreshing
+        self.driver_install.is_some()
+            || self.jre_import_phase.is_some()
+            || self.driver_importing
+            || self.driver_refreshing
     }
 
     fn refresh_driver_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1877,6 +1888,136 @@ impl ConnectionsPanelView {
                     Some(Err(err)) => this.driver_feedback = Some((false, err.message)),
                     None => {}
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn import_driver_jre(
+        &mut self,
+        kind: JreImportKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.driver_busy() {
+            return;
+        }
+        let locale = self.app_state.read(cx).locale();
+        self.driver_importing = true;
+        self.driver_feedback = None;
+        cx.notify();
+        let prompt = match kind {
+            JreImportKind::Archive => ConnectionsMsg::SelectJreArchivePrompt.get(locale),
+            JreImportKind::Directory => ConnectionsMsg::SelectJreDirectoryPrompt.get(locale),
+        };
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: matches!(kind, JreImportKind::Archive),
+            directories: matches!(kind, JreImportKind::Directory),
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        let services = self.services.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let selected = match paths.await {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => Ok(Some(paths[0].clone())),
+                Ok(Ok(_)) => Ok(None),
+                _ => Err(ZqlError::internal(
+                    ConnectionsMsg::FilePickerUnavailable.get(locale),
+                )),
+            };
+            let source_path = match selected {
+                Ok(Some(path)) => path,
+                Ok(None) => {
+                    update_weak(&weak, cx, |this, _, cx| {
+                        this.driver_importing = false;
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(err) => {
+                    update_weak(&weak, cx, |this, _, cx| {
+                        this.driver_importing = false;
+                        this.driver_feedback = Some((false, err.message));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let (tx, mut rx) = tokio::sync::watch::channel(
+                ConnectionsMsg::JreImportingChecking.get(locale).to_owned(),
+            );
+            update_weak(&weak, cx, |this, _, cx| {
+                this.driver_importing = false;
+                this.jre_import_phase = Some(rx.borrow().clone());
+                cx.notify();
+            });
+
+            let job_services = services.clone();
+            let job = crate::runtime::tokio_handle().spawn(zql_ops::i18n::with_locale_async(
+                locale,
+                async move {
+                    let guard = job_services
+                        .ops
+                        .coordinator
+                        .register_guarded(
+                            "driver-jre-import".to_string(),
+                            zql_ops::OperationKind::DriverInstall,
+                            None,
+                            ConnectionsMsg::JreImportTaskTitle.get(locale).to_string(),
+                            0,
+                        )
+                        .await?;
+                    let cancel = guard.cancel_token();
+                    let imported = match kind {
+                        JreImportKind::Archive => {
+                            job_services
+                                .engine
+                                .import_jre_archive(source_path, None, Some(tx), Some(cancel))
+                                .await?
+                        }
+                        JreImportKind::Directory => {
+                            job_services
+                                .engine
+                                .import_jre_directory(source_path, Some(tx), Some(cancel))
+                                .await?
+                        }
+                    };
+                    let _ = job_services.engine.driver_runtime_summary().await;
+                    Ok::<_, ZqlError>(imported)
+                },
+            ));
+
+            while rx.changed().await.is_ok() {
+                let phase = rx.borrow_and_update().clone();
+                update_weak(&weak, cx, |this, _, cx| {
+                    this.jre_import_phase = Some(phase);
+                    cx.notify();
+                });
+            }
+            let result = job.await.unwrap_or_else(|_| {
+                Err(ZqlError::internal(
+                    ConnectionsMsg::DriverInstallInterrupted.get(locale),
+                ))
+            });
+            update_weak(&weak, cx, |this, window, cx| {
+                let cur_locale = this.app_state.read(cx).locale();
+                this.jre_import_phase = None;
+                match result {
+                    Ok(state) => {
+                        this.driver_errors.clear();
+                        this.driver_feedback = Some((
+                            true,
+                            format_imported_jre_runtime(state.version.as_deref(), cur_locale),
+                        ));
+                    }
+                    Err(err) => {
+                        this.driver_feedback = Some((false, err.message));
+                    }
+                }
+                this.refresh_driver_overview(window, cx);
                 cx.notify();
             });
         })
@@ -4002,6 +4143,61 @@ impl ConnectionsPanelView {
                     ))
             });
 
+        let jre_badge = match ov.java_source {
+            Some(JavaRuntimeSource::EnvVar) => tinted_badge(
+                JavaRuntimeSource::EnvVar.label_for(locale),
+                tokens.warning,
+                tokens,
+            ),
+            Some(src) => tinted_badge(src.label_for(locale), tokens.success, tokens),
+            None => neutral_badge(ConnectionsMsg::PillJreNotInstalled.get(locale), tokens),
+        };
+        let env_overridden = ov.java_source == Some(JavaRuntimeSource::EnvVar);
+        let jre_phase = self.jre_import_phase.clone();
+        let jre_actions = if jre_phase.is_some() {
+            div().flex_shrink_0().child(
+                Button::new("drv-cancel-jre-import")
+                    .ghost()
+                    .small()
+                    .label(ConnectionsMsg::BtnCancel.get(locale))
+                    .on_click(cx.listener(|this, _, _, _| {
+                        let coordinator = this.services.ops.coordinator.clone();
+                        crate::runtime::tokio_handle().spawn(async move {
+                            coordinator.cancel("driver-jre-import").await;
+                        });
+                    })),
+            )
+        } else {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(SPACE_SM))
+                .child(
+                    Button::new("drv-import-jre-archive")
+                        .secondary()
+                        .small()
+                        .icon(IconName::Upload)
+                        .label(ConnectionsMsg::BtnImportJreArchive.get(locale))
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.import_driver_jre(JreImportKind::Archive, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("drv-import-jre-dir")
+                        .secondary()
+                        .small()
+                        .icon(IconName::FolderOpen)
+                        .label(ConnectionsMsg::BtnImportJreDirectory.get(locale))
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.import_driver_jre(JreImportKind::Directory, window, cx);
+                        })),
+                )
+        };
+
         let mut env_section = form_section(
             ConnectionsMsg::SectionRuntimeAndDirs.get(locale),
             None,
@@ -4009,19 +4205,60 @@ impl ConnectionsPanelView {
         )
         .child(
             flat_row(tokens)
+                .flex_wrap()
                 .child(
                     div()
-                        .text_size(px(FONT_MD))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(ThemeTokens::color(tokens.text))
-                        .child(ConnectionsMsg::RowJavaRuntime.get(locale)),
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .gap(px(SPACE_2XS))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(SPACE_SM))
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_MD))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(ThemeTokens::color(tokens.text))
+                                        .child(ConnectionsMsg::RowJavaRuntime.get(locale)),
+                                )
+                                .child(jre_badge),
+                        )
+                        .child(if let Some(phase) = jre_phase {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_XS))
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(tokens.primary))
+                                .child(inline_spinner(tokens.primary))
+                                .child(div().min_w_0().overflow_hidden().truncate().child(phase))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .truncate()
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(java.to_string())
+                                .into_any_element()
+                        })
+                        .when(env_overridden, |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.warning))
+                                    .child(ConnectionsMsg::HintJavaEnvOverride.get(locale)),
+                            )
+                        }),
                 )
-                .child(
-                    div()
-                        .text_size(px(FONT_SM))
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(java.to_string()),
-                ),
+                .child(jre_actions),
         )
         .when(!agent_missing, |d| {
             d.child(
@@ -4040,6 +4277,75 @@ impl ConnectionsPanelView {
                     )),
             )
         });
+
+        let managed_jre_ready = ov.java_source == Some(JavaRuntimeSource::Managed);
+        if !ov.managed_jre_dir.is_empty() {
+            let jre_dir_title = ConnectionsMsg::DirManagedJre.get(locale);
+            let jre_dir_path = ov.managed_jre_dir.clone();
+            let jre_dir_display = jre_dir_path.clone();
+            env_section = env_section.child(
+                flat_row(tokens)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_2XS))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_SM))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_MD))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(jre_dir_title),
+                                    )
+                                    .when(managed_jre_ready, |d| {
+                                        d.child(tinted_badge(
+                                            ConnectionsMsg::PillDriverReady.get(locale),
+                                            tokens.success,
+                                            tokens,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .truncate()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text_muted))
+                                    .child(jre_dir_display),
+                            ),
+                    )
+                    .child(
+                        Button::new("drv-copy-jre-dir")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Copy)
+                            .label(ConnectionsMsg::BtnCopyPath.get(locale))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let cur_locale = this.app_state.read(cx).locale();
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    jre_dir_path.clone(),
+                                ));
+                                this.driver_feedback = Some((
+                                    true,
+                                    format_copied_dir_path(
+                                        ConnectionsMsg::DirManagedJre.get(cur_locale),
+                                        cur_locale,
+                                    ),
+                                ));
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
 
         for (btn_id, title_msg, path, count) in [
             (

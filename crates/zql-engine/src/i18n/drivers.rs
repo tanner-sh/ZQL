@@ -66,6 +66,76 @@ zql_core::define_messages! {
             "JRE 元件僅支援 ZIP 或 TAR.GZ 格式",
             "JRE component archives must be in ZIP or TAR.GZ format"
         ),
+        JreArchiveTooLarge => (
+            "JRE 压缩包超过 300 MiB 导入限制",
+            "JRE 壓縮檔超過 300 MiB 匯入限制",
+            "JRE archive exceeds the 300 MiB import limit"
+        ),
+        JreExtractedTooLarge => (
+            "JRE 解压或复制后的体积超过 1 GiB 安全上限",
+            "JRE 解壓縮或複製後的容量超過 1 GiB 安全上限",
+            "Extracted or copied JRE exceeds the 1 GiB safety limit"
+        ),
+        JreTooManyEntries => (
+            "JRE 包含的文件数量超过安全上限（30,000）",
+            "JRE 包含的檔案數量超過安全上限（30,000）",
+            "JRE contains more than the safety limit of 30,000 entries"
+        ),
+        JreSelectArchiveFile => (
+            "请选择有效的 JRE/JDK 压缩包（.tar.gz / .tgz / .zip）",
+            "請選擇有效的 JRE/JDK 壓縮檔（.tar.gz / .tgz / .zip）",
+            "Please select a valid JRE/JDK archive (.tar.gz / .tgz / .zip)"
+        ),
+        JreSelectDirectory => (
+            "请选择已解压的 JRE/JDK 目录",
+            "請選擇已解壓縮的 JRE/JDK 目錄",
+            "Please select an extracted JRE/JDK directory"
+        ),
+        JreDirectoryCannotContainDriversDir => (
+            "所选目录包含 ZQL 驱动目录自身，请选择具体的 JRE/JDK 目录",
+            "所選目錄包含 ZQL 驅動程式目錄本身，請選擇具體的 JRE/JDK 目錄",
+            "Selected directory contains ZQL's own drivers directory; please select a specific JRE/JDK folder"
+        ),
+        JreSelectedBinDirInsteadOfRoot => (
+            "检测到您选择了 bin 目录，请改选上一级 JRE/JDK 根目录（需同时包含 bin 与 lib）",
+            "偵測到您選擇了 bin 目錄，請改選上一層 JRE/JDK 根目錄（需同時包含 bin 與 lib）",
+            "You selected a `bin` directory directly; please select its parent JRE/JDK root directory (containing both `bin` and `lib`)"
+        ),
+        JreDirectoryMissingExecutable => (
+            "所选目录中未找到 bin/java 可执行文件，请确认选择了正确的 JRE/JDK 根目录",
+            "所選目錄中找不到 bin/java 執行檔，請確認已選擇正確的 JRE/JDK 根目錄",
+            "Could not find `bin/java` in the selected directory; please verify you chose a valid JRE/JDK root folder"
+        ),
+        JreCopyingDirectory => (
+            "正在复制本地 JRE 目录…",
+            "正在複製本機 JRE 目錄…",
+            "Copying local JRE directory..."
+        ),
+        JreExtractingArchive => (
+            "正在解压本地 JRE 压缩包…",
+            "正在解壓縮本機 JRE 壓縮檔…",
+            "Extracting local JRE archive..."
+        ),
+        JreVerifyingJava17 => (
+            "正在验证 Java 17+ 运行时…",
+            "正在驗證 Java 17+ 執行階段…",
+            "Verifying Java 17+ runtime..."
+        ),
+        ImportedPrivateJavaRuntimeArchive => (
+            "已从本地压缩包导入 ZQL 私有 Java 运行时",
+            "已從本機壓縮檔匯入 ZQL 私有 Java 執行階段",
+            "Imported ZQL private Java runtime from local archive"
+        ),
+        ImportedPrivateJavaRuntimeDirectory => (
+            "已从本地目录导入 ZQL 私有 Java 运行时",
+            "已從本機目錄匯入 ZQL 私有 Java 執行階段",
+            "Imported ZQL private Java runtime from local directory"
+        ),
+        JreImportCancelled => (
+            "已取消导入 Java 运行时",
+            "已取消匯入 Java 執行階段",
+            "Java runtime import cancelled"
+        ),
         FetchingJava17Runtime => (
             "正在获取 Java 17 运行时…",
             "正在取得 Java 17 執行階段…",
@@ -270,9 +340,9 @@ zql_core::define_messages! {
             "Handled via Generic JDBC Agent (standalone native agent slot reserved); Java runtime not detected"
         ),
         ActionHintAutoDownloadOrManage => (
-            "首次连接时自动下载所需组件，也可在驱动管理中提前安装",
-            "首次連線時自動下載所需元件，亦可在驅動程式管理中提前安裝",
-            "Required components are downloaded automatically on first connect, or can be pre-installed in Driver Management"
+            "首次连接时自动下载所需组件，也可在驱动管理中提前安装或离线导入本地 JRE / JAR",
+            "首次連線時自動下載所需元件，亦可在驅動程式管理中提前安裝或離線匯入本機 JRE / JAR",
+            "Required components are downloaded automatically on first connect, or can be pre-installed / imported offline (JRE & JAR) in Driver Management"
         ),
         SummaryMissingAgentJar => (
             "已检测到 Java，但缺少通用代理包 zql-jdbc-agent.jar",
@@ -751,6 +821,56 @@ pub(crate) fn format_install_java_failed(err: impl Display) -> String {
         Locale::ZhCn => format!("安装 Java 运行时失败：{err}"),
         Locale::ZhTw => format!("安裝 Java 執行階段失敗：{err}"),
         Locale::En => format!("Failed to install Java runtime: {err}"),
+    }
+}
+
+pub(crate) fn format_jre_java_version_too_old(major: u32, banner: &str) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("检测到 Java {major}（{banner}），ZQL 需要 Java 17 或更高版本"),
+        Locale::ZhTw => format!("偵測到 Java {major}（{banner}），ZQL 需要 Java 17 或更高版本"),
+        Locale::En => {
+            format!("Detected Java {major} ({banner}), but ZQL requires Java 17 or newer")
+        }
+    }
+}
+
+pub(crate) fn format_jre_probe_exec_failed(err: impl Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => {
+            format!("无法执行导入的 java 程序（请检查操作系统与 CPU 架构是否匹配）：{err}")
+        }
+        Locale::ZhTw => {
+            format!("無法執行匯入的 java 程式（請檢查作業系統與 CPU 架構是否相符）：{err}")
+        }
+        Locale::En => {
+            format!("Failed to run imported java executable (verify OS and CPU architecture match): {err}")
+        }
+    }
+}
+
+pub(crate) fn format_jre_probe_unrecognized(detail: &str) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("导入的 java 程序未返回有效的 Java 17+ 版本信息：{detail}"),
+        Locale::ZhTw => format!("匯入的 java 程式未回傳有效的 Java 17+ 版本資訊：{detail}"),
+        Locale::En => {
+            format!("Imported java executable did not report a valid Java 17+ version: {detail}")
+        }
+    }
+}
+
+pub(crate) fn format_jre_copy_dir_failed(path: impl Display, err: impl Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("复制 JRE 目录条目 {path} 失败：{err}"),
+        Locale::ZhTw => format!("複製 JRE 目錄項目 {path} 失敗：{err}"),
+        Locale::En => format!("Failed to copy JRE directory entry {path}: {err}"),
+    }
+}
+
+pub(crate) fn format_jre_write_current_marker_failed(err: impl Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("写入 JRE 当前版本标记失败：{err}"),
+        Locale::ZhTw => format!("寫入 JRE 目前版本標記失敗：{err}"),
+        Locale::En => format!("Failed to write active JRE pointer file: {err}"),
     }
 }
 

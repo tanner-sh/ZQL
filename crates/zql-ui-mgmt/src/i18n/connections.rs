@@ -128,6 +128,26 @@ zql_core::define_messages! {
             "選擇 JDBC 驅動 JAR",
             "Select JDBC Driver JAR"
         ),
+        SelectJreArchivePrompt => (
+            "选择 JRE / JDK 压缩包（.tar.gz / .tgz / .zip）",
+            "選擇 JRE / JDK 壓縮檔（.tar.gz / .tgz / .zip）",
+            "Select JRE / JDK Archive (.tar.gz / .tgz / .zip)"
+        ),
+        SelectJreDirectoryPrompt => (
+            "选择已解压的 JRE / JDK 根目录",
+            "選擇已解壓縮的 JRE / JDK 根目錄",
+            "Select Extracted JRE / JDK Root Directory"
+        ),
+        JreImportingChecking => (
+            "正在准备导入 Java 运行时…",
+            "正在準備匯入 Java 執行階段…",
+            "Preparing Java runtime import…"
+        ),
+        JreImportTaskTitle => (
+            "导入本地 Java 运行时 (JRE)",
+            "匯入本機 Java 執行階段 (JRE)",
+            "Import local Java runtime (JRE)"
+        ),
         FilePickerUnavailable => (
             "无法打开文件选择器",
             "無法開啟檔案選擇器",
@@ -377,10 +397,19 @@ zql_core::define_messages! {
             "Detecting local driver runtime…"
         ),
         JavaAutoDownloadHint => (
-            "首次安装外置 JDBC 驱动时自动按需下载 Java 17",
-            "首次安裝外部 JDBC 驅動時將按需自動下載 Java 17",
-            "Java 17 is downloaded automatically on first external JDBC driver install"
+            "联网时按需自动下载 Java 17，或在断网内网导入本地 JRE 压缩包 / 已解压目录",
+            "連線時按需自動下載 Java 17，或在離線內網匯入本機 JRE 壓縮檔 / 已解壓縮目錄",
+            "Downloads Java 17 on demand when online, or import a local JRE archive / folder offline"
         ),
+        PillJreNotInstalled => ("未安装", "未安裝", "Not Installed"),
+        HintJavaEnvOverride => (
+            "当前由环境变量 ZQL_JAVA_BIN 覆盖；导入的私有 JRE 将保存在 ZQL 托管目录中",
+            "目前由環境變數 ZQL_JAVA_BIN 覆寫；匯入的私有 JRE 將儲存在 ZQL 託管目錄中",
+            "Overridden by ZQL_JAVA_BIN; imported private JREs are saved under ZQL's managed directory"
+        ),
+        BtnImportJreArchive => ("导入 JRE 压缩包", "匯入 JRE 壓縮檔", "Import JRE Archive"),
+        BtnImportJreDirectory => ("导入 JRE 目录", "匯入 JRE 目錄", "Import JRE Folder"),
+        DirManagedJre => ("私有 JRE 目录", "私有 JRE 目錄", "Managed JRE Directory"),
         SqlServerOptionalJdbc => (
             "SQL Server（可选 JDBC）",
             "SQL Server（選用 JDBC）",
@@ -431,9 +460,9 @@ zql_core::define_messages! {
             "On-demand External JDBC Drivers"
         ),
         SectionExternalJdbcDriversSubtitle => (
-            "首次连接时自动下载所需组件，也可提前从 Maven Central 安装或从右上角导入本地 JAR。",
-            "首次連線時自動下載所需元件，亦可預先從 Maven Central 安裝或從右上角匯入本機 JAR。",
-            "Required components download automatically on first connect, or install from Maven Central / import a local JAR above."
+            "联网时按需自动下载组件；断网内网可在上方导入本地 JAR，并在下方「Java 运行时」导入本地 JRE 压缩包或已解压目录。",
+            "連線時按需自動下載元件；離線內網可在上方匯入本機 JAR，並在下方「Java 執行階段」匯入本機 JRE 壓縮檔或已解壓縮目錄。",
+            "Components download automatically when online; for offline intranets, import local JARs above and a JRE archive or folder under Java Runtime below."
         ),
         ErrMissingBundledJdbcAgent => (
             "缺少内置 JDBC 代理，请重新安装 ZQL。",
@@ -529,6 +558,21 @@ pub fn format_imported_jdbc_driver(db_label: &str, locale: Locale) -> String {
         Locale::ZhCn => format!("已导入 {db_label} JDBC 驱动"),
         Locale::ZhTw => format!("已匯入 {db_label} JDBC 驅動"),
         Locale::En => format!("Imported {db_label} JDBC driver"),
+    }
+}
+
+pub fn format_imported_jre_runtime(version: Option<&str>, locale: Locale) -> String {
+    match version.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ver) => match locale {
+            Locale::ZhCn => format!("已导入 Java 运行时：{ver}"),
+            Locale::ZhTw => format!("已匯入 Java 執行階段：{ver}"),
+            Locale::En => format!("Imported Java runtime: {ver}"),
+        },
+        None => match locale {
+            Locale::ZhCn => "已导入 ZQL 私有 Java 运行时".to_string(),
+            Locale::ZhTw => "已匯入 ZQL 私有 Java 執行階段".to_string(),
+            Locale::En => "Imported ZQL private Java runtime".to_string(),
+        },
     }
 }
 
@@ -686,6 +730,8 @@ pub fn assert_all_valid() {
         let samples = vec![
             format_install_jdbc_driver_task("Oracle", loc),
             format_imported_jdbc_driver("Oracle", loc),
+            format_imported_jre_runtime(Some(r#"openjdk version "17.0.15""#), loc),
+            format_imported_jre_runtime(None, loc),
             format_cloned_connection_name("prod-pg", loc),
             format_connection_saved("prod-pg", loc),
             format_delete_connection_title("prod-pg", loc),

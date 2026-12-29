@@ -355,6 +355,40 @@ impl EngineHub {
         drivers::prepare_components(db_type, &self.store.home().drivers_dir(), Some(progress)).await
     }
 
+    /// Import a local JRE/JDK archive (`.tar.gz` / `.tgz` / `.zip`) into ZQL's managed JRE directory.
+    pub async fn import_jre_archive(
+        &self,
+        source: std::path::PathBuf,
+        expected_sha256: Option<String>,
+        progress: Option<tokio::sync::watch::Sender<String>>,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> ZqlResult<DriverComponentState> {
+        drivers::import_jre_archive_locked(
+            source,
+            self.store.home().drivers_dir(),
+            expected_sha256,
+            progress,
+            cancel,
+        )
+        .await
+    }
+
+    /// Import an already-extracted local JRE/JDK directory into ZQL's managed JRE directory.
+    pub async fn import_jre_directory(
+        &self,
+        source: std::path::PathBuf,
+        progress: Option<tokio::sync::watch::Sender<String>>,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> ZqlResult<DriverComponentState> {
+        drivers::import_jre_directory_locked(
+            source,
+            self.store.home().drivers_dir(),
+            progress,
+            cancel,
+        )
+        .await
+    }
+
     pub async fn test_draft_connection(
         &self,
         req: &TestConnectionRequest,

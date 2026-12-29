@@ -210,8 +210,12 @@ pub struct DriverRuntimeOverview {
     pub drivers_dir: String,
     pub agents_dir: String,
     pub jdbc_drivers_dir: String,
+    #[serde(default)]
+    pub managed_jre_dir: String,
     pub java_bin: Option<String>,
     pub java_version: Option<String>,
+    #[serde(default)]
+    pub java_source: Option<JavaRuntimeSource>,
     pub jdbc_agent_jar: Option<String>,
     pub jdbc_agent_ready: bool,
     pub installed_jdbc_jars: Vec<String>,

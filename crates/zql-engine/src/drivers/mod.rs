@@ -1154,6 +1154,10 @@ pub(crate) fn uses_jdbc(
     }
 }
 
+/// Shared serialization lock across online downloads and offline JRE imports so concurrent
+/// operations never race on `<ZQL_HOME>/drivers/jre/`.
+static COMPONENT_INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// 管理页与首次连接共用同一安装流程。在锁内重新检查，避免并发覆盖共享 JRE。
 pub(crate) async fn prepare_components(
     db_type: DbType,
@@ -1161,6 +1165,52 @@ pub(crate) async fn prepare_components(
     progress: Option<&tokio::sync::watch::Sender<String>>,
 ) -> ZqlResult<Vec<DriverComponentState>> {
     prepare_components_inner(db_type, root, progress, false).await
+}
+
+pub(crate) async fn import_jre_archive_locked(
+    source: PathBuf,
+    root: PathBuf,
+    expected_sha256: Option<String>,
+    progress: Option<tokio::sync::watch::Sender<String>>,
+    cancel: Option<CancellationToken>,
+) -> ZqlResult<DriverComponentState> {
+    let _guard = COMPONENT_INSTALL_LOCK.lock().await;
+    let locale = zql_core::i18n::current_locale();
+    tokio::task::spawn_blocking(move || {
+        zql_core::i18n::with_locale(locale, || {
+            components::import_jre_archive_with_progress(
+                &source,
+                &root,
+                expected_sha256.as_deref(),
+                progress.as_ref(),
+                cancel.as_ref(),
+            )
+        })
+    })
+    .await
+    .map_err(|err| ZqlError::internal(crate::i18n::drivers::format_install_java_failed(err)))?
+}
+
+pub(crate) async fn import_jre_directory_locked(
+    source: PathBuf,
+    root: PathBuf,
+    progress: Option<tokio::sync::watch::Sender<String>>,
+    cancel: Option<CancellationToken>,
+) -> ZqlResult<DriverComponentState> {
+    let _guard = COMPONENT_INSTALL_LOCK.lock().await;
+    let locale = zql_core::i18n::current_locale();
+    tokio::task::spawn_blocking(move || {
+        zql_core::i18n::with_locale(locale, || {
+            components::import_jre_directory_with_progress(
+                &source,
+                &root,
+                progress.as_ref(),
+                cancel.as_ref(),
+            )
+        })
+    })
+    .await
+    .map_err(|err| ZqlError::internal(crate::i18n::drivers::format_install_java_failed(err)))?
 }
 
 async fn prepare_components_inner(
@@ -1171,8 +1221,7 @@ async fn prepare_components_inner(
 ) -> ZqlResult<Vec<DriverComponentState>> {
     use crate::i18n::drivers::{DriverMsg, format_create_download_client_failed};
     use zql_core::{DriverComponentKind, DriverComponentStatus, ErrorCode};
-    static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = INSTALL.lock().await;
+    let _guard = COMPONENT_INSTALL_LOCK.lock().await;
     if registry::find_jdbc_agent_jar(root).is_none() {
         return Err(ZqlError::new(
             424,

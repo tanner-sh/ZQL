@@ -204,6 +204,7 @@ async fn p0_01_system_drivers_auth_pat_csrf_body_limit_overwrite_and_redaction()
     assert_eq!(viewer_drv["driversDir"], "<redacted>");
     assert_eq!(viewer_drv["agentsDir"], "<redacted>");
     assert_eq!(viewer_drv["jdbcDriversDir"], "<redacted>");
+    assert_eq!(viewer_drv["managedJreDir"], "<redacted>");
     assert!(
         !viewer_drv.to_string().contains(&dir.display().to_string()),
         "non-admin driver overview leaked host directory: {viewer_drv}"
@@ -366,6 +367,239 @@ async fn p0_01_system_drivers_auth_pat_csrf_body_limit_overwrite_and_redaction()
         jar_count, 1,
         "idempotent upload must not duplicate JAR files"
     );
+
+    // 9. Streaming JRE import endpoint (`/api/system/drivers/jre/import`) security & audit checks
+    assert_eq!(
+        client
+            .post(format!(
+                "{base}/api/system/drivers/jre/import?fileName=temurin-17.zip"
+            ))
+            .body(vec![b'P', b'K', 3, 4])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{base}/api/system/drivers/jre/import?fileName=temurin-17.zip"
+            ))
+            .header("Cookie", &viewer_cookie)
+            .header("X-CSRF-Token", &viewer_csrf)
+            .body(vec![b'P', b'K', 3, 4])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{base}/api/system/drivers/jre/import?fileName=temurin-17.zip"
+            ))
+            .header("Authorization", format!("Bearer {}", admin_pat.plaintext))
+            .body(vec![b'P', b'K', 3, 4])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{base}/api/system/drivers/jre/import?fileName=temurin-17.zip"
+            ))
+            .header("Cookie", &admin_cookie)
+            .body(vec![b'P', b'K', 3, 4])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    for bad_jre_name in [
+        "../escape.zip",
+        "sub/jre.tar.gz",
+        ".hidden.tgz",
+        "not-a-jre.jar",
+    ] {
+        assert_eq!(
+            client
+                .post(format!("{base}/api/system/drivers/jre/import"))
+                .header("Cookie", &admin_cookie)
+                .header("X-CSRF-Token", &admin_csrf)
+                .header("X-File-Name", bad_jre_name)
+                .body(vec![b'P', b'K', 3, 4])
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "bad JRE filename {bad_jre_name} must be rejected"
+        );
+    }
+
+    assert_eq!(
+        client
+            .post(format!("{base}/api/system/drivers/jre/import"))
+            .header("Cookie", &admin_cookie)
+            .header("X-CSRF-Token", &admin_csrf)
+            .header("X-File-Name", "empty-jre.zip")
+            .body(Vec::<u8>::new())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    #[cfg(unix)]
+    {
+        fn crc32_ieee(data: &[u8]) -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        fn build_stored_zip(entry_name: &str, payload: &[u8]) -> Vec<u8> {
+            let name_bytes = entry_name.as_bytes();
+            let crc = crc32_ieee(payload);
+            let size = payload.len() as u32;
+            let name_len = name_bytes.len() as u16;
+            let mut out = Vec::new();
+            // Local file header
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // compression: stored
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(payload);
+
+            let cd_offset = out.len() as u32;
+            // Central directory header (Unix mode 0100755 in upper 16 bits of external attrs)
+            out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            out.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes()); // version made by: Unix
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // compression
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            out.extend_from_slice(&0u16.to_le_bytes()); // disk start
+            out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            out.extend_from_slice(&(0o100755u32 << 16).to_le_bytes()); // external attrs
+            out.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+            out.extend_from_slice(name_bytes);
+
+            let cd_size = (out.len() as u32) - cd_offset;
+            // End of central directory
+            out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_offset.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
+
+        let _iso = zql_engine::drivers::registry::isolate_drivers_root(
+            home.drivers_dir(),
+            zql_engine::drivers::registry::DriverIsolationPolicy {
+                isolate_from_host_env: true,
+                disable_auto_download: true,
+            },
+        );
+        let jre_zip = build_stored_zip(
+            "jdk-17.0.15-jre/bin/java",
+            b"#!/bin/sh\necho 'openjdk version \"17.0.15\" 2025-04-15' >&2\n",
+        );
+
+        // Wrong expected SHA-256 must fail with 422
+        assert_eq!(
+            client
+                .post(format!("{base}/api/system/drivers/jre/import"))
+                .header("Cookie", &admin_cookie)
+                .header("X-CSRF-Token", &admin_csrf)
+                .header("X-File-Name", "temurin-17.zip")
+                .header("X-Expected-Sha256", "0".repeat(64))
+                .body(jre_zip.clone())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        let jre_ok = client
+            .post(format!("{base}/api/system/drivers/jre/import"))
+            .header("Cookie", &admin_cookie)
+            .header("X-CSRF-Token", &admin_csrf)
+            .header("X-File-Name", "temurin-17.zip")
+            .body(jre_zip)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(jre_ok.status(), StatusCode::OK);
+        let jre_body: Value = jre_ok.json().await.unwrap();
+        assert_eq!(jre_body["kind"], "managed-jre");
+        assert_eq!(jre_body["status"], "ready");
+        assert!(jre_body["version"].as_str().unwrap().contains("17.0.15"));
+
+        // Audit log must record DRIVER_JRE_IMPORT with ASCII machine detail
+        let jre_audits = store
+            .query_audit_logs(&zql_store::AuditLogQuery {
+                action: Some("DRIVER_JRE_IMPORT".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(jre_audits.len(), 1);
+        assert_eq!(jre_audits[0].actor, "admin");
+        assert!(
+            jre_audits[0]
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("file=temurin-17.zip")
+        );
+
+        // Overview must now report JavaRuntimeSource::Managed and the imported version
+        let after_ov: Value = client
+            .get(format!("{base}/api/system/drivers"))
+            .header("Cookie", &admin_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_ov["javaSource"], "managed");
+        assert!(after_ov["javaVersion"].as_str().unwrap().contains("17.0.15"));
+    }
 
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
