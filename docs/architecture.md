@@ -22,7 +22,7 @@
 | `zql-ui-shell` | `zql-core`, `zql-store` | `ThemeTokens`、尺寸常量、纯 Rust 11 方言增量 SQL 高亮器（`ZqlSqlHighlighter` / `configure_sql_editor` / `SqlHighlightHandle`）、`AppState`（含 `locale()` / `set_language_preference()` 与 `sys-locale` 系统语种探测）、`WorkbenchEvent`（含 `LanguageChanged`）、`DockBadgeTone`、顶栏、资源管理器、文档标签栏、状态栏、命令面板、对象检索与通用弹窗 |
 | `zql-ui-sql` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ui-shell` | `SqlWorkspaceView`、`SqlEditorView`、`ResultGridView`、`ExplainInsightsView`、`CommandConsoleView` 及历史/片段/文件抽屉 |
 | `zql-ui-table` | `zql-core`, `zql-engine`, `zql-ui-shell` | `TableWorkspaceView`、`EditableTableView`、`TableQueryBuilderDrawer`、`ObjectDetailView`、`TableDefinitionEditorView`、`SchemaObjectView`、`RoutineInvokeModal` |
-| `zql-ui-mgmt` | `zql-core`, `zql-store`, `zql-engine`, `zql-ops`, `zql-ui-shell` | `ManagementDrawerView`（4 大分组、17 个管理分区定义、系统设置 32px 语言下拉）与 `AccessTokenModal` |
+| `zql-ui-mgmt` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ops`, `zql-ui-shell` | `ManagementDrawerView`（4 大分组、17 个管理分区定义、系统设置语言与 SQL 格式化实时预览）与 `AccessTokenModal` |
 | `zql-app` | 除 `zql-cli`、`zql-dialects` 外全部内部 Crate（`zql-server` 关闭 `web-cli` 默认特性） | 桌面入口：安装 `rustls::crypto::ring` 提供者、单实例锁、启动嵌入式 `ZqlServer`、30 秒 Cron 调度、`RootWorkbenchView` 组合、原生菜单/托盘热刷新、`FontFallbacks` 与退出保护 |
 
 **依赖边界硬约束**：

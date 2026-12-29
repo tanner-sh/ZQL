@@ -8,6 +8,7 @@ description = "GPUI unified management drawer and administration panels"
 [dependencies]
 zql-core.workspace = true
 zql-store.workspace = true
+zql-dialects.workspace = true
 zql-engine.workspace = true
 zql-ops.workspace = true
 zql-ui-shell.workspace = true

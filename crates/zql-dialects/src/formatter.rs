@@ -1,38 +1,257 @@
 use crate::lex;
-use zql_core::DbType;
+use zql_core::{
+    DbType, SqlCommaPosition, SqlFormatOptions, SqlFormatStyle, SqlKeywordCase,
+};
 
-const MAJOR_CLAUSES: &[&str] = &[
-    "SELECT",
-    "FROM",
-    "WHERE",
-    "GROUP BY",
-    "HAVING",
-    "ORDER BY",
-    "LIMIT",
-    "OFFSET",
-    "UNION",
-    "UNION ALL",
-    "INTERSECT",
-    "EXCEPT",
-    "INSERT INTO",
-    "VALUES",
-    "UPDATE",
-    "SET",
-    "DELETE FROM",
-    "LEFT JOIN",
-    "RIGHT JOIN",
-    "INNER JOIN",
-    "FULL JOIN",
-    "CROSS JOIN",
-    "LEFT OUTER JOIN",
-    "RIGHT OUTER JOIN",
-    "FULL OUTER JOIN",
-    "JOIN",
-    "ON",
-    "RETURNING",
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClauseKind {
+    With,
+    Select,
+    From,
+    Join,
+    On,
+    Where,
+    GroupBy,
+    Having,
+    OrderBy,
+    Set,
+    InsertInto,
+    Values,
+    MergeInto,
+    Using,
+    SetOp,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClauseSpec {
+    canonical: &'static str,
+    kind: ClauseKind,
+}
+
+const MAJOR_CLAUSES: &[ClauseSpec] = &[
+    ClauseSpec {
+        canonical: "ON DUPLICATE KEY UPDATE",
+        kind: ClauseKind::Set,
+    },
+    ClauseSpec {
+        canonical: "WHEN NOT MATCHED THEN",
+        kind: ClauseKind::Other,
+    },
+    ClauseSpec {
+        canonical: "WHEN MATCHED THEN",
+        kind: ClauseKind::Other,
+    },
+    ClauseSpec {
+        canonical: "LEFT OUTER JOIN",
+        kind: ClauseKind::Join,
+    },
+    ClauseSpec {
+        canonical: "RIGHT OUTER JOIN",
+        kind: ClauseKind::Join,
+    },
+    ClauseSpec {
+        canonical: "FULL OUTER JOIN",
+        kind: ClauseKind::Join,
+    },
+    ClauseSpec {
+        canonical: "NATURAL LEFT JOIN",
+        kind: ClauseKind::Join,
+    },
+    ClauseSpec {
+        canonical: "NATURAL RIGHT JOIN",
+        kind: ClauseKind::Join,
+    },
+    ClauseSpec {
+        canonical: "SELECT DISTINCT",
+        kind: ClauseKind::Select,
+    },
+    ClauseSpec {
+        canonical: "WITH RECURSIVE",
+        kind: ClauseKind::With,
+    },
+    ClauseSpec {
+        canonical: "GROUP BY",
+        kind: ClauseKind::GroupBy,
+    },
+    ClauseSpec {
+        canonical: "ORDER BY",
+        kind: ClauseKind::OrderBy,
+    },
+    ClauseSpec {
+        canonical: "UNION ALL",
+        kind: ClauseKind::SetOp,
+    },
+    ClauseSpec {
+        canonical: "INTERSECT ALL",
+        kind: ClauseKind::SetOp,
+    },
+    ClauseSpec {
+        canonical: "EXCEPT ALL",
+        kind: ClauseKind::SetOp,
+    },
+    ClauseSpec {
+        canonical: "INSERT INTO",
+        kind: ClauseKind::InsertInto,
+    },
+    ClauseSpec {
+        canonical: "INSERT ALL",
+        kind: ClauseKind::InsertInto,
+    },
+    ClauseSpec {
+        canonical: "DELETE FROM",
+        kind: ClauseKind::Other,
+    },
+    ClauseSpec {
+        canonical: "MERGE INTO",
+        kind: ClauseKind::MergeInto,
+    },
+    ClauseSpec {
+        canonical: "LEFT JOIN",
+        kind: ClauseKind::Join,
+    },
+    ClauseSpec {
+        canonical: "RIGHT JOIN",
+        kind: ClauseKind::Join,
+    },
+    ClauseSpec {
+        canonical: "INNER JOIN",
+        kind: ClauseKind::Join,
+    },
+    ClauseSpec {
+        canonical: "FULL JOIN",
+        kind: ClauseKind::Join,
+    },
+    ClauseSpec {
+        canonical: "CROSS JOIN",
+        kind: ClauseKind::Join,
+    },
+    ClauseSpec {
+        canonical: "NATURAL JOIN",
+        kind: ClauseKind::Join,
+    },
+    ClauseSpec {
+        canonical: "CROSS APPLY",
+        kind: ClauseKind::Join,
+    },
+    ClauseSpec {
+        canonical: "OUTER APPLY",
+        kind: ClauseKind::Join,
+    },
+    ClauseSpec {
+        canonical: "FETCH FIRST",
+        kind: ClauseKind::Other,
+    },
+    ClauseSpec {
+        canonical: "FETCH NEXT",
+        kind: ClauseKind::Other,
+    },
+    ClauseSpec {
+        canonical: "FOR UPDATE",
+        kind: ClauseKind::Other,
+    },
+    ClauseSpec {
+        canonical: "START WITH",
+        kind: ClauseKind::Other,
+    },
+    ClauseSpec {
+        canonical: "CONNECT BY",
+        kind: ClauseKind::Other,
+    },
+    ClauseSpec {
+        canonical: "ON CONFLICT",
+        kind: ClauseKind::Other,
+    },
+    ClauseSpec {
+        canonical: "SELECT",
+        kind: ClauseKind::Select,
+    },
+    ClauseSpec {
+        canonical: "FROM",
+        kind: ClauseKind::From,
+    },
+    ClauseSpec {
+        canonical: "WHERE",
+        kind: ClauseKind::Where,
+    },
+    ClauseSpec {
+        canonical: "HAVING",
+        kind: ClauseKind::Having,
+    },
+    ClauseSpec {
+        canonical: "QUALIFY",
+        kind: ClauseKind::Other,
+    },
+    ClauseSpec {
+        canonical: "WINDOW",
+        kind: ClauseKind::Other,
+    },
+    ClauseSpec {
+        canonical: "LIMIT",
+        kind: ClauseKind::Other,
+    },
+    ClauseSpec {
+        canonical: "OFFSET",
+        kind: ClauseKind::Other,
+    },
+    ClauseSpec {
+        canonical: "UNION",
+        kind: ClauseKind::SetOp,
+    },
+    ClauseSpec {
+        canonical: "INTERSECT",
+        kind: ClauseKind::SetOp,
+    },
+    ClauseSpec {
+        canonical: "EXCEPT",
+        kind: ClauseKind::SetOp,
+    },
+    ClauseSpec {
+        canonical: "MINUS",
+        kind: ClauseKind::SetOp,
+    },
+    ClauseSpec {
+        canonical: "VALUES",
+        kind: ClauseKind::Values,
+    },
+    ClauseSpec {
+        canonical: "UPDATE",
+        kind: ClauseKind::Other,
+    },
+    ClauseSpec {
+        canonical: "SET",
+        kind: ClauseKind::Set,
+    },
+    ClauseSpec {
+        canonical: "JOIN",
+        kind: ClauseKind::Join,
+    },
+    ClauseSpec {
+        canonical: "STRAIGHT_JOIN",
+        kind: ClauseKind::Join,
+    },
+    ClauseSpec {
+        canonical: "ON",
+        kind: ClauseKind::On,
+    },
+    ClauseSpec {
+        canonical: "USING",
+        kind: ClauseKind::Using,
+    },
+    ClauseSpec {
+        canonical: "RETURNING",
+        kind: ClauseKind::Other,
+    },
+    ClauseSpec {
+        canonical: "WITH",
+        kind: ClauseKind::With,
+    },
 ];
 
-const UPPERCASE_KEYWORDS: &[&str] = &[
+/// SQL keywords normalized by `SqlKeywordCase`. Intentionally excludes common column names
+/// (`id`, `name`, `status`, `type`, `date`, `value`, `data`, `comment`, `level`) so identifiers
+/// are not accidentally rewritten.
+const SQL_KEYWORDS: &[&str] = &[
     "SELECT",
     "DISTINCT",
     "FROM",
@@ -51,23 +270,33 @@ const UPPERCASE_KEYWORDS: &[&str] = &[
     "OUTER",
     "FULL",
     "CROSS",
+    "NATURAL",
+    "STRAIGHT_JOIN",
+    "APPLY",
     "ON",
+    "USING",
     "GROUP",
     "BY",
     "HAVING",
     "ORDER",
     "ASC",
     "DESC",
+    "NULLS",
+    "FIRST",
+    "LAST",
     "LIMIT",
     "OFFSET",
     "FETCH",
     "NEXT",
     "ROWS",
+    "ROW",
     "ONLY",
+    "TOP",
     "UNION",
     "ALL",
     "INTERSECT",
     "EXCEPT",
+    "MINUS",
     "CASE",
     "WHEN",
     "THEN",
@@ -79,12 +308,30 @@ const UPPERCASE_KEYWORDS: &[&str] = &[
     "UPDATE",
     "SET",
     "DELETE",
+    "MERGE",
+    "MATCHED",
+    "RETURNING",
+    "CONFLICT",
+    "DO",
+    "NOTHING",
+    "DUPLICATE",
     "CREATE",
+    "REPLACE",
     "ALTER",
     "DROP",
+    "TRUNCATE",
     "TABLE",
+    "TEMPORARY",
+    "TEMP",
     "VIEW",
+    "MATERIALIZED",
     "INDEX",
+    "SCHEMA",
+    "DATABASE",
+    "SEQUENCE",
+    "TRIGGER",
+    "PROCEDURE",
+    "FUNCTION",
     "PRIMARY",
     "KEY",
     "FOREIGN",
@@ -92,12 +339,50 @@ const UPPERCASE_KEYWORDS: &[&str] = &[
     "DEFAULT",
     "CONSTRAINT",
     "UNIQUE",
+    "CHECK",
+    "CASCADE",
+    "RESTRICT",
     "WITH",
     "RECURSIVE",
+    "LATERAL",
     "BETWEEN",
     "LIKE",
     "ILIKE",
+    "SIMILAR",
+    "TO",
+    "ESCAPE",
     "EXISTS",
+    "ANY",
+    "SOME",
+    "OVER",
+    "PARTITION",
+    "RANGE",
+    "UNBOUNDED",
+    "PRECEDING",
+    "FOLLOWING",
+    "CURRENT",
+    "FILTER",
+    "WITHIN",
+    "QUALIFY",
+    "WINDOW",
+    "START",
+    "CONNECT",
+    "PRIOR",
+    "NOCYCLE",
+    "SIBLINGS",
+    "FOR",
+    "IF",
+    "TRUE",
+    "FALSE",
+    "UNKNOWN",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "TRANSACTION",
+    "WORK",
+    "EXPLAIN",
+    "ANALYZE",
     "CAST",
     "COALESCE",
     "COUNT",
@@ -107,6 +392,76 @@ const UPPERCASE_KEYWORDS: &[&str] = &[
     "MAX",
 ];
 
+/// Keywords that take a leading space before `(` (as opposed to function/type calls like `COUNT(` or `VARCHAR2(`).
+const SPACE_BEFORE_PAREN_KEYWORDS: &[&str] = &[
+    "SELECT",
+    "DISTINCT",
+    "FROM",
+    "WHERE",
+    "AND",
+    "OR",
+    "NOT",
+    "IN",
+    "EXISTS",
+    "ANY",
+    "SOME",
+    "ALL",
+    "AS",
+    "ON",
+    "USING",
+    "VALUES",
+    "SET",
+    "CASE",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "HAVING",
+    "BY",
+    "INTO",
+    "JOIN",
+    "OVER",
+    "FILTER",
+    "CHECK",
+    "DEFAULT",
+    "RETURN",
+    "RETURNS",
+    "LIKE",
+    "ILIKE",
+    "BETWEEN",
+    "IS",
+    "EXCEPT",
+    "UNION",
+    "INTERSECT",
+    "MINUS",
+    "LIMIT",
+    "OFFSET",
+    "FETCH",
+    "TOP",
+    "WITH",
+    "TABLE",
+    "VIEW",
+    "INDEX",
+    "UNIQUE",
+    "PRIMARY",
+    "FOREIGN",
+    "REFERENCES",
+    "KEY",
+    "CONSTRAINT",
+    "CONFLICT",
+    "PARTITION",
+    "ORDER",
+    "GROUP",
+    "WINDOW",
+    "QUALIFY",
+    "BEGIN",
+    "END",
+    "IF",
+    "FOR",
+];
+
+/// Classic PL/SQL Developer / river keyword alignment column width (`"SELECT".len() == 6`).
+const RIVER_WIDTH: usize = 6;
+
 #[derive(Clone, Debug)]
 enum FmtTok {
     Word(String),
@@ -115,11 +470,85 @@ enum FmtTok {
     Punct(char),
 }
 
-/// Clean dialect-aware SQL formatter preserving string literals, comments, quoted identifiers, and `:params`.
+impl FmtTok {
+    fn is_line_comment(&self) -> bool {
+        matches!(self, Self::Raw(r) if r.starts_with("--") || r.starts_with('#'))
+    }
+
+    fn is_comment(&self) -> bool {
+        matches!(self, Self::Raw(r) if r.starts_with("--") || r.starts_with('#') || r.starts_with("/*"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrevKind {
+    Start,
+    Operand,
+    Operator,
+    Keyword,
+    OpenParen,
+    Comma,
+    Dot,
+    Semicolon,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveClause {
+    None,
+    With,
+    Select,
+    From,
+    Join,
+    On,
+    Where,
+    GroupBy,
+    Having,
+    OrderBy,
+    Set,
+    InsertInto,
+    Values,
+    MergeInto,
+    Using,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParenKind {
+    Subquery {
+        outer_block_indent: usize,
+        outer_clause: ActiveClause,
+        outer_in_between: bool,
+        outer_list_multiline: bool,
+        outer_river_content_col: usize,
+        outer_expect_ddl_parens: bool,
+    },
+    DdlColumns {
+        outer_block_indent: usize,
+    },
+    FunctionOrType,
+    Group,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CaseCtx {
+    multiline: bool,
+    base_indent: usize,
+    river_col: Option<usize>,
+    paren_depth: usize,
+}
+
+/// Clean dialect-aware SQL formatter preserving string literals, comments, quoted identifiers,
+/// `:params`, and procedural blocks, with configurable beautifier styles.
 pub struct SqlFormatter;
 
 impl SqlFormatter {
+    /// Format SQL using default options (`Standard` / DataGrip style, 4-space indent, uppercase keywords).
     pub fn format(sql: &str, db_type: DbType) -> String {
+        Self::format_with_options(sql, db_type, &SqlFormatOptions::default())
+    }
+
+    /// Format SQL with explicit [`SqlFormatOptions`] (`Standard`, `River` / PL/SQL, or `Compact`).
+    pub fn format_with_options(sql: &str, db_type: DbType, options: &SqlFormatOptions) -> String {
         let trimmed = sql.trim();
         if trimmed.is_empty() {
             return String::new();
@@ -129,124 +558,971 @@ impl SqlFormatter {
         if is_procedural_script(&tokens) {
             return trimmed.to_string();
         }
-        let mut out = String::with_capacity(trimmed.len() + 32);
-        let mut indent: usize = 0;
-        let mut i = 0;
-        let mut need_space = false;
+        let mut engine = FormatterEngine::new(&tokens, *options);
+        engine.run()
+    }
+}
 
-        while i < tokens.len() {
-            // Check multi-word clauses at current position
-            if let Some((clause, consumed)) = match_major_clause(&tokens, i) {
-                if !out.is_empty() && !out.ends_with('\n') {
-                    out.push('\n');
-                    push_indent(&mut out, indent);
+struct FormatterEngine<'a> {
+    tokens: &'a [FmtTok],
+    opts: SqlFormatOptions,
+    out: String,
+    block_indent: usize,
+    active_clause: ActiveClause,
+    list_multiline: bool,
+    /// Column offset (relative to `block_indent`) where list items align in `River` style.
+    river_content_col: usize,
+    in_between: bool,
+    expect_ddl_parens: bool,
+    expect_target_paren_space: bool,
+    need_space: bool,
+    after_line_comment: bool,
+    pending_comma_break: Option<PendingCommaBreak>,
+    prev_kind: PrevKind,
+    prev_word_upper: String,
+    paren_stack: Vec<ParenKind>,
+    case_stack: Vec<CaseCtx>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PendingCommaBreak {
+    Indent(usize),
+    River { block_indent: usize, col: usize },
+}
+
+impl<'a> FormatterEngine<'a> {
+    fn new(tokens: &'a [FmtTok], opts: SqlFormatOptions) -> Self {
+        Self {
+            tokens,
+            opts,
+            out: String::with_capacity(tokens.len().saturating_mul(8) + 32),
+            block_indent: 0,
+            active_clause: ActiveClause::None,
+            list_multiline: false,
+            river_content_col: RIVER_WIDTH + 1,
+            in_between: false,
+            expect_ddl_parens: false,
+            expect_target_paren_space: false,
+            need_space: false,
+            after_line_comment: false,
+            pending_comma_break: None,
+            prev_kind: PrevKind::Start,
+            prev_word_upper: String::new(),
+            paren_stack: Vec::new(),
+            case_stack: Vec::new(),
+        }
+    }
+
+    fn in_clause_scope(&self) -> bool {
+        matches!(
+            self.paren_stack.last(),
+            None | Some(ParenKind::Subquery { .. })
+        )
+    }
+
+    fn in_ddl_columns(&self) -> bool {
+        matches!(self.paren_stack.last(), Some(ParenKind::DdlColumns { .. }))
+    }
+
+    fn push_indent_levels(&mut self, levels: usize) {
+        let unit = self.opts.indent.as_str();
+        for _ in 0..levels {
+            self.out.push_str(unit);
+        }
+    }
+
+    fn push_spaces(&mut self, count: usize) {
+        for _ in 0..count {
+            self.out.push(' ');
+        }
+    }
+
+    fn push_river_prefix(&mut self, block_indent: usize, extra_spaces: usize) {
+        self.push_indent_levels(block_indent);
+        self.push_spaces(extra_spaces);
+    }
+
+    fn ensure_newline(&mut self) {
+        if self.out.is_empty() {
+            return;
+        }
+        if !self.out.ends_with('\n') {
+            self.out.push('\n');
+        }
+        self.after_line_comment = false;
+    }
+
+    fn flush_line_comment_indent(&mut self) {
+        if self.after_line_comment {
+            if let Some(pending) = self.pending_comma_break.take() {
+                match pending {
+                    PendingCommaBreak::Indent(lvl) => self.push_indent_levels(lvl),
+                    PendingCommaBreak::River { block_indent, col } => {
+                        self.push_river_prefix(block_indent, col);
+                    }
                 }
-                let extra_indent = matches!(
-                    clause,
-                    "ON" | "JOIN"
-                        | "LEFT JOIN"
-                        | "RIGHT JOIN"
-                        | "INNER JOIN"
-                        | "FULL JOIN"
-                        | "CROSS JOIN"
-                        | "LEFT OUTER JOIN"
-                        | "RIGHT OUTER JOIN"
-                        | "FULL OUTER JOIN"
-                );
-                if extra_indent && out.ends_with('\n') {
-                    push_indent(&mut out, indent);
+            } else if self.opts.style == SqlFormatStyle::River {
+                self.push_river_prefix(self.block_indent, self.river_content_col);
+            } else {
+                let extra = usize::from(self.list_multiline);
+                self.push_indent_levels(self.block_indent + extra);
+            }
+            self.after_line_comment = false;
+            self.need_space = false;
+        }
+    }
+
+    fn format_keyword_words(&self, start: usize, count: usize) -> String {
+        let mut s = String::new();
+        for k in 0..count {
+            if k > 0 {
+                s.push(' ');
+            }
+            if let Some(FmtTok::Word(w)) = self.tokens.get(start + k) {
+                match self.opts.keyword_case {
+                    SqlKeywordCase::Upper => s.push_str(&w.to_ascii_uppercase()),
+                    SqlKeywordCase::Lower => s.push_str(&w.to_ascii_lowercase()),
+                    SqlKeywordCase::Preserve => s.push_str(w),
                 }
-                out.push_str(clause);
-                need_space = true;
+            }
+        }
+        s
+    }
+
+    fn format_single_keyword(&self, raw: &str) -> String {
+        match self.opts.keyword_case {
+            SqlKeywordCase::Upper => raw.to_ascii_uppercase(),
+            SqlKeywordCase::Lower => raw.to_ascii_lowercase(),
+            SqlKeywordCase::Preserve => raw.to_string(),
+        }
+    }
+
+    fn next_non_comment(&self, mut idx: usize) -> Option<&'a FmtTok> {
+        while idx < self.tokens.len() {
+            if !self.tokens[idx].is_comment() {
+                return Some(&self.tokens[idx]);
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    fn is_subquery_open(&self, open_idx: usize) -> bool {
+        matches!(
+            self.next_non_comment(open_idx + 1),
+            Some(FmtTok::Word(w))
+                if w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH")
+        )
+    }
+
+    /// Look ahead from `start` (first token after a clause) at the current parenthesis depth
+    /// until the next major clause, `;`, unmatched `)`, or EOF to see whether this clause
+    /// contains a top-level comma (e.g. multi-column `SELECT a, b` vs single `SELECT *`).
+    fn clause_has_top_level_comma(&self, start: usize) -> bool {
+        let mut depth: usize = 0;
+        let mut j = start;
+        while j < self.tokens.len() {
+            match &self.tokens[j] {
+                FmtTok::Punct('(') => depth += 1,
+                FmtTok::Punct(')') => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                FmtTok::Punct(';') if depth == 0 => break,
+                FmtTok::Punct(',') if depth == 0 => return true,
+                FmtTok::Word(_) if depth == 0 => {
+                    if let Some((spec, _)) = match_major_clause(self.tokens, j)
+                        && !matches!(
+                            spec.kind,
+                            ClauseKind::On | ClauseKind::Using | ClauseKind::With
+                        )
+                    {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        false
+    }
+
+    /// Inspect a `CASE ... END` starting at `case_idx` to decide whether it deserves multiline layout.
+    fn should_break_case(&self, case_idx: usize) -> bool {
+        if self.opts.style == SqlFormatStyle::Compact {
+            return false;
+        }
+        let mut depth_case: usize = 0;
+        let mut depth_paren: usize = 0;
+        let mut when_count: usize = 0;
+        let mut approx_len: usize = 4;
+        let mut j = case_idx + 1;
+        while j < self.tokens.len() {
+            match &self.tokens[j] {
+                FmtTok::Punct('(') => {
+                    depth_paren += 1;
+                    approx_len += 1;
+                }
+                FmtTok::Punct(')') => {
+                    if depth_paren == 0 {
+                        break;
+                    }
+                    depth_paren -= 1;
+                    approx_len += 1;
+                }
+                FmtTok::Punct(';') if depth_paren == 0 => break,
+                FmtTok::Word(w) => {
+                    approx_len += w.len() + 1;
+                    if depth_paren == 0 {
+                        if w.eq_ignore_ascii_case("CASE") {
+                            depth_case += 1;
+                        } else if w.eq_ignore_ascii_case("END") {
+                            if depth_case == 0 {
+                                break;
+                            }
+                            depth_case -= 1;
+                        } else if depth_case == 0 && w.eq_ignore_ascii_case("WHEN") {
+                            when_count += 1;
+                        }
+                    }
+                }
+                FmtTok::Raw(r) => approx_len += r.len() + 1,
+                FmtTok::Op(o) => approx_len += o.len() + 2,
+                FmtTok::Punct(_) => approx_len += 1,
+            }
+            j += 1;
+        }
+        when_count >= 2 || approx_len >= 60
+    }
+
+    fn current_case_is_multiline(&self) -> Option<CaseCtx> {
+        let ctx = *self.case_stack.last()?;
+        (ctx.multiline && ctx.paren_depth == self.paren_stack.len()).then_some(ctx)
+    }
+
+    fn run(&mut self) -> String {
+        let mut i = 0;
+        while i < self.tokens.len() {
+            // Handle major clauses only when we are at the active query block scope (not inside
+            // function calls, `OVER (...)`, `IN (...)`, or `CREATE TABLE (...)`).
+            if self.in_clause_scope()
+                && let Some((spec, consumed)) = self.try_match_contextual_clause(i)
+            {
+                self.emit_major_clause(spec, i, consumed);
                 i += consumed;
                 continue;
             }
 
-            match &tokens[i] {
+            match &self.tokens[i] {
                 FmtTok::Word(w) => {
                     let upper = w.to_ascii_uppercase();
-                    if matches!(upper.as_str(), "AND" | "OR") && indent == 0 {
-                        out.push('\n');
-                        push_indent(&mut out, indent + 1);
-                        out.push_str(&upper);
-                        need_space = true;
-                    } else {
-                        if need_space {
-                            out.push(' ');
-                        }
-                        if UPPERCASE_KEYWORDS.contains(&upper.as_str()) {
-                            out.push_str(&upper);
-                        } else {
-                            out.push_str(w);
-                        }
-                        need_space = true;
+                    if self.handle_word(w, &upper, i) {
+                        i += 1;
+                        continue;
                     }
                 }
                 FmtTok::Raw(r) => {
-                    let is_cast = r == "::";
-                    let is_line_comment = r.starts_with("--") || r.starts_with('#');
-                    if need_space && !is_cast {
-                        out.push(' ');
-                    }
-                    out.push_str(r);
-                    if is_line_comment {
-                        out.push('\n');
-                        push_indent(&mut out, indent);
-                        need_space = false;
-                    } else {
-                        need_space = !is_cast;
-                    }
+                    self.handle_raw(r);
                 }
                 FmtTok::Op(op) => {
-                    if need_space {
-                        out.push(' ');
-                    }
-                    out.push_str(op);
-                    need_space = true;
+                    self.handle_op(op);
                 }
                 FmtTok::Punct(',') => {
-                    out.push(',');
-                    if indent == 0 {
-                        out.push('\n');
-                        push_indent(&mut out, indent + 1);
-                        need_space = false;
-                    } else {
-                        need_space = true;
-                    }
+                    self.handle_comma(i);
                 }
                 FmtTok::Punct('(') => {
-                    if need_space && !out.ends_with('(') {
-                        out.push(' ');
-                    }
-                    out.push('(');
-                    indent += 1;
-                    need_space = false;
+                    self.handle_open_paren(i);
                 }
                 FmtTok::Punct(')') => {
-                    indent = indent.saturating_sub(1);
-                    out.push(')');
-                    need_space = true;
+                    self.handle_close_paren();
                 }
                 FmtTok::Punct('.') => {
-                    out.push('.');
-                    need_space = false;
+                    self.flush_line_comment_indent();
+                    self.out.push('.');
+                    self.need_space = false;
+                    self.prev_kind = PrevKind::Dot;
+                    self.prev_word_upper.clear();
                 }
                 FmtTok::Punct(';') => {
-                    out.push(';');
-                    if i + 1 < tokens.len() {
-                        out.push_str("\n\n");
+                    self.pending_comma_break = None;
+                    self.after_line_comment = false;
+                    self.out.push(';');
+                    if i + 1 < self.tokens.len() {
+                        self.out.push_str("\n\n");
                     }
-                    need_space = false;
+                    self.reset_statement_state();
                 }
                 FmtTok::Punct(ch) => {
-                    out.push(*ch);
-                    need_space = false;
+                    self.flush_line_comment_indent();
+                    self.out.push(*ch);
+                    self.need_space = false;
+                    self.prev_kind = PrevKind::Operator;
+                    self.prev_word_upper.clear();
                 }
             }
             i += 1;
         }
 
-        out.trim().to_string()
+        // Preserve leading river padding on line 1 (e.g. `  WITH ...`) while trimming trailing spaces/newlines.
+        self.out.trim_end().to_string()
+    }
+
+    fn reset_statement_state(&mut self) {
+        self.block_indent = 0;
+        self.active_clause = ActiveClause::None;
+        self.list_multiline = false;
+        self.river_content_col = RIVER_WIDTH + 1;
+        self.in_between = false;
+        self.expect_ddl_parens = false;
+        self.expect_target_paren_space = false;
+        self.need_space = false;
+        self.after_line_comment = false;
+        self.pending_comma_break = None;
+        self.prev_kind = PrevKind::Semicolon;
+        self.prev_word_upper.clear();
+        self.paren_stack.clear();
+        self.case_stack.clear();
+    }
+
+    fn try_match_contextual_clause(&self, idx: usize) -> Option<(ClauseSpec, usize)> {
+        let (spec, consumed) = match_major_clause(self.tokens, idx)?;
+        match spec.kind {
+            // `ON` is only a clause inside JOIN / MERGE USING, never in `CREATE INDEX ... ON` or `ON DELETE`.
+            ClauseKind::On => {
+                if !matches!(self.active_clause, ActiveClause::Join | ActiveClause::Using) {
+                    return None;
+                }
+            }
+            // `USING` is a major clause only for `MERGE INTO ... USING`, not `JOIN ... USING (id)`.
+            ClauseKind::Using => {
+                if self.active_clause != ActiveClause::MergeInto {
+                    return None;
+                }
+            }
+            // `WITH` starts a CTE only at statement / subquery start, not in `TIMESTAMP WITH TIME ZONE`.
+            ClauseKind::With => {
+                if !matches!(
+                    self.prev_kind,
+                    PrevKind::Start | PrevKind::Semicolon | PrevKind::OpenParen
+                ) {
+                    return None;
+                }
+            }
+            // `IS [NOT] DISTINCT FROM` must not split on `FROM`.
+            ClauseKind::From => {
+                if self.prev_word_upper == "DISTINCT" {
+                    return None;
+                }
+            }
+            // MySQL `col = VALUES(col)` inside `ON DUPLICATE KEY UPDATE` is a function, not `VALUES`.
+            ClauseKind::Values => {
+                if matches!(
+                    self.prev_kind,
+                    PrevKind::Operator | PrevKind::OpenParen | PrevKind::Comma
+                ) {
+                    return None;
+                }
+            }
+            // `WHEN MATCHED THEN` only applies to `MERGE`, not inside `CASE`.
+            ClauseKind::Other
+                if spec.canonical.starts_with("WHEN ") && !self.case_stack.is_empty() =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        Some((spec, consumed))
+    }
+
+    fn emit_major_clause(&mut self, spec: ClauseSpec, start: usize, consumed: usize) {
+        self.pending_comma_break = None;
+        self.in_between = false;
+        self.list_multiline = false;
+
+        let clause_text = self.format_keyword_words(start, consumed);
+        let at_doc_start = self.out.is_empty();
+
+        // Compact style keeps `ON` inline on the JOIN line.
+        if self.opts.style == SqlFormatStyle::Compact && spec.kind == ClauseKind::On {
+            if self.need_space {
+                self.out.push(' ');
+            }
+            self.out.push_str(&clause_text);
+            self.need_space = true;
+            self.active_clause = ActiveClause::On;
+            self.prev_kind = PrevKind::Keyword;
+            self.prev_word_upper = "ON".to_string();
+            return;
+        }
+
+        if !at_doc_start {
+            self.ensure_newline();
+        } else {
+            self.after_line_comment = false;
+        }
+
+        match self.opts.style {
+            SqlFormatStyle::Standard | SqlFormatStyle::Compact => {
+                let extra = match spec.kind {
+                    ClauseKind::Join => usize::from(self.opts.indent_joins),
+                    ClauseKind::On => {
+                        if self.opts.indent_joins {
+                            2
+                        } else {
+                            1
+                        }
+                    }
+                    _ => 0,
+                };
+                self.push_indent_levels(self.block_indent + extra);
+                self.out.push_str(&clause_text);
+                self.river_content_col = RIVER_WIDTH + 1;
+            }
+            SqlFormatStyle::River => {
+                let first_word_len = clause_text
+                    .split_whitespace()
+                    .next()
+                    .map_or(clause_text.len(), str::len);
+                let pad = RIVER_WIDTH.saturating_sub(first_word_len);
+                self.push_river_prefix(self.block_indent, pad);
+                self.out.push_str(&clause_text);
+                self.river_content_col = match spec.kind {
+                    ClauseKind::GroupBy | ClauseKind::OrderBy => pad + clause_text.len() + 1,
+                    _ => RIVER_WIDTH + 1,
+                };
+            }
+        }
+
+        self.active_clause = match spec.kind {
+            ClauseKind::With => ActiveClause::With,
+            ClauseKind::Select => ActiveClause::Select,
+            ClauseKind::From => ActiveClause::From,
+            ClauseKind::Join => ActiveClause::Join,
+            ClauseKind::On => ActiveClause::On,
+            ClauseKind::Where => ActiveClause::Where,
+            ClauseKind::GroupBy => ActiveClause::GroupBy,
+            ClauseKind::Having => ActiveClause::Having,
+            ClauseKind::OrderBy => ActiveClause::OrderBy,
+            ClauseKind::Set => ActiveClause::Set,
+            ClauseKind::InsertInto => ActiveClause::InsertInto,
+            ClauseKind::Values => ActiveClause::Values,
+            ClauseKind::MergeInto => ActiveClause::MergeInto,
+            ClauseKind::Using => ActiveClause::Using,
+            ClauseKind::SetOp | ClauseKind::Other => ActiveClause::Other,
+        };
+
+        // Decide whether this clause's comma-separated list should span multiple lines.
+        let list_clause = matches!(
+            spec.kind,
+            ClauseKind::Select
+                | ClauseKind::From
+                | ClauseKind::GroupBy
+                | ClauseKind::OrderBy
+                | ClauseKind::Set
+                | ClauseKind::Values
+        );
+        if list_clause && self.opts.style != SqlFormatStyle::Compact {
+            let allow_break = match spec.kind {
+                ClauseKind::Values => true,
+                _ => self.opts.break_select_columns,
+            };
+            if allow_break && self.clause_has_top_level_comma(start + consumed) {
+                self.list_multiline = true;
+                // In `Standard` style, break right after the clause keyword so all items share
+                // the same indented left margin (`SELECT\n    col1,\n    col2`).
+                // In `River` style, item 1 starts directly on the clause line at the river column.
+                if self.opts.style == SqlFormatStyle::Standard {
+                    let next_is_line_comment = self
+                        .tokens
+                        .get(start + consumed)
+                        .is_some_and(FmtTok::is_line_comment);
+                    if next_is_line_comment {
+                        self.pending_comma_break =
+                            Some(PendingCommaBreak::Indent(self.block_indent + 1));
+                        self.need_space = true;
+                    } else {
+                        self.out.push('\n');
+                        self.push_indent_levels(self.block_indent + 1);
+                        self.need_space = false;
+                    }
+                    self.prev_kind = PrevKind::Keyword;
+                    self.prev_word_upper = spec
+                        .canonical
+                        .split_whitespace()
+                        .last()
+                        .unwrap_or("")
+                        .to_string();
+                    return;
+                }
+            }
+        }
+
+        self.need_space = true;
+        self.prev_kind = PrevKind::Keyword;
+        self.prev_word_upper = spec
+            .canonical
+            .split_whitespace()
+            .last()
+            .unwrap_or("")
+            .to_string();
+    }
+
+    fn handle_word(&mut self, raw: &str, upper: &str, idx: usize) -> bool {
+        // Track `CREATE [... ] TABLE <name> (` so DDL column lists break nicely.
+        if upper == "TABLE"
+            && matches!(
+                self.prev_word_upper.as_str(),
+                "CREATE" | "TEMP" | "TEMPORARY" | "UNLOGGED" | "GLOBAL" | "REPLACE" | "EXTERNAL"
+            )
+        {
+            self.expect_ddl_parens = true;
+        } else if self.expect_ddl_parens && matches!(upper, "AS" | "LIKE") {
+            self.expect_ddl_parens = false;
+        }
+
+        // `REFERENCES tbl (col)` / `CREATE INDEX idx ON tbl (col)` keep a space before `(`.
+        if upper == "REFERENCES"
+            || (upper == "ON"
+                && !matches!(self.active_clause, ActiveClause::Join | ActiveClause::Using)
+                && !self.in_ddl_columns())
+        {
+            self.expect_target_paren_space = true;
+        } else if self.expect_target_paren_space
+            && SQL_KEYWORDS.contains(&upper)
+            && !matches!(upper, "ONLY" | "USING")
+        {
+            self.expect_target_paren_space = false;
+        }
+
+        // `BETWEEN a AND b`: suppress line-break on the pairing `AND`.
+        if upper == "BETWEEN" {
+            self.in_between = true;
+        }
+
+        // Handle `CASE ... WHEN ... ELSE ... END` multiline formatting.
+        if upper == "CASE" {
+            self.flush_line_comment_indent();
+            if self.need_space {
+                self.out.push(' ');
+            }
+            let kw = self.format_single_keyword(raw);
+            self.out.push_str(&kw);
+            let multiline = self.should_break_case(idx);
+            let (base_indent, river_col) = if self.opts.style == SqlFormatStyle::River {
+                (self.block_indent, Some(self.river_content_col))
+            } else {
+                (self.block_indent + usize::from(self.list_multiline), None)
+            };
+            self.case_stack.push(CaseCtx {
+                multiline,
+                base_indent,
+                river_col,
+                paren_depth: self.paren_stack.len(),
+            });
+            self.need_space = true;
+            self.prev_kind = PrevKind::Keyword;
+            self.prev_word_upper = upper.to_string();
+            return true;
+        }
+
+        if matches!(upper, "WHEN" | "ELSE")
+            && let Some(case_ctx) = self.current_case_is_multiline()
+        {
+            self.ensure_newline();
+            if let Some(rcol) = case_ctx.river_col {
+                self.push_river_prefix(case_ctx.base_indent, rcol + self.opts.indent.width());
+            } else {
+                self.push_indent_levels(case_ctx.base_indent + 1);
+            }
+            let kw = self.format_single_keyword(raw);
+            self.out.push_str(&kw);
+            self.need_space = true;
+            self.prev_kind = PrevKind::Keyword;
+            self.prev_word_upper = upper.to_string();
+            return true;
+        }
+
+        if upper == "END" && !self.case_stack.is_empty() {
+            let popped = self.case_stack.pop().unwrap();
+            if popped.multiline && popped.paren_depth == self.paren_stack.len() {
+                self.ensure_newline();
+                if let Some(rcol) = popped.river_col {
+                    self.push_river_prefix(popped.base_indent, rcol);
+                } else {
+                    self.push_indent_levels(popped.base_indent);
+                }
+            } else {
+                self.flush_line_comment_indent();
+                if self.need_space {
+                    self.out.push(' ');
+                }
+            }
+            let kw = self.format_single_keyword(raw);
+            self.out.push_str(&kw);
+            self.need_space = true;
+            self.prev_kind = PrevKind::Operand;
+            self.prev_word_upper = upper.to_string();
+            return true;
+        }
+
+        // Boolean connectors `AND` / `OR` inside `WHERE`, `HAVING`, `ON` at active block scope.
+        if matches!(upper, "AND" | "OR") {
+            if upper == "AND" && self.in_between {
+                self.in_between = false;
+            } else if self.in_clause_scope()
+                && self.opts.style != SqlFormatStyle::Compact
+                && self.current_case_is_multiline().is_none()
+                && matches!(
+                    self.active_clause,
+                    ActiveClause::Where | ActiveClause::Having | ActiveClause::On
+                )
+            {
+                let kw = self.format_single_keyword(raw);
+                self.ensure_newline();
+                match self.opts.style {
+                    SqlFormatStyle::Standard => {
+                        let extra = match self.active_clause {
+                            ActiveClause::On if self.opts.indent_joins => 2,
+                            _ => 1,
+                        };
+                        self.push_indent_levels(self.block_indent + extra);
+                        self.out.push_str(&kw);
+                    }
+                    SqlFormatStyle::River => {
+                        let pad = RIVER_WIDTH.saturating_sub(kw.len());
+                        self.push_river_prefix(self.block_indent, pad);
+                        self.out.push_str(&kw);
+                    }
+                    SqlFormatStyle::Compact => unreachable!(),
+                }
+                self.need_space = true;
+                self.prev_kind = PrevKind::Keyword;
+                self.prev_word_upper = upper.to_string();
+                return true;
+            }
+        }
+
+        // Standard word emission (keyword vs identifier/number).
+        self.flush_line_comment_indent();
+        if self.need_space {
+            self.out.push(' ');
+        }
+        let is_kw = SQL_KEYWORDS.contains(&upper);
+        if is_kw {
+            let kw = self.format_single_keyword(raw);
+            self.out.push_str(&kw);
+            self.prev_kind = if matches!(upper, "NULL" | "TRUE" | "FALSE") {
+                PrevKind::Operand
+            } else {
+                PrevKind::Keyword
+            };
+        } else {
+            self.out.push_str(raw);
+            self.prev_kind = PrevKind::Operand;
+        }
+        self.need_space = true;
+        self.prev_word_upper = upper.to_string();
+        true
+    }
+
+    fn handle_raw(&mut self, r: &str) {
+        let is_cast = r == "::";
+        let is_line_comment = r.starts_with("--") || r.starts_with('#');
+        let is_block_comment = r.starts_with("/*");
+
+        if !is_line_comment {
+            self.flush_line_comment_indent();
+        }
+        if self.need_space && !is_cast {
+            self.out.push(' ');
+        }
+        self.out.push_str(r);
+        if is_line_comment {
+            self.out.push('\n');
+            self.after_line_comment = true;
+            self.need_space = false;
+        } else if is_block_comment {
+            self.need_space = true;
+        } else {
+            self.need_space = !is_cast;
+            self.prev_kind = if is_cast {
+                PrevKind::Operator
+            } else {
+                PrevKind::Operand
+            };
+            self.prev_word_upper.clear();
+        }
+    }
+
+    fn handle_op(&mut self, op: &str) {
+        self.flush_line_comment_indent();
+        // Unary `+` / `-` attaches directly to its operand (`-1`, `WHERE x = -5`, `(-10)`).
+        let is_unary = matches!(op, "-" | "+") && !matches!(self.prev_kind, PrevKind::Operand);
+        if self.need_space {
+            self.out.push(' ');
+        }
+        self.out.push_str(op);
+        self.need_space = !is_unary;
+        self.prev_kind = if op == "*" && matches!(self.prev_kind, PrevKind::Dot | PrevKind::OpenParen)
+        {
+            PrevKind::Operand
+        } else {
+            PrevKind::Operator
+        };
+        self.prev_word_upper.clear();
+    }
+
+    fn handle_comma(&mut self, idx: usize) {
+        let next_is_line_comment = self
+            .tokens
+            .get(idx + 1)
+            .is_some_and(FmtTok::is_line_comment);
+
+        // 1. Inside `CREATE TABLE (...)` DDL column list
+        if self.in_ddl_columns() {
+            match self.opts.comma_position {
+                SqlCommaPosition::Trailing => {
+                    self.out.push(',');
+                    if next_is_line_comment {
+                        self.pending_comma_break = Some(PendingCommaBreak::Indent(self.block_indent));
+                        self.need_space = true;
+                    } else {
+                        self.out.push('\n');
+                        self.push_indent_levels(self.block_indent);
+                        self.need_space = false;
+                    }
+                }
+                SqlCommaPosition::Leading => {
+                    self.ensure_newline();
+                    self.push_indent_levels(self.block_indent);
+                    self.out.push_str(", ");
+                    self.need_space = false;
+                }
+            }
+            self.prev_kind = PrevKind::Comma;
+            self.prev_word_upper.clear();
+            return;
+        }
+
+        // 2. Between CTE definitions in `WITH cte1 AS (...), cte2 AS (...)`
+        if self.in_clause_scope() && self.active_clause == ActiveClause::With {
+            match self.opts.comma_position {
+                SqlCommaPosition::Trailing => {
+                    self.out.push(',');
+                    if next_is_line_comment {
+                        self.pending_comma_break = Some(PendingCommaBreak::Indent(self.block_indent));
+                        self.need_space = true;
+                    } else {
+                        self.out.push('\n');
+                        if self.opts.style == SqlFormatStyle::River {
+                            self.push_river_prefix(self.block_indent, RIVER_WIDTH + 1);
+                        } else {
+                            self.push_indent_levels(self.block_indent);
+                        }
+                        self.need_space = false;
+                    }
+                }
+                SqlCommaPosition::Leading => {
+                    self.ensure_newline();
+                    if self.opts.style == SqlFormatStyle::River {
+                        self.push_river_prefix(
+                            self.block_indent,
+                            (RIVER_WIDTH + 1).saturating_sub(2),
+                        );
+                    } else {
+                        self.push_indent_levels(self.block_indent);
+                    }
+                    self.out.push_str(", ");
+                    self.need_space = false;
+                }
+            }
+            self.prev_kind = PrevKind::Comma;
+            self.prev_word_upper.clear();
+            return;
+        }
+
+        // 3. Multi-item clause list (`SELECT`, `FROM`, `GROUP BY`, `ORDER BY`, `SET`, `VALUES`)
+        if self.in_clause_scope() && self.list_multiline {
+            match (self.opts.style, self.opts.comma_position) {
+                (SqlFormatStyle::Standard, SqlCommaPosition::Trailing) => {
+                    self.out.push(',');
+                    if next_is_line_comment {
+                        self.pending_comma_break =
+                            Some(PendingCommaBreak::Indent(self.block_indent + 1));
+                        self.need_space = true;
+                    } else {
+                        self.out.push('\n');
+                        self.push_indent_levels(self.block_indent + 1);
+                        self.need_space = false;
+                    }
+                }
+                (SqlFormatStyle::Standard, SqlCommaPosition::Leading) => {
+                    self.ensure_newline();
+                    self.push_indent_levels(self.block_indent + 1);
+                    self.out.push_str(", ");
+                    self.need_space = false;
+                }
+                (SqlFormatStyle::River, SqlCommaPosition::Trailing) => {
+                    self.out.push(',');
+                    if next_is_line_comment {
+                        self.pending_comma_break = Some(PendingCommaBreak::River {
+                            block_indent: self.block_indent,
+                            col: self.river_content_col,
+                        });
+                        self.need_space = true;
+                    } else {
+                        self.out.push('\n');
+                        self.push_river_prefix(self.block_indent, self.river_content_col);
+                        self.need_space = false;
+                    }
+                }
+                (SqlFormatStyle::River, SqlCommaPosition::Leading) => {
+                    self.ensure_newline();
+                    self.push_river_prefix(
+                        self.block_indent,
+                        self.river_content_col.saturating_sub(2),
+                    );
+                    self.out.push_str(", ");
+                    self.need_space = false;
+                }
+                (SqlFormatStyle::Compact, _) => {
+                    self.out.push(',');
+                    self.need_space = true;
+                }
+            }
+            self.prev_kind = PrevKind::Comma;
+            self.prev_word_upper.clear();
+            return;
+        }
+
+        // 4. Default inline comma (function args, `IN (1, 2, 3)`, compact mode)
+        self.flush_line_comment_indent();
+        self.out.push(',');
+        self.need_space = true;
+        self.prev_kind = PrevKind::Comma;
+        self.prev_word_upper.clear();
+    }
+
+    fn handle_open_paren(&mut self, idx: usize) {
+        self.flush_line_comment_indent();
+
+        // 1. Subquery `(SELECT ...)` / `(WITH ...)`
+        if self.is_subquery_open(idx) {
+            if self.need_space && !self.out.ends_with('(') {
+                self.out.push(' ');
+            }
+            self.out.push('(');
+            self.paren_stack.push(ParenKind::Subquery {
+                outer_block_indent: self.block_indent,
+                outer_clause: self.active_clause,
+                outer_in_between: self.in_between,
+                outer_list_multiline: self.list_multiline,
+                outer_river_content_col: self.river_content_col,
+                outer_expect_ddl_parens: self.expect_ddl_parens,
+            });
+            self.block_indent += 1;
+            self.active_clause = ActiveClause::None;
+            self.in_between = false;
+            self.list_multiline = false;
+            self.river_content_col = RIVER_WIDTH + 1;
+            self.expect_ddl_parens = false;
+            self.need_space = false;
+            self.prev_kind = PrevKind::OpenParen;
+            self.prev_word_upper.clear();
+            return;
+        }
+
+        // 2. `CREATE TABLE <name> (...)`
+        if self.expect_ddl_parens && self.paren_stack.is_empty() {
+            if self.need_space && !self.out.ends_with('(') {
+                self.out.push(' ');
+            }
+            self.out.push_str("(\n");
+            let outer = self.block_indent;
+            self.block_indent += 1;
+            self.push_indent_levels(self.block_indent);
+            self.paren_stack.push(ParenKind::DdlColumns {
+                outer_block_indent: outer,
+            });
+            self.expect_ddl_parens = false;
+            self.need_space = false;
+            self.prev_kind = PrevKind::OpenParen;
+            self.prev_word_upper.clear();
+            return;
+        }
+
+        // 3. Function call / parameterized data type (`COUNT(*)`, `NVL(a, 0)`, `VARCHAR2(64)`):
+        //    no space before `(`, suppresses major-clause splitting inside parens.
+        let is_insert_col_list =
+            self.active_clause == ActiveClause::InsertInto && self.paren_stack.is_empty();
+        let force_space = is_insert_col_list || self.expect_target_paren_space;
+        self.expect_target_paren_space = false;
+        let is_func_or_type = !force_space
+            && !self.prev_word_upper.is_empty()
+            && !SPACE_BEFORE_PAREN_KEYWORDS.contains(&self.prev_word_upper.as_str());
+
+        if is_func_or_type {
+            self.out.push('(');
+            self.paren_stack.push(ParenKind::FunctionOrType);
+        } else {
+            if self.need_space && !self.out.ends_with('(') {
+                self.out.push(' ');
+            }
+            self.out.push('(');
+            self.paren_stack.push(ParenKind::Group);
+        }
+
+        self.need_space = false;
+        self.prev_kind = PrevKind::OpenParen;
+        self.prev_word_upper.clear();
+    }
+
+    fn handle_close_paren(&mut self) {
+        self.pending_comma_break = None;
+        match self.paren_stack.pop() {
+            Some(ParenKind::Subquery {
+                outer_block_indent,
+                outer_clause,
+                outer_in_between,
+                outer_list_multiline,
+                outer_river_content_col,
+                outer_expect_ddl_parens,
+            }) => {
+                self.block_indent = outer_block_indent;
+                self.active_clause = outer_clause;
+                self.in_between = outer_in_between;
+                self.list_multiline = outer_list_multiline;
+                self.river_content_col = outer_river_content_col;
+                self.expect_ddl_parens = outer_expect_ddl_parens;
+                self.ensure_newline();
+                if self.opts.style == SqlFormatStyle::River && self.block_indent > 0 {
+                    self.push_indent_levels(self.block_indent);
+                } else {
+                    let extra = usize::from(
+                        self.opts.style == SqlFormatStyle::Standard
+                            && self.list_multiline
+                            && self.active_clause != ActiveClause::With,
+                    );
+                    self.push_indent_levels(self.block_indent + extra);
+                }
+                self.out.push(')');
+            }
+            Some(ParenKind::DdlColumns { outer_block_indent }) => {
+                self.block_indent = outer_block_indent;
+                self.ensure_newline();
+                self.push_indent_levels(self.block_indent);
+                self.out.push(')');
+            }
+            Some(ParenKind::FunctionOrType | ParenKind::Group) | None => {
+                self.flush_line_comment_indent();
+                self.out.push(')');
+            }
+        }
+        self.need_space = true;
+        self.prev_kind = PrevKind::Operand;
+        self.prev_word_upper.clear();
     }
 }
 
@@ -328,16 +1604,10 @@ fn is_procedural_segment(seg: &[FmtTok]) -> bool {
     false
 }
 
-fn push_indent(out: &mut String, level: usize) {
-    for _ in 0..level {
-        out.push_str("  ");
-    }
-}
-
-fn match_major_clause(tokens: &[FmtTok], start: usize) -> Option<(&'static str, usize)> {
-    // Try longest match first (3 words, 2 words, 1 word)
-    let mut words = Vec::new();
-    for k in 0..3 {
+fn match_major_clause(tokens: &[FmtTok], start: usize) -> Option<(ClauseSpec, usize)> {
+    // Try longest match first (up to 4 words: `ON DUPLICATE KEY UPDATE`, `WHEN NOT MATCHED THEN`, ...).
+    let mut words = Vec::with_capacity(4);
+    for k in 0..4 {
         match tokens.get(start + k) {
             Some(FmtTok::Word(w)) => words.push(w.to_ascii_uppercase()),
             _ => break,
@@ -345,8 +1615,8 @@ fn match_major_clause(tokens: &[FmtTok], start: usize) -> Option<(&'static str, 
     }
     for n in (1..=words.len()).rev() {
         let joined = words[..n].join(" ");
-        if let Some(&clause) = MAJOR_CLAUSES.iter().find(|&&c| c == joined) {
-            return Some((clause, n));
+        if let Some(&spec) = MAJOR_CLAUSES.iter().find(|c| c.canonical == joined) {
+            return Some((spec, n));
         }
     }
     None
@@ -543,14 +1813,264 @@ fn lex(sql: &str, db_type: DbType) -> Vec<FmtTok> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zql_core::SqlIndentStyle;
 
     #[test]
-    fn formats_select_preserving_strings_and_params() {
+    fn formats_select_preserving_strings_and_params_in_standard_datagrip_style() {
         let formatted = SqlFormatter::format(
             "select u.id, u.name from users u left join orders o on o.user_id = u.id where u.status = 'from where' and u.id = :user_id order by u.id desc",
             DbType::PostgreSql,
         );
-        assert!(formatted.starts_with("SELECT u.id,\n  u.name\nFROM users u\nLEFT JOIN orders o\nON o.user_id = u.id\nWHERE u.status = 'from where'\n  AND u.id = :user_id\nORDER BY u.id DESC"));
+        assert_eq!(
+            formatted,
+            "\
+SELECT
+    u.id,
+    u.name
+FROM users u
+    LEFT JOIN orders o
+        ON o.user_id = u.id
+WHERE u.status = 'from where'
+    AND u.id = :user_id
+ORDER BY u.id DESC"
+        );
+    }
+
+    #[test]
+    fn formats_datagrip_vs_plsql_river_vs_compact_styles() {
+        let raw = "select * from bill_type a inner join BILL_TYPE_PLUGIN b on a.PK_BILL = b.PK_BILL where a.dr = 0 and b.enable_state = 2";
+
+        let datagrip = SqlFormatter::format_with_options(
+            raw,
+            DbType::OceanBaseOracle,
+            &SqlFormatOptions::datagrip(),
+        );
+        assert_eq!(
+            datagrip,
+            "\
+SELECT *
+FROM bill_type a
+    INNER JOIN BILL_TYPE_PLUGIN b
+        ON a.PK_BILL = b.PK_BILL
+WHERE a.dr = 0
+    AND b.enable_state = 2"
+        );
+
+        let river = SqlFormatter::format_with_options(
+            raw,
+            DbType::OceanBaseOracle,
+            &SqlFormatOptions::plsql_river(),
+        );
+        assert_eq!(
+            river,
+            "\
+SELECT *
+  FROM bill_type a
+ INNER JOIN BILL_TYPE_PLUGIN b
+    ON a.PK_BILL = b.PK_BILL
+ WHERE a.dr = 0
+   AND b.enable_state = 2"
+        );
+
+        let compact = SqlFormatter::format_with_options(
+            raw,
+            DbType::OceanBaseOracle,
+            &SqlFormatOptions::compact(),
+        );
+        assert_eq!(
+            compact,
+            "\
+SELECT *
+FROM bill_type a
+  INNER JOIN BILL_TYPE_PLUGIN b ON a.PK_BILL = b.PK_BILL
+WHERE a.dr = 0 AND b.enable_state = 2"
+        );
+    }
+
+    #[test]
+    fn formats_river_multi_column_leading_and_trailing_commas() {
+        let raw = "select a.pk_bill, a.bill_code, count(b.id) as cnt from bill_type a inner join bill_type_plugin b on a.pk_bill = b.pk_bill and b.dr = 0 group by a.pk_bill, a.bill_code order by a.bill_code desc";
+
+        let trailing = SqlFormatter::format_with_options(
+            raw,
+            DbType::Oracle,
+            &SqlFormatOptions::plsql_river(),
+        );
+        assert_eq!(
+            trailing,
+            "\
+SELECT a.pk_bill,
+       a.bill_code,
+       COUNT(b.id) AS cnt
+  FROM bill_type a
+ INNER JOIN bill_type_plugin b
+    ON a.pk_bill = b.pk_bill
+   AND b.dr = 0
+ GROUP BY a.pk_bill,
+          a.bill_code
+ ORDER BY a.bill_code DESC"
+        );
+
+        let leading_opts = SqlFormatOptions {
+            comma_position: SqlCommaPosition::Leading,
+            ..SqlFormatOptions::plsql_river()
+        };
+        let leading = SqlFormatter::format_with_options(raw, DbType::Oracle, &leading_opts);
+        assert_eq!(
+            leading,
+            "\
+SELECT a.pk_bill
+     , a.bill_code
+     , COUNT(b.id) AS cnt
+  FROM bill_type a
+ INNER JOIN bill_type_plugin b
+    ON a.pk_bill = b.pk_bill
+   AND b.dr = 0
+ GROUP BY a.pk_bill
+        , a.bill_code
+ ORDER BY a.bill_code DESC"
+        );
+    }
+
+    #[test]
+    fn formats_keyword_case_indent_options_and_join_toggle() {
+        let raw = "Select a.id, a.name From users a Inner Join orders b On a.id = b.user_id Where a.score = -1";
+
+        let lower_2sp = SqlFormatOptions {
+            style: SqlFormatStyle::Standard,
+            indent: SqlIndentStyle::Spaces2,
+            keyword_case: SqlKeywordCase::Lower,
+            comma_position: SqlCommaPosition::Leading,
+            indent_joins: false,
+            break_select_columns: true,
+        };
+        assert_eq!(
+            SqlFormatter::format_with_options(raw, DbType::PostgreSql, &lower_2sp),
+            "\
+select
+  a.id
+  , a.name
+from users a
+inner join orders b
+  on a.id = b.user_id
+where a.score = -1"
+        );
+
+        let preserve = SqlFormatOptions {
+            keyword_case: SqlKeywordCase::Preserve,
+            indent: SqlIndentStyle::Tab,
+            break_select_columns: false,
+            ..SqlFormatOptions::default()
+        };
+        assert_eq!(
+            SqlFormatter::format_with_options(raw, DbType::PostgreSql, &preserve),
+            "Select a.id, a.name\nFrom users a\n\tInner Join orders b\n\t\tOn a.id = b.user_id\nWhere a.score = -1"
+        );
+    }
+
+    #[test]
+    fn formats_functions_subqueries_ctes_between_window_case_and_ddl_cleanly() {
+        // Functions, types, EXTRACT, OVER, BETWEEN stay clean without bogus spaces or bad splits
+        let fn_sql = "select count(*), nvl(a.amt, 0), extract(year from a.created_at), row_number() over (partition by a.org_id order by a.id desc) as rn from bills a where a.created_at between '2026-01-01' and '2026-12-31' and a.code in ('A', 'B') and a.delta = -5";
+        let fn_fmt = SqlFormatter::format(fn_sql, DbType::Oracle);
+        assert!(fn_fmt.contains("COUNT(*)"), "got:\n{fn_fmt}");
+        assert!(fn_fmt.contains("nvl(a.amt, 0)"), "got:\n{fn_fmt}");
+        assert!(
+            fn_fmt.contains("extract(year FROM a.created_at)"),
+            "got:\n{fn_fmt}"
+        );
+        assert!(
+            fn_fmt.contains("row_number() OVER (PARTITION BY a.org_id ORDER BY a.id DESC) AS rn"),
+            "got:\n{fn_fmt}"
+        );
+        assert!(
+            fn_fmt.contains("WHERE a.created_at BETWEEN '2026-01-01' AND '2026-12-31'\n    AND a.code IN ('A', 'B')\n    AND a.delta = -5"),
+            "got:\n{fn_fmt}"
+        );
+
+        // CTE + Subquery indentation
+        let cte_sql = "with active_users as (select id, name from users where active = 1 and deleted = 0) select u.id, u.name from active_users u where u.id in (select user_id from orders where total > 100)";
+        let cte_fmt = SqlFormatter::format(cte_sql, DbType::PostgreSql);
+        assert_eq!(
+            cte_fmt,
+            "\
+WITH active_users AS (
+    SELECT
+        id,
+        name
+    FROM users
+    WHERE active = 1
+        AND deleted = 0
+)
+SELECT
+    u.id,
+    u.name
+FROM active_users u
+WHERE u.id IN (
+    SELECT user_id
+    FROM orders
+    WHERE total > 100
+)"
+        );
+
+        // Multi-branch CASE formatting
+        let case_sql = "select case when status = 1 then 'Active' when status = 2 then 'Pending' else 'Other' end as state from t";
+        let case_fmt = SqlFormatter::format(case_sql, DbType::PostgreSql);
+        assert_eq!(
+            case_fmt,
+            "\
+SELECT CASE
+    WHEN status = 1 THEN 'Active'
+    WHEN status = 2 THEN 'Pending'
+    ELSE 'Other'
+END AS state
+FROM t"
+        );
+
+        // CREATE TABLE DDL column formatting & ON DELETE CASCADE preserved inline
+        let ddl_sql = "create table orders (id bigint primary key, user_id bigint references users (id) on delete cascade, code varchar2(64) not null)";
+        let ddl_fmt = SqlFormatter::format(ddl_sql, DbType::Oracle);
+        assert_eq!(
+            ddl_fmt,
+            "\
+CREATE TABLE orders (
+    id bigint PRIMARY KEY,
+    user_id bigint REFERENCES users (id) ON DELETE CASCADE,
+    code varchar2(64) NOT NULL
+)"
+        );
+
+        // River style CTE + CASE + multi-row INSERT VALUES
+        let river_case = SqlFormatter::format_with_options(
+            "select a.id, case when a.dr = 0 then 'Active' when a.dr = 1 then 'Deleted' else 'Other' end as st from bills a where a.dr = 0",
+            DbType::Oracle,
+            &SqlFormatOptions::plsql_river(),
+        );
+        assert_eq!(
+            river_case,
+            "\
+SELECT a.id,
+       CASE
+           WHEN a.dr = 0 THEN 'Active'
+           WHEN a.dr = 1 THEN 'Deleted'
+           ELSE 'Other'
+       END AS st
+  FROM bills a
+ WHERE a.dr = 0"
+        );
+
+        let multi_insert = SqlFormatter::format(
+            "insert into users (id, name) values (1, 'Alice'), (2, 'Bob')",
+            DbType::PostgreSql,
+        );
+        assert_eq!(
+            multi_insert,
+            "\
+INSERT INTO users (id, name)
+VALUES
+    (1, 'Alice'),
+    (2, 'Bob')"
+        );
     }
 
     #[test]

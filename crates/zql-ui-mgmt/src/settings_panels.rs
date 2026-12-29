@@ -29,6 +29,10 @@ use gpui_kit::{
 use std::collections::HashSet;
 use std::sync::Arc;
 use zql_core::i18n::{LanguagePreference, Locale};
+use zql_core::{
+    DbType, SqlCommaPosition, SqlFormatOptions, SqlFormatStyle, SqlIndentStyle, SqlKeywordCase,
+};
+use zql_dialects::SqlFormatter;
 use zql_ops::AppServices;
 use zql_ui_shell::{
     ALL_SHORTCUT_DESCRIPTORS, AppState, FONT_MD, FONT_SM, FONT_XL, ICON_SM, ICON_XS, PanelEmpty,
@@ -63,6 +67,7 @@ const CURATED_MONO_FONTS: &[&str] = &[
 
 const EDITOR_FONT_SIZES: &[u32] = &[13, 14, 15, 16];
 const SQL_PAGE_SIZES: &[usize] = &[100, 200, 500, 1000, 2000, 5000];
+const SQL_FORMAT_PREVIEW_SAMPLE: &str = "select o.id, o.order_no, count(i.id) as item_cnt from orders o inner join order_items i on o.id = i.order_id and i.deleted = 0 where o.status = 'PAID' and o.total >= 100 group by o.id, o.order_no order by o.id desc;";
 
 fn build_editor_font_size_items() -> Vec<PlainSelectItem<u32>> {
     EDITOR_FONT_SIZES
@@ -191,11 +196,77 @@ fn build_sql_page_size_items(locale: Locale) -> Vec<PlainSelectItem<usize>> {
         .collect()
 }
 
+fn build_sql_format_style_items(locale: Locale) -> Vec<PlainSelectItem<SqlFormatStyle>> {
+    SqlFormatStyle::ALL
+        .iter()
+        .copied()
+        .map(|style| {
+            let label = match style {
+                SqlFormatStyle::Standard => SettingsMsg::GeneralSqlFormatStyleStandard.get(locale),
+                SqlFormatStyle::River => SettingsMsg::GeneralSqlFormatStyleRiver.get(locale),
+                SqlFormatStyle::Compact => SettingsMsg::GeneralSqlFormatStyleCompact.get(locale),
+            };
+            PlainSelectItem::new(style, label)
+        })
+        .collect()
+}
+
+fn build_sql_format_indent_items(locale: Locale) -> Vec<PlainSelectItem<SqlIndentStyle>> {
+    SqlIndentStyle::ALL
+        .iter()
+        .copied()
+        .map(|indent| {
+            let label = match indent {
+                SqlIndentStyle::Spaces4 => SettingsMsg::GeneralSqlFormatIndent4.get(locale),
+                SqlIndentStyle::Spaces2 => SettingsMsg::GeneralSqlFormatIndent2.get(locale),
+                SqlIndentStyle::Tab => SettingsMsg::GeneralSqlFormatIndentTab.get(locale),
+            };
+            PlainSelectItem::new(indent, label)
+        })
+        .collect()
+}
+
+fn build_sql_format_case_items(locale: Locale) -> Vec<PlainSelectItem<SqlKeywordCase>> {
+    SqlKeywordCase::ALL
+        .iter()
+        .copied()
+        .map(|case| {
+            let label = match case {
+                SqlKeywordCase::Upper => SettingsMsg::GeneralSqlFormatCaseUpper.get(locale),
+                SqlKeywordCase::Lower => SettingsMsg::GeneralSqlFormatCaseLower.get(locale),
+                SqlKeywordCase::Preserve => SettingsMsg::GeneralSqlFormatCasePreserve.get(locale),
+            };
+            PlainSelectItem::new(case, label)
+        })
+        .collect()
+}
+
+fn build_sql_format_comma_items(locale: Locale) -> Vec<PlainSelectItem<SqlCommaPosition>> {
+    SqlCommaPosition::ALL
+        .iter()
+        .copied()
+        .map(|pos| {
+            let label = match pos {
+                SqlCommaPosition::Trailing => {
+                    SettingsMsg::GeneralSqlFormatCommaTrailing.get(locale)
+                }
+                SqlCommaPosition::Leading => SettingsMsg::GeneralSqlFormatCommaLeading.get(locale),
+            };
+            PlainSelectItem::new(pos, label)
+        })
+        .collect()
+}
+
 pub struct GeneralSettingsPanelView {
     services: Arc<AppServices>,
     app_state: Entity<AppState>,
     lang_select: Entity<SelectState<SearchableVec<LanguageSelectItem>>>,
     sql_page_size_select: Entity<SelectState<SearchableVec<PlainSelectItem<usize>>>>,
+    sql_format_style_select: Entity<SelectState<SearchableVec<PlainSelectItem<SqlFormatStyle>>>>,
+    sql_format_indent_select: Entity<SelectState<SearchableVec<PlainSelectItem<SqlIndentStyle>>>>,
+    sql_format_case_select: Entity<SelectState<SearchableVec<PlainSelectItem<SqlKeywordCase>>>>,
+    sql_format_comma_select:
+        Entity<SelectState<SearchableVec<PlainSelectItem<SqlCommaPosition>>>>,
     last_synced_pref: LanguagePreference,
     last_synced_locale: Locale,
     last_synced_system_locale: Locale,
@@ -209,13 +280,14 @@ impl GeneralSettingsPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (pref, ui_locale, sys_locale, initial_page_size) = {
+        let (pref, ui_locale, sys_locale, initial_page_size, initial_fmt) = {
             let st = app_state.read(cx);
             (
                 st.language_preference(),
                 st.locale(),
                 st.system_locale(),
                 st.sql_page_size,
+                st.sql_format,
             )
         };
         let lang_select = cx.new(|cx| {
@@ -234,6 +306,46 @@ impl GeneralSettingsPanelView {
             .map(IndexPath::new);
         let sql_page_size_select = cx.new(|cx| {
             SelectState::new(SearchableVec::new(page_items), init_page_ix, window, cx)
+                .searchable(false)
+        });
+
+        let style_items = build_sql_format_style_items(ui_locale);
+        let init_style_ix = SqlFormatStyle::ALL
+            .iter()
+            .position(|&v| v == initial_fmt.style)
+            .map(IndexPath::new);
+        let sql_format_style_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(style_items), init_style_ix, window, cx)
+                .searchable(false)
+        });
+
+        let indent_items = build_sql_format_indent_items(ui_locale);
+        let init_indent_ix = SqlIndentStyle::ALL
+            .iter()
+            .position(|&v| v == initial_fmt.indent)
+            .map(IndexPath::new);
+        let sql_format_indent_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(indent_items), init_indent_ix, window, cx)
+                .searchable(false)
+        });
+
+        let case_items = build_sql_format_case_items(ui_locale);
+        let init_case_ix = SqlKeywordCase::ALL
+            .iter()
+            .position(|&v| v == initial_fmt.keyword_case)
+            .map(IndexPath::new);
+        let sql_format_case_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(case_items), init_case_ix, window, cx)
+                .searchable(false)
+        });
+
+        let comma_items = build_sql_format_comma_items(ui_locale);
+        let init_comma_ix = SqlCommaPosition::ALL
+            .iter()
+            .position(|&v| v == initial_fmt.comma_position)
+            .map(IndexPath::new);
+        let sql_format_comma_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(comma_items), init_comma_ix, window, cx)
                 .searchable(false)
         });
 
@@ -262,6 +374,62 @@ impl GeneralSettingsPanelView {
                 }
             },
         );
+        let style_select_sub = cx.subscribe_in(
+            &sql_format_style_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<SqlFormatStyle>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    let style = *chosen;
+                    this.app_state.update(cx, |s, cx| {
+                        let mut next = s.sql_format;
+                        next.style = style;
+                        s.set_sql_format(next, cx);
+                    });
+                }
+            },
+        );
+        let indent_select_sub = cx.subscribe_in(
+            &sql_format_indent_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<SqlIndentStyle>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    let indent = *chosen;
+                    this.app_state.update(cx, |s, cx| {
+                        let mut next = s.sql_format;
+                        next.indent = indent;
+                        s.set_sql_format(next, cx);
+                    });
+                }
+            },
+        );
+        let case_select_sub = cx.subscribe_in(
+            &sql_format_case_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<SqlKeywordCase>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    let keyword_case = *chosen;
+                    this.app_state.update(cx, |s, cx| {
+                        let mut next = s.sql_format;
+                        next.keyword_case = keyword_case;
+                        s.set_sql_format(next, cx);
+                    });
+                }
+            },
+        );
+        let comma_select_sub = cx.subscribe_in(
+            &sql_format_comma_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<SqlCommaPosition>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    let comma_position = *chosen;
+                    this.app_state.update(cx, |s, cx| {
+                        let mut next = s.sql_format;
+                        next.comma_position = comma_position;
+                        s.set_sql_format(next, cx);
+                    });
+                }
+            },
+        );
         let lang_event_sub = cx.subscribe_in(
             &app_state,
             window,
@@ -281,12 +449,20 @@ impl GeneralSettingsPanelView {
             app_state,
             lang_select,
             sql_page_size_select,
+            sql_format_style_select,
+            sql_format_indent_select,
+            sql_format_case_select,
+            sql_format_comma_select,
             last_synced_pref: pref,
             last_synced_locale: ui_locale,
             last_synced_system_locale: sys_locale,
             _subs: vec![
                 lang_select_sub,
                 page_select_sub,
+                style_select_sub,
+                indent_select_sub,
+                case_select_sub,
+                comma_select_sub,
                 lang_event_sub,
                 app_state_obs,
             ],
@@ -294,13 +470,14 @@ impl GeneralSettingsPanelView {
     }
 
     fn sync_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (pref, ui_locale, sys_locale, cur_page_size) = {
+        let (pref, ui_locale, sys_locale, cur_page_size, cur_fmt) = {
             let st = self.app_state.read(cx);
             (
                 st.language_preference(),
                 st.locale(),
                 st.system_locale(),
                 st.sql_page_size,
+                st.sql_format,
             )
         };
         let locale_changed = ui_locale != self.last_synced_locale;
@@ -323,25 +500,73 @@ impl GeneralSettingsPanelView {
                 sel.set_items(SearchableVec::new(page_items), window, cx);
                 sel.set_selected_value(&cur_page_size, window, cx);
             });
-        } else if self.sql_page_size_select.read(cx).selected_value() != Some(&cur_page_size) {
-            self.sql_page_size_select.update(cx, |sel, cx| {
-                sel.set_selected_value(&cur_page_size, window, cx)
+            let style_items = build_sql_format_style_items(ui_locale);
+            self.sql_format_style_select.update(cx, |sel, cx| {
+                sel.set_items(SearchableVec::new(style_items), window, cx);
+                sel.set_selected_value(&cur_fmt.style, window, cx);
             });
+            let indent_items = build_sql_format_indent_items(ui_locale);
+            self.sql_format_indent_select.update(cx, |sel, cx| {
+                sel.set_items(SearchableVec::new(indent_items), window, cx);
+                sel.set_selected_value(&cur_fmt.indent, window, cx);
+            });
+            let case_items = build_sql_format_case_items(ui_locale);
+            self.sql_format_case_select.update(cx, |sel, cx| {
+                sel.set_items(SearchableVec::new(case_items), window, cx);
+                sel.set_selected_value(&cur_fmt.keyword_case, window, cx);
+            });
+            let comma_items = build_sql_format_comma_items(ui_locale);
+            self.sql_format_comma_select.update(cx, |sel, cx| {
+                sel.set_items(SearchableVec::new(comma_items), window, cx);
+                sel.set_selected_value(&cur_fmt.comma_position, window, cx);
+            });
+        } else {
+            if self.sql_page_size_select.read(cx).selected_value() != Some(&cur_page_size) {
+                self.sql_page_size_select.update(cx, |sel, cx| {
+                    sel.set_selected_value(&cur_page_size, window, cx)
+                });
+            }
+            if self.sql_format_style_select.read(cx).selected_value() != Some(&cur_fmt.style) {
+                self.sql_format_style_select.update(cx, |sel, cx| {
+                    sel.set_selected_value(&cur_fmt.style, window, cx)
+                });
+            }
+            if self.sql_format_indent_select.read(cx).selected_value() != Some(&cur_fmt.indent) {
+                self.sql_format_indent_select.update(cx, |sel, cx| {
+                    sel.set_selected_value(&cur_fmt.indent, window, cx)
+                });
+            }
+            if self.sql_format_case_select.read(cx).selected_value() != Some(&cur_fmt.keyword_case)
+            {
+                self.sql_format_case_select.update(cx, |sel, cx| {
+                    sel.set_selected_value(&cur_fmt.keyword_case, window, cx)
+                });
+            }
+            if self.sql_format_comma_select.read(cx).selected_value()
+                != Some(&cur_fmt.comma_position)
+            {
+                self.sql_format_comma_select.update(cx, |sel, cx| {
+                    sel.set_selected_value(&cur_fmt.comma_position, window, cx)
+                });
+            }
         }
     }
 }
 
 impl Render for GeneralSettingsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, locale, export_dir, has_custom_export) = {
+        let (tokens, locale, export_dir, has_custom_export, sql_format) = {
             let st = self.app_state.read(cx);
             (
                 st.tokens(),
                 st.locale(),
                 st.default_export_dir(),
                 st.last_export_dir.is_some(),
+                st.sql_format,
             )
         };
+        let active_mono_family = cx.theme().mono_font_family.clone();
+        let active_mono_size = cx.theme().mono_font_size;
         let data_dir = self.services.store.home().root().display().to_string();
         let logs_dir = self.services.store.home().logs_dir().display().to_string();
         let export_dir_str = export_dir.display().to_string();
@@ -452,12 +677,136 @@ impl Render for GeneralSettingsPanelView {
             .into_any_element();
 
         let sql_page_size_control = div()
-            .w(px(176.0))
+            .w(px(220.0))
             .child(
                 styled_form_select(&self.sql_page_size_select, &tokens, false)
                     .id("set-sql-page-size"),
             )
             .into_any_element();
+
+        let fmt_field = |label: &'static str, control: gpui_kit::AnyElement| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_XS))
+                .child(
+                    div()
+                        .text_size(px(FONT_SM))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .child(label),
+                )
+                .child(control)
+        };
+
+        let sql_format_style_control = styled_form_select(&self.sql_format_style_select, &tokens, false)
+            .id("set-sql-format-style")
+            .accessibility_label(SettingsMsg::GeneralSqlFormatStyleLabel.get(locale))
+            .into_any_element();
+
+        let sql_format_indent_control = styled_form_select(&self.sql_format_indent_select, &tokens, false)
+            .id("set-sql-format-indent")
+            .accessibility_label(SettingsMsg::GeneralSqlFormatIndentLabel.get(locale))
+            .into_any_element();
+
+        let sql_format_case_control = styled_form_select(&self.sql_format_case_select, &tokens, false)
+            .id("set-sql-format-case")
+            .accessibility_label(SettingsMsg::GeneralSqlFormatCaseLabel.get(locale))
+            .into_any_element();
+
+        let sql_format_comma_control = styled_form_select(&self.sql_format_comma_select, &tokens, false)
+            .id("set-sql-format-comma")
+            .accessibility_label(SettingsMsg::GeneralSqlFormatCommaLabel.get(locale))
+            .into_any_element();
+
+        let sql_format_indent_joins_switch = Switch::new("set-sql-format-indent-joins")
+            .disabled(sql_format.style == SqlFormatStyle::River)
+            .checked(sql_format.indent_joins)
+            .label(SettingsMsg::GeneralSqlFormatIndentJoinsLabel.get(locale))
+            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                let enabled = *checked;
+                this.app_state.update(cx, |s, cx| {
+                    let mut next = s.sql_format;
+                    next.indent_joins = enabled;
+                    s.set_sql_format(next, cx);
+                });
+            }))
+            .into_any_element();
+
+        let sql_format_break_cols_switch = Switch::new("set-sql-format-break-cols")
+            .disabled(sql_format.style == SqlFormatStyle::Compact)
+            .checked(sql_format.break_select_columns)
+            .label(SettingsMsg::GeneralSqlFormatBreakColsLabel.get(locale))
+            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                let enabled = *checked;
+                this.app_state.update(cx, |s, cx| {
+                    let mut next = s.sql_format;
+                    next.break_select_columns = enabled;
+                    s.set_sql_format(next, cx);
+                });
+            }))
+            .into_any_element();
+
+        let reset_sql_format_btn = Button::new("set-sql-format-reset")
+            .outline()
+            .small()
+            .label(SettingsMsg::GeneralResetDefault.get(locale))
+            .disabled(sql_format == SqlFormatOptions::default())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.app_state.update(cx, |s, cx| s.reset_sql_format(cx));
+            }))
+            .into_any_element();
+
+        let formatted_preview = SqlFormatter::format_with_options(
+            SQL_FORMAT_PREVIEW_SAMPLE,
+            DbType::Oracle,
+            &sql_format,
+        );
+        let mut preview_lines = div()
+            .w_full()
+            .px(px(SPACE_MD))
+            .py(px(SPACE_SM))
+            .rounded(ThemeTokens::radius_md())
+            .bg(control_well_bg(&tokens))
+            .border_1()
+            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .font_family(active_mono_family)
+            .text_size(active_mono_size)
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_2XS))
+            .overflow_hidden();
+        for (line_idx, raw_line) in formatted_preview.lines().enumerate() {
+            let display_line = raw_line.replace('\t', "    ");
+            preview_lines = preview_lines.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(SPACE_MD))
+                    .child(
+                        div()
+                            .w(px(20.0))
+                            .flex_shrink_0()
+                            .text_right()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.line_number))
+                            .child(format!("{}", line_idx + 1)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .truncate()
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child(display_line),
+                    ),
+            );
+        }
 
         div()
             .id("settings-general-scroll")
@@ -489,6 +838,82 @@ impl Render for GeneralSettingsPanelView {
                                 true,
                                 &tokens,
                             )),
+                    )
+                    .child(
+                        settings_card(&tokens)
+                            .gap(px(SPACE_MD))
+                            .child(group_header(
+                                SettingsMsg::GeneralSqlFormatGroup.get(locale),
+                                Some(SettingsMsg::GeneralSqlFormatGroupSub.get(locale).into()),
+                                Some(reset_sql_format_btn),
+                                &tokens,
+                            ))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(SPACE_LG))
+                                    .child(fmt_field(
+                                        SettingsMsg::GeneralSqlFormatStyleLabel.get(locale),
+                                        sql_format_style_control,
+                                    ))
+                                    .child(fmt_field(
+                                        SettingsMsg::GeneralSqlFormatIndentLabel.get(locale),
+                                        sql_format_indent_control,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(SPACE_LG))
+                                    .child(fmt_field(
+                                        SettingsMsg::GeneralSqlFormatCaseLabel.get(locale),
+                                        sql_format_case_control,
+                                    ))
+                                    .child(fmt_field(
+                                        SettingsMsg::GeneralSqlFormatCommaLabel.get(locale),
+                                        sql_format_comma_control,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(SPACE_LG))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(sql_format_indent_joins_switch),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(sql_format_break_cols_switch),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(SPACE_XS))
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
+                                            .child(
+                                                SettingsMsg::GeneralSqlFormatPreviewLabel
+                                                    .get(locale),
+                                            ),
+                                    )
+                                    .child(preview_lines),
+                            ),
                     )
                     .child(
                         settings_card(&tokens)

@@ -75,6 +75,28 @@ pub fn build_explorer_preview_select(
 pub(crate) const EXPLORER_FILTER_DEBOUNCE_THRESHOLD: usize = 2_000;
 const EXPLORER_FILTER_DEBOUNCE_MS: u64 = 80;
 
+/// Decide whether the sidebar filter bar should wrap the Schema selector and object filter
+/// input onto two full-width rows so neither the filter placeholder (`过滤对象...` /
+/// `Filter objects...`) nor the active schema name gets clipped when the sidebar is narrow.
+pub(crate) fn should_stack_explorer_filter_bar(
+    explorer_width: f32,
+    locale: Locale,
+    schema_label: &str,
+) -> bool {
+    const CHROME_OVERHEAD: f32 = SPACE_MD * 2.0 + SPACE_XS;
+    let min_filter_width = match locale {
+        Locale::En => 156.0,
+        Locale::ZhCn | Locale::ZhTw => 126.0,
+    };
+    let est_label_w: f32 = schema_label
+        .chars()
+        .map(|c| if c.is_ascii() { 8.5 } else { 13.5 })
+        .sum::<f32>()
+        .min(108.0);
+    let est_schema_chip_w = 52.0 + est_label_w;
+    explorer_width < CHROME_OVERHEAD + min_filter_width + est_schema_chip_w
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum ExplorerObjectKind {
     #[default]
@@ -159,6 +181,7 @@ pub(crate) struct ExplorerWatchFingerprint {
     pub(crate) namespaces_revision: u64,
     pub(crate) explorer_schema: Option<String>,
     pub(crate) explorer_show_comments: bool,
+    pub(crate) filter_bar_stacked: bool,
     pub(crate) catalog_state: Option<(u64, bool, bool, bool, usize, usize)>,
     pub(crate) columns_revision: u64,
     pub(crate) favorites_revision: u64,
@@ -352,15 +375,25 @@ impl ResourceExplorerView {
                 )
             })
         });
+        let locale = state.locale();
+        let schema_label = state
+            .explorer_schema
+            .as_deref()
+            .unwrap_or_else(|| ExplorerMsg::SchemaDefault.get(locale));
         ExplorerWatchFingerprint {
             theme_mode: state.theme_mode,
-            locale: state.locale(),
+            locale,
             collapsed: state.explorer_collapsed,
             active_connection_id: state.active_connection_id,
             connections_revision: state.connections_revision,
             namespaces_revision: state.namespaces_revision,
             explorer_schema: state.explorer_schema.clone(),
             explorer_show_comments: state.explorer_show_comments,
+            filter_bar_stacked: should_stack_explorer_filter_bar(
+                state.explorer_width,
+                locale,
+                schema_label,
+            ),
             catalog_state,
             columns_revision: state.explorer_columns_revision,
             favorites_revision: state.favorites_revision,
@@ -852,7 +885,15 @@ impl ResourceExplorerView {
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let (locale, active_conn_id, explorer_schema, cat_loading, cat_error, schemas) = {
+        let (
+            locale,
+            explorer_width,
+            active_conn_id,
+            explorer_schema,
+            cat_loading,
+            cat_error,
+            schemas,
+        ) = {
             let state = self.app_state.read(cx);
             let active_cid = state.active_connection_id;
             let cat = active_cid.and_then(|cid| {
@@ -863,6 +904,7 @@ impl ResourceExplorerView {
                 .unwrap_or_default();
             (
                 state.locale(),
+                state.explorer_width,
                 active_cid,
                 state.explorer_schema.clone(),
                 cat.is_some_and(|c| c.loading),
@@ -923,15 +965,33 @@ impl ResourceExplorerView {
         let schema_label = explorer_schema
             .clone()
             .unwrap_or_else(|| ExplorerMsg::SchemaDefault.get(locale).to_string());
+        let filter_bar_stacked =
+            should_stack_explorer_filter_bar(explorer_width, locale, &schema_label);
         let schema_tip = format_explorer_schema_tooltip(&schema_label, locale);
         let schema_is_system = explorer_schema.as_deref().is_some_and(is_system_schema);
         let cur_explorer_schema = explorer_schema.clone();
         let state_for_schema = self.app_state.clone();
 
+        let schema_label_el = div()
+            .min_w_0()
+            .overflow_hidden()
+            .truncate()
+            .text_size(px(FONT_SM))
+            .font_weight(gpui_kit::FontWeight::MEDIUM)
+            .text_color(ThemeTokens::color(if schema_is_system {
+                tokens.text_muted
+            } else {
+                tokens.text_secondary
+            }))
+            .when(filter_bar_stacked, |d| d.flex_1())
+            .when(!filter_bar_stacked, |d| d.max_w(px(108.0)))
+            .child(schema_label);
+
         let schema_chip = Button::new("explorer-schema-select")
             .ghost()
             .small()
             .h(px(CONTROL_SM))
+            .when(filter_bar_stacked, |b| b.w_full())
             .bg(ThemeTokens::color(tokens.surface_inset))
             .border_1()
             .border_color(ThemeTokens::color(tokens.border_subtle))
@@ -944,6 +1004,7 @@ impl ResourceExplorerView {
                     .items_center()
                     .gap(px(SPACE_XS))
                     .min_w_0()
+                    .when(filter_bar_stacked, |d| d.flex_1().overflow_hidden())
                     .child(
                         Icon::new(IconName::Database)
                             .size(px(ICON_XS))
@@ -954,21 +1015,7 @@ impl ResourceExplorerView {
                                 tokens.primary
                             })),
                     )
-                    .child(
-                        div()
-                            .max_w(px(108.0))
-                            .min_w_0()
-                            .overflow_hidden()
-                            .truncate()
-                            .text_size(px(FONT_SM))
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(ThemeTokens::color(if schema_is_system {
-                                tokens.text_muted
-                            } else {
-                                tokens.text_secondary
-                            }))
-                            .child(schema_label),
-                    ),
+                    .child(schema_label_el),
             )
             .dropdown_menu(move |mut menu: PopupMenu, _window, _cx| {
                 menu = menu.min_w(px(210.0)).max_h(px(320.0)).scrollable(true);
@@ -1012,23 +1059,43 @@ impl ResourceExplorerView {
                 menu
             });
 
-        let filter_bar = div()
-            .w_full()
-            .flex_shrink_0()
-            .px(px(SPACE_MD))
-            .pt(px(SPACE_2XS))
-            .pb(px(SPACE_SM))
-            .flex()
-            .items_center()
-            .gap(px(SPACE_XS))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(sidebar_filter_input(&self.search_input, tokens)),
-            )
-            .child(div().flex_shrink_0().child(schema_chip));
+        let filter_bar = if filter_bar_stacked {
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(SPACE_MD))
+                .pt(px(SPACE_2XS))
+                .pb(px(SPACE_SM))
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_XS))
+                .child(div().w_full().min_w_0().child(schema_chip))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(sidebar_filter_input(&self.search_input, tokens)),
+                )
+        } else {
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(SPACE_MD))
+                .pt(px(SPACE_2XS))
+                .pb(px(SPACE_SM))
+                .flex()
+                .items_center()
+                .gap(px(SPACE_XS))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(sidebar_filter_input(&self.search_input, tokens)),
+                )
+                .child(div().flex_shrink_0().child(schema_chip))
+        };
 
         let tree_body: gpui_kit::AnyElement = if cat_loading {
             div()
@@ -2563,6 +2630,7 @@ fn sidebar_filter_input(input: &Entity<InputState>, tokens: &ThemeTokens) -> gpu
         .items_center()
         .child(
             gpui_kit::Styled::h(Input::new(input).small(), px(CONTROL_SM))
+                .w_full()
                 .py_0()
                 .appearance(false)
                 .prefix(
@@ -2595,5 +2663,74 @@ impl ResourceExplorerView {
 
     pub(crate) fn search_input_for_test(&self) -> Entity<InputState> {
         self.search_input.clone()
+    }
+}
+
+#[cfg(test)]
+mod filter_bar_responsive_tests {
+    use super::*;
+
+    #[test]
+    fn stacks_when_narrow_or_long_schema_and_inlines_when_wide() {
+        // Minimum sidebar width (200px) always stacks so "过滤对象..." / "Filter objects..." never clips.
+        for &loc in Locale::ALL {
+            assert!(
+                should_stack_explorer_filter_bar(200.0, loc, "APP_BILLING"),
+                "200px sidebar must stack in {loc:?}"
+            );
+            assert!(
+                should_stack_explorer_filter_bar(200.0, loc, "public"),
+                "200px sidebar must stack even for short schema in {loc:?}"
+            );
+        }
+
+        // Default width (252px): long uppercase schema stacks, short schema fits inline in zh-CN.
+        assert!(should_stack_explorer_filter_bar(
+            252.0,
+            Locale::ZhCn,
+            "APP_BILLING"
+        ));
+        assert!(!should_stack_explorer_filter_bar(
+            252.0,
+            Locale::ZhCn,
+            "public"
+        ));
+        assert!(should_stack_explorer_filter_bar(
+            252.0,
+            Locale::En,
+            "APP_BILLING"
+        ));
+
+        // Wide sidebar always returns to compact single-row layout across all locales.
+        for &loc in Locale::ALL {
+            assert!(
+                !should_stack_explorer_filter_bar(360.0, loc, "VERY_LONG_PRODUCTION_SCHEMA"),
+                "360px sidebar should stay inline in {loc:?}"
+            );
+            assert!(
+                !should_stack_explorer_filter_bar(560.0, loc, "VERY_LONG_PRODUCTION_SCHEMA"),
+                "560px sidebar should stay inline in {loc:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn watch_fingerprint_tracks_filter_bar_stack_threshold_crossings() {
+        let mut state = AppState::new(None);
+        state.explorer_schema = Some("APP_BILLING".into());
+        state.explorer_width = 200.0;
+        let fp_narrow = ResourceExplorerView::compute_watch_fingerprint(&state);
+        assert!(fp_narrow.filter_bar_stacked);
+
+        // Moving slightly within narrow range does NOT change fingerprint (zero drag churn).
+        state.explorer_width = 220.0;
+        let fp_still_narrow = ResourceExplorerView::compute_watch_fingerprint(&state);
+        assert_eq!(fp_narrow, fp_still_narrow);
+
+        // Crossing into wide range flips `filter_bar_stacked` and invalidates fingerprint.
+        state.explorer_width = 340.0;
+        let fp_wide = ResourceExplorerView::compute_watch_fingerprint(&state);
+        assert!(!fp_wide.filter_bar_stacked);
+        assert_ne!(fp_narrow, fp_wide);
     }
 }

@@ -2802,6 +2802,8 @@ async fn post_sql_explain(
 struct FormatSqlRequest {
     sql: String,
     db_type: Option<DbType>,
+    #[serde(default)]
+    options: Option<zql_core::SqlFormatOptions>,
 }
 
 async fn post_sql_format(
@@ -2811,7 +2813,12 @@ async fn post_sql_format(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
     ctx.require_authenticated()?;
-    let formatted = SqlFormatter::format(&req.sql, req.db_type.unwrap_or(DbType::PostgreSql));
+    let options = req.options.unwrap_or_default();
+    let formatted = SqlFormatter::format_with_options(
+        &req.sql,
+        req.db_type.unwrap_or(DbType::PostgreSql),
+        &options,
+    );
     Ok(Json(json!({ "sql": formatted })))
 }
 

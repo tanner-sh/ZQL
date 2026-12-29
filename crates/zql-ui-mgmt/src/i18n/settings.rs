@@ -170,6 +170,38 @@ zql_core::define_messages! {
             "新建 SQL 分頁預設每頁擷取筆數（亦可在結果集底欄隨時自訂 1~10000 筆）",
             "Default rows per page for new SQL tabs (customizable 1–10,000 in the result footer)"
         ),
+        GeneralSqlFormatGroup => ("SQL 格式化", "SQL 格式化", "SQL Formatting"),
+        GeneralSqlFormatGroupSub => (
+            "配置 SQL 编辑器「格式化」的排版风格与缩进规则，修改即时生效",
+            "設定 SQL 編輯器「格式化」的排版風格與縮排規則，修改即時生效",
+            "Configure SQL beautifier layout and indentation rules, applied immediately"
+        ),
+        GeneralSqlFormatStyleLabel => ("排版风格", "排版風格", "Layout Style"),
+        GeneralSqlFormatStyleStandard => (
+            "层级缩进 (DataGrip)",
+            "層級縮排 (DataGrip)",
+            "Hierarchical (DataGrip)"
+        ),
+        GeneralSqlFormatStyleRiver => (
+            "关键字右对齐 (PL/SQL)",
+            "關鍵字右對齊 (PL/SQL)",
+            "Right-Aligned (PL/SQL)"
+        ),
+        GeneralSqlFormatStyleCompact => ("紧凑模式", "精簡模式", "Compact"),
+        GeneralSqlFormatIndentLabel => ("缩进方式", "縮排方式", "Indentation"),
+        GeneralSqlFormatIndent4 => ("4 个空格", "4 個空格", "4 Spaces"),
+        GeneralSqlFormatIndent2 => ("2 个空格", "2 個空格", "2 Spaces"),
+        GeneralSqlFormatIndentTab => ("Tab 制表符", "Tab 定位字元", "Tab"),
+        GeneralSqlFormatCaseLabel => ("关键字大小写", "關鍵字大小寫", "Keyword Case"),
+        GeneralSqlFormatCaseUpper => ("全大写 (SELECT)", "全大寫 (SELECT)", "Uppercase (SELECT)"),
+        GeneralSqlFormatCaseLower => ("全小写 (select)", "全小寫 (select)", "Lowercase (select)"),
+        GeneralSqlFormatCasePreserve => ("保持原样", "保持原樣", "Preserve Original"),
+        GeneralSqlFormatCommaLabel => ("逗号位置", "逗號位置", "Comma Placement"),
+        GeneralSqlFormatCommaTrailing => ("行尾逗号 (a,)", "行尾逗號 (a,)", "Trailing (a,)"),
+        GeneralSqlFormatCommaLeading => ("行首逗号 (, a)", "行首逗號 (, a)", "Leading (, a)"),
+        GeneralSqlFormatIndentJoinsLabel => ("缩进 JOIN 子句", "縮排 JOIN 子句", "Indent JOIN Clauses"),
+        GeneralSqlFormatBreakColsLabel => ("多列字段自动换行", "多欄位自動換行", "Wrap Multi-Column Lists"),
+        GeneralSqlFormatPreviewLabel => ("实时格式化预览", "即時格式化預覽", "Live Format Preview"),
         GeneralLocalAndExport => ("本地与导出", "本機與匯出", "Local & Export"),
         GeneralExportDirLabel => ("默认导出目录", "預設匯出目錄", "Default Export Folder"),
         GeneralPickDirBtn => ("选择目录…", "選擇目錄…", "Choose Folder…"),

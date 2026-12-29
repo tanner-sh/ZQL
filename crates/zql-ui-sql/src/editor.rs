@@ -1247,6 +1247,23 @@ pub fn format_sql_for_selection(
     sel_end: usize,
     db_type: DbType,
 ) -> FormatSqlTarget {
+    format_sql_for_selection_with_options(
+        full_text,
+        sel_start,
+        sel_end,
+        db_type,
+        &zql_core::SqlFormatOptions::default(),
+    )
+}
+
+/// Format the selected SQL fragment (or whole text) using explicit [`zql_core::SqlFormatOptions`].
+pub fn format_sql_for_selection_with_options(
+    full_text: &str,
+    sel_start: usize,
+    sel_end: usize,
+    db_type: DbType,
+    options: &zql_core::SqlFormatOptions,
+) -> FormatSqlTarget {
     let lo = full_text.floor_char_boundary(sel_start.min(sel_end).min(full_text.len()));
     let hi = full_text.floor_char_boundary(sel_start.max(sel_end).min(full_text.len()));
     if lo < hi {
@@ -1257,7 +1274,7 @@ pub fn format_sql_for_selection(
             let trailing_start = selected.trim_end().len();
             let leading_ws = &selected[..leading_len];
             let trailing_ws = &selected[trailing_start..];
-            let formatted_core = SqlFormatter::format(trimmed, db_type);
+            let formatted_core = SqlFormatter::format_with_options(trimmed, db_type, options);
             return FormatSqlTarget::Selection {
                 start: lo,
                 end: hi,
@@ -1265,7 +1282,7 @@ pub fn format_sql_for_selection(
             };
         }
     }
-    FormatSqlTarget::Whole(SqlFormatter::format(full_text, db_type))
+    FormatSqlTarget::Whole(SqlFormatter::format_with_options(full_text, db_type, options))
 }
 
 /// Format the selected SQL fragment when non-empty; otherwise locate and format only the single
@@ -1278,14 +1295,37 @@ pub fn format_sql_for_selection_or_cursor(
     db_type: DbType,
     delimiter: Option<&str>,
 ) -> FormatSqlTarget {
+    format_sql_for_selection_or_cursor_with_options(
+        full_text,
+        sel_start,
+        sel_end,
+        cursor,
+        db_type,
+        delimiter,
+        &zql_core::SqlFormatOptions::default(),
+    )
+}
+
+/// Format the selected SQL fragment or statement under cursor using explicit [`zql_core::SqlFormatOptions`].
+pub fn format_sql_for_selection_or_cursor_with_options(
+    full_text: &str,
+    sel_start: usize,
+    sel_end: usize,
+    cursor: usize,
+    db_type: DbType,
+    delimiter: Option<&str>,
+    options: &zql_core::SqlFormatOptions,
+) -> FormatSqlTarget {
     let lo = full_text.floor_char_boundary(sel_start.min(sel_end).min(full_text.len()));
     let hi = full_text.floor_char_boundary(sel_start.max(sel_end).min(full_text.len()));
     if lo < hi && !full_text[lo..hi].trim().is_empty() {
-        return format_sql_for_selection(full_text, lo, hi, db_type);
+        return format_sql_for_selection_with_options(full_text, lo, hi, db_type, options);
     }
     let spans = SqlSplitter::split(full_text, db_type, delimiter);
     if spans.is_empty() {
-        return FormatSqlTarget::Whole(SqlFormatter::format(full_text, db_type));
+        return FormatSqlTarget::Whole(SqlFormatter::format_with_options(
+            full_text, db_type, options,
+        ));
     }
     let safe_cursor = full_text.floor_char_boundary(cursor.min(full_text.len()));
     let hit = spans
@@ -1298,14 +1338,14 @@ pub fn format_sql_for_selection_or_cursor(
         && span.end_offset <= full_text.len()
     {
         let raw_stmt = &full_text[span.start_offset..span.end_offset];
-        let replacement = SqlFormatter::format(raw_stmt, db_type);
+        let replacement = SqlFormatter::format_with_options(raw_stmt, db_type, options);
         return FormatSqlTarget::Selection {
             start: span.start_offset,
             end: span.end_offset,
             replacement,
         };
     }
-    FormatSqlTarget::Whole(SqlFormatter::format(full_text, db_type))
+    FormatSqlTarget::Whole(SqlFormatter::format_with_options(full_text, db_type, options))
 }
 
 pub fn apply_completion_to_text(
@@ -2146,6 +2186,21 @@ impl SqlEditorView {
     }
 
     pub fn format_sql(&mut self, db_type: DbType, window: &mut Window, cx: &mut Context<Self>) {
+        self.format_sql_with_options(
+            db_type,
+            zql_core::SqlFormatOptions::default(),
+            window,
+            cx,
+        );
+    }
+
+    pub fn format_sql_with_options(
+        &mut self,
+        db_type: DbType,
+        options: zql_core::SqlFormatOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let full = self.sql_arc(cx);
         let (sel_range, cursor) = {
             let st = self.editor_state.read(cx);
@@ -2163,13 +2218,14 @@ impl SqlEditorView {
                         ),
                 )
                 .is_some_and(|s| !s.trim().is_empty());
-        match format_sql_for_selection_or_cursor(
+        match format_sql_for_selection_or_cursor_with_options(
             &full,
             sel_range.start,
             sel_range.end,
             cursor,
             db_type,
             self.delimiter.as_deref(),
+            &options,
         ) {
             FormatSqlTarget::Selection {
                 start,
@@ -4636,6 +4692,27 @@ mod tests {
                 assert_eq!(start..end, sel_start..sel_end);
             }
             FormatSqlTarget::Whole(_) => panic!("explicit selection must stay Selection"),
+        }
+
+        // Custom options (PL/SQL River + lowercase keywords) flow through selection/cursor formatter
+        let river_opts = zql_core::SqlFormatOptions {
+            keyword_case: zql_core::SqlKeywordCase::Lower,
+            ..zql_core::SqlFormatOptions::plsql_river()
+        };
+        match format_sql_for_selection_or_cursor_with_options(
+            doc,
+            cursor_inside_second,
+            cursor_inside_second,
+            cursor_inside_second,
+            DbType::Oracle,
+            None,
+            &river_opts,
+        ) {
+            FormatSqlTarget::Selection { replacement, .. } => {
+                assert!(replacement.contains("  from users"), "got:\n{replacement}");
+                assert!(replacement.contains(" where id = 1"), "got:\n{replacement}");
+            }
+            FormatSqlTarget::Whole(_) => panic!("expected Selection for second statement"),
         }
     }
 

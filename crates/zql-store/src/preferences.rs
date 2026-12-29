@@ -2,7 +2,7 @@ use crate::home::AppHome;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use zql_core::{ErrorCode, ZqlError, ZqlResult};
+use zql_core::{ErrorCode, SqlFormatOptions, ZqlError, ZqlResult};
 
 pub const MAX_RECENT_OBJECTS: usize = 16;
 pub const MAX_RECENT_COMMANDS: usize = 5;
@@ -79,6 +79,9 @@ pub struct UserPreferences {
     /// Default result-grid clipboard copy format (`"tsv"` | `"pipe"` | `"markdown"` | `"insert"` | `"csv"` | `"json"`).
     #[serde(default = "default_result_copy_format")]
     pub result_copy_format: String,
+    /// SQL beautifier formatting preferences.
+    #[serde(default)]
+    pub sql_format: SqlFormatOptions,
     /// User-overridden keyboard shortcuts keyed by stable descriptor id (e.g. `"sql.execute"` -> `"cmd-enter"`).
     #[serde(default)]
     pub custom_shortcuts: BTreeMap<String, String>,
@@ -145,6 +148,7 @@ impl Default for UserPreferences {
             auto_check_updates: default_auto_check_updates(),
             sql_page_size: default_sql_page_size(),
             result_copy_format: default_result_copy_format(),
+            sql_format: SqlFormatOptions::default(),
             custom_shortcuts: BTreeMap::new(),
         }
     }

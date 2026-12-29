@@ -807,8 +807,9 @@ impl SqlWorkspaceView {
             return;
         }
         let db_type = self.db_type(cx);
+        let sql_format = self.app_state.read(cx).sql_format;
         self.editor
-            .update(cx, |ed, cx| ed.format_sql(db_type, window, cx));
+            .update(cx, |ed, cx| ed.format_sql_with_options(db_type, sql_format, window, cx));
     }
 
     pub fn goto_definition(&mut self, cx: &mut Context<Self>) -> bool {

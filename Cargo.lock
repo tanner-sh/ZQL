@@ -11842,6 +11842,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zql-core",
+ "zql-dialects",
  "zql-engine",
  "zql-ops",
  "zql-store",

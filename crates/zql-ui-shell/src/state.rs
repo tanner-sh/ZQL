@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use zql_core::i18n::{LanguagePreference, Locale, current_locale, set_default_locale};
 use zql_core::{
-    ConnectionProfile, DbType, ManagementSection, SchemaObjectKind, StatusKind, WorkspaceStatus,
+    ConnectionProfile, DbType, ManagementSection, SchemaObjectKind, SqlFormatOptions, StatusKind,
+    WorkspaceStatus,
 };
 use zql_store::{
     MAX_RECENT_COMMANDS, MAX_RECENT_OBJECTS, ObjectRef, PreferencesStore, SqlSessionTab,
@@ -1352,6 +1353,7 @@ pub struct AppState {
     pub auto_check_updates: bool,
     pub sql_page_size: usize,
     pub result_copy_format: String,
+    pub sql_format: SqlFormatOptions,
     pub custom_shortcuts: BTreeMap<String, String>,
     /// Per-tool active sub-section when a `DocumentTabId::Tool` hosts multiple merged sub-tabs.
     pub tool_sections: HashMap<WorkspaceToolKind, ManagementSection>,
@@ -1537,6 +1539,7 @@ impl AppState {
                 &prefs.result_copy_format,
             )
             .to_string(),
+            sql_format: prefs.sql_format,
             custom_shortcuts: prefs.custom_shortcuts,
             tool_sections: HashMap::new(),
             management_sidebar_restore: None,
@@ -2769,6 +2772,18 @@ impl AppState {
             self.persist_preferences();
             cx.notify();
         }
+    }
+
+    pub fn set_sql_format(&mut self, options: SqlFormatOptions, cx: &mut Context<Self>) {
+        if self.sql_format != options {
+            self.sql_format = options;
+            self.persist_preferences();
+            cx.notify();
+        }
+    }
+
+    pub fn reset_sql_format(&mut self, cx: &mut Context<Self>) {
+        self.set_sql_format(SqlFormatOptions::default(), cx);
     }
 
     pub fn set_export_dir(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
@@ -4287,6 +4302,7 @@ impl AppState {
         prefs.auto_check_updates = self.auto_check_updates;
         prefs.sql_page_size = self.sql_page_size;
         prefs.result_copy_format = self.result_copy_format.clone();
+        prefs.sql_format = self.sql_format;
         prefs.custom_shortcuts = self.custom_shortcuts.clone();
         prefs.sql_session_tabs = self
             .tabs
@@ -4424,6 +4440,7 @@ mod session_tests {
 
         state.sql_page_size = 200;
         state.result_copy_format = "insert".into();
+        state.sql_format = SqlFormatOptions::plsql_river();
         state.persist_preferences();
         state.flush_preferences_sync();
 
@@ -4440,6 +4457,7 @@ mod session_tests {
         let reloaded = AppState::new(Some(store));
         assert_eq!(reloaded.sql_page_size, 200);
         assert_eq!(reloaded.result_copy_format, "insert");
+        assert_eq!(reloaded.sql_format, SqlFormatOptions::plsql_river());
         let _ = std::fs::remove_dir_all(dir);
     }
 
