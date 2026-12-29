@@ -9,6 +9,8 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -21,11 +23,68 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class Main {
     private static final Object STDOUT_LOCK = new Object();
-    private static final int WORKER_CORE_THREADS = 4;
+    // Set core == max with allowCoreThreadTimeOut(true) so Java's ThreadPoolExecutor actually
+    // scales up to 32 concurrent workers immediately instead of stalling behind a 256-item queue
+    // once 4 threads are busy on slow JDBC metadata or query calls.
     private static final int WORKER_MAX_THREADS = 32;
     private static final int WORKER_QUEUE_CAPACITY = 256;
 
     private Main() {}
+
+    static ThreadPoolExecutor createWorkerExecutor() {
+        AtomicInteger workerSeq = new AtomicInteger(1);
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+            WORKER_MAX_THREADS,
+            WORKER_MAX_THREADS,
+            60L,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(WORKER_QUEUE_CAPACITY),
+            runnable -> {
+                Thread thread = new Thread(runnable, "zql-jdbc-worker-" + workerSeq.getAndIncrement());
+                thread.setDaemon(true);
+                return thread;
+            },
+            new ThreadPoolExecutor.AbortPolicy()
+        );
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
+    }
+
+    private static ExecutorService createControlExecutor() {
+        AtomicInteger ctrlSeq = new AtomicInteger(1);
+        return Executors.newCachedThreadPool(runnable -> {
+            Thread thread = new Thread(runnable, "zql-jdbc-ctrl-" + ctrlSeq.getAndIncrement());
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
+    static boolean isControlFrame(String frame) {
+        int keyIdx = frame.indexOf("\"method\"");
+        if (keyIdx < 0) {
+            return false;
+        }
+        int colonIdx = frame.indexOf(':', keyIdx + 8);
+        if (colonIdx < 0) {
+            return false;
+        }
+        int i = colonIdx + 1;
+        while (i < frame.length() && Character.isWhitespace(frame.charAt(i))) {
+            i++;
+        }
+        if (i >= frame.length() || frame.charAt(i) != '"') {
+            return false;
+        }
+        int endQuote = frame.indexOf('"', i + 1);
+        if (endQuote < 0) {
+            return false;
+        }
+        String method = frame.substring(i + 1, endQuote);
+        return "session.cancel".equals(method)
+            || "cancel".equals(method)
+            || "session.close".equals(method)
+            || "close".equals(method);
+    }
 
     public static void main(String[] args) throws Exception {
         Path driversDir = null;
@@ -47,21 +106,8 @@ public final class Main {
         JdbcSessionManager manager = new JdbcSessionManager(loader);
         Runtime.getRuntime().addShutdownHook(new Thread(manager::closeAll, "zql-jdbc-shutdown"));
 
-        AtomicInteger workerSeq = new AtomicInteger(1);
-        ThreadPoolExecutor executor = new ThreadPoolExecutor(
-            WORKER_CORE_THREADS,
-            WORKER_MAX_THREADS,
-            60L,
-            TimeUnit.SECONDS,
-            new LinkedBlockingQueue<>(WORKER_QUEUE_CAPACITY),
-            runnable -> {
-                Thread thread = new Thread(runnable, "zql-jdbc-worker-" + workerSeq.getAndIncrement());
-                thread.setDaemon(true);
-                return thread;
-            },
-            new ThreadPoolExecutor.AbortPolicy()
-        );
-        executor.allowCoreThreadTimeOut(true);
+        ThreadPoolExecutor executor = createWorkerExecutor();
+        ExecutorService controlExecutor = createControlExecutor();
 
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
             String line;
@@ -71,20 +117,26 @@ public final class Main {
                     continue;
                 }
                 final String frame = trimmed;
+                ExecutorService target = isControlFrame(frame) ? controlExecutor : executor;
                 try {
-                    executor.submit(() -> handleFrame(frame, manager, rpcOut));
+                    target.submit(() -> handleFrame(frame, manager, rpcOut));
                 } catch (RejectedExecutionException rejected) {
                     writeOverloadError(frame, manager, rpcOut);
                 }
             }
         } finally {
+            controlExecutor.shutdown();
             executor.shutdown();
             try {
                 if (!executor.awaitTermination(3, TimeUnit.SECONDS)) {
                     executor.shutdownNow();
                 }
+                if (!controlExecutor.awaitTermination(2, TimeUnit.SECONDS)) {
+                    controlExecutor.shutdownNow();
+                }
             } catch (InterruptedException ignored) {
                 executor.shutdownNow();
+                controlExecutor.shutdownNow();
                 Thread.currentThread().interrupt();
             }
             manager.closeAll();

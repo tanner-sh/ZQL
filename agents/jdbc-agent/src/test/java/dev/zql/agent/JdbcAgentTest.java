@@ -2768,6 +2768,210 @@ public class JdbcAgentTest {
         );
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void oracleAndOceanBaseListObjectsUsesFastDictionarySqlWithoutGetTablesOrComments() throws Exception {
+        List<String> executedSqls = new ArrayList<>();
+        AtomicBoolean getTablesCalled = new AtomicBoolean(false);
+
+        DatabaseMetaData md = (DatabaseMetaData) Proxy.newProxyInstance(
+            DatabaseMetaData.class.getClassLoader(),
+            new Class<?>[] {DatabaseMetaData.class},
+            (proxy, method, args) -> {
+                if ("getTables".equals(method.getName())) {
+                    getTablesCalled.set(true);
+                    throw new SQLException("Slow DatabaseMetaData.getTables should not be called");
+                }
+                if ("getSearchStringEscape".equals(method.getName())) {
+                    return "\\";
+                }
+                return defaultReturn(method.getReturnType());
+            }
+        );
+
+        Connection obConn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "getMetaData" -> md;
+                case "getSchema" -> "SWHY_FBIP";
+                case "prepareStatement" -> {
+                    String sql = String.valueOf(args[0]);
+                    executedSqls.add(sql);
+                    yield (PreparedStatement) Proxy.newProxyInstance(
+                        PreparedStatement.class.getClassLoader(),
+                        new Class<?>[] {PreparedStatement.class},
+                        (p, m, a) -> switch (m.getName()) {
+                            case "executeQuery" -> {
+                                if (sql.contains("SELECT USER FROM DUAL")) {
+                                    yield simpleIndexedResultSet(List.of(List.of("SWHY_FBIP")));
+                                }
+                                if (sql.contains("USER_TABLES")) {
+                                    yield simpleIndexedResultSet(List.of(
+                                        List.of("ORDERS", "TABLE"),
+                                        List.of("MV_SALES", "TABLE"),
+                                        List.of("V_ORDERS", "VIEW")
+                                    ));
+                                }
+                                if (sql.contains("USER_MVIEWS")) {
+                                    yield simpleIndexedResultSet(List.of(List.of("MV_SALES")));
+                                }
+                                if (sql.contains("USER_TAB_COMMENTS")) {
+                                    yield simpleIndexedResultSet(List.of(List.of("ORDERS", "Order table")));
+                                }
+                                if (sql.contains("ALL_TABLES")) {
+                                    yield simpleIndexedResultSet(List.of(
+                                        List.of("OTHER_SCH", "LEDGER", "TABLE")
+                                    ));
+                                }
+                                if (sql.contains("ALL_MVIEWS")) {
+                                    yield simpleIndexedResultSet(List.of());
+                                }
+                                yield simpleIndexedResultSet(List.of());
+                            }
+                            case "close", "setString", "setFetchSize", "setQueryTimeout" -> null;
+                            default -> defaultReturn(m.getReturnType());
+                        }
+                    );
+                }
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+
+        String sid = manager.registerSessionForTest("oceanbase-oracle", obConn);
+
+        // 1. Default self-owner listing uses USER_TABLES/USER_VIEWS/USER_MVIEWS, skips getTables & TAB_COMMENTS
+        List<Map<String, Object>> selfObjs = (List<Map<String, Object>>) ((Map<String, Object>) manager.dispatch(
+            "session.list_objects",
+            Map.of("sessionId", sid, "namespace", "SWHY_FBIP")
+        )).get("objects");
+        assertFalse(getTablesCalled.get(), "OceanBase Oracle fast-path must not invoke md.getTables");
+        assertEquals(3, selfObjs.size());
+        assertTrue(selfObjs.stream().anyMatch(o -> "ORDERS".equals(o.get("name")) && "TABLE".equals(o.get("objectType")) && o.get("remarks") == null));
+        assertTrue(selfObjs.stream().anyMatch(o -> "MV_SALES".equals(o.get("name")) && "MATERIALIZED_VIEW".equals(o.get("objectType"))));
+        assertTrue(selfObjs.stream().anyMatch(o -> "V_ORDERS".equals(o.get("name")) && "VIEW".equals(o.get("objectType"))));
+        assertTrue(executedSqls.stream().noneMatch(s -> s.contains("TAB_COMMENTS")), "initial listing must skip TAB_COMMENTS");
+
+        // 2. Explicit includeRemarks=true attaches USER_TAB_COMMENTS
+        List<Map<String, Object>> withRemarks = (List<Map<String, Object>>) ((Map<String, Object>) manager.dispatch(
+            "session.list_objects",
+            Map.of("sessionId", sid, "namespace", "SWHY_FBIP", "includeRemarks", true)
+        )).get("objects");
+        assertTrue(withRemarks.stream().anyMatch(o -> "ORDERS".equals(o.get("name")) && "Order table".equals(o.get("remarks"))));
+
+        // 3. Different schema uses exact `ALL_TABLES WHERE OWNER = ?` (not LIKE)
+        executedSqls.clear();
+        List<Map<String, Object>> otherObjs = (List<Map<String, Object>>) ((Map<String, Object>) manager.dispatch(
+            "session.list_objects",
+            Map.of("sessionId", sid, "namespace", "OTHER_SCH")
+        )).get("objects");
+        assertEquals(1, otherObjs.size());
+        assertEquals("LEDGER", otherObjs.get(0).get("name"));
+        assertTrue(executedSqls.stream().anyMatch(s -> s.contains("ALL_TABLES WHERE OWNER = ?")));
+        assertFalse(getTablesCalled.get());
+    }
+
+    @Test
+    void workerExecutorScalesBeyondFourConcurrentBlockingCallsWithoutStarvation() throws Exception {
+        java.util.concurrent.ThreadPoolExecutor exec = Main.createWorkerExecutor();
+        try {
+            int concurrent = 8;
+            java.util.concurrent.CountDownLatch allStarted = new java.util.concurrent.CountDownLatch(concurrent);
+            java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+            for (int i = 0; i < concurrent; i++) {
+                exec.submit(() -> {
+                    allStarted.countDown();
+                    try {
+                        release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+            }
+            assertTrue(
+                allStarted.await(3, java.util.concurrent.TimeUnit.SECONDS),
+                "worker executor must spin up >4 threads immediately instead of queuing behind 4 core threads"
+            );
+            release.countDown();
+        } finally {
+            exec.shutdownNow();
+        }
+    }
+
+    @Test
+    void closeSessionDoesNotBlockIndefinitelyWhenJdbcCallIsHung() throws Exception {
+        java.util.concurrent.CountDownLatch inQuery = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseQuery = new java.util.concurrent.CountDownLatch(1);
+        AtomicBoolean abortCalled = new AtomicBoolean(false);
+
+        Statement hungStmt = (Statement) Proxy.newProxyInstance(
+            Statement.class.getClassLoader(),
+            new Class<?>[] {Statement.class},
+            (p, m, a) -> switch (m.getName()) {
+                case "execute" -> {
+                    inQuery.countDown();
+                    releaseQuery.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                    yield false;
+                }
+                case "getUpdateCount" -> -1;
+                case "cancel", "close", "setQueryTimeout", "setMaxRows", "setFetchSize", "clearWarnings" -> null;
+                default -> defaultReturn(m.getReturnType());
+            }
+        );
+
+        Connection hungConn = (Connection) Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (p, m, a) -> switch (m.getName()) {
+                case "createStatement" -> hungStmt;
+                case "abort" -> {
+                    abortCalled.set(true);
+                    releaseQuery.countDown();
+                    yield null;
+                }
+                case "close", "clearWarnings" -> null;
+                default -> defaultReturn(m.getReturnType());
+            }
+        );
+
+        String sid = manager.registerSessionForTest("oracle", hungConn);
+        Thread queryThread = new Thread(() -> {
+            try {
+                manager.dispatch("session.query", Map.of("sessionId", sid, "sql", "SELECT 1 FROM DUAL"));
+            } catch (Throwable ignored) {
+            }
+        });
+        queryThread.start();
+        assertTrue(inQuery.await(3, java.util.concurrent.TimeUnit.SECONDS));
+
+        long started = System.currentTimeMillis();
+        manager.dispatch("session.close", Map.of("sessionId", sid));
+        long elapsed = System.currentTimeMillis() - started;
+        assertTrue(elapsed < 5000, "session.close must return promptly when JDBC call is hung, took " + elapsed + "ms");
+        releaseQuery.countDown();
+        queryThread.join(3000);
+        assertTrue(abortCalled.get(), "hung connection should be aborted in background");
+    }
+
+    private static ResultSet simpleIndexedResultSet(List<List<Object>> rows) {
+        AtomicInteger idx = new AtomicInteger(-1);
+        return (ResultSet) Proxy.newProxyInstance(
+            ResultSet.class.getClassLoader(),
+            new Class<?>[] {ResultSet.class},
+            (proxy, method, args) -> switch (method.getName()) {
+                case "next" -> idx.incrementAndGet() < rows.size();
+                case "getString" -> {
+                    int col = ((Integer) args[0]) - 1;
+                    Object v = rows.get(idx.get()).get(col);
+                    yield v == null ? null : v.toString();
+                }
+                case "close" -> null;
+                default -> defaultReturn(method.getReturnType());
+            }
+        );
+    }
+
     private static boolean containsCjkOrFullwidth(String s) {
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);

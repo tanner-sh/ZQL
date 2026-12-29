@@ -37,6 +37,7 @@ use zql_core::{
 };
 
 const DEFAULT_RPC_TIMEOUT_SECS: u64 = 30;
+const METADATA_RPC_TIMEOUT_SECS: u64 = 60;
 const CANCEL_RPC_TIMEOUT_SECS: u64 = 3;
 const STDIN_WRITE_TIMEOUT_SECS: u64 = 5;
 pub const DEFAULT_AGENT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -107,7 +108,7 @@ struct AgentProcess {
     key: AgentLaunchKey,
     driver_label: String,
     jdbc_fingerprint: Option<String>,
-    stdin: Mutex<ChildStdin>,
+    stdin: Arc<Mutex<ChildStdin>>,
     pending: PendingRpcMap,
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
@@ -140,10 +141,12 @@ impl AgentProcess {
             )
         })?;
 
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| ZqlError::internal(format_agent_missing_stdin(&spec.driver_label)))?;
+        let stdin = Arc::new(Mutex::new(
+            child
+                .stdin
+                .take()
+                .ok_or_else(|| ZqlError::internal(format_agent_missing_stdin(&spec.driver_label)))?,
+        ));
         let stdout = child
             .stdout
             .take()
@@ -155,6 +158,7 @@ impl AgentProcess {
 
         let pending_reader = pending.clone();
         let alive_reader = alive.clone();
+        let stdin_reader = stdin.clone();
         let label_reader = spec.driver_label.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -167,13 +171,46 @@ impl AgentProcess {
                     Ok(resp) => {
                         if let Some(id) = resp.id {
                             let tx = pending_reader.lock().await.remove(&id);
-                            if let Some(tx) = tx {
+                            let orphaned_raw = if let Some(tx) = tx {
                                 let payload = if let Some(err) = resp.error {
                                     Err(err)
                                 } else {
                                     Ok(resp.result)
                                 };
-                                let _ = tx.send(payload);
+                                match tx.send(payload) {
+                                    Ok(()) => None,
+                                    Err(Ok(raw)) => raw,
+                                    Err(Err(_)) => None,
+                                }
+                            } else if resp.error.is_none() {
+                                resp.result
+                            } else {
+                                None
+                            };
+                            // If a cancelled/timed-out `session.open` completes late, close the
+                            // orphaned agent session immediately so it does not leak DB connections.
+                            if let Some(raw) = orphaned_raw
+                                && raw.get().contains("\"sessionId\"")
+                                && let Ok(opened) = serde_json::from_str::<OpenResponse>(raw.get())
+                            {
+                                let close_frame = format!(
+                                    "{}\n",
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": 0,
+                                        "method": "session.close",
+                                        "params": { "sessionId": opened.session_id },
+                                    })
+                                );
+                                let stdin_close = stdin_reader.clone();
+                                tokio::spawn(async move {
+                                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                                        let mut guard = stdin_close.lock().await;
+                                        let _ = guard.write_all(close_frame.as_bytes()).await;
+                                        let _ = guard.flush().await;
+                                    })
+                                    .await;
+                                });
                             }
                         }
                     }
@@ -214,7 +251,7 @@ impl AgentProcess {
             key: spec.key(),
             driver_label: spec.driver_label.clone(),
             jdbc_fingerprint: spec.jdbc_fingerprint.clone(),
-            stdin: Mutex::new(stdin),
+            stdin,
             pending,
             next_id: AtomicU64::new(1),
             alive,
@@ -984,6 +1021,17 @@ impl AgentSession {
         {
             Ok(v) => v,
             Err(e) => {
+                // If `session.open` timed out, probe whether the agent JVM itself is wedged/starved;
+                // only recycle the child process when the sessionless ping also fails so an
+                // unreachable DB host does not disrupt healthy sessions on other connections.
+                if e.code == ErrorCode::SqlTimeout && process.is_alive() {
+                    let probe = process
+                        .request_raw("session.ping", json!({}), 2, None)
+                        .await;
+                    if probe.is_err() {
+                        process.shutdown().await;
+                    }
+                }
                 evict_dead_process(&process).await;
                 return Err(e);
             }
@@ -1315,7 +1363,7 @@ impl DbSession for AgentSession {
             .call(
                 "session.list_namespaces",
                 json!({ "sessionId": self.session_id }),
-                DEFAULT_RPC_TIMEOUT_SECS,
+                METADATA_RPC_TIMEOUT_SECS,
                 None,
             )
             .await?;
@@ -1326,9 +1374,13 @@ impl DbSession for AgentSession {
         let resp: ObjectsResponse = self
             .call(
                 "session.list_objects",
-                json!({ "sessionId": self.session_id, "namespace": namespace }),
-                DEFAULT_RPC_TIMEOUT_SECS,
-                None,
+                json!({
+                    "sessionId": self.session_id,
+                    "namespace": namespace,
+                    "timeoutSecs": METADATA_RPC_TIMEOUT_SECS,
+                }),
+                METADATA_RPC_TIMEOUT_SECS,
+                Some(CancellationToken::new()),
             )
             .await?;
         Ok(resp.objects)
@@ -1347,9 +1399,10 @@ impl DbSession for AgentSession {
                     "sessionId": self.session_id,
                     "namespace": namespace,
                     "includeRemarks": true,
+                    "timeoutSecs": METADATA_RPC_TIMEOUT_SECS,
                 }),
-                DEFAULT_RPC_TIMEOUT_SECS,
-                None,
+                METADATA_RPC_TIMEOUT_SECS,
+                Some(CancellationToken::new()),
             )
             .await?;
         Ok(resp
@@ -1371,7 +1424,7 @@ impl DbSession for AgentSession {
             .call(
                 "session.inspect_columns",
                 json!({ "sessionId": self.session_id, "namespace": namespace, "table": table }),
-                DEFAULT_RPC_TIMEOUT_SECS,
+                METADATA_RPC_TIMEOUT_SECS,
                 None,
             )
             .await?;
@@ -1387,7 +1440,7 @@ impl DbSession for AgentSession {
             .call(
                 "session.inspect_indexes",
                 json!({ "sessionId": self.session_id, "namespace": namespace, "table": table }),
-                DEFAULT_RPC_TIMEOUT_SECS,
+                METADATA_RPC_TIMEOUT_SECS,
                 None,
             )
             .await?;
@@ -1403,7 +1456,7 @@ impl DbSession for AgentSession {
             .call(
                 "session.inspect_foreign_keys",
                 json!({ "sessionId": self.session_id, "namespace": namespace, "table": table }),
-                DEFAULT_RPC_TIMEOUT_SECS,
+                METADATA_RPC_TIMEOUT_SECS,
                 None,
             )
             .await?;
@@ -1439,7 +1492,7 @@ impl DbSession for AgentSession {
             .call(
                 "session.inspect_ddl",
                 payload,
-                DEFAULT_RPC_TIMEOUT_SECS,
+                METADATA_RPC_TIMEOUT_SECS,
                 None,
             )
             .await?;
@@ -1463,7 +1516,7 @@ impl DbSession for AgentSession {
                     "name": name,
                     "specificName": specific_name,
                 }),
-                DEFAULT_RPC_TIMEOUT_SECS,
+                METADATA_RPC_TIMEOUT_SECS,
                 None,
             )
             .await?;

@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio_util::sync::CancellationToken;
 use zql_core::{ConnectionProfile, DbType, ErrorCode, SshTunnelConfig, ZqlError, ZqlResult};
 use zql_store::{ConnectionSecrets, Store};
 
@@ -169,6 +170,35 @@ impl PooledSession {
         self.namespace_dirty = true;
         self.session().activate_namespace(ns).await?;
         Ok(original)
+    }
+
+    /// Cancellable variant of [`Self::select_namespace`]; marks the session broken when cancelled
+    /// mid-switch so a half-switched/desynced connection is never returned to the idle pool.
+    pub(crate) async fn select_namespace_cancellable(
+        &mut self,
+        target: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> ZqlResult<Option<String>> {
+        if cancel.is_cancelled() {
+            return Err(ZqlError::new(
+                409,
+                ErrorCode::SqlCancelled,
+                DriverMsg::SqlCancelled.text(),
+            ));
+        }
+        let cancelled = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => true,
+            res = self.select_namespace(target) => return res,
+        };
+        if cancelled {
+            self.mark_broken();
+        }
+        Err(ZqlError::new(
+            409,
+            ErrorCode::SqlCancelled,
+            DriverMsg::SqlCancelled.text(),
+        ))
     }
 
     pub(crate) async fn restore_namespace(&mut self, original: Option<&str>) {
@@ -327,6 +357,31 @@ impl PoolRegistry {
         self.borrow_from_entry(entry).await
     }
 
+    /// Borrow a pooled database session while honoring `cancel` across pool-slot waits,
+    /// SSH tunnel handshakes, and new session opening.
+    pub async fn borrow_cancellable(
+        &self,
+        connection_id: i64,
+        cancel: &CancellationToken,
+    ) -> ZqlResult<PooledSession> {
+        if cancel.is_cancelled() {
+            return Err(ZqlError::new(
+                409,
+                ErrorCode::SqlCancelled,
+                DriverMsg::SqlCancelled.text(),
+            ));
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(ZqlError::new(
+                409,
+                ErrorCode::SqlCancelled,
+                DriverMsg::SqlCancelled.text(),
+            )),
+            res = self.borrow(connection_id) => res,
+        }
+    }
+
     /// Borrow a pooled database session while verifying `connection_id` still matches `expected`.
     pub async fn borrow_for(&self, expected: &ConnectionProfile) -> ZqlResult<PooledSession> {
         self.ensure_current(expected)?;
@@ -412,6 +467,31 @@ impl PoolRegistry {
         let res = self.open_dedicated(expected.id).await?;
         self.ensure_current(expected)?;
         Ok(res)
+    }
+
+    /// Open a dedicated unpooled session while honoring `cancel` across SSH tunnel handshakes
+    /// and new session opening.
+    pub async fn open_dedicated_cancellable(
+        &self,
+        connection_id: i64,
+        cancel: &CancellationToken,
+    ) -> ZqlResult<(Arc<dyn DbSession>, Option<Arc<SshTunnelGuard>>)> {
+        if cancel.is_cancelled() {
+            return Err(ZqlError::new(
+                409,
+                ErrorCode::SqlCancelled,
+                DriverMsg::SqlCancelled.text(),
+            ));
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(ZqlError::new(
+                409,
+                ErrorCode::SqlCancelled,
+                DriverMsg::SqlCancelled.text(),
+            )),
+            res = self.open_dedicated(connection_id) => res,
+        }
     }
 
     /// Open a dedicated unpooled session (used by manual transactions, scripts, imports, and restores
@@ -916,5 +996,54 @@ mod tests {
         assert_eq!(reaped_sess, 1);
         assert_eq!(reaped_pools, 1);
         assert_eq!(pools.overview().await.active_pools, 0);
+    }
+
+    #[tokio::test]
+    async fn borrow_cancellable_aborts_pool_wait_immediately_on_cancel() {
+        let store = Arc::new(Store::open_in_memory("pool-borrow-cancel-key").unwrap());
+        store.update_remote_pool_settings(1).unwrap();
+        let conn = store
+            .create_connection(&ConnectionRequest {
+                name: "borrow-cancel-sqlite".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: "jdbc:sqlite::memory:".into(),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: DriverMode::Auto,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+
+        let pools = PoolRegistry::new(store);
+        let held = pools.borrow(conn.id).await.unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel_trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let err = pools
+            .borrow_cancellable(conn.id, &cancel)
+            .await
+            .err()
+            .expect("cancelled borrow must return Err");
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, ErrorCode::SqlCancelled);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "borrow_cancellable took {:?} instead of aborting immediately",
+            started.elapsed()
+        );
+        assert_eq!(pools.overview().await.pools[0].waiting, 0);
+        drop(held);
     }
 }

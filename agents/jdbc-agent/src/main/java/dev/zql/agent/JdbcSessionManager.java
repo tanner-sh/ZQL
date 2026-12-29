@@ -37,6 +37,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Manages live JDBC sessions, cancellation hooks, multi-result sets, CallableStatement routine
@@ -236,7 +238,7 @@ public final class JdbcSessionManager {
             return out;
         }
         SessionHolder holder = requireSession(params, locale);
-        synchronized (holder.lock) {
+        try (SessionHolder.LockGuard sessionLock = holder.acquireLock()) {
             holder.ensureOpen(locale);
             try {
                 if (holder.conn.isValid(5)) {
@@ -257,7 +259,7 @@ public final class JdbcSessionManager {
 
     private Map<String, Object> serverInfo(Map<String, Object> params, I18n.Locale locale) throws Exception {
         SessionHolder holder = requireSession(params, locale);
-        synchronized (holder.lock) {
+        try (SessionHolder.LockGuard sessionLock = holder.acquireLock()) {
             holder.ensureOpen(locale);
             try {
                 DatabaseMetaData md = holder.conn.getMetaData();
@@ -294,7 +296,7 @@ public final class JdbcSessionManager {
         int maxRows = intOrDefault(params.get("maxRows"), 0);
         int timeoutSecs = Math.max(1, intOrDefault(params.get("timeoutSecs"), 30));
 
-        synchronized (holder.lock) {
+        try (SessionHolder.LockGuard sessionLock = holder.acquireLock()) {
             holder.ensureOpen(locale);
             Statement stmt = null;
             try {
@@ -303,6 +305,9 @@ public final class JdbcSessionManager {
                 if (bindParams.isEmpty()) {
                     stmt = holder.conn.createStatement();
                     stmt.setQueryTimeout(timeoutSecs);
+                    if (isOracleOrDameng(holder.dbType)) {
+                        setFetchSizeQuietly(stmt, maxRows > 0 ? Math.min(maxRows + 1, 500) : 500);
+                    }
                     if (maxRows > 0) {
                         stmt.setMaxRows(safeMaxRowsLimit(maxRows));
                     }
@@ -313,6 +318,9 @@ public final class JdbcSessionManager {
                     PreparedStatement ps = holder.conn.prepareStatement(sql);
                     stmt = ps;
                     ps.setQueryTimeout(timeoutSecs);
+                    if (isOracleOrDameng(holder.dbType)) {
+                        setFetchSizeQuietly(ps, maxRows > 0 ? Math.min(maxRows + 1, 500) : 500);
+                    }
                     if (maxRows > 0) {
                         ps.setMaxRows(safeMaxRowsLimit(maxRows));
                     }
@@ -415,7 +423,7 @@ public final class JdbcSessionManager {
         List<?> bindParams = asList(params.get("params"));
         int timeoutSecs = Math.max(1, intOrDefault(params.get("timeoutSecs"), 30));
 
-        synchronized (holder.lock) {
+        try (SessionHolder.LockGuard sessionLock = holder.acquireLock()) {
             holder.ensureOpen(locale);
             Statement stmt = null;
             try {
@@ -491,7 +499,7 @@ public final class JdbcSessionManager {
         String sql = strOrDefault(params.get("sql"), "");
         String requestId = strOrDefault(params.get("requestId"), UUID.randomUUID().toString());
         int timeoutSecs = Math.max(1, intOrDefault(params.get("timeoutSecs"), 30));
-        synchronized (holder.lock) {
+        try (SessionHolder.LockGuard sessionLock = holder.acquireLock()) {
             holder.ensureOpen(locale);
             Statement stmt = null;
             try {
@@ -544,7 +552,7 @@ public final class JdbcSessionManager {
 
     private Map<String, Object> beginTransaction(Map<String, Object> params, I18n.Locale locale) throws Exception {
         SessionHolder holder = requireSession(params, locale);
-        synchronized (holder.lock) {
+        try (SessionHolder.LockGuard sessionLock = holder.acquireLock()) {
             holder.ensureOpen(locale);
             try {
                 holder.conn.setAutoCommit(false);
@@ -557,7 +565,7 @@ public final class JdbcSessionManager {
 
     private Map<String, Object> commitTransaction(Map<String, Object> params, I18n.Locale locale) throws Exception {
         SessionHolder holder = requireSession(params, locale);
-        synchronized (holder.lock) {
+        try (SessionHolder.LockGuard sessionLock = holder.acquireLock()) {
             holder.ensureOpen(locale);
             try {
                 if (!holder.conn.getAutoCommit()) {
@@ -573,7 +581,7 @@ public final class JdbcSessionManager {
 
     private Map<String, Object> rollbackTransaction(Map<String, Object> params, I18n.Locale locale) throws Exception {
         SessionHolder holder = requireSession(params, locale);
-        synchronized (holder.lock) {
+        try (SessionHolder.LockGuard sessionLock = holder.acquireLock()) {
             holder.ensureOpen(locale);
             try {
                 if (!holder.conn.getAutoCommit()) {
@@ -589,7 +597,7 @@ public final class JdbcSessionManager {
 
     private Map<String, Object> currentNamespace(Map<String, Object> params, I18n.Locale locale) throws Exception {
         SessionHolder holder = requireSession(params, locale);
-        synchronized (holder.lock) {
+        try (SessionHolder.LockGuard sessionLock = holder.acquireLock()) {
             holder.ensureOpen(locale);
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("namespace", detectCurrentNamespace(holder.conn, holder.dbType));
@@ -600,7 +608,7 @@ public final class JdbcSessionManager {
     private Map<String, Object> activateNamespace(Map<String, Object> params, I18n.Locale locale) throws Exception {
         SessionHolder holder = requireSession(params, locale);
         String namespace = strOrDefault(params.get("namespace"), "");
-        synchronized (holder.lock) {
+        try (SessionHolder.LockGuard sessionLock = holder.acquireLock()) {
             holder.ensureOpen(locale);
             if (!namespace.isBlank()) {
                 try {
@@ -615,7 +623,7 @@ public final class JdbcSessionManager {
 
     private Map<String, Object> listNamespaces(Map<String, Object> params, I18n.Locale locale) throws Exception {
         SessionHolder holder = requireSession(params, locale);
-        synchronized (holder.lock) {
+        try (SessionHolder.LockGuard sessionLock = holder.acquireLock()) {
             holder.ensureOpen(locale);
             try {
                 List<String> namespaces = new ArrayList<>();
@@ -673,9 +681,28 @@ public final class JdbcSessionManager {
         SessionHolder holder = requireSession(params, locale);
         String ns = blankToNull(str(params.get("namespace")));
         boolean includeRemarks = Boolean.TRUE.equals(params.get("includeRemarks"));
-        synchronized (holder.lock) {
+        String requestId = strOrDefault(params.get("requestId"), UUID.randomUUID().toString());
+        int timeoutSecs = Math.max(1, intOrDefault(params.get("timeoutSecs"), 55));
+        try (SessionHolder.LockGuard sessionLock = holder.acquireLock()) {
             holder.ensureOpen(locale);
             try {
+                // Fast-path direct dictionary SQL for Oracle / OceanBase-Oracle / Dameng:
+                // avoids `DatabaseMetaData.getTables()` which joins `ALL_TAB_COMMENTS` with
+                // `LIKE ... ESCAPE` (especially slow on OceanBase when schema names contain `_`)
+                // and frequently exceeds 30s on large schemas.
+                if (isOracleOrDameng(holder.dbType)) {
+                    List<Map<String, Object>> fastObjects = tryListOracleOrDamengObjects(
+                        holder,
+                        ns,
+                        includeRemarks,
+                        requestId,
+                        timeoutSecs
+                    );
+                    if (fastObjects != null) {
+                        return Map.of("objects", fastObjects);
+                    }
+                }
+
                 DatabaseMetaData md = holder.conn.getMetaData();
                 String catalog = isCatalogNamespace(holder.dbType) ? ns : null;
                 String schema = isCatalogNamespace(holder.dbType) ? null : resolveSchemaPattern(holder.conn, holder.dbType, ns);
@@ -717,7 +744,7 @@ public final class JdbcSessionManager {
                 // Skip secondary full-schema ALL_TAB_COMMENTS query by default so initial object
                 // listing stays lightweight on large Oracle/DM schemas; only run when explicitly requested.
                 if (includeRemarks && missingAnyRemarks && isOracleOrDameng(holder.dbType) && !objects.isEmpty()) {
-                    Map<String, String> tabComments = fetchOracleTableComments(holder.conn, schema);
+                    Map<String, String> tabComments = fetchOracleTableComments(holder.conn, schema, false);
                     if (!tabComments.isEmpty()) {
                         for (Map<String, Object> obj : objects) {
                             if (obj.get("remarks") == null) {
@@ -743,18 +770,289 @@ public final class JdbcSessionManager {
         }
     }
 
+    private List<Map<String, Object>> tryListOracleOrDamengObjects(
+        SessionHolder holder,
+        String requestedNs,
+        boolean includeRemarks,
+        String requestId,
+        int timeoutSecs
+    ) {
+        String currentUser = querySingleStringPreparedQuietly(holder.conn, "SELECT USER FROM DUAL");
+        if (currentUser == null) {
+            // Mock JDBC connections or drivers without `prepareStatement` fall back to `DatabaseMetaData.getTables`.
+            return null;
+        }
+        String effectiveOwner = requestedNs != null
+            ? requestedNs
+            : detectCurrentNamespace(holder.conn, holder.dbType);
+        if (effectiveOwner == null || effectiveOwner.isBlank()) {
+            effectiveOwner = currentUser;
+        }
+        boolean isSelfOwner = effectiveOwner.equalsIgnoreCase(currentUser);
+        String resolvedOwner = isSelfOwner ? currentUser : effectiveOwner;
+
+        List<Map<String, Object>> objects = new ArrayList<>();
+        Map<String, Map<String, Object>> byUpperName = new HashMap<>();
+
+        if (isSelfOwner) {
+            String sql = "SELECT TABLE_NAME, 'TABLE' AS OBJECT_TYPE FROM USER_TABLES "
+                + "UNION ALL "
+                + "SELECT VIEW_NAME, 'VIEW' AS OBJECT_TYPE FROM USER_VIEWS "
+                + "ORDER BY 2, 1";
+            if (!runOracleObjectListQuery(
+                holder,
+                sql,
+                null,
+                resolvedOwner,
+                requestId,
+                timeoutSecs,
+                objects,
+                byUpperName
+            )) {
+                return null;
+            }
+            // Best-effort materialized views (skip quietly if USER_MVIEWS is unavailable, e.g. DM8).
+            runOracleMviewListQuery(
+                holder,
+                "SELECT MVIEW_NAME FROM USER_MVIEWS ORDER BY MVIEW_NAME",
+                null,
+                resolvedOwner,
+                requestId,
+                timeoutSecs,
+                objects,
+                byUpperName
+            );
+        } else {
+            String sql = "SELECT OWNER, TABLE_NAME, 'TABLE' AS OBJECT_TYPE FROM ALL_TABLES WHERE OWNER = ? "
+                + "UNION ALL "
+                + "SELECT OWNER, VIEW_NAME, 'VIEW' AS OBJECT_TYPE FROM ALL_VIEWS WHERE OWNER = ? "
+                + "ORDER BY 3, 2";
+            if (!runOracleObjectListQuery(
+                holder,
+                sql,
+                resolvedOwner,
+                resolvedOwner,
+                requestId,
+                timeoutSecs,
+                objects,
+                byUpperName
+            )) {
+                return null;
+            }
+            String upperOwner = resolvedOwner.toUpperCase(Locale.ROOT);
+            if (objects.isEmpty() && !upperOwner.equals(resolvedOwner)) {
+                resolvedOwner = upperOwner;
+                runOracleObjectListQuery(
+                    holder,
+                    sql,
+                    resolvedOwner,
+                    resolvedOwner,
+                    requestId,
+                    timeoutSecs,
+                    objects,
+                    byUpperName
+                );
+            }
+            runOracleMviewListQuery(
+                holder,
+                "SELECT OWNER, MVIEW_NAME FROM ALL_MVIEWS WHERE OWNER = ? ORDER BY MVIEW_NAME",
+                resolvedOwner,
+                resolvedOwner,
+                requestId,
+                timeoutSecs,
+                objects,
+                byUpperName
+            );
+        }
+
+        if (includeRemarks && !objects.isEmpty()) {
+            Map<String, String> tabComments = fetchOracleTableComments(holder.conn, resolvedOwner, isSelfOwner);
+            if (!tabComments.isEmpty()) {
+                for (Map<String, Object> obj : objects) {
+                    String name = str(obj.get("name"));
+                    if (name != null) {
+                        String cmt = tabComments.get(name);
+                        if (cmt == null) {
+                            cmt = tabComments.get(name.toUpperCase(Locale.ROOT));
+                        }
+                        if (cmt != null) {
+                            obj.put("remarks", cmt);
+                        }
+                    }
+                }
+            }
+        }
+        return objects;
+    }
+
+    private boolean runOracleObjectListQuery(
+        SessionHolder holder,
+        String sql,
+        String ownerBind,
+        String fallbackOwner,
+        String requestId,
+        int timeoutSecs,
+        List<Map<String, Object>> objects,
+        Map<String, Map<String, Object>> byUpperName
+    ) {
+        PreparedStatement ps = null;
+        try {
+            ps = holder.conn.prepareStatement(sql);
+            if (ps == null) {
+                return false;
+            }
+            setQueryTimeoutQuietly(ps, timeoutSecs);
+            setFetchSizeQuietly(ps, 1000);
+            if (ownerBind != null) {
+                ps.setString(1, ownerBind);
+                ps.setString(2, ownerBind);
+            }
+            holder.activeStatements.put(requestId, ps);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs == null) {
+                    return false;
+                }
+                while (rs.next()) {
+                    String schemaName;
+                    String name;
+                    String objType;
+                    if (ownerBind != null) {
+                        schemaName = blankToNull(rs.getString(1));
+                        name = blankToNull(rs.getString(2));
+                        objType = strOrDefault(rs.getString(3), "TABLE");
+                    } else {
+                        schemaName = fallbackOwner;
+                        name = blankToNull(rs.getString(1));
+                        objType = strOrDefault(rs.getString(2), "TABLE");
+                    }
+                    if (name == null) {
+                        continue;
+                    }
+                    Map<String, Object> obj = new LinkedHashMap<>();
+                    obj.put("schemaName", schemaName != null ? schemaName : fallbackOwner);
+                    obj.put("name", name);
+                    obj.put("objectType", objType);
+                    obj.put("remarks", null);
+                    objects.add(obj);
+                    byUpperName.put(name.toUpperCase(Locale.ROOT), obj);
+                }
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            holder.activeStatements.remove(requestId);
+            if (ps != null) {
+                try {
+                    ps.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private void runOracleMviewListQuery(
+        SessionHolder holder,
+        String sql,
+        String ownerBind,
+        String fallbackOwner,
+        String requestId,
+        int timeoutSecs,
+        List<Map<String, Object>> objects,
+        Map<String, Map<String, Object>> byUpperName
+    ) {
+        PreparedStatement ps = null;
+        try {
+            ps = holder.conn.prepareStatement(sql);
+            if (ps == null) {
+                return;
+            }
+            setQueryTimeoutQuietly(ps, timeoutSecs);
+            setFetchSizeQuietly(ps, 1000);
+            if (ownerBind != null) {
+                ps.setString(1, ownerBind);
+            }
+            holder.activeStatements.put(requestId, ps);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs == null) {
+                    return;
+                }
+                while (rs.next()) {
+                    String schemaName = ownerBind != null ? blankToNull(rs.getString(1)) : fallbackOwner;
+                    String mvName = ownerBind != null ? blankToNull(rs.getString(2)) : blankToNull(rs.getString(1));
+                    if (mvName == null) {
+                        continue;
+                    }
+                    Map<String, Object> existing = byUpperName.get(mvName.toUpperCase(Locale.ROOT));
+                    if (existing != null && "TABLE".equals(existing.get("objectType"))) {
+                        // Materialized views also have a container table in ALL_TABLES/USER_TABLES;
+                        // surface it cleanly as MATERIALIZED_VIEW instead of duplicating it.
+                        existing.put("objectType", "MATERIALIZED_VIEW");
+                    } else if (existing == null) {
+                        Map<String, Object> obj = new LinkedHashMap<>();
+                        obj.put("schemaName", schemaName != null ? schemaName : fallbackOwner);
+                        obj.put("name", mvName);
+                        obj.put("objectType", "MATERIALIZED_VIEW");
+                        obj.put("remarks", null);
+                        objects.add(obj);
+                        byUpperName.put(mvName.toUpperCase(Locale.ROOT), obj);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // Optional dictionary view (e.g. older versions or missing privileges)
+        } finally {
+            holder.activeStatements.remove(requestId);
+            if (ps != null) {
+                try {
+                    ps.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static String querySingleStringPreparedQuietly(Connection conn, String sql) {
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            if (ps == null) {
+                return null;
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs != null && rs.next()) {
+                    return blankToNull(rs.getString(1));
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static void setFetchSizeQuietly(Statement stmt, int fetchSize) {
+        try {
+            stmt.setFetchSize(fetchSize);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void setQueryTimeoutQuietly(Statement stmt, int timeoutSecs) {
+        try {
+            stmt.setQueryTimeout(Math.max(1, timeoutSecs));
+        } catch (Throwable ignored) {
+        }
+    }
+
     private Map<String, Object> inspectColumns(Map<String, Object> params, I18n.Locale locale) throws Exception {
         SessionHolder holder = requireSession(params, locale);
         String ns = blankToNull(str(params.get("namespace")));
         String table = strOrDefault(params.get("table"), "");
-        synchronized (holder.lock) {
+        try (SessionHolder.LockGuard sessionLock = holder.acquireLock()) {
             holder.ensureOpen(locale);
             try {
                 DatabaseMetaData md = holder.conn.getMetaData();
                 String catalog = isCatalogNamespace(holder.dbType) ? ns : null;
                 String schema = isCatalogNamespace(holder.dbType) ? null : resolveSchemaPattern(holder.conn, holder.dbType, ns);
                 String schemaPattern = escapeMetadataPattern(md, schema);
-                String resolvedTable = resolveTableName(md, catalog, schema, table);
+                String resolvedTable = resolveTableName(holder.conn, md, holder.dbType, catalog, schema, table);
 
                 Set<String> pkCols = new HashSet<>();
                 try (ResultSet rs = md.getPrimaryKeys(catalog, schema, resolvedTable)) {
@@ -847,13 +1145,13 @@ public final class JdbcSessionManager {
         SessionHolder holder = requireSession(params, locale);
         String ns = blankToNull(str(params.get("namespace")));
         String table = strOrDefault(params.get("table"), "");
-        synchronized (holder.lock) {
+        try (SessionHolder.LockGuard sessionLock = holder.acquireLock()) {
             holder.ensureOpen(locale);
             try {
                 DatabaseMetaData md = holder.conn.getMetaData();
                 String catalog = isCatalogNamespace(holder.dbType) ? ns : null;
                 String schema = isCatalogNamespace(holder.dbType) ? null : resolveSchemaPattern(holder.conn, holder.dbType, ns);
-                String resolvedTable = resolveTableName(md, catalog, schema, table);
+                String resolvedTable = resolveTableName(holder.conn, md, holder.dbType, catalog, schema, table);
 
                 Set<String> pkNames = new HashSet<>();
                 try (ResultSet rs = md.getPrimaryKeys(catalog, schema, resolvedTable)) {
@@ -932,13 +1230,13 @@ public final class JdbcSessionManager {
         SessionHolder holder = requireSession(params, locale);
         String ns = blankToNull(str(params.get("namespace")));
         String table = strOrDefault(params.get("table"), "");
-        synchronized (holder.lock) {
+        try (SessionHolder.LockGuard sessionLock = holder.acquireLock()) {
             holder.ensureOpen(locale);
             try {
                 DatabaseMetaData md = holder.conn.getMetaData();
                 String catalog = isCatalogNamespace(holder.dbType) ? ns : null;
                 String schema = isCatalogNamespace(holder.dbType) ? null : resolveSchemaPattern(holder.conn, holder.dbType, ns);
-                String resolvedTable = resolveTableName(md, catalog, schema, table);
+                String resolvedTable = resolveTableName(holder.conn, md, holder.dbType, catalog, schema, table);
 
                 List<OrderedFk> rawFks = new ArrayList<>();
                 try (ResultSet rs = md.getImportedKeys(catalog, schema, resolvedTable)) {
@@ -987,7 +1285,7 @@ public final class JdbcSessionManager {
         String ns = blankToNull(str(params.get("namespace")));
         String objectName = strOrDefault(params.get("objectName"), "");
         String objectType = blankToNull(str(params.get("objectType")));
-        synchronized (holder.lock) {
+        try (SessionHolder.LockGuard sessionLock = holder.acquireLock()) {
             holder.ensureOpen(locale);
             String nativeDdl;
             try {
@@ -1163,7 +1461,7 @@ public final class JdbcSessionManager {
             : "{call " + qualified + "(" + placeholders + ")}";
 
         long startedNanos = System.nanoTime();
-        synchronized (holder.lock) {
+        try (SessionHolder.LockGuard sessionLock = holder.acquireLock()) {
             holder.ensureOpen(locale);
             CallableStatement cs = null;
             try {
@@ -1346,7 +1644,7 @@ public final class JdbcSessionManager {
         }
         String specificName = blankToNull(str(params.get("specificName")));
 
-        synchronized (holder.lock) {
+        try (SessionHolder.LockGuard sessionLock = holder.acquireLock()) {
             holder.ensureOpen(locale);
             try {
                 DatabaseMetaData md = holder.conn.getMetaData();
@@ -1814,18 +2112,23 @@ public final class JdbcSessionManager {
         return null;
     }
 
-    private static Map<String, String> fetchOracleTableComments(Connection conn, String schema) {
+    private static Map<String, String> fetchOracleTableComments(Connection conn, String schema, boolean useUserView) {
         Map<String, String> comments = new HashMap<>();
         String owner = schema != null ? schema.toUpperCase(Locale.ROOT) : null;
-        String sql = owner != null
-            ? "SELECT TABLE_NAME, COMMENTS FROM ALL_TAB_COMMENTS WHERE OWNER = ? AND COMMENTS IS NOT NULL"
-            : "SELECT TABLE_NAME, COMMENTS FROM USER_TAB_COMMENTS WHERE COMMENTS IS NOT NULL";
+        boolean queryUserView = useUserView || owner == null;
+        String sql = queryUserView
+            ? "SELECT TABLE_NAME, COMMENTS FROM USER_TAB_COMMENTS WHERE COMMENTS IS NOT NULL"
+            : "SELECT TABLE_NAME, COMMENTS FROM ALL_TAB_COMMENTS WHERE OWNER = ? AND COMMENTS IS NOT NULL";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
-            if (owner != null) {
+            if (ps == null) {
+                return comments;
+            }
+            setFetchSizeQuietly(ps, 1000);
+            if (!queryUserView) {
                 ps.setString(1, owner);
             }
             try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
+                while (rs != null && rs.next()) {
                     String t = rs.getString(1);
                     String c = blankToNull(rs.getString(2));
                     if (t != null && c != null) {
@@ -2944,13 +3247,27 @@ public final class JdbcSessionManager {
         }
     }
 
-    private static String resolveTableName(DatabaseMetaData md, String catalog, String schema, String table) {
+    private static String resolveTableName(
+        Connection conn,
+        DatabaseMetaData md,
+        String dbType,
+        String catalog,
+        String schema,
+        String table
+    ) {
         if (table == null || table.isBlank()) {
             return table;
         }
+        if (isOracleOrDameng(dbType)) {
+            String resolved = resolveOracleTableNameFast(conn, schema, table);
+            if (resolved != null) {
+                return resolved;
+            }
+        }
         String schemaPattern = escapeMetadataPattern(md, schema);
-        try (ResultSet rs = md.getTables(catalog, schemaPattern, escapeMetadataPattern(md, table), null)) {
-            if (rs.next()) {
+        String[] types = new String[] {"TABLE", "VIEW", "MATERIALIZED VIEW", "BASE TABLE"};
+        try (ResultSet rs = md.getTables(catalog, schemaPattern, escapeMetadataPattern(md, table), types)) {
+            if (rs != null && rs.next()) {
                 return rs.getString("TABLE_NAME");
             }
         } catch (Throwable ignored) {
@@ -2958,14 +3275,49 @@ public final class JdbcSessionManager {
         // Fallback for case-folding dialects (Oracle / Dameng / H2 uppercase identifiers)
         String upper = table.toUpperCase(Locale.ROOT);
         if (!upper.equals(table)) {
-            try (ResultSet rs = md.getTables(catalog, schemaPattern, escapeMetadataPattern(md, upper), null)) {
-                if (rs.next()) {
+            try (ResultSet rs = md.getTables(catalog, schemaPattern, escapeMetadataPattern(md, upper), types)) {
+                if (rs != null && rs.next()) {
                     return rs.getString("TABLE_NAME");
                 }
             } catch (Throwable ignored) {
             }
         }
         return table;
+    }
+
+    private static String resolveOracleTableNameFast(Connection conn, String schema, String table) {
+        String sql = schema != null && !schema.isBlank()
+            ? "SELECT OBJECT_NAME FROM ALL_OBJECTS WHERE OWNER = ? AND OBJECT_NAME = ? "
+                + "AND OBJECT_TYPE IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW')"
+            : "SELECT OBJECT_NAME FROM USER_OBJECTS WHERE OBJECT_NAME = ? "
+                + "AND OBJECT_TYPE IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW')";
+        String owner = schema != null ? schema.toUpperCase(Locale.ROOT) : null;
+        String upper = table.toUpperCase(Locale.ROOT);
+        String[] candidates = upper.equals(table) ? new String[] {table} : new String[] {table, upper};
+        for (String candidate : candidates) {
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                if (ps == null) {
+                    return null;
+                }
+                if (owner != null) {
+                    ps.setString(1, owner);
+                    ps.setString(2, candidate);
+                } else {
+                    ps.setString(1, candidate);
+                }
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs != null && rs.next()) {
+                        String found = blankToNull(rs.getString(1));
+                        if (found != null) {
+                            return found;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+        return null;
     }
 
     private static boolean isCatalogNamespace(String dbType) {
@@ -3205,13 +3557,27 @@ public final class JdbcSessionManager {
     }
 
     private static final class SessionHolder {
+        private static final long CLOSE_LOCK_WAIT_MS = 2000L;
+
         final String sessionId;
         final String dbType;
         final Connection conn;
         final I18n.Locale locale;
-        final Object lock = new Object();
+        final ReentrantLock lock = new ReentrantLock();
         final ConcurrentHashMap<String, Statement> activeStatements = new ConcurrentHashMap<>();
         volatile boolean closed = false;
+
+        final class LockGuard implements AutoCloseable {
+            @Override
+            public void close() {
+                lock.unlock();
+            }
+        }
+
+        LockGuard acquireLock() {
+            lock.lock();
+            return new LockGuard();
+        }
 
         SessionHolder(String sessionId, String dbType, Connection conn, I18n.Locale locale) {
             this.sessionId = sessionId;
@@ -3235,18 +3601,44 @@ public final class JdbcSessionManager {
                 } catch (Throwable ignored) {
                 }
             }
-            synchronized (lock) {
-                for (Statement st : activeStatements.values()) {
+            boolean acquired = false;
+            try {
+                acquired = lock.tryLock(CLOSE_LOCK_WAIT_MS, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            if (acquired) {
+                try {
+                    closeStatementsAndConnection();
+                } finally {
+                    lock.unlock();
+                }
+            } else {
+                // Avoid pinning a worker/control thread indefinitely when a JDBC driver ignores
+                // Statement.cancel() during a hung socket read: abort and close asynchronously.
+                Thread closer = new Thread(() -> {
                     try {
-                        st.close();
+                        conn.abort(Runnable::run);
                     } catch (Throwable ignored) {
                     }
-                }
-                activeStatements.clear();
+                    closeStatementsAndConnection();
+                }, "zql-jdbc-abort-close");
+                closer.setDaemon(true);
+                closer.start();
+            }
+        }
+
+        private void closeStatementsAndConnection() {
+            for (Statement st : activeStatements.values()) {
                 try {
-                    conn.close();
+                    st.close();
                 } catch (Throwable ignored) {
                 }
+            }
+            activeStatements.clear();
+            try {
+                conn.close();
+            } catch (Throwable ignored) {
             }
         }
     }

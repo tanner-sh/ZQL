@@ -475,31 +475,31 @@ impl SchemaObjectSql for OracleObjectSql {
             SchemaObjectKind::View => Some(
                 "SELECT OWNER AS schema_name, OBJECT_NAME AS object_name, STATUS AS status \
                  FROM ALL_OBJECTS WHERE OBJECT_TYPE = 'VIEW' \
-                 AND UPPER(OWNER) = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) ORDER BY OBJECT_NAME",
+                 AND OWNER = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) ORDER BY OBJECT_NAME",
             ),
             SchemaObjectKind::MaterializedView => Some(
                 "SELECT OWNER AS schema_name, OBJECT_NAME AS object_name, STATUS AS status \
                  FROM ALL_OBJECTS WHERE OBJECT_TYPE = 'MATERIALIZED VIEW' \
-                 AND UPPER(OWNER) = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) ORDER BY OBJECT_NAME",
+                 AND OWNER = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) ORDER BY OBJECT_NAME",
             ),
             SchemaObjectKind::Sequence => Some(
                 "SELECT SEQUENCE_OWNER AS schema_name, SEQUENCE_NAME AS object_name, 'VALID' AS status \
-                 FROM ALL_SEQUENCES WHERE UPPER(SEQUENCE_OWNER) = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) ORDER BY SEQUENCE_NAME",
+                 FROM ALL_SEQUENCES WHERE SEQUENCE_OWNER = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) ORDER BY SEQUENCE_NAME",
             ),
             SchemaObjectKind::Trigger => Some(
                 "SELECT OWNER AS schema_name, TRIGGER_NAME AS object_name, STATUS AS status, \
                  TABLE_NAME AS subtype \
-                 FROM ALL_TRIGGERS WHERE UPPER(OWNER) = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) ORDER BY TRIGGER_NAME",
+                 FROM ALL_TRIGGERS WHERE OWNER = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) ORDER BY TRIGGER_NAME",
             ),
             SchemaObjectKind::Procedure => Some(
                 "SELECT OWNER AS schema_name, OBJECT_NAME AS object_name, STATUS AS status \
                  FROM ALL_OBJECTS WHERE OBJECT_TYPE = 'PROCEDURE' \
-                 AND UPPER(OWNER) = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) ORDER BY OBJECT_NAME",
+                 AND OWNER = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) ORDER BY OBJECT_NAME",
             ),
             SchemaObjectKind::Function => Some(
                 "SELECT OWNER AS schema_name, OBJECT_NAME AS object_name, STATUS AS status \
                  FROM ALL_OBJECTS WHERE OBJECT_TYPE = 'FUNCTION' \
-                 AND UPPER(OWNER) = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) ORDER BY OBJECT_NAME",
+                 AND OWNER = UPPER(NVL(?, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))) ORDER BY OBJECT_NAME",
             ),
         }
     }

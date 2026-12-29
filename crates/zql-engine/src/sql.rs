@@ -713,9 +713,11 @@ impl SqlService {
         // database session fails. Otherwise a later cancel request can keep a
         // dead token alive indefinitely and the caller receives no useful
         // cancellation target.
-        let mut pooled = self.pools.borrow(profile.id).await?;
+        let mut pooled = self.pools.borrow_cancellable(profile.id, &cancel).await?;
         self.pools.ensure_current_since(&profile, conn_ver)?;
-        let orig_ns = pooled.select_namespace(req.schema_name.as_deref()).await?;
+        let orig_ns = pooled
+            .select_namespace_cancellable(req.schema_name.as_deref(), &cancel)
+            .await?;
         pooled.session().clear_session_warnings().await;
 
         let res = if classified.detailed_kind == DetailedStatementKind::Query {
@@ -971,15 +973,38 @@ impl SqlService {
         let timeout_secs = req.timeout_secs.unwrap_or(DEFAULT_SQL_TIMEOUT_SECS);
         let started = Instant::now();
 
-        let (session, _tunnel) = self.pools.open_dedicated(profile.id).await?;
+        let (session, _tunnel) = self
+            .pools
+            .open_dedicated_cancellable(profile.id, &cancel)
+            .await?;
         self.pools.ensure_current_since(&profile, conn_ver)?;
         if let Some(ns) = req.schema_name.as_deref().filter(|s| !s.is_empty()) {
-            session.activate_namespace(ns).await?;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(ZqlError::new(
+                        409,
+                        ErrorCode::SqlCancelled,
+                        crate::i18n::drivers::DriverMsg::SqlCancelled.text(),
+                    ));
+                }
+                res = session.activate_namespace(ns) => res?,
+            }
         }
 
         let use_tx = req.transaction_mode == ScriptTransactionMode::Script;
         if use_tx {
-            session.begin_transaction().await?;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(ZqlError::new(
+                        409,
+                        ErrorCode::SqlCancelled,
+                        crate::i18n::drivers::DriverMsg::SqlCancelled.text(),
+                    ));
+                }
+                res = session.begin_transaction() => res?,
+            }
         }
 
         let mut results = Vec::with_capacity(spans.len());
@@ -1256,9 +1281,11 @@ impl SqlService {
         let cancel = lease.token.clone();
         let started = Instant::now();
 
-        let mut pooled = self.pools.borrow(profile.id).await?;
+        let mut pooled = self.pools.borrow_cancellable(profile.id, &cancel).await?;
         self.pools.ensure_current_since(&profile, conn_ver)?;
-        let orig_ns = pooled.select_namespace(req.schema_name.as_deref()).await?;
+        let orig_ns = pooled
+            .select_namespace_cancellable(req.schema_name.as_deref(), &cancel)
+            .await?;
         let raw_res = pooled
             .session()
             .execute_query(
@@ -1409,9 +1436,11 @@ impl SqlService {
         let cancel = lease.token.clone();
 
         let started = Instant::now();
-        let mut pooled = self.pools.borrow(profile.id).await?;
+        let mut pooled = self.pools.borrow_cancellable(profile.id, &cancel).await?;
         self.pools.ensure_current_since(&profile, conn_ver)?;
-        let orig_ns = pooled.select_namespace(req.schema_name.as_deref()).await?;
+        let orig_ns = pooled
+            .select_namespace_cancellable(req.schema_name.as_deref(), &cancel)
+            .await?;
 
         let raw_res = if let Some((prepare_sql, fetch_sql)) = two_step_plan {
             // Two-step EXPLAIN (Oracle / OceanBase-Oracle):
@@ -4485,5 +4514,83 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancel_aborts_execute_multi_lazy_immediately_during_pool_borrow() {
+        let store = Arc::new(Store::open_in_memory("sql-cancel-borrow-key").unwrap());
+        store.update_remote_pool_settings(1).unwrap();
+        let conn = store
+            .create_connection(&zql_core::ConnectionRequest {
+                name: "cancel-borrow-sqlite".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: "jdbc:sqlite::memory:".into(),
+                username: String::new(),
+                password: None,
+                environment: zql_core::Environment::Dev,
+                readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+
+        let pools = Arc::new(PoolRegistry::new(Arc::clone(&store)));
+        let dialects = Arc::new(DialectRegistry::new());
+        let metadata = Arc::new(MetadataCacheService::new(
+            Arc::clone(&store),
+            Arc::clone(&pools),
+            Arc::clone(&dialects),
+        ));
+        let sql_svc = Arc::new(SqlService::new(
+            Arc::clone(&store),
+            Arc::clone(&pools),
+            dialects,
+            metadata,
+            Arc::new(SqlExecutionRegistry::default()),
+        ));
+
+        // Exhaust the 1-slot pool so the query blocks in `borrow_cancellable`.
+        let held = pools.borrow(conn.id).await.unwrap();
+        let exec_id = "cancel-during-borrow-1".to_string();
+        let svc_for_cancel = Arc::clone(&sql_svc);
+        let id_for_cancel = exec_id.clone();
+        tokio::spawn(async move {
+            for _ in 0..50 {
+                if svc_for_cancel.cancel(&id_for_cancel).await {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+
+        let req = SqlExecuteRequest {
+            connection_id: conn.id,
+            schema_name: None,
+            sql: "SELECT 1".into(),
+            execution_id: Some(exec_id.clone()),
+            max_rows: Some(100),
+            timeout_secs: Some(30),
+            params: None,
+            production_confirmation: None,
+            unscoped_mutation_confirmed: false,
+            actor: Some("desktop".into()),
+        };
+
+        let started = Instant::now();
+        let err = sql_svc.execute_multi_lazy(&req, false).await.unwrap_err();
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, ErrorCode::SqlCancelled);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "cancel during borrow should return immediately, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(sql_svc.executions.active_count(), 0);
+        drop(held);
     }
 }
