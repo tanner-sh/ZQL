@@ -414,6 +414,34 @@ where
         })
 }
 
+/// Borderless variant of [`styled_form_select`] for System Settings rows: right-aligned value text
+/// followed by an up/down chevron. The kit still paints its `ring` border while the control is
+/// focused or open (that border is applied after caller styles), so keyboard focus stays visible.
+pub fn styled_plain_select<D>(state: &Entity<SelectState<D>>, tokens: &ThemeTokens) -> Select<D>
+where
+    D: SearchableListDelegate + 'static,
+    <D::Item as SearchableListItem>::Value: PartialEq + Clone,
+{
+    Select::new(state)
+        .w_full()
+        .pr(px(SPACE_XS))
+        .icon(IconName::ChevronsUpDown)
+        .bg(ThemeTokens::transparent())
+        .border_color(ThemeTokens::transparent())
+        .text_color(ThemeTokens::color(tokens.text_secondary))
+        .text_right()
+}
+
+/// Fixed-width slot for [`styled_plain_select`]; the negative right margin cancels the trigger's
+/// own right padding so its chevron lines up with switches and buttons in the same column.
+pub fn plain_select_slot(select: impl IntoElement) -> AnyElement {
+    div()
+        .w(px(220.0))
+        .mr(px(-SPACE_XS))
+        .child(select)
+        .into_any_element()
+}
+
 // ============================================================================
 // Track B: 24px Compact Toolbars / Dynamic Rows / Modal Dropdowns
 // ============================================================================

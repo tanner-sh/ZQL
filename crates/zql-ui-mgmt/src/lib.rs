@@ -45,8 +45,8 @@ pub use migration_panel::{MigrationPanelView, MigrationWizardMode, parse_column_
 pub use ops_panels::{ServerInfoPanelView, SessionsPanelView};
 pub use settings_panels::{
     AboutSettingsPanelView, AppearanceSettingsPanelView, GeneralSettingsPanelView,
-    LanguageSelectItem, ShortcutsSettingsPanelView, build_language_select_items,
-    language_select_index,
+    LanguageSelectItem, ShortcutsSettingsPanelView, SqlFormatSettingsPanelView,
+    build_language_select_items, language_select_index,
 };
 
 pub use gpui_kit;

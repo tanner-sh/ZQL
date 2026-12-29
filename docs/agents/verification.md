@@ -79,7 +79,7 @@ cargo run -p zql-app
 | `zql-cli` / `zql-web` 独立 Release 构建 | `cargo build --release -p zql-cli && cargo build --release -p zql-server --bin zql-web` | 验证独立二进制发布产物编译无误，并用 `--lang zh-CN\|zh-TW\|en --help` 与 `ZQL_LANG` 实测帮助、错误提示及 `X-Zql-Lang` 服务端联动 |
 | 外置驱动 Agent 三语测试 | `agents/native-agent`：`cargo clippy --all-targets -- -D warnings && cargo test` 及 `--all-features`；`agents/jdbc-agent`：`sh build.sh && mvn test` | 验证 `params.locale`、顶层 `locale`、会话缓存、单次覆写、`ZQL_LANG` 优先级、英文零 CJK 与原 JSON-RPC 错误码兼容（注：`--all-features` 仅覆盖 `oci`/`dpi` 编译期与单测，不等同真实 Oracle Instant Client / 达梦 DPI 动态库实测） |
 | macOS 打包本地化检查 | `bash -n scripts/package_macos.sh` 及生成 `Info.plist` 的 `plutil -lint` | 确认 `CFBundleLocalizations`（`zh_CN` / `zh_TW` / `en`）与 `zh-Hans.lproj` / `zh-Hant.lproj` / `en.lproj` 结构有效 |
-| 3 语种桌面真机视觉验收 | 隔离 `ZQL_HOME` 启动真实 `zql-app`（配合 `ZQL_LANG` / `ZQL_VISUAL_SCRIPT`） | 覆盖 `zh-CN` / `zh-TW` / `en` × 宽/窄窗 × 浅/深双主题，核验 32px 语言下拉与 `Esc` 键位分层、热切换即时生效（原生菜单/托盘/标签/占位符/表格/编辑器）、英文防裁切与繁中字形显示 |
+| 3 语种桌面真机视觉验收 | 隔离 `ZQL_HOME` 启动真实 `zql-app`（配合 `ZQL_LANG` / `ZQL_VISUAL_SCRIPT`） | 覆盖 `zh-CN` / `zh-TW` / `en` × 宽/窄窗 × 浅/深双主题，核验设置页语言下拉与 `Esc` 键位分层、热切换即时生效（原生菜单/托盘/标签/占位符/表格/编辑器）、英文防裁切与繁中字形显示 |
 
 ---
 

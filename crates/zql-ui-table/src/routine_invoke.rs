@@ -1755,7 +1755,7 @@ impl Render for RoutineInvokeModal {
                                         d2.child(
                                             div().flex().justify_end().child(
                                                 Button::new("ri-timeout-bg-switch")
-                                                    .outline()
+                                                    .secondary()
                                                     .small()
                                                     .icon(IconName::Terminal)
                                                     .label(
@@ -1774,7 +1774,7 @@ impl Render for RoutineInvokeModal {
                 );
 
         let footer_left = Button::new("ri-bg-invoke")
-            .outline()
+            .secondary()
             .icon(IconName::Terminal)
             .label(RoutineInvokeMsg::BtnBgInvoke.get(locale))
             .disabled(self.running)

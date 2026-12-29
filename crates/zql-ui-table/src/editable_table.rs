@@ -4634,7 +4634,7 @@ pub fn render_conflict_resolution_modal_for(
     } else if is_delete {
         vec![
             Button::new("conflict-take-latest")
-                .outline()
+                .secondary()
                 .icon(IconName::RefreshCw)
                 .label(EditableTableMsg::ConflictTakeLatest.get(locale))
                 .on_click(on_take_latest)
@@ -4649,7 +4649,7 @@ pub fn render_conflict_resolution_modal_for(
     } else {
         vec![
             Button::new("conflict-take-latest")
-                .outline()
+                .secondary()
                 .icon(IconName::RefreshCw)
                 .label(EditableTableMsg::ConflictTakeLatest.get(locale))
                 .on_click(on_take_latest)

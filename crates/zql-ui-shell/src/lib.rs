@@ -50,8 +50,9 @@ pub use layout::{
     control_well_bg, diff_line_row, field_label, flat_row, form_cell, form_row, form_section,
     format_byte_size, full_width_content, group_header, inline_field, labeled_field,
     labeled_field_with_action, list_row, metadata_row, modal_header, panel_toolbar, progress_bar,
-    readonly_field_box, section_card, segmented_meter, settings_card, sub_toolbar, subtle_card,
-    table_head_strip, workspace_toolbar,
+    readonly_field_box, section_card, section_group, segmented_meter, setting_row,
+    setting_row_with_action, settings_card, settings_group, settings_list, sub_toolbar,
+    subtle_card, table_head_strip, workspace_toolbar,
 };
 pub use modals::{
     CellViewerModal, TypedConfirmInputState, TypedConfirmationModal,
@@ -84,7 +85,8 @@ pub use primitives::{
 };
 pub use select::{
     DropdownOption, DropdownSelect, DropdownSelectCallback, DropdownSize, DropdownTone,
-    PlainSelectItem, SelectTone, ToneSelectItem, styled_form_select,
+    PlainSelectItem, SelectTone, ToneSelectItem, plain_select_slot, styled_form_select,
+    styled_plain_select,
 };
 pub use shortcuts::{
     ALL_SHORTCUT_DESCRIPTORS, ShortcutDescriptor, effective_shortcut_raw, find_shortcut_conflict,
@@ -110,11 +112,11 @@ pub use state::{
 pub use status_bar::{BackgroundTasksPopoverView, WorkspaceStatusBarView};
 pub use tab_strip::{DocumentTabStripView, can_close_tab};
 pub use theme::{
-    BADGE_HEIGHT, BREADCRUMB_HEIGHT, CONTROL_MD, CONTROL_SM, DRAWER_BROWSE_WIDTH,
-    DRAWER_FORM_WIDTH, DRAWER_WORKSPACE_WIDTH, FONT_GRID, FONT_LG, FONT_MD, FONT_MONO, FONT_SM,
-    FONT_XL, FONT_XS, FOOTER_BAR_HEIGHT, ICON_LG, ICON_MD, ICON_SM, ICON_XS, KBD_HEIGHT,
-    MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH, PAGE_HEADER_HEIGHT, REM_BASE, ROW_GRID, ROW_LIST,
-    ROW_LIST_TWO_LINE, ROW_MENU, ROW_TREE, SHELL_INSET, SHELL_VERTICAL_CHROME,
+    BADGE_HEIGHT, BREADCRUMB_HEIGHT, CONTROL_MD, CONTROL_SM, DRAWER_BROWSE_WIDTH, DRAWER_FORM_WIDTH,
+    DRAWER_WORKSPACE_WIDTH, FONT_GRID, FONT_LG, FONT_MD, FONT_MONO, FONT_SM, FONT_XL, FONT_XS,
+    FOOTER_BAR_HEIGHT, ICON_LG, ICON_MD, ICON_SM, ICON_XS, KBD_HEIGHT, MODAL_FORM_WIDTH,
+    MODAL_WIDE_WIDTH, PAGE_HEADER_HEIGHT, REM_BASE, ROW_GRID, ROW_LIST, ROW_LIST_TWO_LINE, ROW_MENU,
+    ROW_SETTING, ROW_SETTING_TWO_LINE, ROW_TREE, SHELL_INSET, SHELL_VERTICAL_CHROME,
     SIDEBAR_CONN_ROW_HEIGHT, SIDEBAR_HEAD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
     SPACE_SM, SPACE_XL, SPACE_XS, STATUS_BAR_HEIGHT, TAB_PILL_HEIGHT, TAB_STRIP_HEIGHT,
     TOOLBAR_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH, TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y, ThemeMode,
@@ -193,15 +195,15 @@ mod tests {
     #[test]
     fn theme_tokens_match_precision_monochrome_palette() {
         let light = ThemeTokens::light();
-        assert_eq!(light.app_bg, 0xdfe4ee);
-        assert_eq!(light.surface, 0xfbfcfe);
+        assert_eq!(light.app_bg, 0xe3e4e7);
+        assert_eq!(light.surface, 0xfcfcfd);
         assert_eq!(light.panel, light.surface);
         assert_eq!(light.primary, 0x1f5eff);
         assert_eq!(light.danger, 0xc81e2f);
 
         let dark = ThemeTokens::dark();
-        assert_eq!(dark.app_bg, 0x0c0e13);
-        assert_eq!(dark.surface, 0x151821);
+        assert_eq!(dark.app_bg, 0x0e0f11);
+        assert_eq!(dark.surface, 0x17181b);
         assert_eq!(dark.panel, dark.surface);
         assert_eq!(dark.primary, 0x5c9dff);
         assert_eq!(dark.danger, 0xf87171);
@@ -210,6 +212,43 @@ mod tests {
         assert_eq!(ThemeMode::from_pref("dark"), ThemeMode::Dark);
         assert_eq!(ThemeMode::Light.toggle(), ThemeMode::Dark);
         assert_eq!(ThemeMode::Dark.toggle(), ThemeMode::Light);
+    }
+
+    /// 中性灰守卫：底色、表面、边框与正文灰阶的 RGB 通道差不得超过 12，防止整体再次偏蓝。
+    #[test]
+    fn neutral_surfaces_borders_and_text_stay_free_of_color_cast() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let t = ThemeTokens::for_mode(mode);
+            for (name, hex) in [
+                ("app_bg", t.app_bg),
+                ("surface", t.surface),
+                ("panel", t.panel),
+                ("surface_raised", t.surface_raised),
+                ("surface_subtle", t.surface_subtle),
+                ("surface_inset", t.surface_inset),
+                ("surface_hover", t.surface_hover),
+                ("surface_active", t.surface_active),
+                ("table_stripe", t.table_stripe),
+                ("kbd_bg", t.kbd_bg),
+                ("canvas_bg", t.canvas_bg),
+                ("canvas_dot", t.canvas_dot),
+                ("border", t.border),
+                ("border_strong", t.border_strong),
+                ("border_subtle", t.border_subtle),
+                ("text", t.text),
+                ("text_secondary", t.text_secondary),
+                ("text_muted", t.text_muted),
+                ("text_disabled", t.text_disabled),
+                ("line_number", t.line_number),
+            ] {
+                let channels = [(hex >> 16) & 0xff, (hex >> 8) & 0xff, hex & 0xff];
+                let spread = channels.iter().max().unwrap() - channels.iter().min().unwrap();
+                assert!(
+                    spread <= 12,
+                    "mode={mode:?} {name}=#{hex:06x} has a visible color cast (spread {spread})"
+                );
+            }
+        }
     }
 
     /// 可读性守卫：行号与 SQL 注释必须在各自底色上保持足够对比度，避免回退到置灰色。
@@ -1252,7 +1291,8 @@ mod tests {
         assert!(!is_settings_section(ManagementSection::Pool));
         assert!(!is_settings_section(ManagementSection::Audit));
         assert!(is_settings_section(ManagementSection::Mcp));
-        assert_eq!(SettingsSection::ALL.len(), 6);
+        assert_eq!(SettingsSection::ALL.len(), 7);
+        assert!(SettingsSection::ALL.contains(&SettingsSection::SqlFormat));
         assert!(SettingsSection::ALL.contains(&SettingsSection::ConfigArchive));
         assert!(!DocumentTabId::Tool(WorkspaceToolKind::Connections).is_connection_scoped());
         assert!(!DocumentTabId::Tool(WorkspaceToolKind::Audit).is_connection_scoped());
@@ -1398,7 +1438,7 @@ mod tests {
 
     /// 主题焦环与暗色 `input_background()` 校准守卫：
     /// 1. `theme.focus_ring` 必须为 `false`，避免 `.overflow_hidden()` 裁切 3px 外扩焦环；
-    /// 2. 暗色 `input_background()` 必须保持克制的冷石板透明度（`a <= 0.22`），消除半透明灰雾；
+    /// 2. 暗色 `input_background()` 必须保持克制的中性灰透明度（`a <= 0.22`），消除半透明灰雾；
     /// 3. `theme.rs` 不再保留冗余 `theme.tokens.*` 双写。
     #[test]
     fn gpui_theme_disables_outer_focus_ring_and_calibrates_dark_input_background() {

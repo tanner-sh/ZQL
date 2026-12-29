@@ -1831,7 +1831,7 @@ impl ObjectDetailWorkspaceView {
                 action_bar(tokens)
                     .child(
                         Button::new("mysql-props-preview")
-                            .outline()
+                            .secondary()
                             .icon(IconName::Eye)
                             .label(ObjectDetailMsg::BtnPreviewAlterTable.get(locale))
                             .disabled(form.busy || !form.loaded_ok)

@@ -91,6 +91,19 @@ pub fn spawn_from_env<V: 'static>(app_state: Entity<AppState>, cx: &mut Context<
     .detach();
 }
 
+fn parse_settings_section(raw: &str) -> Option<SettingsSection> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "appearance" => Some(SettingsSection::Appearance),
+        "format" | "sql-format" | "sql_format" => Some(SettingsSection::SqlFormat),
+        "mcp" => Some(SettingsSection::Mcp),
+        "archive" | "config-archive" | "config_archive" => Some(SettingsSection::ConfigArchive),
+        "shortcuts" => Some(SettingsSection::Shortcuts),
+        "about" => Some(SettingsSection::About),
+        "general" | "" => Some(SettingsSection::General),
+        _ => None,
+    }
+}
+
 fn apply_step(s: &mut AppState, step: &VisualStep, cx: &mut Context<AppState>) {
     let cid = s.active_connection_id;
     let schema = s.explorer_schema.clone();
@@ -149,18 +162,7 @@ fn apply_step(s: &mut AppState, step: &VisualStep, cx: &mut Context<AppState>) {
             }
         }
         VisualStep::Settings(raw) => {
-            let sec = match raw.trim().to_ascii_lowercase().as_str() {
-                "appearance" => Some(SettingsSection::Appearance),
-                "mcp" => Some(SettingsSection::Mcp),
-                "archive" | "config-archive" | "config_archive" => {
-                    Some(SettingsSection::ConfigArchive)
-                }
-                "shortcuts" => Some(SettingsSection::Shortcuts),
-                "about" => Some(SettingsSection::About),
-                "general" | "" => Some(SettingsSection::General),
-                _ => None,
-            };
-            s.open_settings(sec, cx);
+            s.open_settings(parse_settings_section(raw), cx);
         }
         VisualStep::Lang(tag) => {
             s.set_language_preference(LanguagePreference::parse(tag), cx);
@@ -179,12 +181,13 @@ mod tests {
     #[test]
     fn parses_visual_script_steps_and_skips_unknown() {
         let steps = parse_visual_script(
-            "settings:general; lang:zh-TW; lang:en; lang:system; lang:; table:orders; wait:300 ;cmd:sql.execute;bogus;sql:SELECT 1",
+            "settings:general; settings:format; lang:zh-TW; lang:en; lang:system; lang:; table:orders; wait:300 ;cmd:sql.execute;bogus;sql:SELECT 1",
         );
         assert_eq!(
             steps,
             vec![
                 VisualStep::Settings("general".into()),
+                VisualStep::Settings("format".into()),
                 VisualStep::Lang("zh-TW".into()),
                 VisualStep::Lang("en".into()),
                 VisualStep::Lang("system".into()),
@@ -194,5 +197,48 @@ mod tests {
                 VisualStep::Sql("SELECT 1".into()),
             ]
         );
+    }
+
+    #[test]
+    fn resolves_all_seven_settings_sections_and_aliases() {
+        assert_eq!(parse_settings_section(""), Some(SettingsSection::General));
+        assert_eq!(
+            parse_settings_section("general"),
+            Some(SettingsSection::General)
+        );
+        assert_eq!(
+            parse_settings_section("appearance"),
+            Some(SettingsSection::Appearance)
+        );
+        assert_eq!(
+            parse_settings_section("format"),
+            Some(SettingsSection::SqlFormat)
+        );
+        assert_eq!(
+            parse_settings_section("sql-format"),
+            Some(SettingsSection::SqlFormat)
+        );
+        assert_eq!(
+            parse_settings_section("sql_format"),
+            Some(SettingsSection::SqlFormat)
+        );
+        assert_eq!(parse_settings_section("mcp"), Some(SettingsSection::Mcp));
+        assert_eq!(
+            parse_settings_section("archive"),
+            Some(SettingsSection::ConfigArchive)
+        );
+        assert_eq!(
+            parse_settings_section("config-archive"),
+            Some(SettingsSection::ConfigArchive)
+        );
+        assert_eq!(
+            parse_settings_section("shortcuts"),
+            Some(SettingsSection::Shortcuts)
+        );
+        assert_eq!(
+            parse_settings_section("about"),
+            Some(SettingsSection::About)
+        );
+        assert_eq!(parse_settings_section("unknown"), None);
     }
 }

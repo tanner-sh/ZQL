@@ -4,11 +4,12 @@
 use crate::primitives::selection_rail;
 use crate::theme::{
     CONTROL_MD, FONT_LG, FONT_MD, FONT_SM, ICON_MD, ICON_SM, PAGE_HEADER_HEIGHT, ROW_GRID,
-    ROW_LIST, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
-    TOOLBAR_HEIGHT, ThemeTokens, active_mono_font,
+    ROW_LIST, ROW_SETTING, ROW_SETTING_TWO_LINE, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
+    SPACE_SM, SPACE_XL, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens, active_mono_font,
 };
 use gpui_kit::{
-    AnyElement, Div, ElementId, Hsla, InteractiveElement as _, ParentElement as _, SharedString,
+    AnyElement, Div, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString,
     Stateful, StatefulInteractiveElement as _, Styled as _,
     assets::IconName,
     component::{Icon, Sizable as _, Size, progress::Progress},
@@ -20,7 +21,7 @@ use gpui_kit::{
 /// Maximum readable width for form/detail management panels (Winc §4.10).
 pub const MGMT_CONTENT_MAX_W: f32 = 880.0;
 
-/// Centered column container for form/detail management content (`max-w: 880px`).
+/// Centered column container for form/detail management & settings content (`max-w: 880px`).
 pub fn centered_content() -> Div {
     div()
         .w_full()
@@ -29,7 +30,7 @@ pub fn centered_content() -> Div {
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(SPACE_LG))
+        .gap(px(SPACE_2XL))
         .pb(px(SPACE_2XL))
 }
 
@@ -40,7 +41,7 @@ pub fn full_width_content() -> Div {
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(SPACE_LG))
+        .gap(px(SPACE_XL))
         .pb(px(SPACE_2XL))
 }
 
@@ -95,47 +96,179 @@ pub fn panel_toolbar() -> Div {
         .gap(px(SPACE_MD))
 }
 
-/// Unified sub-category grouped container: items belonging to the same settings group share a
-/// soft `surface_subtle` background, `radius_lg` (8px) corners, and a 1px `border` hairline.
+/// Unified sub-category grouped container: borderless rounded surface (`surface_subtle`,
+/// `radius_panel` 10px) relying on neutral tonal depth instead of nested outer borders.
 pub fn settings_card(tokens: &ThemeTokens) -> Div {
     div()
         .w_full()
         .min_w_0()
         .px(px(SPACE_XL))
         .py(px(SPACE_LG))
-        .rounded(ThemeTokens::radius_lg())
+        .rounded(ThemeTokens::radius_panel())
         .bg(ThemeTokens::color(tokens.surface_subtle))
-        .border_1()
-        .border_color(ThemeTokens::color(tokens.border))
         .flex()
         .flex_col()
         .gap(px(SPACE_LG))
 }
 
-/// Alias of [`settings_card`] for general card frames (`radius_lg`, `border`, `surface_subtle`).
+/// Unified section group: a quiet external caption (plus optional trailing action) above a
+/// borderless rounded surface, with an optional quiet footnote beneath the surface.
+pub fn section_group(
+    title: impl Into<SharedString>,
+    description: Option<SharedString>,
+    trailing: Option<AnyElement>,
+    content: impl IntoElement,
+    tokens: &ThemeTokens,
+) -> Div {
+    let mut group = settings_group(title, trailing, content, tokens);
+    if let Some(desc) = description {
+        group = group.child(
+            div()
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child(desc),
+        );
+    }
+    group
+}
+
+/// Unified settings/option row: title (+ optional muted description) on the left, one control on
+/// the right, separated by a single `1px` `border` hairline except on the last row.
+pub fn setting_row(
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    control: AnyElement,
+    is_last: bool,
+    tokens: &ThemeTokens,
+) -> Div {
+    setting_row_with_action(title, None, subtitle, control, is_last, tokens)
+}
+
+/// [`setting_row`] with a quiet inline action (e.g. "Reset Default") right after the title.
+pub fn setting_row_with_action(
+    title: impl Into<SharedString>,
+    title_action: Option<AnyElement>,
+    subtitle: Option<SharedString>,
+    control: AnyElement,
+    is_last: bool,
+    tokens: &ThemeTokens,
+) -> Div {
+    let row_height = if subtitle.is_some() {
+        ROW_SETTING_TWO_LINE
+    } else {
+        ROW_SETTING
+    };
+    let mut left = div().min_w_0().flex_1().flex().flex_col().child(
+        div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_XS))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(px(FONT_MD))
+                    .text_color(ThemeTokens::color(tokens.text))
+                    .child(title.into()),
+            )
+            .children(title_action),
+    );
+    if let Some(sub) = subtitle {
+        left = left.child(
+            div()
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child(sub),
+        );
+    }
+    div()
+        .w_full()
+        .min_w_0()
+        .min_h(px(row_height))
+        .py(px(SPACE_XS))
+        .when(!is_last, |d| {
+            d.border_b_1()
+                .border_color(ThemeTokens::color(tokens.border))
+        })
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_XL))
+        .child(left)
+        .child(div().flex_shrink_0().child(control))
+}
+
+/// System Settings group: a muted caption (plus an optional quiet action) sitting *outside* its
+/// content, so hierarchy comes from position and tone instead of nested borders and rules.
+pub fn settings_group(
+    title: impl Into<SharedString>,
+    trailing: Option<AnyElement>,
+    content: impl IntoElement,
+    tokens: &ThemeTokens,
+) -> Div {
+    let mut caption = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_MD))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(FONT_SM))
+                .text_color(ThemeTokens::color(tokens.text_muted))
+                .child(title.into()),
+        );
+    if let Some(el) = trailing {
+        caption = caption.child(div().flex_shrink_0().child(el));
+    }
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_MD))
+        .child(caption)
+        .child(content)
+}
+
+/// Borderless rounded surface holding the rows of a [`settings_group`]. Rows bring their own
+/// height and separators, so the surface adds horizontal padding only.
+pub fn settings_list(tokens: &ThemeTokens) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .px(px(SPACE_XL))
+        .rounded(ThemeTokens::radius_panel())
+        .bg(ThemeTokens::color(tokens.surface_subtle))
+        .flex()
+        .flex_col()
+}
+
+/// Alias of [`settings_card`] for general borderless soft card frames (`radius_panel`, `surface_subtle`).
 pub fn subtle_card(tokens: &ThemeTokens) -> Div {
     settings_card(tokens)
 }
 
-/// Grouped list/data section block sharing the sub-category `surface_subtle` surface with tighter
-/// vertical rhythm (`SPACE_MD` gap).
+/// Grouped list/data section block sharing the borderless `surface_subtle` (`radius_panel`)
+/// surface with tighter vertical rhythm (`SPACE_MD` gap).
 pub fn section_card(tokens: &ThemeTokens) -> Div {
     div()
         .w_full()
         .min_w_0()
         .px(px(SPACE_XL))
         .py(px(SPACE_LG))
-        .rounded(ThemeTokens::radius_lg())
+        .rounded(ThemeTokens::radius_panel())
         .bg(ThemeTokens::color(tokens.surface_subtle))
-        .border_1()
-        .border_color(ThemeTokens::color(tokens.border))
         .flex()
         .flex_col()
         .gap(px(SPACE_MD))
 }
 
 /// Control well fill matching `Input`/`Select` inside `settings_card` / `form_section`
-/// (`surface_raised` pure white in Light mode, `surface_inset` recessed dark slate well in Dark mode).
+/// (`surface_raised` pure white in Light mode, `surface_inset` recessed dark neutral well in Dark mode).
 pub fn control_well_bg(tokens: &ThemeTokens) -> Hsla {
     ThemeTokens::color(if tokens.mode.is_dark() {
         tokens.surface_inset
@@ -144,9 +277,8 @@ pub fn control_well_bg(tokens: &ThemeTokens) -> Hsla {
     })
 }
 
-/// Semantic form sub-category card: items of the same sub-category share one rounded
-/// `surface_subtle` grouped surface with a `FONT_LG` semibold header (+ optional `FONT_SM`
-/// description) and a hairline rule above the grouped controls.
+/// Semantic form sub-category card: borderless rounded `surface_subtle` surface with a quiet
+/// header (prefer [`section_group`] + [`settings_card`] when placing captions outside the card).
 pub fn form_section(
     title: impl Into<SharedString>,
     description: Option<SharedString>,
@@ -155,16 +287,13 @@ pub fn form_section(
     let mut head = div()
         .w_full()
         .min_w_0()
-        .pb(px(SPACE_SM))
-        .border_b_1()
-        .border_color(ThemeTokens::color(tokens.border))
         .flex()
         .flex_col()
         .gap(px(SPACE_2XS))
         .child(
             div()
-                .text_size(px(FONT_LG))
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_size(px(FONT_MD))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(ThemeTokens::color(tokens.text))
                 .child(title.into()),
         );
@@ -179,7 +308,7 @@ pub fn form_section(
     settings_card(tokens).child(head)
 }
 
-/// Winc section header with unified 1px `border` bottom hairline divider.
+/// Quiet inline section header (no heavy horizontal rule; hierarchy comes from tone and spacing).
 pub fn group_header(
     title: impl Into<SharedString>,
     subtitle: Option<SharedString>,
@@ -195,7 +324,7 @@ pub fn group_header(
         .child(
             div()
                 .text_size(px(FONT_MD))
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(ThemeTokens::color(tokens.text))
                 .truncate()
                 .child(title.into()),
@@ -212,9 +341,6 @@ pub fn group_header(
         .w_full()
         .min_w_0()
         .flex_shrink_0()
-        .pb(px(SPACE_SM))
-        .border_b_1()
-        .border_color(ThemeTokens::color(tokens.border))
         .flex()
         .items_center()
         .justify_between()

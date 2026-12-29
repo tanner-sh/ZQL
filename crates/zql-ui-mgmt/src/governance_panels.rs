@@ -57,9 +57,9 @@ use zql_ui_shell::{
     OverlayCloseCallback, PanelEmpty, ROW_LIST_TWO_LINE, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
     SPACE_XL, SPACE_XS, SelectTone, ThemeTokens, ToneSelectItem, WorkbenchEvent, callout_box,
     callout_row, centered_content, connection_select_trigger, control_well_bg, field_label,
-    flat_row, form_cell, form_row, form_section, group_header, inline_feedback_banner,
-    labeled_field, list_row, mono_code_badge, neutral_badge, panel_toolbar, readonly_badge_for,
-    section_card, settings_card, styled_form_select, subtle_card, tinted_badge,
+    flat_row, form_cell, form_row, group_header, inline_feedback_banner, labeled_field, list_row,
+    mono_code_badge, neutral_badge, panel_toolbar, readonly_badge_for, section_card, section_group,
+    settings_card, styled_form_select, subtle_card, tinted_badge,
 };
 
 const AUDIT_PAGE_SIZE: usize = 200;
@@ -1016,7 +1016,7 @@ impl Render for AuditLogPanelView {
                                     )
                                     .child(
                                         Button::new("audit-verify-chain")
-                                            .outline()
+                                            .secondary()
                                             .small()
                                             .icon(IconName::CircleCheck)
                                             .label(GovernanceMsg::AuditVerifyChainButton.get(locale))
@@ -1053,7 +1053,7 @@ impl Render for AuditLogPanelView {
                                     )
                                     .child(
                                         Button::new("audit-export-csv")
-                                            .outline()
+                                            .secondary()
                                             .small()
                                             .icon(IconName::Download)
                                             .label(GovernanceMsg::AuditExportCsvButton.get(locale))
@@ -1818,9 +1818,6 @@ impl Render for UserManagementPanelView {
                 centered_content()
                     .child(
                         panel_toolbar()
-                            .pb(px(SPACE_MD))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
                             .child(
                                 div()
                                     .text_size(px(FONT_SM))
@@ -1838,51 +1835,51 @@ impl Render for UserManagementPanelView {
                                     })),
                             ),
                     )
-                    .child(
-                        form_section(
-                            GovernanceMsg::UserCreateSectionTitle.get(locale),
-                            None,
-                            &tokens,
-                        )
-                        .child(
-                            form_row()
-                                .child(labeled_field(
-                                    GovernanceMsg::UserUsernameLabel.get(locale),
-                                    Input::new(&self.username_input).into_any_element(),
-                                    None,
-                                    &tokens,
-                                ))
-                                .child(labeled_field(
-                                    GovernanceMsg::UserDisplayNameLabel.get(locale),
-                                    Input::new(&self.display_name_input).into_any_element(),
-                                    None,
-                                    &tokens,
-                                )),
-                        )
-                        .child(
-                            form_row()
-                                .child(labeled_field(
-                                    GovernanceMsg::UserInitialPasswordLabel.get(locale),
-                                    Input::new(&self.password_input)
-                                        .mask_toggle()
-                                        .into_any_element(),
-                                    None,
-                                    &tokens,
-                                ))
-                                .child(labeled_field(
-                                    GovernanceMsg::UserSystemRoleLabel.get(locale),
-                                    styled_form_select(
-                                        &self.new_role_select,
+                    .child(section_group(
+                        GovernanceMsg::UserCreateSectionTitle.get(locale),
+                        None,
+                        None,
+                        settings_card(&tokens)
+                            .child(
+                                form_row()
+                                    .child(labeled_field(
+                                        GovernanceMsg::UserUsernameLabel.get(locale),
+                                        Input::new(&self.username_input).into_any_element(),
+                                        None,
                                         &tokens,
-                                        self.new_role == "ADMIN",
-                                    )
-                                    .id("usr-role-select")
-                                    .into_any_element(),
-                                    None,
-                                    &tokens,
-                                )),
-                        ),
-                    )
+                                    ))
+                                    .child(labeled_field(
+                                        GovernanceMsg::UserDisplayNameLabel.get(locale),
+                                        Input::new(&self.display_name_input).into_any_element(),
+                                        None,
+                                        &tokens,
+                                    )),
+                            )
+                            .child(
+                                form_row()
+                                    .child(labeled_field(
+                                        GovernanceMsg::UserInitialPasswordLabel.get(locale),
+                                        Input::new(&self.password_input)
+                                            .mask_toggle()
+                                            .into_any_element(),
+                                        None,
+                                        &tokens,
+                                    ))
+                                    .child(labeled_field(
+                                        GovernanceMsg::UserSystemRoleLabel.get(locale),
+                                        styled_form_select(
+                                            &self.new_role_select,
+                                            &tokens,
+                                            self.new_role == "ADMIN",
+                                        )
+                                        .id("usr-role-select")
+                                        .into_any_element(),
+                                        None,
+                                        &tokens,
+                                    )),
+                            ),
+                        &tokens,
+                    ))
                     .when_some(self.status_msg.clone(), |d, (ok, msg)| {
                         d.child(inline_feedback_banner(ok, msg, &tokens))
                     })
@@ -1962,7 +1959,7 @@ impl Render for UserManagementPanelView {
                                             .flex_shrink_0()
                                             .child(
                                                 Button::new(("usr-role-menu", uid as usize))
-                                                    .outline()
+                                                    .secondary()
                                                     .small()
                                                     .label(format_user_role_menu_label(
                                                         &role, locale,
@@ -3042,9 +3039,6 @@ impl Render for AccessManagementPanelView {
                         centered_content()
                             .child(
                                 panel_toolbar()
-                                    .pb(px(SPACE_MD))
-                                    .border_b_1()
-                                    .border_color(ThemeTokens::color(tokens.border_subtle))
                                     .child(
                                         div()
                                             .text_size(px(FONT_SM))
@@ -3070,13 +3064,12 @@ impl Render for AccessManagementPanelView {
                             .when_some(self.status_msg.clone(), |d, (ok, msg)| {
                                 d.child(inline_feedback_banner(ok, msg, &tokens))
                             })
-                            // User groups CRUD (hairline rows, no nested bordered cards)
-                            .child(
-                                form_section(
-                                    format_group_section_title(self.groups.len(), locale),
-                                    None,
-                                    &tokens,
-                                )
+                            // User groups CRUD (external caption + borderless card)
+                            .child(section_group(
+                                format_group_section_title(self.groups.len(), locale),
+                                None,
+                                None,
+                                settings_card(&tokens)
                                 .child(
                                     div()
                                         .w_full()
@@ -3278,14 +3271,14 @@ impl Render for AccessManagementPanelView {
                                                 )),
                                         )
                                 })),
-                            )
+                                &tokens,
+                            ))
                             // Per-connection access policy & 7-permission grant matrix
-                            .child(
-                                form_section(
-                                    GovernanceMsg::AccessPolicySectionTitle.get(locale),
-                                    None,
-                                    &tokens,
-                                )
+                            .child(section_group(
+                                GovernanceMsg::AccessPolicySectionTitle.get(locale),
+                                None,
+                                None,
+                                settings_card(&tokens)
                                 .child(
                                     form_row()
                                         .child(labeled_field(
@@ -3379,7 +3372,7 @@ impl Render for AccessManagementPanelView {
                                                 ))
                                                 .child(
                                                     Button::new("acc-tpl-ro")
-                                                        .outline()
+                                                        .secondary()
                                                         .small()
                                                         .label(
                                                             GovernanceMsg::AccessTemplateReadonly
@@ -3391,7 +3384,7 @@ impl Render for AccessManagementPanelView {
                                                 )
                                                 .child(
                                                     Button::new("acc-tpl-dev")
-                                                        .outline()
+                                                        .secondary()
                                                         .small()
                                                         .label(
                                                             GovernanceMsg::AccessTemplateDev
@@ -3403,7 +3396,7 @@ impl Render for AccessManagementPanelView {
                                                 )
                                                 .child(
                                                     Button::new("acc-tpl-full")
-                                                        .outline()
+                                                        .secondary()
                                                         .small()
                                                         .label(
                                                             GovernanceMsg::AccessTemplateFull
@@ -3495,7 +3488,8 @@ impl Render for AccessManagementPanelView {
                                         )
                                     })
                                 }),
-                            ),
+                                &tokens,
+                            )),
                     ),
             )
             .child(self.pat_modal.clone())

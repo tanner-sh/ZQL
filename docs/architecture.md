@@ -220,7 +220,7 @@
   2. `Accept-Language` 请求头（经 `Locale::from_accept_language` 解析 `q=` 权重；含显式非中/英文标签且无匹配时兜底 `en`，通配 `*` 走模式默认）；
   3. 模式默认：`ServerMode::Desktop` 取 `default_override` 或进程默认 `zql_core::i18n::default_locale()`；`ServerMode::Web` 取 `ZqlServerOptions.default_locale` → `ZQL_LANG` → 兜底 `en`。
   路由内派生的 `tokio::spawn`、`spawn_blocking` 与 SSE 超时回调均显式捕获并透传当前请求 `Locale`，确保并发请求跨 `.await` 零串扰。
-- **嵌入式 Web 控制台（`crates/zql-server/src/web_ui/index.html`）**：采用零构建原生 HTML/CSS/Vanilla JS 内置三语词典（`zh-CN` / `zh-TW` / `en`），在顶栏（`#langSelect`）与登录页（`#loginLangSelect`）同步提供「跟随系统 / 简体中文 / 繁體中文 / English」下拉选择，持久化至 `localStorage`（默认匹配 `navigator.languages`，非中/英文兜底 `en`）；切换后即时刷新 `<html lang>`、页面标题、登录与全部管理标签页，并在 `api()` 封装中自动附带 `X-Zql-Lang` 请求头。配色、圆角与控件高度对齐桌面端 `ThemeTokens`；主题（`#themeSelect`：跟随系统 / 浅色 / 深色）持久化至 `localStorage` 的 `zql_theme`，默认跟随系统；生产确认输入框仅在选中 `PROD` 连接时显示，切换连接即清空，最终校验始终由服务端 `ExecutionGuard` 完成。
+- **嵌入式 Web 控制台（`crates/zql-server/src/web_ui/index.html`）**：采用零构建原生 HTML/CSS/Vanilla JS 内置三语词典（`zh-CN` / `zh-TW` / `en`），在顶栏（`#langSelect`）与登录页（`#loginLangSelect`）同步提供「跟随系统 / 简体中文 / 繁體中文 / English」下拉选择，持久化至 `localStorage`（默认匹配 `navigator.languages`，非中/英文兜底 `en`）；切换后即时刷新 `<html lang>`、页面标题、登录与全部管理标签页，并在 `api()` 封装中自动附带 `X-Zql-Lang` 请求头。配色、圆角、无边框 `10px` 软卡、中性灰静态导航、次要按钮与控件高度全面对齐桌面端 `ThemeTokens`；主题（`#themeSelect`：跟随系统 / 浅色 / 深色）持久化至 `localStorage` 的 `zql_theme`，默认跟随系统；生产确认输入框仅在选中 `PROD` 连接时显示，切换连接即清空，最终校验始终由服务端 `ExecutionGuard` 完成。
 
 ---
 
@@ -234,7 +234,7 @@
   - 启动语种解析（`resolve_startup_locale`）优先级为 `ZQL_LANG` → 非 `System` 的 `preferences.json` 偏好 → `sys-locale` 系统探测（非中/英文兜底 `en`）。
   - `AppState` 提供 `locale()`、`language_preference()`、`system_locale()` 与 `set_language_preference()`；切换语种时同步更新 `zql_core::i18n::set_default_locale` 与上游内置组件语种 `gpui_kit::component::set_locale(locale.code())`，更新非连接类标签标题并持久化 `preferences.json`，同时广播 `WorkbenchEvent::LanguageChanged(Locale)` 实现全局无重启热刷新（驱动所有输入占位符、下拉选项、编辑器诊断/补全、表格委托与资源树缓存失效）。
   - 宽屏停靠徽标通过 `DockBadgeTone`（`Default`/`Running`/`Warning`/`Danger`）与 `set_header_dock_with_tone` 表达语义色，彻底消除依赖中文子串推导状态的耦合。
-  - 系统设置「通用 → 界面语言」（`crates/zql-ui-mgmt/src/settings_panels.rs`）采用 `CONTROL_MD = 32px` 的 `gpui_kit::component::select::Select` 下拉控件（提供「跟随系统（括号标出 OS 命中语种）/ 简体中文 / 繁體中文 / English」4 项），切换即时生效。
+  - 系统设置「通用 → 界面语言」（`crates/zql-ui-mgmt/src/settings_panels.rs`）采用 `gpui_kit::component::select::Select` + `styled_plain_select` 无边框下拉控件（提供「跟随系统（括号标出 OS 命中语种）/ 简体中文 / 繁體中文 / English」4 项），切换即时生效。
 - **7 类文档标签**：`Sql`、`CommandWindow`、`TableData`、`ObjectDetail`、`SchemaObject`、`Tool(WorkspaceToolKind)`（独立运维与数据工具工作区标签，如连接管理/备份/诊断/对比/导出迁移/数据检索/审计，不绑定单一数据库连接）、`Management`（原生系统设置标签，不绑定单一数据库连接），其中 `Sql` 标签各自维护独立的连接（`connection_id`）与 `execution_schema`，新建时继承侧栏连接与 Schema 并支持在标签内修改，与侧栏浏览上下文完全解耦。
 - SQL 补全通过 `zql-dialects::SqlSplitter::completion_context` 读取光标所在语句和相对字节偏移，屏蔽注释与字符串，允许引用光标后的表别名。`SqlEditorView` 按查询标签的执行 Schema 选择元数据。当侧栏目录被分页或过滤时，编辑器从引擎获取完整目录。切换 Schema 或元数据失效后，先前发出的目录和字段请求不能覆盖新结果。
 - `AppState::apply_set_catalog` 按连接递增目录版本。对象有替换时需通过该方法发布，即使对象总数未变。编辑器在共享状态通知时只比较本连接的方言、目录版本和完整性。输入、激活标签、分隔符变化和元数据失效仍有各自的更新入口。

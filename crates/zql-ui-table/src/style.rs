@@ -140,7 +140,7 @@ pub fn accent_sub_tab_pill(
 }
 
 /// Interactive `CONTROL_SM` (`24px`, `FONT_SM = 13px`) constraint toggle pill (`PK`, `NN`, `AI`, `NULL`)
-/// with crisp semantic tinting when active and restrained cool-slate outline when inactive.
+/// with crisp semantic tinting when active and restrained neutral outline when inactive.
 pub fn constraint_toggle_pill(
     id: impl Into<ElementId>,
     icon: Option<IconName>,

@@ -4,7 +4,7 @@
 
 use crate::{
     i18n::ModalMsg,
-    layout::{action_bar, form_row, labeled_field},
+    layout::{action_bar, form_row, labeled_field, setting_row, settings_list},
     primitives::{
         OVERLAY_WORKSPACE_PRIORITY, animate_drawer_panel, animate_modal_card,
         inline_feedback_banner, null_pill, pill_badge, tinted_badge, window_overlay,
@@ -18,9 +18,9 @@ use crate::{
         ToggleTheme, TriggerCompletion,
     },
     theme::{
-        CONTROL_MD, DRAWER_FORM_WIDTH, FONT_LG, FONT_MD, FONT_SM, ICON_MD, MODAL_FORM_WIDTH,
-        MODAL_WIDE_WIDTH, PAGE_HEADER_HEIGHT, ROW_MENU, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
-        SPACE_XL, SPACE_XS, ThemeTokens, active_mono_font,
+        DRAWER_FORM_WIDTH, FONT_LG, FONT_SM, ICON_MD, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH,
+        PAGE_HEADER_HEIGHT, ROW_MENU, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
+        ThemeTokens, active_mono_font,
     },
 };
 use gpui_kit::{
@@ -398,10 +398,6 @@ impl ModalShell {
         let close_btn = self.on_close;
 
         let icon_hex = self.icon_color.unwrap_or(tokens.primary);
-        let card_border = self
-            .border_accent
-            .map(|c| ThemeTokens::color_alpha(c, 0.45))
-            .unwrap_or_else(|| ThemeTokens::color(tokens.border));
 
         let mut header_right = div()
             .flex()
@@ -432,7 +428,7 @@ impl ModalShell {
             .flex_shrink_0()
             .px(px(SPACE_XL))
             .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border))
+            .border_color(ThemeTokens::color(tokens.border_subtle))
             .flex()
             .items_center()
             .justify_between()
@@ -492,10 +488,11 @@ impl ModalShell {
             .max_w_full()
             .when_some(clamped_h, |d, h| d.h(px(h)))
             .when_some(clamped_max_h, |d, mh| d.max_h(px(mh)))
-            .rounded(ThemeTokens::radius_lg())
+            .rounded(ThemeTokens::radius_panel())
             .bg(ThemeTokens::color(tokens.surface_raised))
-            .border_1()
-            .border_color(card_border)
+            .when_some(self.border_accent, |d, c| {
+                d.border_1().border_color(ThemeTokens::color_alpha(c, 0.45))
+            })
             .shadow(tokens.popover_shadow())
             .overflow_hidden()
             .flex()
@@ -672,7 +669,7 @@ impl DrawerShell {
             .flex_shrink_0()
             .px(px(SPACE_XL))
             .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border))
+            .border_color(ThemeTokens::color(tokens.border_subtle))
             .flex()
             .items_center()
             .justify_between()
@@ -835,45 +832,15 @@ pub fn render_export_modal_for(
                 if let Some(ref cb) = on_toggle {
                     cb(*checked, window, cx);
                 }
-            });
-        body = body.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .min_h(px(CONTROL_MD))
-                .px(px(SPACE_LG))
-                .py(px(SPACE_SM))
-                .rounded(ThemeTokens::radius_md())
-                .bg(ThemeTokens::color(tokens.surface_subtle))
-                .border_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(SPACE_MD))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(SPACE_2XS))
-                        .child(
-                            div()
-                                .text_size(px(FONT_MD))
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(ThemeTokens::color(tokens.text))
-                                .child(ModalMsg::ExportCsvBomTitle.get(locale)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(FONT_SM))
-                                .text_color(ThemeTokens::color(tokens.text_muted))
-                                .child(ModalMsg::ExportCsvBomHint.get(locale)),
-                        ),
-                )
-                .child(div().flex_shrink_0().child(bom_switch)),
-        );
+            })
+            .into_any_element();
+        body = body.child(settings_list(tokens).child(setting_row(
+            ModalMsg::ExportCsvBomTitle.get(locale),
+            Some(ModalMsg::ExportCsvBomHint.get(locale).into()),
+            bom_switch,
+            true,
+            tokens,
+        )));
     }
 
     for extra in spec.extra_fields {

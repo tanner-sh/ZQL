@@ -1799,7 +1799,7 @@ impl Render for TableDefinitionEditor {
                                 None,
                                 Some(
                                     Button::new("td-refresh-ddl-inline")
-                                        .outline()
+                                        .secondary()
                                         .small()
                                         .icon(IconName::RefreshCw)
                                         .label(TableDesignerMsg::BtnGenerateDdl.get(locale))

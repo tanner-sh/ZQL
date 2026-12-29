@@ -13,7 +13,7 @@ use crate::{
     ops_panels::{ServerInfoPanelView, SessionsPanelView},
     settings_panels::{
         AboutSettingsPanelView, AppearanceSettingsPanelView, GeneralSettingsPanelView,
-        ShortcutsSettingsPanelView,
+        ShortcutsSettingsPanelView, SqlFormatSettingsPanelView,
     },
 };
 use gpui_kit::{
@@ -24,6 +24,7 @@ use gpui_kit::{
         Icon,
         button::{Button, ButtonVariants as _},
         scroll::ScrollableElement as _,
+        tooltip::Tooltip,
     },
     div,
     prelude::FluentBuilder as _,
@@ -34,10 +35,10 @@ use zql_core::i18n::{Locale, current_locale};
 use zql_core::{Environment, ManagementSection};
 use zql_ops::AppServices;
 use zql_ui_shell::{
-    AppState, CONTROL_MD, FONT_MD, FONT_SM, FONT_XL, ICON_LG, ICON_SM, PAGE_HEADER_HEIGHT,
-    PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl,
-    SegmentedOption, SettingsSection, ThemeTokens, WorkspaceToolKind, connection_avatar,
-    connection_env_badge, readonly_badge_for, selection_rail,
+    AppState, CONTROL_MD, FONT_MD, FONT_SM, FONT_XL, ICON_LG, ICON_MD, MGMT_CONTENT_MAX_W,
+    PAGE_HEADER_HEIGHT, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
+    SegmentedControl, SegmentedOption, SettingsSection, ThemeTokens, WorkspaceToolKind,
+    connection_avatar, connection_env_badge, readonly_badge_for,
 };
 
 /// Width of the System Settings left navigation rail (`docs/agents/gpui.md` §1).
@@ -76,8 +77,9 @@ pub const MANAGEMENT_NAV_GROUPS: &[NavGroupSpec] = &[NavGroupSpec {
 
 fn settings_section_icon(section: SettingsSection) -> IconName {
     match section {
-        SettingsSection::General => IconName::Settings,
+        SettingsSection::General => IconName::SlidersHorizontal,
         SettingsSection::Appearance => IconName::Palette,
+        SettingsSection::SqlFormat => IconName::TextAlignStart,
         SettingsSection::Mcp => IconName::Plug,
         SettingsSection::ConfigArchive => IconName::HardDrive,
         SettingsSection::Shortcuts => IconName::Keyboard,
@@ -167,8 +169,8 @@ pub fn nav_entry_for_section(section: ManagementSection) -> Option<&'static NavE
     None
 }
 
-/// System Settings workspace hosting the 6 clean settings categories:
-/// 【通用】【外观】【MCP Server】【配置与归档】【快捷键】【关于】.
+/// System Settings workspace hosting the 7 settings categories:
+/// 【通用】【外观】【格式化】【MCP Server】【配置与归档】【快捷键】【关于】.
 pub struct ManagementDrawerView {
     services: Arc<AppServices>,
     app_state: Entity<AppState>,
@@ -176,6 +178,7 @@ pub struct ManagementDrawerView {
 
     general_panel: Option<Entity<GeneralSettingsPanelView>>,
     appearance_panel: Option<Entity<AppearanceSettingsPanelView>>,
+    sql_format_panel: Option<Entity<SqlFormatSettingsPanelView>>,
     mcp_panel: Option<Entity<McpPanelView>>,
     config_archive_panel: Option<Entity<ConfigArchivePanelView>>,
     shortcuts_panel: Option<Entity<ShortcutsSettingsPanelView>>,
@@ -197,6 +200,7 @@ impl ManagementDrawerView {
             focus_handle: cx.focus_handle(),
             general_panel: None,
             appearance_panel: None,
+            sql_format_panel: None,
             mcp_panel: None,
             config_archive_panel: None,
             shortcuts_panel: None,
@@ -230,6 +234,13 @@ impl ManagementDrawerView {
                 .appearance_panel
                 .get_or_insert_with(|| {
                     cx.new(|cx| AppearanceSettingsPanelView::new(app_state, window, cx))
+                })
+                .clone()
+                .into_any_element(),
+            SettingsSection::SqlFormat => self
+                .sql_format_panel
+                .get_or_insert_with(|| {
+                    cx.new(|cx| SqlFormatSettingsPanelView::new(app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
@@ -271,7 +282,9 @@ impl Render for ManagementDrawerView {
             let st = self.app_state.read(cx);
             (st.settings_section, st.tokens(), st.locale())
         };
-        let active_pill_bg = tokens.selection_bg();
+        // Settings navigation is a static location list, so the current item only needs a neutral
+        // fill; blue stays reserved for switches and focus inside the page.
+        let active_pill_bg = ThemeTokens::color(tokens.surface_active);
 
         let nav_scroll = div()
             .id("mgmt-nav-scroll")
@@ -279,8 +292,8 @@ impl Render for ManagementDrawerView {
             .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
-            .px(px(SPACE_SM))
-            .py(px(SPACE_MD))
+            .px(px(SPACE_MD))
+            .py(px(SPACE_LG))
             .child(
                 div()
                     .w_full()
@@ -294,9 +307,8 @@ impl Render for ManagementDrawerView {
                             .enumerate()
                             .map(|(ix, sec)| {
                                 let is_active = sec == section;
-                                let mut row = div()
+                                div()
                                     .id(("settings-nav-item", ix))
-                                    .relative()
                                     .w_full()
                                     .min_w_0()
                                     .h(px(CONTROL_MD))
@@ -315,7 +327,7 @@ impl Render for ManagementDrawerView {
                                         if is_active {
                                             s
                                         } else {
-                                            s.bg(tokens.strip_hover_bg())
+                                            s.bg(ThemeTokens::color(tokens.surface_hover))
                                         }
                                     })
                                     .active({
@@ -326,39 +338,23 @@ impl Render for ManagementDrawerView {
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_settings_section(sec, cx);
-                                    }));
-                                if is_active {
-                                    row = row.child(selection_rail(&tokens));
-                                }
-                                row.child(
-                                    Icon::new(settings_section_icon(sec))
-                                        .size(px(ICON_SM))
-                                        .flex_shrink_0()
-                                        .text_color(ThemeTokens::color(if is_active {
-                                            tokens.primary
-                                        } else {
-                                            tokens.text_secondary
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .overflow_hidden()
-                                        .truncate()
-                                        .text_size(px(FONT_MD))
-                                        .font_weight(if is_active {
-                                            gpui_kit::FontWeight::SEMIBOLD
-                                        } else {
-                                            gpui_kit::FontWeight::NORMAL
-                                        })
-                                        .text_color(ThemeTokens::color(if is_active {
-                                            tokens.text
-                                        } else {
-                                            tokens.text_secondary
-                                        }))
-                                        .child(sec.label_for(locale)),
-                                )
+                                    }))
+                                    .child(
+                                        Icon::new(settings_section_icon(sec))
+                                            .size(px(ICON_MD))
+                                            .flex_shrink_0()
+                                            .text_color(ThemeTokens::color(tokens.text)),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .truncate()
+                                            .text_size(px(FONT_MD))
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(sec.label_for(locale)),
+                                    )
                             }),
                     ),
             );
@@ -377,6 +373,9 @@ impl Render for ManagementDrawerView {
             .flex_col()
             .child(nav_scroll);
 
+        // The title shares the content column (`MGMT_CONTENT_MAX_W`, centered) so its left edge
+        // lines up with the group captions and cards below at every window width.
+        let subtitle_tip = section.subtitle_for(locale);
         let section_bar = div()
             .w_full()
             .min_w_0()
@@ -384,37 +383,25 @@ impl Render for ManagementDrawerView {
             .h(px(PAGE_HEADER_HEIGHT))
             .px(px(SPACE_XL))
             .bg(ThemeTokens::color(tokens.surface))
-            .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border))
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(SPACE_LG))
             .child(
                 div()
+                    .w_full()
+                    .max_w(px(MGMT_CONTENT_MAX_W))
+                    .mx_auto()
                     .min_w_0()
-                    .flex_1()
-                    .overflow_hidden()
                     .flex()
-                    .items_baseline()
-                    .gap(px(SPACE_MD))
                     .child(
                         div()
-                            .flex_shrink_0()
+                            .id("settings-page-title")
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(FONT_XL))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(ThemeTokens::color(tokens.text))
+                            .tooltip(move |window, cx| Tooltip::new(subtitle_tip).build(window, cx))
                             .child(section.label_for(locale)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .overflow_hidden()
-                            .truncate()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child(section.subtitle_for(locale)),
                     ),
             );
 
@@ -685,8 +672,6 @@ impl Render for WorkspaceToolView {
                 .px(px(SPACE_XL))
                 .pb(px(SPACE_MD))
                 .bg(ThemeTokens::color(tokens.surface))
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border))
                 .flex()
                 .items_center()
                 .child(seg)
@@ -723,8 +708,8 @@ impl Render for WorkspaceToolView {
         };
 
         let show_conn_badge = section_requires_active_connection(section);
-        let has_sub_tabs = sub_tabs_bar.is_some();
-        let mut section_bar = div()
+        let subtitle_tip = section_subtitle_for(section, locale);
+        let section_bar = div()
             .w_full()
             .min_w_0()
             .flex_shrink_0()
@@ -741,25 +726,16 @@ impl Render for WorkspaceToolView {
                     .flex_1()
                     .overflow_hidden()
                     .flex()
-                    .items_baseline()
-                    .gap(px(SPACE_MD))
                     .child(
                         div()
-                            .flex_shrink_0()
+                            .id("tool-page-title")
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(FONT_XL))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(ThemeTokens::color(tokens.text))
+                            .tooltip(move |window, cx| Tooltip::new(subtitle_tip).build(window, cx))
                             .child(section_label_for(section, locale)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .overflow_hidden()
-                            .truncate()
-                            .text_size(px(FONT_SM))
-                            .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child(section_subtitle_for(section, locale)),
                     ),
             )
             .when_some(active_conn.filter(|_| show_conn_badge), |d, conn| {
@@ -770,11 +746,9 @@ impl Render for WorkspaceToolView {
                     .py(px(SPACE_XS))
                     .rounded(ThemeTokens::radius_md())
                     .bg(ThemeTokens::color(tokens.surface_subtle))
-                    .border_1()
-                    .border_color(if is_prod {
-                        ThemeTokens::color_alpha(tokens.danger, 0.38)
-                    } else {
-                        ThemeTokens::color(tokens.border_subtle)
+                    .when(is_prod, |p| {
+                        p.border_1()
+                            .border_color(ThemeTokens::color_alpha(tokens.danger, 0.38))
                     })
                     .flex()
                     .items_center()
@@ -801,13 +775,6 @@ impl Render for WorkspaceToolView {
                 }
                 d.child(pill)
             });
-
-        let panel_renders_sub_tabs = section == ManagementSection::Backups && !needs_conn;
-        if !has_sub_tabs && !panel_renders_sub_tabs {
-            section_bar = section_bar
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border));
-        }
 
         let own_padding = section_manages_own_padding(section) && !needs_conn;
         let mut body = div().flex_1().min_w_0().min_h_0().overflow_hidden();
@@ -839,7 +806,8 @@ mod tests {
 
     #[test]
     fn settings_and_standalone_tools_partition_all_14_desktop_sections() {
-        assert_eq!(SettingsSection::ALL.len(), 6);
+        assert_eq!(SettingsSection::ALL.len(), 7);
+        assert!(SettingsSection::ALL.contains(&SettingsSection::SqlFormat));
         assert!(SettingsSection::ALL.contains(&SettingsSection::ConfigArchive));
         assert_eq!(MANAGEMENT_NAV_GROUPS.len(), 1);
         let mut settings_secs = HashSet::new();

@@ -1,5 +1,5 @@
-//! System Settings sub-panels (`General`, `Appearance`, `Shortcuts`, `About`), paired with
-//! `McpPanelView` to form the 5-category System Settings workspace.
+//! System Settings sub-panels (`General`, `Appearance`, `SqlFormat`, `Shortcuts`, `About`), paired
+//! with `McpPanelView` and `ConfigArchivePanelView` to form the System Settings workspace.
 
 use crate::i18n::settings::{
     SettingsMsg, format_about_current_version, format_language_preference_label,
@@ -36,11 +36,12 @@ use zql_dialects::SqlFormatter;
 use zql_ops::AppServices;
 use zql_ui_shell::{
     ALL_SHORTCUT_DESCRIPTORS, AppState, FONT_MD, FONT_SM, FONT_XL, ICON_SM, ICON_XS, PanelEmpty,
-    ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ShortcutCategory,
-    ThemeMode, ThemeTokens, WorkbenchEvent, centered_content, control_well_bg,
-    effective_shortcut_raw, find_shortcut_conflict, format_keystroke_for_display, group_header,
+    ROW_SETTING, ROW_SETTING_TWO_LINE, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
+    SPACE_XL, SPACE_XS, ShortcutCategory, ThemeMode, ThemeTokens, WorkbenchEvent, centered_content,
+    effective_shortcut_raw, find_shortcut_conflict, format_keystroke_for_display,
     inline_feedback_banner, kbd_chip, keystroke_to_binding_str_for, mono_code_badge, neutral_badge,
-    settings_card, styled_form_select, tinted_badge, zql_brand_icon, zql_icon_button,
+    plain_select_slot, section_group, setting_row, setting_row_with_action, settings_group,
+    settings_list, styled_plain_select, tinted_badge, zql_brand_icon, zql_icon_button,
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -86,49 +87,15 @@ fn nearest_editor_font_size(size: f32) -> u32 {
         .unwrap_or(14)
 }
 
-fn setting_row(
-    title: impl Into<SharedString>,
-    subtitle: Option<SharedString>,
-    control: gpui_kit::AnyElement,
-    is_last: bool,
-    tokens: &ThemeTokens,
-) -> gpui_kit::Div {
-    let mut left = div()
-        .min_w_0()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_2XS))
-        .child(
-            div()
-                .text_size(px(FONT_MD))
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(ThemeTokens::color(tokens.text))
-                .child(title.into()),
-        );
-    if let Some(sub) = subtitle {
-        left = left.child(
-            div()
-                .text_size(px(FONT_SM))
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child(sub),
-        );
-    }
-    div()
-        .w_full()
-        .min_w_0()
-        .py(px(SPACE_SM))
-        .when(!is_last, |d| {
-            d.pb(px(SPACE_MD))
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border_subtle))
-        })
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(SPACE_XL))
-        .child(left)
-        .child(div().flex_shrink_0().child(control))
+/// Low-emphasis inline action used next to row titles and group captions.
+fn quiet_reset_button(id: &'static str, locale: Locale, tokens: &ThemeTokens) -> Button {
+    Button::new(id)
+        .ghost()
+        .small()
+        .compact()
+        .h(px(20.0))
+        .text_color(ThemeTokens::color(tokens.text_muted))
+        .label(SettingsMsg::GeneralResetDefault.get(locale))
 }
 
 // ---------------------------------------------------------------------------
@@ -262,11 +229,6 @@ pub struct GeneralSettingsPanelView {
     app_state: Entity<AppState>,
     lang_select: Entity<SelectState<SearchableVec<LanguageSelectItem>>>,
     sql_page_size_select: Entity<SelectState<SearchableVec<PlainSelectItem<usize>>>>,
-    sql_format_style_select: Entity<SelectState<SearchableVec<PlainSelectItem<SqlFormatStyle>>>>,
-    sql_format_indent_select: Entity<SelectState<SearchableVec<PlainSelectItem<SqlIndentStyle>>>>,
-    sql_format_case_select: Entity<SelectState<SearchableVec<PlainSelectItem<SqlKeywordCase>>>>,
-    sql_format_comma_select:
-        Entity<SelectState<SearchableVec<PlainSelectItem<SqlCommaPosition>>>>,
     last_synced_pref: LanguagePreference,
     last_synced_locale: Locale,
     last_synced_system_locale: Locale,
@@ -280,14 +242,13 @@ impl GeneralSettingsPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (pref, ui_locale, sys_locale, initial_page_size, initial_fmt) = {
+        let (pref, ui_locale, sys_locale, initial_page_size) = {
             let st = app_state.read(cx);
             (
                 st.language_preference(),
                 st.locale(),
                 st.system_locale(),
                 st.sql_page_size,
-                st.sql_format,
             )
         };
         let lang_select = cx.new(|cx| {
@@ -309,6 +270,307 @@ impl GeneralSettingsPanelView {
                 .searchable(false)
         });
 
+        let lang_select_sub = cx.subscribe_in(
+            &lang_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<LanguageSelectItem>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    let next_pref = *chosen;
+                    if this.app_state.read(cx).language_preference() != next_pref {
+                        this.app_state.update(cx, |s, cx| {
+                            s.set_language_preference(next_pref, cx);
+                        });
+                    }
+                }
+            },
+        );
+        let page_select_sub = cx.subscribe_in(
+            &sql_page_size_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<usize>>>, _, cx| {
+                if let SelectEvent::Confirm(Some(sz)) = ev {
+                    let chosen = *sz;
+                    this.app_state
+                        .update(cx, |s, cx| s.set_sql_page_size(chosen, cx));
+                }
+            },
+        );
+        let lang_event_sub = cx.subscribe_in(
+            &app_state,
+            window,
+            |this, _, ev: &WorkbenchEvent, window, cx| {
+                if matches!(ev, WorkbenchEvent::LanguageChanged(_)) {
+                    this.sync_selects(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+        let app_state_obs = cx.observe_in(&app_state, window, |this, _, window, cx| {
+            this.sync_selects(window, cx);
+            cx.notify();
+        });
+        Self {
+            services,
+            app_state,
+            lang_select,
+            sql_page_size_select,
+            last_synced_pref: pref,
+            last_synced_locale: ui_locale,
+            last_synced_system_locale: sys_locale,
+            _subs: vec![
+                lang_select_sub,
+                page_select_sub,
+                lang_event_sub,
+                app_state_obs,
+            ],
+        }
+    }
+
+    fn sync_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (pref, ui_locale, sys_locale, cur_page_size) = {
+            let st = self.app_state.read(cx);
+            (
+                st.language_preference(),
+                st.locale(),
+                st.system_locale(),
+                st.sql_page_size,
+            )
+        };
+        let locale_changed = ui_locale != self.last_synced_locale;
+        if pref != self.last_synced_pref
+            || locale_changed
+            || sys_locale != self.last_synced_system_locale
+        {
+            self.last_synced_pref = pref;
+            self.last_synced_locale = ui_locale;
+            self.last_synced_system_locale = sys_locale;
+            let items = build_language_select_items(ui_locale, sys_locale);
+            self.lang_select.update(cx, |sel, cx| {
+                sel.set_items(SearchableVec::new(items), window, cx);
+                sel.set_selected_value(&pref, window, cx);
+            });
+        }
+        if locale_changed {
+            let page_items = build_sql_page_size_items(ui_locale);
+            self.sql_page_size_select.update(cx, |sel, cx| {
+                sel.set_items(SearchableVec::new(page_items), window, cx);
+                sel.set_selected_value(&cur_page_size, window, cx);
+            });
+        } else if self.sql_page_size_select.read(cx).selected_value() != Some(&cur_page_size) {
+            self.sql_page_size_select.update(cx, |sel, cx| {
+                sel.set_selected_value(&cur_page_size, window, cx)
+            });
+        }
+    }
+}
+
+impl Render for GeneralSettingsPanelView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (tokens, locale, export_dir, has_custom_export) = {
+            let st = self.app_state.read(cx);
+            (
+                st.tokens(),
+                st.locale(),
+                st.default_export_dir(),
+                st.last_export_dir.is_some(),
+            )
+        };
+        let data_dir = self.services.store.home().root().display().to_string();
+        let logs_dir = self.services.store.home().logs_dir().display().to_string();
+        let export_dir_str = export_dir.display().to_string();
+        let data_dir_copy = data_dir.clone();
+
+        let lang_control = plain_select_slot(
+            styled_plain_select(&self.lang_select, &tokens)
+                .id("set-language-select")
+                .accessibility_label(SettingsMsg::GeneralLanguageLabel.get(locale)),
+        );
+        let sql_page_size_control = plain_select_slot(
+            styled_plain_select(&self.sql_page_size_select, &tokens)
+                .id("set-sql-page-size")
+                .accessibility_label(SettingsMsg::GeneralPageSizeLabel.get(locale)),
+        );
+
+        let pick_dir_prompt = SettingsMsg::GeneralPickDirPrompt.get(locale);
+        let pick_export_dir = Button::new("set-pick-export-dir")
+            .secondary()
+            .small()
+            .label(SettingsMsg::GeneralPickDirBtn.get(locale))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let rx = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some(pick_dir_prompt.into()),
+                });
+                let app_state = this.app_state.clone();
+                let weak = cx.entity().downgrade();
+                cx.spawn_in(window, async move |_, cx| {
+                    if let Ok(Ok(Some(paths))) = rx.await
+                        && let Some(first) = paths.into_iter().next()
+                    {
+                        app_state.update(cx, |s, cx| {
+                            s.set_export_dir(Some(first), cx);
+                        });
+                        update_weak(&weak, cx, |_, _, cx| cx.notify());
+                    }
+                })
+                .detach();
+            }))
+            .into_any_element();
+        let reset_export_dir = has_custom_export.then(|| {
+            quiet_reset_button("set-reset-export-dir", locale, &tokens)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.app_state
+                        .update(cx, |s, cx| s.set_export_dir(None, cx));
+                }))
+                .into_any_element()
+        });
+
+        let data_dir_controls = div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_XS))
+            .child(
+                Button::new("set-copy-data-dir")
+                    .ghost()
+                    .small()
+                    .label(SettingsMsg::GeneralCopyPathBtn.get(locale))
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(data_dir_copy.clone()));
+                    }),
+            )
+            .child(
+                Button::new("set-open-data-dir")
+                    .secondary()
+                    .small()
+                    .label(SettingsMsg::GeneralOpenDirBtn.get(locale))
+                    .tooltip(data_dir)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.app_state
+                            .update(cx, |_, cx| cx.emit(WorkbenchEvent::OpenDataDir));
+                    })),
+            )
+            .into_any_element();
+        let logs_dir_control = Button::new("set-open-logs-dir")
+            .secondary()
+            .small()
+            .label(SettingsMsg::GeneralOpenDirBtn.get(locale))
+            .tooltip(logs_dir)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.app_state
+                    .update(cx, |_, cx| cx.emit(WorkbenchEvent::OpenLogsDir));
+            }))
+            .into_any_element();
+        let cli_control = Button::new("set-install-cli")
+            .secondary()
+            .small()
+            .label(SettingsMsg::GeneralInstallCliBtn.get(locale))
+            .tooltip(SettingsMsg::GeneralInstallCliTooltip.get(locale))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.app_state
+                    .update(cx, |_, cx| cx.emit(WorkbenchEvent::InstallZqlCli));
+            }))
+            .into_any_element();
+
+        div()
+            .id("settings-general-scroll")
+            .size_full()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .child(
+                centered_content()
+                    .gap(px(SPACE_2XL))
+                    .child(settings_group(
+                        SettingsMsg::GeneralLanguageGroup.get(locale),
+                        None,
+                        settings_list(&tokens).child(setting_row(
+                            SettingsMsg::GeneralLanguageLabel.get(locale),
+                            None,
+                            lang_control,
+                            true,
+                            &tokens,
+                        )),
+                        &tokens,
+                    ))
+                    .child(settings_group(
+                        SettingsMsg::GeneralQueryGroup.get(locale),
+                        None,
+                        settings_list(&tokens).child(setting_row(
+                            SettingsMsg::GeneralPageSizeLabel.get(locale),
+                            Some(SettingsMsg::GeneralPageSizeSubtitle.get(locale).into()),
+                            sql_page_size_control,
+                            true,
+                            &tokens,
+                        )),
+                        &tokens,
+                    ))
+                    .child(settings_group(
+                        SettingsMsg::GeneralFilesGroup.get(locale),
+                        None,
+                        settings_list(&tokens)
+                            .child(setting_row_with_action(
+                                SettingsMsg::GeneralExportDirLabel.get(locale),
+                                reset_export_dir,
+                                Some(export_dir_str.into()),
+                                pick_export_dir,
+                                false,
+                                &tokens,
+                            ))
+                            .child(setting_row(
+                                SettingsMsg::GeneralDataDirLabel.get(locale),
+                                Some(SettingsMsg::GeneralDataDirSubtitle.get(locale).into()),
+                                data_dir_controls,
+                                false,
+                                &tokens,
+                            ))
+                            .child(setting_row(
+                                SettingsMsg::GeneralLogsDirLabel.get(locale),
+                                None,
+                                logs_dir_control,
+                                true,
+                                &tokens,
+                            )),
+                        &tokens,
+                    ))
+                    .child(settings_group(
+                        SettingsMsg::GeneralCliGroup.get(locale),
+                        None,
+                        settings_list(&tokens).child(setting_row(
+                            SettingsMsg::GeneralCliLabel.get(locale),
+                            Some(SettingsMsg::GeneralCliSubtitle.get(locale).into()),
+                            cli_control,
+                            true,
+                            &tokens,
+                        )),
+                        &tokens,
+                    )),
+            )
+            .into_any_element()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. SQL Format Settings (`SettingsSection::SqlFormat`)
+// ---------------------------------------------------------------------------
+
+pub struct SqlFormatSettingsPanelView {
+    app_state: Entity<AppState>,
+    sql_format_style_select: Entity<SelectState<SearchableVec<PlainSelectItem<SqlFormatStyle>>>>,
+    sql_format_indent_select: Entity<SelectState<SearchableVec<PlainSelectItem<SqlIndentStyle>>>>,
+    sql_format_case_select: Entity<SelectState<SearchableVec<PlainSelectItem<SqlKeywordCase>>>>,
+    sql_format_comma_select:
+        Entity<SelectState<SearchableVec<PlainSelectItem<SqlCommaPosition>>>>,
+    last_synced_locale: Locale,
+    _subs: Vec<Subscription>,
+}
+
+impl SqlFormatSettingsPanelView {
+    pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (ui_locale, initial_fmt) = {
+            let st = app_state.read(cx);
+            (st.locale(), st.sql_format)
+        };
         let style_items = build_sql_format_style_items(ui_locale);
         let init_style_ix = SqlFormatStyle::ALL
             .iter()
@@ -349,31 +611,6 @@ impl GeneralSettingsPanelView {
                 .searchable(false)
         });
 
-        let lang_select_sub = cx.subscribe_in(
-            &lang_select,
-            window,
-            |this, _, ev: &SelectEvent<SearchableVec<LanguageSelectItem>>, _, cx| {
-                if let SelectEvent::Confirm(Some(chosen)) = ev {
-                    let next_pref = *chosen;
-                    if this.app_state.read(cx).language_preference() != next_pref {
-                        this.app_state.update(cx, |s, cx| {
-                            s.set_language_preference(next_pref, cx);
-                        });
-                    }
-                }
-            },
-        );
-        let page_select_sub = cx.subscribe_in(
-            &sql_page_size_select,
-            window,
-            |this, _, ev: &SelectEvent<SearchableVec<PlainSelectItem<usize>>>, _, cx| {
-                if let SelectEvent::Confirm(Some(sz)) = ev {
-                    let chosen = *sz;
-                    this.app_state
-                        .update(cx, |s, cx| s.set_sql_page_size(chosen, cx));
-                }
-            },
-        );
         let style_select_sub = cx.subscribe_in(
             &sql_format_style_select,
             window,
@@ -445,20 +682,13 @@ impl GeneralSettingsPanelView {
             cx.notify();
         });
         Self {
-            services,
             app_state,
-            lang_select,
-            sql_page_size_select,
             sql_format_style_select,
             sql_format_indent_select,
             sql_format_case_select,
             sql_format_comma_select,
-            last_synced_pref: pref,
             last_synced_locale: ui_locale,
-            last_synced_system_locale: sys_locale,
             _subs: vec![
-                lang_select_sub,
-                page_select_sub,
                 style_select_sub,
                 indent_select_sub,
                 case_select_sub,
@@ -470,36 +700,12 @@ impl GeneralSettingsPanelView {
     }
 
     fn sync_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (pref, ui_locale, sys_locale, cur_page_size, cur_fmt) = {
+        let (ui_locale, cur_fmt) = {
             let st = self.app_state.read(cx);
-            (
-                st.language_preference(),
-                st.locale(),
-                st.system_locale(),
-                st.sql_page_size,
-                st.sql_format,
-            )
+            (st.locale(), st.sql_format)
         };
-        let locale_changed = ui_locale != self.last_synced_locale;
-        if pref != self.last_synced_pref
-            || locale_changed
-            || sys_locale != self.last_synced_system_locale
-        {
-            self.last_synced_pref = pref;
+        if ui_locale != self.last_synced_locale {
             self.last_synced_locale = ui_locale;
-            self.last_synced_system_locale = sys_locale;
-            let items = build_language_select_items(ui_locale, sys_locale);
-            self.lang_select.update(cx, |sel, cx| {
-                sel.set_items(SearchableVec::new(items), window, cx);
-                sel.set_selected_value(&pref, window, cx);
-            });
-        }
-        if locale_changed {
-            let page_items = build_sql_page_size_items(ui_locale);
-            self.sql_page_size_select.update(cx, |sel, cx| {
-                sel.set_items(SearchableVec::new(page_items), window, cx);
-                sel.set_selected_value(&cur_page_size, window, cx);
-            });
             let style_items = build_sql_format_style_items(ui_locale);
             self.sql_format_style_select.update(cx, |sel, cx| {
                 sel.set_items(SearchableVec::new(style_items), window, cx);
@@ -521,11 +727,6 @@ impl GeneralSettingsPanelView {
                 sel.set_selected_value(&cur_fmt.comma_position, window, cx);
             });
         } else {
-            if self.sql_page_size_select.read(cx).selected_value() != Some(&cur_page_size) {
-                self.sql_page_size_select.update(cx, |sel, cx| {
-                    sel.set_selected_value(&cur_page_size, window, cx)
-                });
-            }
             if self.sql_format_style_select.read(cx).selected_value() != Some(&cur_fmt.style) {
                 self.sql_format_style_select.update(cx, |sel, cx| {
                     sel.set_selected_value(&cur_fmt.style, window, cx)
@@ -553,178 +754,40 @@ impl GeneralSettingsPanelView {
     }
 }
 
-impl Render for GeneralSettingsPanelView {
+impl Render for SqlFormatSettingsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, locale, export_dir, has_custom_export, sql_format) = {
+        let (tokens, locale, sql_format) = {
             let st = self.app_state.read(cx);
-            (
-                st.tokens(),
-                st.locale(),
-                st.default_export_dir(),
-                st.last_export_dir.is_some(),
-                st.sql_format,
-            )
+            (st.tokens(), st.locale(), st.sql_format)
         };
         let active_mono_family = cx.theme().mono_font_family.clone();
         let active_mono_size = cx.theme().mono_font_size;
-        let data_dir = self.services.store.home().root().display().to_string();
-        let logs_dir = self.services.store.home().logs_dir().display().to_string();
-        let export_dir_str = export_dir.display().to_string();
-        let data_dir_copy = data_dir.clone();
 
-        let lang_control = div()
-            .w(px(220.0))
-            .child(
-                styled_form_select(&self.lang_select, &tokens, false)
-                    .id("set-language-select")
-                    .accessibility_label(SettingsMsg::GeneralLanguageLabel.get(locale)),
-            )
-            .into_any_element();
-
-        let pick_dir_prompt = SettingsMsg::GeneralPickDirPrompt.get(locale);
-        let export_controls = div()
-            .flex()
-            .items_center()
-            .gap(px(SPACE_XS))
-            .child(
-                Button::new("set-pick-export-dir")
-                    .outline()
-                    .small()
-                    .icon(IconName::FolderOpen)
-                    .label(SettingsMsg::GeneralPickDirBtn.get(locale))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let rx = cx.prompt_for_paths(PathPromptOptions {
-                            files: false,
-                            directories: true,
-                            multiple: false,
-                            prompt: Some(pick_dir_prompt.into()),
-                        });
-                        let app_state = this.app_state.clone();
-                        let weak = cx.entity().downgrade();
-                        cx.spawn_in(window, async move |_, cx| {
-                            if let Ok(Ok(Some(paths))) = rx.await
-                                && let Some(first) = paths.into_iter().next()
-                            {
-                                app_state.update(cx, |s, cx| {
-                                    s.set_export_dir(Some(first), cx);
-                                });
-                                update_weak(&weak, cx, |_, _, cx| cx.notify());
-                            }
-                        })
-                        .detach();
-                    })),
-            )
-            .when(has_custom_export, |d| {
-                d.child(
-                    Button::new("set-reset-export-dir")
-                        .ghost()
-                        .small()
-                        .label(SettingsMsg::GeneralResetDefault.get(locale))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.app_state
-                                .update(cx, |s, cx| s.set_export_dir(None, cx));
-                        })),
-                )
-            })
-            .into_any_element();
-
-        let local_tools_controls = div()
-            .flex()
-            .items_center()
-            .gap(px(SPACE_XS))
-            .child(
-                Button::new("set-open-data-dir")
-                    .outline()
-                    .small()
-                    .icon(IconName::FolderOpen)
-                    .label(SettingsMsg::GeneralDataDirBtn.get(locale))
-                    .tooltip(data_dir)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.app_state
-                            .update(cx, |_, cx| cx.emit(WorkbenchEvent::OpenDataDir));
-                    })),
-            )
-            .child(
-                Button::new("set-open-logs-dir")
-                    .outline()
-                    .small()
-                    .icon(IconName::FileText)
-                    .label(SettingsMsg::GeneralLogsDirBtn.get(locale))
-                    .tooltip(logs_dir)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.app_state
-                            .update(cx, |_, cx| cx.emit(WorkbenchEvent::OpenLogsDir));
-                    })),
-            )
-            .child(
-                zql_icon_button("set-copy-data-dir", IconName::Copy)
-                    .tooltip(SettingsMsg::GeneralCopyDataDirTooltip.get(locale))
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(data_dir_copy.clone()));
-                    }),
-            )
-            .into_any_element();
-
-        let cli_control = Button::new("set-install-cli")
-            .outline()
-            .small()
-            .icon(IconName::Terminal)
-            .label(SettingsMsg::GeneralInstallCliBtn.get(locale))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.app_state
-                    .update(cx, |_, cx| cx.emit(WorkbenchEvent::InstallZqlCli));
-            }))
-            .into_any_element();
-
-        let sql_page_size_control = div()
-            .w(px(220.0))
-            .child(
-                styled_form_select(&self.sql_page_size_select, &tokens, false)
-                    .id("set-sql-page-size"),
-            )
-            .into_any_element();
-
-        let fmt_field = |label: &'static str, control: gpui_kit::AnyElement| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(SPACE_XS))
-                .child(
-                    div()
-                        .text_size(px(FONT_SM))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                        .child(label),
-                )
-                .child(control)
-        };
-
-        let sql_format_style_control = styled_form_select(&self.sql_format_style_select, &tokens, false)
-            .id("set-sql-format-style")
-            .accessibility_label(SettingsMsg::GeneralSqlFormatStyleLabel.get(locale))
-            .into_any_element();
-
-        let sql_format_indent_control = styled_form_select(&self.sql_format_indent_select, &tokens, false)
-            .id("set-sql-format-indent")
-            .accessibility_label(SettingsMsg::GeneralSqlFormatIndentLabel.get(locale))
-            .into_any_element();
-
-        let sql_format_case_control = styled_form_select(&self.sql_format_case_select, &tokens, false)
-            .id("set-sql-format-case")
-            .accessibility_label(SettingsMsg::GeneralSqlFormatCaseLabel.get(locale))
-            .into_any_element();
-
-        let sql_format_comma_control = styled_form_select(&self.sql_format_comma_select, &tokens, false)
-            .id("set-sql-format-comma")
-            .accessibility_label(SettingsMsg::GeneralSqlFormatCommaLabel.get(locale))
-            .into_any_element();
+        let style_control = plain_select_slot(
+            styled_plain_select(&self.sql_format_style_select, &tokens)
+                .id("set-sql-format-style")
+                .accessibility_label(SettingsMsg::GeneralSqlFormatStyleLabel.get(locale)),
+        );
+        let indent_control = plain_select_slot(
+            styled_plain_select(&self.sql_format_indent_select, &tokens)
+                .id("set-sql-format-indent")
+                .accessibility_label(SettingsMsg::GeneralSqlFormatIndentLabel.get(locale)),
+        );
+        let case_control = plain_select_slot(
+            styled_plain_select(&self.sql_format_case_select, &tokens)
+                .id("set-sql-format-case")
+                .accessibility_label(SettingsMsg::GeneralSqlFormatCaseLabel.get(locale)),
+        );
+        let comma_control = plain_select_slot(
+            styled_plain_select(&self.sql_format_comma_select, &tokens)
+                .id("set-sql-format-comma")
+                .accessibility_label(SettingsMsg::GeneralSqlFormatCommaLabel.get(locale)),
+        );
 
         let sql_format_indent_joins_switch = Switch::new("set-sql-format-indent-joins")
             .disabled(sql_format.style == SqlFormatStyle::River)
             .checked(sql_format.indent_joins)
-            .label(SettingsMsg::GeneralSqlFormatIndentJoinsLabel.get(locale))
+            .accessibility_label(SettingsMsg::GeneralSqlFormatIndentJoinsLabel.get(locale))
             .on_change(cx.listener(|this, checked: &bool, _, cx| {
                 let enabled = *checked;
                 this.app_state.update(cx, |s, cx| {
@@ -738,7 +801,7 @@ impl Render for GeneralSettingsPanelView {
         let sql_format_break_cols_switch = Switch::new("set-sql-format-break-cols")
             .disabled(sql_format.style == SqlFormatStyle::Compact)
             .checked(sql_format.break_select_columns)
-            .label(SettingsMsg::GeneralSqlFormatBreakColsLabel.get(locale))
+            .accessibility_label(SettingsMsg::GeneralSqlFormatBreakColsLabel.get(locale))
             .on_change(cx.listener(|this, checked: &bool, _, cx| {
                 let enabled = *checked;
                 this.app_state.update(cx, |s, cx| {
@@ -749,15 +812,13 @@ impl Render for GeneralSettingsPanelView {
             }))
             .into_any_element();
 
-        let reset_sql_format_btn = Button::new("set-sql-format-reset")
-            .outline()
-            .small()
-            .label(SettingsMsg::GeneralResetDefault.get(locale))
-            .disabled(sql_format == SqlFormatOptions::default())
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.app_state.update(cx, |s, cx| s.reset_sql_format(cx));
-            }))
-            .into_any_element();
+        let reset_format = (sql_format != SqlFormatOptions::default()).then(|| {
+            quiet_reset_button("set-sql-format-reset", locale, &tokens)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.app_state.update(cx, |s, cx| s.reset_sql_format(cx));
+                }))
+                .into_any_element()
+        });
 
         let formatted_preview = SqlFormatter::format_with_options(
             SQL_FORMAT_PREVIEW_SAMPLE,
@@ -766,12 +827,11 @@ impl Render for GeneralSettingsPanelView {
         );
         let mut preview_lines = div()
             .w_full()
-            .px(px(SPACE_MD))
-            .py(px(SPACE_SM))
-            .rounded(ThemeTokens::radius_md())
-            .bg(control_well_bg(&tokens))
-            .border_1()
-            .border_color(ThemeTokens::color(tokens.border_subtle))
+            .pl(px(SPACE_MD))
+            .pr(px(SPACE_XL))
+            .py(px(SPACE_LG))
+            .rounded(ThemeTokens::radius_panel())
+            .bg(ThemeTokens::color(tokens.surface_subtle))
             .font_family(active_mono_family)
             .text_size(active_mono_size)
             .flex()
@@ -809,150 +869,74 @@ impl Render for GeneralSettingsPanelView {
         }
 
         div()
-            .id("settings-general-scroll")
+            .id("settings-sql-format-scroll")
             .size_full()
             .min_h_0()
             .overflow_y_scrollbar()
             .child(
                 centered_content()
-                    .child(
-                        settings_card(&tokens)
-                            .gap(px(SPACE_SM))
-                            .child(group_header(
-                                SettingsMsg::GeneralLangAndQuery.get(locale),
-                                None,
-                                None,
-                                &tokens,
-                            ))
+                    .gap(px(SPACE_2XL))
+                    .child(settings_group(
+                        SettingsMsg::GeneralSqlFormatGroup.get(locale),
+                        reset_format,
+                        settings_list(&tokens)
                             .child(setting_row(
-                                SettingsMsg::GeneralLanguageLabel.get(locale),
-                                Some(SettingsMsg::GeneralLanguageSubtitle.get(locale).into()),
-                                lang_control,
+                                SettingsMsg::GeneralSqlFormatStyleLabel.get(locale),
+                                None,
+                                style_control,
                                 false,
                                 &tokens,
                             ))
                             .child(setting_row(
-                                SettingsMsg::GeneralPageSizeLabel.get(locale),
-                                Some(SettingsMsg::GeneralPageSizeSubtitle.get(locale).into()),
-                                sql_page_size_control,
+                                SettingsMsg::GeneralSqlFormatIndentLabel.get(locale),
+                                None,
+                                indent_control,
+                                false,
+                                &tokens,
+                            ))
+                            .child(setting_row(
+                                SettingsMsg::GeneralSqlFormatCaseLabel.get(locale),
+                                None,
+                                case_control,
+                                false,
+                                &tokens,
+                            ))
+                            .child(setting_row(
+                                SettingsMsg::GeneralSqlFormatCommaLabel.get(locale),
+                                None,
+                                comma_control,
+                                false,
+                                &tokens,
+                            ))
+                            .child(setting_row(
+                                SettingsMsg::GeneralSqlFormatIndentJoinsLabel.get(locale),
+                                None,
+                                sql_format_indent_joins_switch,
+                                false,
+                                &tokens,
+                            ))
+                            .child(setting_row(
+                                SettingsMsg::GeneralSqlFormatBreakColsLabel.get(locale),
+                                None,
+                                sql_format_break_cols_switch,
                                 true,
                                 &tokens,
                             )),
-                    )
-                    .child(
-                        settings_card(&tokens)
-                            .gap(px(SPACE_MD))
-                            .child(group_header(
-                                SettingsMsg::GeneralSqlFormatGroup.get(locale),
-                                Some(SettingsMsg::GeneralSqlFormatGroupSub.get(locale).into()),
-                                Some(reset_sql_format_btn),
-                                &tokens,
-                            ))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(SPACE_LG))
-                                    .child(fmt_field(
-                                        SettingsMsg::GeneralSqlFormatStyleLabel.get(locale),
-                                        sql_format_style_control,
-                                    ))
-                                    .child(fmt_field(
-                                        SettingsMsg::GeneralSqlFormatIndentLabel.get(locale),
-                                        sql_format_indent_control,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(SPACE_LG))
-                                    .child(fmt_field(
-                                        SettingsMsg::GeneralSqlFormatCaseLabel.get(locale),
-                                        sql_format_case_control,
-                                    ))
-                                    .child(fmt_field(
-                                        SettingsMsg::GeneralSqlFormatCommaLabel.get(locale),
-                                        sql_format_comma_control,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(SPACE_LG))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(sql_format_indent_joins_switch),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(sql_format_break_cols_switch),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(SPACE_XS))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_SM))
-                                            .text_color(ThemeTokens::color(tokens.text_muted))
-                                            .child(
-                                                SettingsMsg::GeneralSqlFormatPreviewLabel
-                                                    .get(locale),
-                                            ),
-                                    )
-                                    .child(preview_lines),
-                            ),
-                    )
-                    .child(
-                        settings_card(&tokens)
-                            .gap(px(SPACE_SM))
-                            .child(group_header(
-                                SettingsMsg::GeneralLocalAndExport.get(locale),
-                                None,
-                                None,
-                                &tokens,
-                            ))
-                            .child(setting_row(
-                                SettingsMsg::GeneralExportDirLabel.get(locale),
-                                Some(export_dir_str.into()),
-                                export_controls,
-                                false,
-                                &tokens,
-                            ))
-                            .child(setting_row(
-                                SettingsMsg::GeneralWorkspaceDirLabel.get(locale),
-                                Some(SettingsMsg::GeneralWorkspaceDirSubtitle.get(locale).into()),
-                                local_tools_controls,
-                                false,
-                                &tokens,
-                            ))
-                            .child(setting_row(
-                                SettingsMsg::GeneralCliLabel.get(locale),
-                                Some(SettingsMsg::GeneralCliSubtitle.get(locale).into()),
-                                cli_control,
-                                true,
-                                &tokens,
-                            )),
-                    ),
+                        &tokens,
+                    ))
+                    .child(settings_group(
+                        SettingsMsg::GeneralSqlFormatPreviewLabel.get(locale),
+                        None,
+                        preview_lines,
+                        &tokens,
+                    )),
             )
             .into_any_element()
     }
 }
 
 // ---------------------------------------------------------------------------
-// 2. Appearance Settings (`SettingsSection::Appearance`)
+// 3. Appearance Settings (`SettingsSection::Appearance`)
 // ---------------------------------------------------------------------------
 
 fn build_font_family_items(
@@ -1409,17 +1393,11 @@ impl Render for AppearanceSettingsPanelView {
         let active_mono_family = cx.theme().mono_font_family.clone();
         let active_mono_size = cx.theme().mono_font_size;
 
-        let theme_section = div()
+        let theme_controls = div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(SPACE_MD))
-            .child(group_header(
-                SettingsMsg::AppearanceThemeTitle.get(locale),
-                Some(SettingsMsg::AppearanceThemeSubtitle.get(locale).into()),
-                None,
-                &tokens,
-            ))
+            .gap(px(SPACE_LG))
             .child(
                 div()
                     .w_full()
@@ -1456,7 +1434,7 @@ impl Render for AppearanceSettingsPanelView {
                     ),
             )
             .child(
-                settings_card(&tokens).child(setting_row(
+                settings_list(&tokens).child(setting_row(
                     SettingsMsg::AppearanceFollowSystemTitle.get(locale),
                     Some(
                         SettingsMsg::AppearanceFollowSystemSubtitle
@@ -1495,7 +1473,7 @@ impl Render for AppearanceSettingsPanelView {
             .child(mono_code_badge(format!("{width_rounded} px"), &tokens))
             .child(
                 Button::new("settings-reset-sidebar-width")
-                    .outline()
+                    .secondary()
                     .small()
                     .label(SettingsMsg::AppearanceResetSidebarWidth.get(locale))
                     .disabled((explorer_width - 252.0).abs() < 1.0)
@@ -1506,30 +1484,25 @@ impl Render for AppearanceSettingsPanelView {
             )
             .into_any_element();
 
-        let font_picker = div()
-            .w(px(220.0))
-            .child(
-                styled_form_select(&self.font_family_select, &tokens, false)
-                    .id("settings-editor-font-family")
-                    .search_placeholder(SettingsMsg::AppearanceFontSearchPlaceholder.get(locale)),
-            )
-            .into_any_element();
+        let font_picker = plain_select_slot(
+            styled_plain_select(&self.font_family_select, &tokens)
+                .id("settings-editor-font-family")
+                .accessibility_label(SettingsMsg::AppearanceFontFamilyLabel.get(locale))
+                .search_placeholder(SettingsMsg::AppearanceFontSearchPlaceholder.get(locale)),
+        );
 
-        let size_control = div()
-            .w(px(220.0))
-            .child(
-                styled_form_select(&self.font_size_select, &tokens, false)
-                    .id("settings-font-size-select")
-                    .accessibility_label(SettingsMsg::AppearanceFontSizeLabel.get(locale)),
-            )
-            .into_any_element();
+        let size_control = plain_select_slot(
+            styled_plain_select(&self.font_size_select, &tokens)
+                .id("settings-font-size-select")
+                .accessibility_label(SettingsMsg::AppearanceFontSizeLabel.get(locale)),
+        );
 
         let font_preview = div()
             .w_full()
-            .px(px(SPACE_MD))
-            .py(px(SPACE_SM))
-            .rounded(ThemeTokens::radius_md())
-            .bg(control_well_bg(&tokens))
+            .px(px(SPACE_XL))
+            .py(px(SPACE_LG))
+            .rounded(ThemeTokens::radius_panel())
+            .bg(ThemeTokens::color(tokens.surface_subtle))
             .font_family(active_mono_family)
             .text_size(active_mono_size)
             .text_color(ThemeTokens::color(tokens.text))
@@ -1544,16 +1517,17 @@ impl Render for AppearanceSettingsPanelView {
             .overflow_y_scrollbar()
             .child(
                 centered_content()
-                    .child(theme_section)
-                    .child(
-                        settings_card(&tokens)
-                            .gap(px(SPACE_SM))
-                            .child(group_header(
-                                SettingsMsg::AppearanceSidebarGroup.get(locale),
-                                None,
-                                None,
-                                &tokens,
-                            ))
+                    .gap(px(SPACE_2XL))
+                    .child(settings_group(
+                        SettingsMsg::AppearanceThemeTitle.get(locale),
+                        None,
+                        theme_controls,
+                        &tokens,
+                    ))
+                    .child(settings_group(
+                        SettingsMsg::AppearanceSidebarGroup.get(locale),
+                        None,
+                        settings_list(&tokens)
                             .child(setting_row(
                                 SettingsMsg::AppearanceSidebarDefaultOpen.get(locale),
                                 Some(
@@ -1572,16 +1546,12 @@ impl Render for AppearanceSettingsPanelView {
                                 true,
                                 &tokens,
                             )),
-                    )
-                    .child(
-                        settings_card(&tokens)
-                            .gap(px(SPACE_SM))
-                            .child(group_header(
-                                SettingsMsg::AppearanceFontGroup.get(locale),
-                                Some(SettingsMsg::AppearanceFontGroupSub.get(locale).into()),
-                                None,
-                                &tokens,
-                            ))
+                        &tokens,
+                    ))
+                    .child(settings_group(
+                        SettingsMsg::AppearanceFontGroup.get(locale),
+                        None,
+                        settings_list(&tokens)
                             .child(setting_row(
                                 SettingsMsg::AppearanceFontFamilyLabel.get(locale),
                                 Some(SettingsMsg::AppearanceFontFamilySub.get(locale).into()),
@@ -1591,33 +1561,26 @@ impl Render for AppearanceSettingsPanelView {
                             ))
                             .child(setting_row(
                                 SettingsMsg::AppearanceFontSizeLabel.get(locale),
-                                Some(SettingsMsg::AppearanceFontSizeSub.get(locale).into()),
+                                None,
                                 size_control,
-                                false,
+                                true,
                                 &tokens,
-                            ))
-                            .child(
-                                div()
-                                    .pt(px(SPACE_XS))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(SPACE_XS))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_SM))
-                                            .text_color(ThemeTokens::color(tokens.text_muted))
-                                            .child(SettingsMsg::AppearanceLivePreview.get(locale)),
-                                    )
-                                    .child(font_preview),
-                            ),
-                    ),
+                            )),
+                        &tokens,
+                    ))
+                    .child(settings_group(
+                        SettingsMsg::AppearanceLivePreview.get(locale),
+                        None,
+                        font_preview,
+                        &tokens,
+                    )),
             )
             .into_any_element()
     }
 }
 
 // ---------------------------------------------------------------------------
-// 3. Shortcuts Settings (`SettingsSection::Shortcuts`)
+// 4. Shortcuts Settings (`SettingsSection::Shortcuts`)
 // ---------------------------------------------------------------------------
 
 const SHORTCUT_RECORDING_OVERLAY_KEY: &str = "settings-shortcut-recording";
@@ -1782,9 +1745,8 @@ impl Render for ShortcutsSettingsPanelView {
                     })
                     .child(
                         Button::new("settings-shortcuts-reset-all")
-                            .outline()
+                            .secondary()
                             .small()
-                            .icon(IconName::Undo2)
                             .label(SettingsMsg::ShortcutsResetAll.get(locale))
                             .disabled(custom_count == 0)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1828,9 +1790,8 @@ impl Render for ShortcutsSettingsPanelView {
                 continue;
             }
             let total = items.len();
-            let card = settings_card(&tokens)
-                .gap(px(SPACE_XS))
-                .child(group_header(cat_label, None, None, &tokens))
+            let list = settings_list(&tokens)
+                .px(px(SPACE_MD))
                 .children(items.into_iter().enumerate().map(|(ix, desc)| {
                     let is_last = ix + 1 == total;
                     let is_recording = recording_id == Some(desc.id);
@@ -1839,11 +1800,6 @@ impl Render for ShortcutsSettingsPanelView {
                     let is_customized = custom_shortcuts.contains_key(desc.id);
                     let desc_id = desc.id;
                     let desc_label = desc.label_for(locale);
-                    let hover_bg = if tokens.mode.is_dark() {
-                        ThemeTokens::color(tokens.surface_hover)
-                    } else {
-                        ThemeTokens::color(tokens.surface_raised)
-                    };
 
                     let mut right = div()
                         .flex()
@@ -1924,10 +1880,9 @@ impl Render for ShortcutsSettingsPanelView {
                     div()
                         .id(SharedString::from(format!("sc-row-{desc_id}")))
                         .w_full()
-                        .min_h(px(ROW_LIST))
-                        .px(px(SPACE_SM))
+                        .min_h(px(ROW_SETTING))
+                        .px(px(SPACE_MD))
                         .py(px(SPACE_XS))
-                        .rounded(ThemeTokens::radius_md())
                         .when(is_recording, |d| {
                             d.bg(ThemeTokens::color_alpha(
                                 tokens.primary,
@@ -1936,9 +1891,8 @@ impl Render for ShortcutsSettingsPanelView {
                         })
                         .when(!is_last, |d| {
                             d.border_b_1()
-                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .border_color(ThemeTokens::color(tokens.border))
                         })
-                        .hover(move |s| if is_recording { s } else { s.bg(hover_bg) })
                         .flex()
                         .items_center()
                         .justify_between()
@@ -1967,7 +1921,7 @@ impl Render for ShortcutsSettingsPanelView {
                         )
                         .child(right)
                 }));
-            cards.push(card.into_any_element());
+            cards.push(settings_group(cat_label, None, list, &tokens).into_any_element());
         }
 
         div()
@@ -1981,6 +1935,7 @@ impl Render for ShortcutsSettingsPanelView {
             .overflow_y_scrollbar()
             .child(
                 centered_content()
+                    .gap(px(SPACE_2XL))
                     .child(toolbar)
                     .when_some(self.feedback.clone(), |d, (ok, msg)| {
                         d.child(inline_feedback_banner(ok, msg, &tokens))
@@ -2000,7 +1955,7 @@ impl Render for ShortcutsSettingsPanelView {
 }
 
 // ---------------------------------------------------------------------------
-// 4. About Settings (`SettingsSection::About`)
+// 5. About Settings (`SettingsSection::About`)
 // ---------------------------------------------------------------------------
 
 pub struct AboutSettingsPanelView {
@@ -2026,7 +1981,7 @@ impl Render for AboutSettingsPanelView {
         };
         let platform_tag = format!("{} · {}", std::env::consts::OS, std::env::consts::ARCH);
 
-        let brand_hero = settings_card(&tokens).child(
+        let brand_hero = settings_list(&tokens).py(px(SPACE_XL)).child(
             div()
                 .w_full()
                 .flex()
@@ -2083,9 +2038,8 @@ impl Render for AboutSettingsPanelView {
             .into_any_element();
 
         let check_update_btn = Button::new("settings-check-updates")
-            .outline()
+            .secondary()
             .small()
-            .icon(IconName::RefreshCw)
             .label(SettingsMsg::AboutCheckUpdatesBtn.get(locale))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.app_state
@@ -2107,13 +2061,12 @@ impl Render for AboutSettingsPanelView {
             div()
                 .id(id)
                 .w_full()
-                .min_h(px(ROW_LIST))
-                .px(px(SPACE_SM))
-                .py(px(SPACE_SM))
-                .rounded(ThemeTokens::radius_md())
+                .min_h(px(ROW_SETTING_TWO_LINE))
+                .px(px(SPACE_MD))
+                .py(px(SPACE_XS))
                 .when(!is_last, |d| {
                     d.border_b_1()
-                        .border_color(ThemeTokens::color(tokens.border_subtle))
+                        .border_color(ThemeTokens::color(tokens.border))
                 })
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
@@ -2140,11 +2093,9 @@ impl Render for AboutSettingsPanelView {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(SPACE_2XS))
                                 .child(
                                     div()
                                         .text_size(px(FONT_MD))
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(ThemeTokens::color(tokens.text))
                                         .child(title),
                                 )
@@ -2171,16 +2122,13 @@ impl Render for AboutSettingsPanelView {
             .overflow_y_scrollbar()
             .child(
                 centered_content()
+                    .gap(px(SPACE_2XL))
                     .child(brand_hero)
-                    .child(
-                        settings_card(&tokens)
-                            .gap(px(SPACE_SM))
-                            .child(group_header(
-                                SettingsMsg::AboutUpdatesGroup.get(locale),
-                                Some(SettingsMsg::AboutUpdatesGroupSub.get(locale).into()),
-                                None,
-                                &tokens,
-                            ))
+                    .child(section_group(
+                        SettingsMsg::AboutUpdatesGroup.get(locale),
+                        Some(SettingsMsg::AboutUpdatesGroupSub.get(locale).into()),
+                        None,
+                        settings_list(&tokens)
                             .child(setting_row(
                                 SettingsMsg::AboutAutoCheckLabel.get(locale),
                                 Some(SettingsMsg::AboutAutoCheckSub.get(locale).into()),
@@ -2195,16 +2143,13 @@ impl Render for AboutSettingsPanelView {
                                 true,
                                 &tokens,
                             )),
-                    )
-                    .child(
-                        settings_card(&tokens)
-                            .gap(px(SPACE_XS))
-                            .child(group_header(
-                                SettingsMsg::AboutLinksGroup.get(locale),
-                                None,
-                                None,
-                                &tokens,
-                            ))
+                        &tokens,
+                    ))
+                    .child(settings_group(
+                        SettingsMsg::AboutLinksGroup.get(locale),
+                        None,
+                        settings_list(&tokens)
+                            .px(px(SPACE_MD))
                             .child(link_row(
                                 "about-link-changelog",
                                 IconName::FileText,
@@ -2229,7 +2174,8 @@ impl Render for AboutSettingsPanelView {
                                 URL_LICENSE,
                                 true,
                             )),
-                    ),
+                        &tokens,
+                    )),
             )
             .into_any_element()
     }
@@ -2362,5 +2308,47 @@ mod tests {
         assert_eq!(nearest_editor_font_size(12.0), 13);
         assert_eq!(nearest_editor_font_size(14.2), 14);
         assert_eq!(nearest_editor_font_size(15.8), 16);
+    }
+
+    #[test]
+    fn sql_format_select_items_cover_all_options_trilingually_and_preview_reflects_style() {
+        for &loc in Locale::ALL {
+            let styles = build_sql_format_style_items(loc);
+            assert_eq!(styles.len(), SqlFormatStyle::ALL.len());
+            let indents = build_sql_format_indent_items(loc);
+            assert_eq!(indents.len(), SqlIndentStyle::ALL.len());
+            let cases = build_sql_format_case_items(loc);
+            assert_eq!(cases.len(), SqlKeywordCase::ALL.len());
+            let commas = build_sql_format_comma_items(loc);
+            assert_eq!(commas.len(), SqlCommaPosition::ALL.len());
+            if loc == Locale::En {
+                for lbl in styles
+                    .iter()
+                    .map(|i| i.label.as_ref())
+                    .chain(indents.iter().map(|i| i.label.as_ref()))
+                    .chain(cases.iter().map(|i| i.label.as_ref()))
+                    .chain(commas.iter().map(|i| i.label.as_ref()))
+                {
+                    assert!(!lbl.is_empty());
+                    assert!(!contains_cjk(lbl), "EN sql format item has CJK: {lbl}");
+                }
+            }
+        }
+
+        let standard = SqlFormatter::format_with_options(
+            SQL_FORMAT_PREVIEW_SAMPLE,
+            DbType::PostgreSql,
+            &SqlFormatOptions::default(),
+        );
+        let compact = SqlFormatter::format_with_options(
+            SQL_FORMAT_PREVIEW_SAMPLE,
+            DbType::PostgreSql,
+            &SqlFormatOptions {
+                style: SqlFormatStyle::Compact,
+                ..SqlFormatOptions::default()
+            },
+        );
+        assert_ne!(standard, compact);
+        assert!(standard.lines().count() > compact.lines().count());
     }
 }

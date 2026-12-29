@@ -15,6 +15,7 @@ zql_core::define_messages! {
         SettingsTitle => ("系统设置", "系統設定", "Settings"),
         SettingsGeneral => ("通用", "一般", "General"),
         SettingsAppearance => ("外观", "外觀", "Appearance"),
+        SettingsSqlFormat => ("格式化", "格式化", "Formatting"),
         SettingsMcp => ("MCP Server", "MCP Server", "MCP Server"),
         SettingsConfigArchive => ("配置与归档", "設定與封存", "Config & Archive"),
         SettingsShortcuts => ("快捷键", "快捷鍵", "Shortcuts"),
@@ -29,6 +30,11 @@ zql_core::define_messages! {
             "淺色與深色主題、側邊欄版面與編輯器等寬字體",
             "Light & dark themes, sidebar layout, and editor monospace font"
         ),
+        SettingsSqlFormatSubtitle => (
+            "SQL 编辑器「格式化」的排版风格与缩进规则",
+            "SQL 編輯器「格式化」的排版風格與縮排規則",
+            "Layout style and indentation rules used by Format SQL"
+        ),
         SettingsMcpSubtitle => (
             "配置嵌入式 Streamable HTTP MCP 服务、Agent 密钥与本机客户端一键接入",
             "設定內嵌 Streamable HTTP MCP 服務、Agent 金鑰與本機用戶端一鍵接入",
@@ -40,9 +46,9 @@ zql_core::define_messages! {
             "Export or import encrypted database connections and MCP authorization archives"
         ),
         SettingsShortcutsSubtitle => (
-            "查看并自定义全部工作台与编辑器快捷键（修改即时生效）",
-            "檢視並自訂全部工作台與編輯器快捷鍵（修改即時生效）",
-            "View and customize workbench and editor shortcuts (changes apply immediately)"
+            "查看并自定义全部工作台与编辑器快捷键",
+            "檢視並自訂全部工作台與編輯器快捷鍵",
+            "View and customize workbench and editor shortcuts"
         ),
         SettingsAboutSubtitle => (
             "版本信息、软件更新与开源项目链接",

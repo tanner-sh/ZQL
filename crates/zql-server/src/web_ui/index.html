@@ -8,20 +8,20 @@
 /* Palette, radii and control heights mirror crates/zql-ui-shell/src/theme.rs (ThemeTokens). */
 :root {
   color-scheme: light;
-  --app-bg: #dfe4ee;
-  --surface: #fbfcfe;
+  --app-bg: #e3e4e7;
+  --surface: #fcfcfd;
   --surface-raised: #ffffff;
-  --surface-subtle: #f2f5fa;
-  --surface-inset: #e7ecf5;
-  --surface-hover: #ecf0f8;
-  --surface-active: #e2e8f4;
-  --stripe: #f4f7fc;
-  --border: #dce2ee;
-  --border-strong: #c5cfdf;
-  --border-subtle: #e8edf6;
-  --text: #141821;
-  --text-secondary: #434c5e;
-  --muted: #5e697d;
+  --surface-subtle: #f4f4f5;
+  --surface-inset: #ebebed;
+  --surface-hover: #eeeef0;
+  --surface-active: #e6e6e9;
+  --stripe: #f8f8f9;
+  --border: #e0e0e4;
+  --border-strong: #cacbd1;
+  --border-subtle: #ebebee;
+  --text: #18191c;
+  --text-secondary: #484b53;
+  --muted: #5f636b;
   --accent: #1f5eff;
   --accent-hover: #184bd6;
   --on-accent: #ffffff;
@@ -31,25 +31,25 @@
   --warn: #a34806;
   --test: #03669c;
   --readonly: #5b3ce6;
-  --panel-shadow: 0 0 0 1px rgba(20, 24, 33, 0.05), 0 1px 3px rgba(5, 8, 17, 0.05);
+  --panel-shadow: 0 0 0 1px rgba(24, 25, 28, 0.05), 0 1px 3px rgba(8, 9, 10, 0.05);
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 [data-theme="dark"] {
   color-scheme: dark;
-  --app-bg: #0c0e13;
-  --surface: #151821;
-  --surface-raised: #1d2230;
-  --surface-subtle: #1a1e29;
-  --surface-inset: #10131a;
-  --surface-hover: #222736;
-  --surface-active: #293042;
-  --stripe: #181c26;
-  --border: #262c3a;
-  --border-strong: #384156;
-  --border-subtle: #1e2330;
-  --text: #e8edf5;
-  --text-secondary: #a9b3c6;
-  --muted: #7e8a9f;
+  --app-bg: #0e0f11;
+  --surface: #17181b;
+  --surface-raised: #232428;
+  --surface-subtle: #1d1e21;
+  --surface-inset: #111214;
+  --surface-hover: #26272b;
+  --surface-active: #2f3035;
+  --stripe: #1a1b1e;
+  --border: #2a2b30;
+  --border-strong: #42434a;
+  --border-subtle: #222327;
+  --text: #ececee;
+  --text-secondary: #b1b3ba;
+  --muted: #8a8d96;
   --accent: #5c9dff;
   --accent-hover: #75adff;
   --on-accent: #080d1a;
@@ -59,7 +59,7 @@
   --warn: #f5a623;
   --test: #38bdf8;
   --readonly: #a78bfa;
-  --panel-shadow: 0 0 0 1px rgba(255, 255, 255, 0.05), 0 1px 3px rgba(5, 8, 17, 0.36);
+  --panel-shadow: 0 0 0 1px rgba(255, 255, 255, 0.05), 0 1px 3px rgba(8, 9, 10, 0.36);
 }
 * { box-sizing: border-box; }
 body {
@@ -77,22 +77,19 @@ header { height: 44px; padding: 0 12px; display: flex; align-items: center; just
 .badge.ro { color: var(--readonly); background: color-mix(in srgb, var(--readonly) 12%, transparent); }
 .layout { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 6px; height: calc(100vh - 44px); padding: 0 6px 6px; }
 nav, main { background: var(--surface); border-radius: 10px; box-shadow: var(--panel-shadow); overflow-y: auto; }
-nav { padding: 8px 6px; display: flex; flex-direction: column; gap: 2px; }
+nav { padding: 12px 8px; display: flex; flex-direction: column; gap: 2px; }
 nav button {
   position: relative; flex-shrink: 0; min-height: 32px; padding: 0 12px; text-align: left; cursor: pointer;
-  background: transparent; color: var(--text-secondary); border: 0; border-radius: 6px; font: inherit;
+  background: transparent; color: var(--text); border: 0; border-radius: 6px; font: inherit;
 }
 nav button:hover { background: var(--surface-hover); }
-nav button.active { background: var(--selection); color: var(--text); font-weight: 500; }
-nav button.active::before {
-  content: ""; position: absolute; left: 1px; top: 6px; bottom: 6px; width: 2px; border-radius: 1px; background: var(--accent);
-}
-main { padding: 16px; }
+nav button.active { background: var(--surface-active); color: var(--text); }
+main { padding: 16px 20px; }
 .panel { display: none; }
 .panel.active { display: block; }
 h2 { margin: 0 0 16px; font-size: 18px; font-weight: 600; line-height: 1.3; }
-h3 { margin: 24px 0 8px; font-size: 15px; font-weight: 600; }
-.card h3:first-child { margin-top: 0; }
+h3 { margin: 24px 0 8px; font-size: 13px; font-weight: 400; color: var(--muted); }
+.card h3:first-child { margin-top: 0; font-size: 14px; font-weight: 500; color: var(--text); }
 .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-end; margin-bottom: 12px; }
 .row:last-child { margin-bottom: 0; }
 header .row { align-items: center; flex-wrap: nowrap; margin: 0; }
@@ -117,9 +114,10 @@ textarea { display: block; width: 100%; height: auto; min-height: 140px; padding
 .compact-select { height: 28px; font-size: 13px; }
 button.btn {
   height: 32px; padding: 0 12px; font: inherit; white-space: nowrap; cursor: pointer; color: var(--text);
-  background: var(--surface-raised); border: 1px solid var(--border-strong); border-radius: 6px;
+  background: var(--surface-active); border: 1px solid transparent; border-radius: 6px;
 }
-button.btn:hover { background: var(--surface-hover); }
+button.btn:hover { background: color-mix(in srgb, var(--text) 5%, var(--surface-active)); }
+button.btn:active { background: color-mix(in srgb, var(--text) 10%, var(--surface-active)); }
 button.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 button.btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
 button.btn.danger { color: var(--danger); }
@@ -139,10 +137,10 @@ th.num { font-family: inherit; }
 .hint { margin: 8px 0; font-size: 13px; color: var(--muted); }
 pre {
   margin: 12px 0 0; padding: 12px; overflow: auto; max-height: 420px; font-family: var(--mono); font-size: 13px;
-  background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface-subtle); border: 0; border-radius: 10px;
 }
 code { font-family: var(--mono); }
-.card { padding: 16px; margin-bottom: 16px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 8px; }
+.card { padding: 16px; margin-bottom: 16px; background: var(--surface-subtle); border: 0; border-radius: 10px; }
 .login-wrap { max-width: 380px; margin: 12vh auto; padding: 24px; background: var(--surface); border: 0; border-radius: 10px; box-shadow: var(--panel-shadow); }
 .msg { padding: 8px 12px; border-radius: 6px; margin-bottom: 12px; font-size: 13px; }
 .msg.err { color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); }

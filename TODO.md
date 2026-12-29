@@ -14,7 +14,7 @@
 
 ## 待验证
 
-- [ ] **多语言（`zh-CN` / `zh-TW` / `en`）跨平台桌面与专有驱动真机实测**。全仓 12-crate 三语基础设施（`zql-core::i18n`、三语偏好与 `sys-locale` 探测、审计链语言无关化、`zql-ops` 零 `unsafe` `ScopedLocaleFuture`、`zql-server` 请求级 Locale 中间件与嵌入式 Web 控制台、MCP 契约、`zql-cli` / `zql-web` `--lang`、全部桌面工作区与系统设置 32px 语言下拉、原生菜单/托盘热刷新、`FontFallbacks`）、外置 `native-agent` / `jdbc-agent` 与 macOS 打包本地化均已落地并具备单元/并发隔离/全仓裸中文守卫测试；尚待补齐以下未覆盖实机边界：
+- [ ] **多语言（`zh-CN` / `zh-TW` / `en`）跨平台桌面与专有驱动真机实测**。全仓 12-crate 三语基础设施（`zql-core::i18n`、三语偏好与 `sys-locale` 探测、审计链语言无关化、`zql-ops` 零 `unsafe` `ScopedLocaleFuture`、`zql-server` 请求级 Locale 中间件与嵌入式 Web 控制台、MCP 契约、`zql-cli` / `zql-web` `--lang`、全部桌面工作区与系统设置语言下拉、原生菜单/托盘热刷新、`FontFallbacks`）、外置 `native-agent` / `jdbc-agent` 与 macOS 打包本地化均已落地并具备单元/并发隔离/全仓裸中文守卫测试；尚待补齐以下未覆盖实机边界：
   1. **Windows / Linux 真机桌面**：实测 `sys-locale` 探测、系统托盘热刷新、Windows `FontFallbacks`（微软正黑体/微软雅黑）与 Linux Fontconfig 简/繁中字形一致性，以及 3 语种 × 宽/窄窗 × 浅/深双主题视觉回归；
   2. **真实专有驱动库运行态**：在目标环境加载真实 Oracle Instant Client（`libclntsh`）与达梦 DPI（`libdmdpi`）动态库，实测 `agents/native-agent`（`--features oci` / `dpi`）的三语诊断与会话复用；
   3. **嵌入式 Web 控制台真实浏览器兼容性**：在主流桌面浏览器（Safari / Chrome / Firefox）核对三语切换、`localStorage` 持久化与长文案排版。[验证矩阵](docs/agents/verification.md#多语言专项验证矩阵)

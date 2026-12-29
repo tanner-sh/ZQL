@@ -407,6 +407,7 @@ pub enum SettingsSection {
     #[default]
     General,
     Appearance,
+    SqlFormat,
     Mcp,
     ConfigArchive,
     Shortcuts,
@@ -414,9 +415,10 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::General,
         Self::Appearance,
+        Self::SqlFormat,
         Self::Mcp,
         Self::ConfigArchive,
         Self::Shortcuts,
@@ -427,6 +429,7 @@ impl SettingsSection {
         match self {
             Self::General => ShellMsg::SettingsGeneral.get(locale),
             Self::Appearance => ShellMsg::SettingsAppearance.get(locale),
+            Self::SqlFormat => ShellMsg::SettingsSqlFormat.get(locale),
             Self::Mcp => ShellMsg::SettingsMcp.get(locale),
             Self::ConfigArchive => ShellMsg::SettingsConfigArchive.get(locale),
             Self::Shortcuts => ShellMsg::SettingsShortcuts.get(locale),
@@ -442,6 +445,7 @@ impl SettingsSection {
         match self {
             Self::General => ShellMsg::SettingsGeneralSubtitle.get(locale),
             Self::Appearance => ShellMsg::SettingsAppearanceSubtitle.get(locale),
+            Self::SqlFormat => ShellMsg::SettingsSqlFormatSubtitle.get(locale),
             Self::Mcp => ShellMsg::SettingsMcpSubtitle.get(locale),
             Self::ConfigArchive => ShellMsg::SettingsConfigArchiveSubtitle.get(locale),
             Self::Shortcuts => ShellMsg::SettingsShortcutsSubtitle.get(locale),

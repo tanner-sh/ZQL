@@ -225,7 +225,7 @@ pub fn staging_badge(tokens: &ThemeTokens) -> Div {
         .child("STAGING")
 }
 
-/// Environment tag (`PROD` danger badge, `TEST` cyan-blue badge, `DEV` cool-slate online badge).
+/// Environment tag (`PROD` danger badge, `TEST` cyan-blue badge, `DEV` neutral gray online badge).
 pub fn env_badge(env: Environment, tokens: &ThemeTokens) -> Div {
     match env {
         Environment::Prod => {
@@ -336,7 +336,7 @@ pub fn object_type_badge(
     tinted_badge(label, tokens.object_accent(kind), tokens)
 }
 
-/// Borderless Winc keycap (`⌘K`, `⌘↵`, `Esc`): cool-slate `kbd_bg` fill, 4px corners, system UI font
+/// Borderless Winc keycap (`⌘K`, `⌘↵`, `Esc`): neutral gray `kbd_bg` fill, 4px corners, system UI font
 /// so macOS modifier glyphs (`⌘`, `⇧`, `⌥`, `↵`) and Latin letters share identical optical baseline
 /// (strictly borderless per `docs/agents/gpui.md`).
 pub fn kbd_chip(label: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {

@@ -157,25 +157,16 @@ zql_core::define_messages! {
         DrawerOpenConnections => ("打开连接管理", "開啟連線管理", "Open Connections"),
 
         // General settings
-        GeneralLangAndQuery => ("语言与查询", "語言與查詢", "Language & Query"),
+        GeneralLanguageGroup => ("语言", "語言", "Language"),
         GeneralLanguageLabel => ("界面语言", "介面語言", "Interface Language"),
-        GeneralLanguageSubtitle => (
-            "即时生效，切换后无需重启应用。",
-            "即時生效，切換後無需重新啟動應用程式。",
-            "Takes effect immediately without restarting."
-        ),
-        GeneralPageSizeLabel => ("默认查询每页行数", "預設查詢每頁筆數", "Default Query Page Size"),
+        GeneralQueryGroup => ("查询", "查詢", "Query"),
+        GeneralPageSizeLabel => ("默认每页行数", "預設每頁筆數", "Default Rows per Page"),
         GeneralPageSizeSubtitle => (
-            "新建 SQL 标签页默认每页拉取行数（也可在结果集底栏随时自定义 1~10000 行）",
-            "新建 SQL 分頁預設每頁擷取筆數（亦可在結果集底欄隨時自訂 1~10000 筆）",
-            "Default rows per page for new SQL tabs (customizable 1–10,000 in the result footer)"
+            "用于新建的 SQL 标签页，可在结果底栏单独调整",
+            "用於新建的 SQL 分頁，可在結果底欄個別調整",
+            "For new SQL tabs; adjustable per result in the footer"
         ),
-        GeneralSqlFormatGroup => ("SQL 格式化", "SQL 格式化", "SQL Formatting"),
-        GeneralSqlFormatGroupSub => (
-            "配置 SQL 编辑器「格式化」的排版风格与缩进规则，修改即时生效",
-            "設定 SQL 編輯器「格式化」的排版風格與縮排規則，修改即時生效",
-            "Configure SQL beautifier layout and indentation rules, applied immediately"
-        ),
+        GeneralSqlFormatGroup => ("SQL 风格", "SQL 風格", "SQL Style"),
         GeneralSqlFormatStyleLabel => ("排版风格", "排版風格", "Layout Style"),
         GeneralSqlFormatStyleStandard => (
             "层级缩进 (DataGrip)",
@@ -201,47 +192,48 @@ zql_core::define_messages! {
         GeneralSqlFormatCommaLeading => ("行首逗号 (, a)", "行首逗號 (, a)", "Leading (, a)"),
         GeneralSqlFormatIndentJoinsLabel => ("缩进 JOIN 子句", "縮排 JOIN 子句", "Indent JOIN Clauses"),
         GeneralSqlFormatBreakColsLabel => ("多列字段自动换行", "多欄位自動換行", "Wrap Multi-Column Lists"),
-        GeneralSqlFormatPreviewLabel => ("实时格式化预览", "即時格式化預覽", "Live Format Preview"),
-        GeneralLocalAndExport => ("本地与导出", "本機與匯出", "Local & Export"),
+        GeneralSqlFormatPreviewLabel => ("预览", "預覽", "Preview"),
+        GeneralFilesGroup => ("文件与目录", "檔案與目錄", "Files & Folders"),
         GeneralExportDirLabel => ("默认导出目录", "預設匯出目錄", "Default Export Folder"),
-        GeneralPickDirBtn => ("选择目录…", "選擇目錄…", "Choose Folder…"),
+        GeneralPickDirBtn => ("更改…", "變更…", "Change…"),
         GeneralPickDirPrompt => ("选择默认导出目录", "選擇預設匯出目錄", "Choose Default Export Folder"),
         GeneralResetDefault => ("恢复默认", "恢復預設", "Reset Default"),
-        GeneralWorkspaceDirLabel => ("本地工作目录", "本機工作目錄", "Local Workspace Folders"),
-        GeneralWorkspaceDirSubtitle => (
-            "快速打开元数据库、配置与运行日志所在目录",
-            "快速開啟中繼資料庫、設定與執行日誌所在目錄",
-            "Quickly open metadata database, configuration, and runtime log folders"
+        GeneralDataDirLabel => ("数据目录", "資料目錄", "Data Folder"),
+        GeneralDataDirSubtitle => (
+            "元数据库与配置文件",
+            "中繼資料庫與設定檔",
+            "Metadata database and configuration files"
         ),
-        GeneralDataDirBtn => ("数据目录", "資料目錄", "Data Folder"),
-        GeneralLogsDirBtn => ("日志目录", "日誌目錄", "Logs Folder"),
-        GeneralCopyDataDirTooltip => ("复制数据目录路径", "複製資料目錄路徑", "Copy data folder path"),
-        GeneralCliLabel => ("命令行工具 (zql CLI)", "命令列工具 (zql CLI)", "Command-Line Tool (zql CLI)"),
+        GeneralLogsDirLabel => ("日志目录", "日誌目錄", "Logs Folder"),
+        GeneralOpenDirBtn => ("打开", "開啟", "Open"),
+        GeneralCopyPathBtn => ("复制路径", "複製路徑", "Copy Path"),
+        GeneralCliGroup => ("命令行", "命令列", "Command Line"),
+        GeneralCliLabel => ("zql 命令行工具", "zql 命令列工具", "zql Command-Line Tool"),
         GeneralCliSubtitle => (
-            "将 zql 符号链接到 ~/.local/bin/zql 以便在终端直接调用",
-            "將 zql 符號連結至 ~/.local/bin/zql 以便在終端機直接呼叫",
-            "Symlink zql to ~/.local/bin/zql for direct terminal access"
+            "安装后可在终端直接使用 zql 命令",
+            "安裝後可在終端機直接使用 zql 命令",
+            "Run zql directly from your terminal after installing"
         ),
-        GeneralInstallCliBtn => ("安装 zql CLI", "安裝 zql CLI", "Install zql CLI"),
+        GeneralInstallCliBtn => ("安装", "安裝", "Install"),
+        GeneralInstallCliTooltip => (
+            "将 zql 符号链接到 ~/.local/bin/zql",
+            "將 zql 符號連結至 ~/.local/bin/zql",
+            "Symlinks zql to ~/.local/bin/zql"
+        ),
 
         // Appearance settings
         AppearanceThemeTitle => ("外观主题", "外觀主題", "Appearance Theme"),
-        AppearanceThemeSubtitle => (
-            "点击卡片即时切换并同步编辑器语法高亮",
-            "點擊卡片即時切換並同步編輯器語法醒目提示",
-            "Click a card to switch immediately and sync editor syntax highlighting"
-        ),
         AppearanceLightTitle => ("浅色极简", "淺色極簡", "Light Minimal"),
         AppearanceLightSubtitle => (
-            "冷石板底座 · 清透白浮层",
-            "冷石板底座 · 清透白浮層",
-            "Cool slate base · Crisp white surfaces"
+            "中性灰底座 · 清透白浮层",
+            "中性灰底座 · 清透白浮層",
+            "Neutral gray base · Crisp white surfaces"
         ),
         AppearanceDarkTitle => ("深色精密", "深色精密", "Dark Precision"),
         AppearanceDarkSubtitle => (
-            "深邃钢蓝浮层 · 低眩光对比",
-            "深邃鋼藍浮層 · 低眩光對比",
-            "Deep steel surfaces · Low-glare contrast"
+            "中性深灰浮层 · 低眩光对比",
+            "中性深灰浮層 · 低眩光對比",
+            "Neutral dark surfaces · Low-glare contrast"
         ),
         AppearanceFollowSystemTitle => ("跟随系统", "跟隨系統", "Follow System"),
         AppearanceFollowSystemSubtitle => (
@@ -268,16 +260,11 @@ zql_core::define_messages! {
         ),
         AppearanceResetSidebarWidth => ("重置为 252px", "重設為 252px", "Reset to 252px"),
         AppearanceFontGroup => ("字体", "字體", "Typography"),
-        AppearanceFontGroupSub => (
+        AppearanceFontFamilyLabel => ("字体", "字體", "Font Family"),
+        AppearanceFontFamilySub => (
             "应用于 SQL 编辑器、DDL 预览与命令控制台",
             "套用於 SQL 編輯器、DDL 預覽與命令主控台",
             "Applied to SQL editors, DDL previews, and command consoles"
-        ),
-        AppearanceFontFamilyLabel => ("字体", "字體", "Font Family"),
-        AppearanceFontFamilySub => (
-            "优先列出本机已安装的编程等宽字体",
-            "優先列出本機已安裝的程式設計等寬字體",
-            "Prioritizes coding monospace fonts installed on this machine"
         ),
         AppearanceSystemMono => ("系统默认等宽", "系統預設等寬", "System Monospace"),
         AppearanceFontSearchPlaceholder => (
@@ -286,11 +273,6 @@ zql_core::define_messages! {
             "Filter monospace fonts…"
         ),
         AppearanceFontSizeLabel => ("字号", "字體大小", "Font Size"),
-        AppearanceFontSizeSub => (
-            "修改即时生效并自动保存",
-            "修改即時生效並自動儲存",
-            "Applies immediately and saves automatically"
-        ),
         AppearanceLivePreview => ("实时预览", "即時預覽", "Live Preview"),
 
         // Shortcuts settings
@@ -465,11 +447,12 @@ pub fn format_language_preference_label(
     }
 }
 
+/// Page-size option label; the row title already says "per page".
 pub fn format_rows_per_page(rows: usize, locale: Locale) -> String {
     match locale {
-        Locale::ZhCn => format!("每页 {rows} 行"),
-        Locale::ZhTw => format!("每頁 {rows} 筆"),
-        Locale::En => format!("{rows} {} / page", en_plural(rows, "row", "rows")),
+        Locale::ZhCn => format!("{rows} 行"),
+        Locale::ZhTw => format!("{rows} 筆"),
+        Locale::En => format!("{rows} {}", en_plural(rows, "row", "rows")),
     }
 }
 

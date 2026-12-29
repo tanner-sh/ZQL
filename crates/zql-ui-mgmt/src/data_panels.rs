@@ -362,9 +362,6 @@ impl Render for SchemaDiffPanelView {
                         settings_card(&tokens)
                             .child(
                                 panel_toolbar()
-                                    .pb(px(SPACE_SM))
-                                    .border_b_1()
-                                    .border_color(ThemeTokens::color(tokens.border))
                                     .child(
                                         Checkbox::new("sd-include-drops")
                                             .checked(self.include_drops)
@@ -386,7 +383,7 @@ impl Render for SchemaDiffPanelView {
                                                 let copy_sql = script.clone();
                                                 d.child(
                                                     Button::new("sd-copy-ddl")
-                                                        .outline()
+                                                        .secondary()
                                                         .small()
                                                         .icon(IconName::Copy)
                                                         .label(
@@ -1214,9 +1211,6 @@ impl Render for SchemaSnapshotsPanelView {
                         settings_card(&tokens)
                             .child(
                                 panel_toolbar()
-                                    .pb(px(SPACE_SM))
-                                    .border_b_1()
-                                    .border_color(ThemeTokens::color(tokens.border))
                                     .child(
                                         div()
                                             .flex()
@@ -1287,7 +1281,7 @@ impl Render for SchemaSnapshotsPanelView {
                                             })
                                             .child(
                                                 Button::new("snap-refresh")
-                                                    .outline()
+                                                    .secondary()
                                                     .small()
                                                     .icon(IconName::RefreshCw)
                                                     .label(DataMsg::BtnRefresh.get(locale))
@@ -2106,9 +2100,6 @@ impl Render for DataDiffPanelView {
                     .flex_shrink_0()
                     .child(
                         panel_toolbar()
-                            .pb(px(SPACE_SM))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border))
                             .child(
                                 Checkbox::new("dd-inc-del")
                                     .checked(self.include_delete)
@@ -3200,7 +3191,7 @@ impl Render for SchemaExportPanelView {
                                         ))
                                     .child(
                                         Button::new("se-load-cands")
-                                            .outline()
+                                            .secondary()
                                             .small()
                                             .icon(IconName::RefreshCw)
                                             .label(
@@ -3221,7 +3212,7 @@ impl Render for SchemaExportPanelView {
                                     )
                                     .child(
                                         Button::new("se-backend-search")
-                                            .outline()
+                                            .secondary()
                                             .small()
                                             .icon(IconName::Search)
                                             .label(
@@ -3242,7 +3233,7 @@ impl Render for SchemaExportPanelView {
                                         let script_save = script.clone();
                                         d.child(
                                             Button::new("se-save-file")
-                                                .outline()
+                                                .secondary()
                                                 .small()
                                                 .icon(IconName::Download)
                                                 .label(
@@ -4102,9 +4093,6 @@ impl Render for ScheduledExportsPanelView {
                         settings_card(&tokens)
                             .child(
                                 panel_toolbar()
-                                    .pb(px(SPACE_SM))
-                                    .border_b_1()
-                                    .border_color(ThemeTokens::color(tokens.border))
                                     .child(
                                         div()
                                             .min_w_0()
@@ -4146,7 +4134,7 @@ impl Render for ScheduledExportsPanelView {
                                             })
                                             .child(
                                                 Button::new("sq-cron-preview")
-                                                    .outline()
+                                                    .secondary()
                                                     .small()
                                                     .icon(IconName::Clock)
                                                     .label(
@@ -5387,7 +5375,7 @@ impl Render for DataTransferPanelView {
                         .child(div().flex_1().min_w_0().child(Input::new(&self.src_schema)))
                         .child(
                             Button::new("dt-src-sc-pick")
-                                .outline()
+                                .secondary()
                                 .icon(IconName::ChevronDown)
                                 .tooltip(DataMsg::TransferTooltipPickSourceSchema.get(locale))
                                 .dropdown_menu(move |mut menu: PopupMenu, _, _| {
@@ -5448,7 +5436,7 @@ impl Render for DataTransferPanelView {
                         .child(div().flex_1().min_w_0().child(Input::new(&self.src_table)))
                         .child(
                             Button::new("dt-src-tbl-pick")
-                                .outline()
+                                .secondary()
                                 .label(DataMsg::TransferBtnPickTable.get(locale))
                                 .dropdown_caret(true)
                                 .dropdown_menu(move |mut menu: PopupMenu, _, _| {
@@ -5504,7 +5492,7 @@ impl Render for DataTransferPanelView {
                     .child(div().flex_1().min_w_0().child(Input::new(&self.dst_schema)))
                     .child(
                         Button::new("dt-dst-sc-pick")
-                            .outline()
+                            .secondary()
                             .icon(IconName::ChevronDown)
                             .tooltip(DataMsg::TransferTooltipPickTargetSchema.get(locale))
                             .dropdown_menu(move |mut menu: PopupMenu, _, _| {
@@ -5561,7 +5549,7 @@ impl Render for DataTransferPanelView {
                     .child(div().flex_1().min_w_0().child(Input::new(&self.dst_table)))
                     .child(
                         Button::new("dt-dst-tbl-pick")
-                            .outline()
+                            .secondary()
                             .label(DataMsg::TransferBtnPickTable.get(locale))
                             .dropdown_caret(true)
                             .dropdown_menu(move |mut menu: PopupMenu, _, _| {
@@ -5612,9 +5600,6 @@ impl Render for DataTransferPanelView {
                         settings_card(&tokens)
                             .child(
                                 panel_toolbar()
-                                    .pb(px(SPACE_SM))
-                                    .border_b_1()
-                                    .border_color(ThemeTokens::color(tokens.border))
                                     .child(
                                         div()
                                             .min_w_0()
@@ -5631,7 +5616,7 @@ impl Render for DataTransferPanelView {
                                             .flex_shrink_0()
                                             .child(
                                                 Button::new("dt-go")
-                                                    .outline()
+                                                    .secondary()
                                                     .small()
                                                     .icon(IconName::Play)
                                                     .label(DataMsg::TransferBtnDirect.get(locale))
@@ -6503,9 +6488,6 @@ impl Render for DataSearchPanelView {
                             .flex_shrink_0()
                             .child(
                                 panel_toolbar()
-                                    .pb(px(SPACE_SM))
-                                    .border_b_1()
-                                    .border_color(ThemeTokens::color(tokens.border))
                                     .child(
                                         div()
                                             .min_w_0()

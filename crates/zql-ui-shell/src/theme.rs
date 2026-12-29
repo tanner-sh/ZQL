@@ -44,6 +44,9 @@ pub const ROW_TREE: f32 = 26.0;
 pub const ROW_MENU: f32 = 30.0;
 pub const ROW_LIST: f32 = 36.0;
 pub const ROW_LIST_TWO_LINE: f32 = 52.0;
+/// System Settings rows: title only / title + one-line description.
+pub const ROW_SETTING: f32 = 44.0;
+pub const ROW_SETTING_TWO_LINE: f32 = 56.0;
 /// Result grid / table data row height.
 pub const ROW_GRID: f32 = 28.0;
 
@@ -140,7 +143,7 @@ impl ThemeMode {
     }
 }
 
-/// Precision Chromatic-Slate Light & Dark design tokens (Hue 220°–224° cool slate base,
+/// Precision neutral Light & Dark design tokens (near-achromatic gray base without a blue cast,
 /// electric cobalt brand accent, 11-dialect brand tints, 6-object semantic spectrum).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThemeTokens {
@@ -157,9 +160,9 @@ pub struct ThemeTokens {
     pub surface_subtle: u32,
     /// Recessed wells (segmented-control trough, filter inputs, dark `control_well_bg`).
     pub surface_inset: u32,
-    /// Cool-slate hover state.
+    /// Neutral gray hover state.
     pub surface_hover: u32,
-    /// Cool-slate selected/active state.
+    /// Neutral gray selected/active state.
     pub surface_active: u32,
     /// Subtle alternating zebra row tint for high-density data grids.
     pub table_stripe: u32,
@@ -229,32 +232,32 @@ impl ThemeTokens {
     pub const fn light() -> Self {
         Self {
             mode: ThemeMode::Light,
-            app_bg: 0xdfe4ee,
-            surface: 0xfbfcfe,
-            panel: 0xfbfcfe,
+            app_bg: 0xe3e4e7,
+            surface: 0xfcfcfd,
+            panel: 0xfcfcfd,
             surface_raised: 0xffffff,
-            surface_subtle: 0xf2f5fa,
-            surface_inset: 0xe7ecf5,
-            surface_hover: 0xecf0f8,
-            surface_active: 0xe2e8f4,
-            table_stripe: 0xf4f7fc,
-            kbd_bg: 0xe4eaf4,
-            canvas_bg: 0xf1f4fa,
-            canvas_dot: 0xc8d1df,
-            border: 0xdce2ee,
-            border_strong: 0xc5cfdf,
-            border_subtle: 0xe8edf6,
+            surface_subtle: 0xf4f4f5,
+            surface_inset: 0xebebed,
+            surface_hover: 0xeeeef0,
+            surface_active: 0xe6e6e9,
+            table_stripe: 0xf8f8f9,
+            kbd_bg: 0xe7e7ea,
+            canvas_bg: 0xf3f3f4,
+            canvas_dot: 0xcbcbd0,
+            border: 0xe0e0e4,
+            border_strong: 0xcacbd1,
+            border_subtle: 0xebebee,
             row_insert_bg: 0xe6f9ef,
             row_update_bg: 0xfef3c7,
             row_delete_bg: 0xfeecef,
             diff_add_bg: 0xe3f9ed,
             diff_del_bg: 0xfde8ea,
             cell_dirty_corner: 0xd97706,
-            text: 0x141821,
-            text_secondary: 0x434c5e,
-            text_muted: 0x5e697d,
-            text_disabled: 0x9aa3b5,
-            line_number: 0x7a859a,
+            text: 0x18191c,
+            text_secondary: 0x484b53,
+            text_muted: 0x5f636b,
+            text_disabled: 0x9d9fa6,
+            line_number: 0x7c7f88,
             primary: 0x1f5eff,
             primary_soft: 0xe6eeff,
             success: 0x0d743e,
@@ -271,7 +274,7 @@ impl ThemeTokens {
             code_keyword: 0x1d4ed8,
             code_string: 0x116e35,
             code_number: 0xad3f09,
-            code_comment: 0x5e697d,
+            code_comment: 0x5f636b,
             code_operator: 0x334155,
             code_function: 0x6d28d9,
             code_type: 0x0c6983,
@@ -286,32 +289,32 @@ impl ThemeTokens {
     pub const fn dark() -> Self {
         Self {
             mode: ThemeMode::Dark,
-            app_bg: 0x0c0e13,
-            surface: 0x151821,
-            panel: 0x151821,
-            surface_raised: 0x1d2230,
-            surface_subtle: 0x1a1e29,
-            surface_inset: 0x10131a,
-            surface_hover: 0x222736,
-            surface_active: 0x293042,
-            table_stripe: 0x181c26,
-            kbd_bg: 0x242b3b,
-            canvas_bg: 0x11141c,
-            canvas_dot: 0x2c3344,
-            border: 0x262c3a,
-            border_strong: 0x384156,
-            border_subtle: 0x1e2330,
+            app_bg: 0x0e0f11,
+            surface: 0x17181b,
+            panel: 0x17181b,
+            surface_raised: 0x232428,
+            surface_subtle: 0x1d1e21,
+            surface_inset: 0x111214,
+            surface_hover: 0x26272b,
+            surface_active: 0x2f3035,
+            table_stripe: 0x1a1b1e,
+            kbd_bg: 0x2a2b30,
+            canvas_bg: 0x131417,
+            canvas_dot: 0x313238,
+            border: 0x2a2b30,
+            border_strong: 0x42434a,
+            border_subtle: 0x222327,
             row_insert_bg: 0x11281e,
             row_update_bg: 0x2e2210,
             row_delete_bg: 0x2d151a,
             diff_add_bg: 0x112a1f,
             diff_del_bg: 0x2f151b,
             cell_dirty_corner: 0xfbbf24,
-            text: 0xe8edf5,
-            text_secondary: 0xa9b3c6,
-            text_muted: 0x7e8a9f,
-            text_disabled: 0x4e576a,
-            line_number: 0x68738a,
+            text: 0xececee,
+            text_secondary: 0xb1b3ba,
+            text_muted: 0x8a8d96,
+            text_disabled: 0x54565e,
+            line_number: 0x74777f,
             primary: 0x5c9dff,
             primary_soft: 0x192842,
             success: 0x3dd68c,
@@ -328,7 +331,7 @@ impl ThemeTokens {
             code_keyword: 0x7aa2f7,
             code_string: 0x9ece6a,
             code_number: 0xff9e64,
-            code_comment: 0x7f8aa8,
+            code_comment: 0x878b96,
             code_operator: 0x89ddff,
             code_function: 0xbb9af7,
             code_type: 0x2dd4bf,
@@ -672,7 +675,7 @@ impl ThemeTokens {
 
     /// Modal / palette backdrop scrim.
     pub fn overlay_scrim(&self) -> Hsla {
-        Self::color_alpha(0x050811, if self.mode.is_dark() { 0.52 } else { 0.22 })
+        Self::color_alpha(0x08090a, if self.mode.is_dark() { 0.52 } else { 0.22 })
     }
 
     /// Fully transparent color (used for hover/scrim fade states).
@@ -680,13 +683,13 @@ impl ThemeTokens {
         Self::color_alpha(0x000000, 0.0)
     }
 
-    /// Floating shell panel elevation: cool specular hairline ring + 1px soft drop.
+    /// Floating shell panel elevation: neutral specular hairline ring + 1px soft drop.
     pub fn panel_shadow(&self) -> Vec<BoxShadow> {
         let dark = self.mode.is_dark();
         vec![
             BoxShadow {
                 color: Self::color_alpha(
-                    if dark { 0xdbeafe } else { 0x0f172a },
+                    if dark { 0xffffff } else { 0x18191c },
                     if dark { 0.075 } else { 0.055 },
                 ),
                 offset: point(px(0.0), px(0.0)),
@@ -695,7 +698,7 @@ impl ThemeTokens {
                 inset: false,
             },
             BoxShadow {
-                color: Self::color_alpha(0x050811, if dark { 0.36 } else { 0.05 }),
+                color: Self::color_alpha(0x08090a, if dark { 0.36 } else { 0.05 }),
                 offset: point(px(0.0), px(1.0)),
                 blur_radius: px(3.0),
                 spread_radius: px(0.0),
@@ -710,7 +713,7 @@ impl ThemeTokens {
         vec![
             BoxShadow {
                 color: Self::color_alpha(
-                    if dark { 0xdbeafe } else { 0x0f172a },
+                    if dark { 0xffffff } else { 0x18191c },
                     if dark { 0.09 } else { 0.07 },
                 ),
                 offset: point(px(0.0), px(0.0)),
@@ -719,7 +722,7 @@ impl ThemeTokens {
                 inset: false,
             },
             BoxShadow {
-                color: Self::color_alpha(0x050811, if dark { 0.50 } else { 0.12 }),
+                color: Self::color_alpha(0x08090a, if dark { 0.50 } else { 0.12 }),
                 offset: point(px(0.0), px(8.0)),
                 blur_radius: px(24.0),
                 spread_radius: px(-4.0),
@@ -732,7 +735,7 @@ impl ThemeTokens {
     pub fn thumb_shadow(&self) -> Vec<BoxShadow> {
         let dark = self.mode.is_dark();
         vec![BoxShadow {
-            color: Self::color_alpha(0x050811, if dark { 0.38 } else { 0.08 }),
+            color: Self::color_alpha(0x08090a, if dark { 0.38 } else { 0.08 }),
             offset: point(px(0.0), px(1.0)),
             blur_radius: px(2.0),
             spread_radius: px(0.0),
@@ -893,7 +896,7 @@ pub fn active_mono_font() -> gpui_kit::SharedString {
         .unwrap_or_else(|_| gpui_kit::SharedString::from(platform_default_mono_font()))
 }
 
-/// Populate **100% of `gpui-kit` `ThemeColor` slots (140/140)** from ZQL's Chromatic-Slate &
+/// Populate **100% of `gpui-kit` `ThemeColor` slots (140/140)** from ZQL's neutral-gray &
 /// 5-tier safety palette so no shadcn neutral gray leaks through any built-in component.
 pub fn apply_theme_colors(colors: &mut ThemeColor, tokens: &ThemeTokens) {
     let dark = tokens.mode.is_dark();
@@ -943,8 +946,8 @@ pub fn apply_theme_colors(colors: &mut ThemeColor, tokens: &ThemeTokens) {
     // Core surfaces & borders.
     // Dark-mode `gpui-component` `input_background()` evaluates `self.input.mix_oklab(transparent, 0.3)`
     // (= `input` RGB at `0.3 * input.a` alpha). Using `border_strong` at 0.62 alpha keeps crisp
-    // cool-slate control borders across `surface` / `surface_subtle` / `surface_raised` while
-    // yielding a tight ~0.186-alpha dark-slate fill instead of washed-out translucent gray fog.
+    // neutral control borders across `surface` / `surface_subtle` / `surface_raised` while
+    // yielding a tight ~0.186-alpha dark fill instead of washed-out translucent gray fog.
     colors.background = if dark { surface } else { surface_raised };
     colors.foreground = text;
     colors.border = border;
@@ -1007,9 +1010,13 @@ pub fn apply_theme_colors(colors: &mut ThemeColor, tokens: &ThemeTokens) {
     colors.button_primary_active = primary_active;
     colors.button_primary_foreground = primary_fg;
 
-    colors.button_secondary = surface_subtle;
-    colors.button_secondary_hover = surface_hover;
-    colors.button_secondary_active = surface_active;
+    // Secondary buttons mostly sit on `surface_subtle` cards, so they need a fill one step
+    // stronger than the card; hover/press deepen it with the text color in both themes.
+    colors.button_secondary = surface_active;
+    colors.button_secondary_hover =
+        ThemeTokens::blend_over(tokens.text, 0.05, tokens.surface_active);
+    colors.button_secondary_active =
+        ThemeTokens::blend_over(tokens.text, 0.10, tokens.surface_active);
     colors.button_secondary_foreground = text;
 
     colors.danger = danger_bg;
@@ -1168,7 +1175,7 @@ pub fn apply_gpui_theme_state(
     theme.highlight_theme = std::sync::Arc::new(ht);
 }
 
-/// Synchronize `gpui-kit`'s global `Theme` with ZQL's Chromatic-Slate Light/Dark palette.
+/// Synchronize `gpui-kit`'s global `Theme` with ZQL's neutral Light/Dark palette.
 pub fn sync_gpui_theme(mode: ThemeMode, cx: &mut App) {
     sync_gpui_theme_with_typography(mode, None, FONT_MONO, cx);
 }

@@ -2678,7 +2678,7 @@ impl Render for SqlWorkspaceView {
                         )
                         .child(
                             Button::new("sql-tx-banner-commit")
-                                .outline()
+                                .secondary()
                                 .small()
                                 .icon(IconName::Save)
                                 .label(WorkspaceMsg::TxBannerCommit.get(locale))

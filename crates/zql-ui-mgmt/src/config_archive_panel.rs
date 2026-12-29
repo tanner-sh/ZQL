@@ -36,10 +36,10 @@ use zql_ops::{
 };
 use zql_store::{ConfigArchiveImportSummary, EncryptedConfigArchive};
 use zql_ui_shell::{
-    AppState, CONTROL_MD, ConfirmationPrompt, NotificationKind, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XL, SelectTone, ThemeTokens, ToneSelectItem, WorkbenchEvent, action_bar,
-    centered_content, control_well_bg, form_row, form_section, inline_feedback_banner,
-    labeled_field, labeled_field_with_action, styled_form_select,
+    AppState, ConfirmationPrompt, NotificationKind, SPACE_LG, SPACE_SM, SPACE_XL, SelectTone,
+    ThemeTokens, ToneSelectItem, WorkbenchEvent, action_bar, centered_content, form_row,
+    inline_feedback_banner, labeled_field, labeled_field_with_action, section_group, setting_row,
+    settings_card, settings_list, styled_form_select,
 };
 
 /// 校验归档加密口令长度（按 Unicode 字符数计，与后端 `zql_store::crypto` 规则一致，至少 12 个字符）。
@@ -447,24 +447,14 @@ impl Render for ConfigArchivePanelView {
         )
         .id("settings-arch-conflict-select");
 
-        let mcp_switch_box = div()
-            .h(px(CONTROL_MD))
-            .px(px(SPACE_MD))
-            .rounded(ThemeTokens::radius_md())
-            .bg(control_well_bg(&tokens))
-            .border_1()
-            .border_color(ThemeTokens::color(tokens.border_strong))
-            .flex()
-            .items_center()
-            .child(
-                Switch::new("settings-arch-include-mcp")
-                    .checked(self.include_mcp)
-                    .label(SettingsMsg::ArchiveIncludeMcp.get(locale))
-                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                        this.include_mcp = *checked;
-                        cx.notify();
-                    })),
-            );
+        let mcp_switch = Switch::new("settings-arch-include-mcp")
+            .checked(self.include_mcp)
+            .accessibility_label(SettingsMsg::ArchiveIncludeMcp.get(locale))
+            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                this.include_mcp = *checked;
+                cx.notify();
+            }))
+            .into_any_element();
 
         let path_control = div()
             .w_full()
@@ -475,8 +465,7 @@ impl Render for ConfigArchivePanelView {
             .child(div().flex_1().min_w_0().child(Input::new(&self.path_input)))
             .child(
                 Button::new("settings-arch-browse")
-                    .outline()
-                    .icon(IconName::FolderOpen)
+                    .secondary()
                     .label(SettingsMsg::ArchiveBrowseBtn.get(locale))
                     .disabled(self.busy)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -503,13 +492,11 @@ impl Render for ConfigArchivePanelView {
                     .py(px(SPACE_LG))
                     .child(
                         centered_content()
-                            .child(
-                                form_section(
-                                    SettingsMsg::ArchiveSectionFileTitle.get(locale),
-                                    Some(SettingsMsg::ArchiveSectionFileDesc.get(locale).into()),
-                                    &tokens,
-                                )
-                                .child(
+                            .child(section_group(
+                                SettingsMsg::ArchiveSectionFileTitle.get(locale),
+                                Some(SettingsMsg::ArchiveSectionFileDesc.get(locale).into()),
+                                None,
+                                settings_card(&tokens).child(
                                     form_row()
                                         .child(labeled_field(
                                             SettingsMsg::ArchivePathLabel.get(locale),
@@ -526,70 +513,79 @@ impl Render for ConfigArchivePanelView {
                                             &tokens,
                                         )),
                                 ),
-                            )
-                            .child(
-                                form_section(
-                                    SettingsMsg::ArchiveSectionScopeTitle.get(locale),
-                                    Some(if selected_count == 0 {
-                                        SettingsMsg::ArchiveScopeAllDesc.get(locale).into()
-                                    } else {
-                                        format_archive_selected_count(selected_count, locale).into()
-                                    }),
-                                    &tokens,
-                                )
-                                .when(!connections.is_empty(), |d| {
-                                    d.child(labeled_field_with_action(
-                                        SettingsMsg::ArchiveSelectConnsLabel.get(locale),
-                                        Button::new("settings-arch-clear-sel")
-                                            .ghost()
-                                            .small()
-                                            .label(SettingsMsg::ArchiveClearSelection.get(locale))
-                                            .disabled(selected_count == 0)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.selected_ids.clear();
-                                                cx.notify();
-                                            }))
-                                            .into_any_element(),
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .gap(px(SPACE_SM))
-                                            .children(connections.into_iter().map(|c| {
-                                                let cid = c.id;
-                                                let sel = self.selected_ids.contains(&cid);
-                                                Button::new(("settings-arch-sel", cid as usize))
-                                                    .small()
-                                                    .label(c.name)
-                                                    .when(sel, |b| b.secondary())
-                                                    .when(!sel, |b| b.outline())
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if !this.selected_ids.remove(&cid) {
-                                                            this.selected_ids.insert(cid);
-                                                        }
-                                                        cx.notify();
-                                                    }))
-                                            }))
-                                            .into_any_element(),
-                                        None,
-                                        &tokens,
-                                    ))
-                                })
-                                .child(
-                                    form_row()
-                                        .child(labeled_field(
-                                            SettingsMsg::ArchiveConflictLabel.get(locale),
-                                            conflict_select.into_any_element(),
+                                &tokens,
+                            ))
+                            .child(section_group(
+                                SettingsMsg::ArchiveSectionScopeTitle.get(locale),
+                                Some(if selected_count == 0 {
+                                    SettingsMsg::ArchiveScopeAllDesc.get(locale).into()
+                                } else {
+                                    format_archive_selected_count(selected_count, locale).into()
+                                }),
+                                None,
+                                settings_card(&tokens)
+                                    .when(!connections.is_empty(), |d| {
+                                        d.child(labeled_field_with_action(
+                                            SettingsMsg::ArchiveSelectConnsLabel.get(locale),
+                                            Button::new("settings-arch-clear-sel")
+                                                .ghost()
+                                                .small()
+                                                .label(
+                                                    SettingsMsg::ArchiveClearSelection.get(locale),
+                                                )
+                                                .disabled(selected_count == 0)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.selected_ids.clear();
+                                                    cx.notify();
+                                                }))
+                                                .into_any_element(),
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(SPACE_SM))
+                                                .children(connections.into_iter().map(|c| {
+                                                    let cid = c.id;
+                                                    let sel = self.selected_ids.contains(&cid);
+                                                    Button::new(("settings-arch-sel", cid as usize))
+                                                        .small()
+                                                        .label(c.name)
+                                                        .when(sel, |b| b.primary())
+                                                        .when(!sel, |b| b.secondary())
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if !this.selected_ids.remove(&cid) {
+                                                                    this.selected_ids.insert(cid);
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                }))
+                                                .into_any_element(),
                                             None,
                                             &tokens,
                                         ))
-                                        .child(labeled_field(
-                                            SettingsMsg::ArchiveExtraConfigLabel.get(locale),
-                                            mcp_switch_box.into_any_element(),
-                                            None,
-                                            &tokens,
-                                        )),
-                                ),
-                            ),
+                                    })
+                                    .child(labeled_field(
+                                        SettingsMsg::ArchiveConflictLabel.get(locale),
+                                        conflict_select.into_any_element(),
+                                        None,
+                                        &tokens,
+                                    )),
+                                &tokens,
+                            ))
+                            .child(section_group(
+                                SettingsMsg::ArchiveExtraConfigLabel.get(locale),
+                                None,
+                                None,
+                                settings_list(&tokens).child(setting_row(
+                                    SettingsMsg::ArchiveIncludeMcp.get(locale),
+                                    None,
+                                    mcp_switch,
+                                    true,
+                                    &tokens,
+                                )),
+                                &tokens,
+                            )),
                     ),
             )
             .when_some(self.status_msg.clone(), |d, (ok, msg)| {
@@ -610,7 +606,7 @@ impl Render for ConfigArchivePanelView {
                 action_bar(&tokens)
                     .child(
                         Button::new("settings-arch-import-btn")
-                            .outline()
+                            .secondary()
                             .icon(IconName::Upload)
                             .label(SettingsMsg::ArchiveImportBtn.get(locale))
                             .loading(self.busy)

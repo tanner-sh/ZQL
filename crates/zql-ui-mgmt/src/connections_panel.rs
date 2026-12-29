@@ -49,14 +49,14 @@ use zql_store::ConnectionSecrets;
 use zql_ui_shell::{
     AppState, CONTROL_MD, CONTROL_SM, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, ICON_LG,
     ICON_SM, MGMT_CONTENT_MAX_W, PanelEmpty, PanelLoading, ROW_LIST_TWO_LINE, SHELL_INSET,
-    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SelectTone, SettingsSection,
-    ThemeMode, ThemeTokens, ToneSelectItem, WorkbenchEvent, action_bar, centered_content,
-    connection_avatar, connection_avatar_with_dot, connection_env_badge, control_well_bg,
-    db_type_badge_for, db_type_icon, db_type_monogram, field_label, flat_row, form_cell, form_row,
-    form_section, inline_feedback_banner, inline_spinner, is_staging_tags, labeled_field,
+    SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SelectTone,
+    SettingsSection, ThemeMode, ThemeTokens, ToneSelectItem, WorkbenchEvent, action_bar,
+    centered_content, connection_avatar, connection_avatar_with_dot, connection_env_badge,
+    control_well_bg, db_type_badge_for, db_type_icon, db_type_monogram, field_label, flat_row,
+    form_cell, form_row, inline_feedback_banner, inline_spinner, is_staging_tags, labeled_field,
     labeled_field_with_action, matched_text, mono_code_badge, neutral_badge, panel_toolbar,
-    readonly_badge_for, selection_rail, settings_card, styled_form_select, tinted_badge,
-    zql_icon_button,
+    readonly_badge_for, section_group, selection_rail, settings_card, styled_form_select,
+    tinted_badge, zql_icon_button,
 };
 
 const MASTER_LIST_PANE_WIDTH: f32 = 312.0;
@@ -3048,7 +3048,7 @@ impl ConnectionsPanelView {
                             .icon(IconName::Star)
                             .label(ConnectionsMsg::BtnFavorites.get(locale))
                             .when(self.favorites_only, |b| b.secondary())
-                            .when(!self.favorites_only, |b| b.outline())
+                            .when(!self.favorites_only, |b| b.ghost())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.favorites_only = !this.favorites_only;
                                 cx.notify();
@@ -3115,37 +3115,43 @@ impl ConnectionsPanelView {
             .id("cf-driver-mode-select")
             .into_any_element();
 
-        let basic_section = form_section(ConnectionsMsg::SectionBasic.get(locale), None, tokens)
-            .child(
-                form_row()
-                    .child(labeled_field(
-                        ConnectionsMsg::FieldConnectionName.get(locale),
-                        Input::new(&self.name_input).into_any_element(),
-                        None,
-                        tokens,
-                    ))
-                    .child(labeled_field(
-                        ConnectionsMsg::FieldDbType.get(locale),
-                        db_type_control,
-                        None,
-                        tokens,
-                    )),
-            )
-            .child(labeled_field_with_action(
-                ConnectionsMsg::FieldDriverMode.get(locale),
-                Button::new("cf-open-driver-runtime")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Package)
-                    .label(ConnectionsMsg::BtnManageDrivers.get(locale))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_drivers(window, cx);
-                    }))
-                    .into_any_element(),
-                driver_mode_control,
-                None,
-                tokens,
-            ));
+        let basic_section = section_group(
+            ConnectionsMsg::SectionBasic.get(locale),
+            None,
+            None,
+            settings_card(tokens)
+                .child(
+                    form_row()
+                        .child(labeled_field(
+                            ConnectionsMsg::FieldConnectionName.get(locale),
+                            Input::new(&self.name_input).into_any_element(),
+                            None,
+                            tokens,
+                        ))
+                        .child(labeled_field(
+                            ConnectionsMsg::FieldDbType.get(locale),
+                            db_type_control,
+                            None,
+                            tokens,
+                        )),
+                )
+                .child(labeled_field_with_action(
+                    ConnectionsMsg::FieldDriverMode.get(locale),
+                    Button::new("cf-open-driver-runtime")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Package)
+                        .label(ConnectionsMsg::BtnManageDrivers.get(locale))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_drivers(window, cx);
+                        }))
+                        .into_any_element(),
+                    driver_mode_control,
+                    None,
+                    tokens,
+                )),
+            tokens,
+        );
 
         // 2. Connection section: [Host | Port] + [Database / File Path | Default Schema] + URL
         let db_field_control: AnyElement = if self.db_type == DbType::Sqlite {
@@ -3163,7 +3169,7 @@ impl ConnectionsPanelView {
                 )
                 .child(
                     Button::new("cf-browse-sqlite")
-                        .outline()
+                        .secondary()
                         .icon(IconName::FolderOpen)
                         .label(ConnectionsMsg::BtnBrowse.get(locale))
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -3234,8 +3240,11 @@ impl ConnectionsPanelView {
             )
         };
 
-        let connection_section =
-            form_section(ConnectionsMsg::SectionConnection.get(locale), None, tokens)
+        let connection_section = section_group(
+            ConnectionsMsg::SectionConnection.get(locale),
+            None,
+            None,
+            settings_card(tokens)
                 .when(!is_embedded, |d| {
                     d.child(
                         form_row()
@@ -3280,7 +3289,9 @@ impl ConnectionsPanelView {
                     Input::new(&self.jdbc_url_input).into_any_element(),
                     Some(url_hint),
                     tokens,
-                ));
+                )),
+            tokens,
+        );
 
         // 3. Authentication section: [Username | Password]
         let password_field: AnyElement =
@@ -3327,8 +3338,11 @@ impl ConnectionsPanelView {
                 )
                 .into_any_element()
             };
-        let auth_section = form_section(ConnectionsMsg::SectionAuth.get(locale), None, tokens)
-            .child(
+        let auth_section = section_group(
+            ConnectionsMsg::SectionAuth.get(locale),
+            None,
+            None,
+            settings_card(tokens).child(
                 form_row()
                     .child(labeled_field(
                         ConnectionsMsg::FieldUsername.get(locale),
@@ -3337,7 +3351,9 @@ impl ConnectionsPanelView {
                         tokens,
                     ))
                     .child(password_field),
-            );
+            ),
+            tokens,
+        );
 
         // 4. Security section (`M8`): Environment semantic 3-tone Select + Read-only Switch
         let env_select_control = styled_form_select(
@@ -3393,8 +3409,11 @@ impl ConnectionsPanelView {
                 d.child(readonly_badge_for(locale, tokens))
             });
 
-        let security_section =
-            form_section(ConnectionsMsg::SectionSecurity.get(locale), None, tokens).child(
+        let security_section = section_group(
+            ConnectionsMsg::SectionSecurity.get(locale),
+            None,
+            None,
+            settings_card(tokens).child(
                 form_row()
                     .child(
                         form_cell()
@@ -3416,63 +3435,61 @@ impl ConnectionsPanelView {
                         Some(ConnectionsMsg::HintReadonlyGuard.get(locale).into()),
                         tokens,
                     )),
-            );
+            ),
+            tokens,
+        );
 
         // 5. Organization section: [Group | Tags] + Description + Init SQL
-        let org_section = form_section(
+        let org_section = section_group(
             ConnectionsMsg::SectionOrganization.get(locale),
             None,
-            tokens,
-        )
-        .child(
-            form_row()
+            None,
+            settings_card(tokens)
+                .child(
+                    form_row()
+                        .child(labeled_field(
+                            ConnectionsMsg::FieldGroup.get(locale),
+                            Input::new(&self.group_input).into_any_element(),
+                            None,
+                            tokens,
+                        ))
+                        .child(labeled_field(
+                            ConnectionsMsg::FieldTags.get(locale),
+                            Input::new(&self.tags_input).into_any_element(),
+                            None,
+                            tokens,
+                        )),
+                )
                 .child(labeled_field(
-                    ConnectionsMsg::FieldGroup.get(locale),
-                    Input::new(&self.group_input).into_any_element(),
+                    ConnectionsMsg::FieldDescription.get(locale),
+                    Input::new(&self.desc_input).into_any_element(),
                     None,
                     tokens,
                 ))
                 .child(labeled_field(
-                    ConnectionsMsg::FieldTags.get(locale),
-                    Input::new(&self.tags_input).into_any_element(),
+                    ConnectionsMsg::FieldInitSql.get(locale),
+                    div()
+                        .h(px(68.0))
+                        .child(Editor::new(&self.init_sql_editor).h_full().bordered(true))
+                        .into_any_element(),
                     None,
                     tokens,
                 )),
-        )
-        .child(labeled_field(
-            ConnectionsMsg::FieldDescription.get(locale),
-            Input::new(&self.desc_input).into_any_element(),
-            None,
             tokens,
-        ))
-        .child(labeled_field(
-            ConnectionsMsg::FieldInitSql.get(locale),
-            div()
-                .h(px(68.0))
-                .child(Editor::new(&self.init_sql_editor).h_full().bordered(true))
-                .into_any_element(),
-            None,
-            tokens,
-        ));
+        );
 
         // 6. SSH Tunnel (collapsible) section — backed by `gpui-kit` `Collapsible`
         let ssh_auth_control = styled_form_select(&self.ssh_auth_select, tokens, false)
             .id("cf-ssh-auth-select")
             .disabled(!self.ssh_enabled);
 
-        let mut ssh_header = div()
+        let ssh_header = div()
             .w_full()
             .min_w_0()
             .flex()
             .items_center()
             .justify_between()
             .gap(px(SPACE_MD));
-        if self.ssh_expanded {
-            ssh_header = ssh_header
-                .pb(px(SPACE_SM))
-                .border_b_1()
-                .border_color(ThemeTokens::color(tokens.border));
-        }
 
         let ssh_header_row =
             ssh_header
@@ -3886,8 +3903,8 @@ impl ConnectionsPanelView {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(SPACE_LG))
-                            .pb(px(SPACE_LG))
+                            .gap(px(SPACE_2XL))
+                            .pb(px(SPACE_2XL))
                             .when_some(form_mode_header, |d, hdr| d.child(hdr))
                             .child(basic_section)
                             .child(connection_section)
@@ -3915,7 +3932,7 @@ impl ConnectionsPanelView {
                 action_bar(tokens)
                     .child(
                         Button::new("cf-test-draft")
-                            .outline()
+                            .secondary()
                             .icon(IconName::Plug)
                             .label(ConnectionsMsg::BtnTestConnection.get(locale))
                             .loading(self.busy)
@@ -4198,11 +4215,7 @@ impl ConnectionsPanelView {
                 )
         };
 
-        let mut env_section = form_section(
-            ConnectionsMsg::SectionRuntimeAndDirs.get(locale),
-            None,
-            tokens,
-        )
+        let mut env_card = settings_card(tokens)
         .child(
             flat_row(tokens)
                 .flex_wrap()
@@ -4283,7 +4296,7 @@ impl ConnectionsPanelView {
             let jre_dir_title = ConnectionsMsg::DirManagedJre.get(locale);
             let jre_dir_path = ov.managed_jre_dir.clone();
             let jre_dir_display = jre_dir_path.clone();
-            env_section = env_section.child(
+            env_card = env_card.child(
                 flat_row(tokens)
                     .child(
                         div()
@@ -4363,7 +4376,7 @@ impl ConnectionsPanelView {
         ] {
             let title = title_msg.get(locale);
             let path_display = path.clone();
-            env_section = env_section.child(
+            env_card = env_card.child(
                 flat_row(tokens)
                     .child(
                         div()
@@ -4419,6 +4432,14 @@ impl ConnectionsPanelView {
             );
         }
 
+        let env_section = section_group(
+            ConnectionsMsg::SectionRuntimeAndDirs.get(locale),
+            None,
+            None,
+            env_card,
+            tokens,
+        );
+
         div()
             .id("conn-drivers-scroll")
             .size_full()
@@ -4432,43 +4453,42 @@ impl ConnectionsPanelView {
                     .when_some(self.driver_feedback.clone(), |d, (ok, msg)| {
                         d.child(inline_feedback_banner(ok, msg, tokens))
                     })
-                    .child(
-                        form_section(
-                            ConnectionsMsg::SectionNativeDrivers.get(locale),
-                            Some(
-                                ConnectionsMsg::SectionNativeDriversSubtitle
-                                    .get(locale)
-                                    .into(),
-                            ),
-                            tokens,
-                        )
-                        .child(
+                    .child(section_group(
+                        ConnectionsMsg::SectionNativeDrivers.get(locale),
+                        Some(
+                            ConnectionsMsg::SectionNativeDriversSubtitle
+                                .get(locale)
+                                .into(),
+                        ),
+                        None,
+                        settings_card(tokens).child(
                             div()
                                 .flex()
                                 .flex_wrap()
                                 .gap(px(SPACE_SM))
                                 .children(native_pills),
                         ),
-                    )
-                    .child(
-                        form_section(
-                            ConnectionsMsg::SectionExternalJdbcDrivers.get(locale),
-                            Some(
-                                ConnectionsMsg::SectionExternalJdbcDriversSubtitle
-                                    .get(locale)
-                                    .into(),
-                            ),
-                            tokens,
-                        )
-                        .when(agent_missing, |d| {
-                            d.child(inline_feedback_banner(
-                                false,
-                                ConnectionsMsg::ErrMissingBundledJdbcAgent.get(locale),
-                                tokens,
-                            ))
-                        })
-                        .child(div().flex().flex_col().children(jdbc_rows)),
-                    )
+                        tokens,
+                    ))
+                    .child(section_group(
+                        ConnectionsMsg::SectionExternalJdbcDrivers.get(locale),
+                        Some(
+                            ConnectionsMsg::SectionExternalJdbcDriversSubtitle
+                                .get(locale)
+                                .into(),
+                        ),
+                        None,
+                        settings_card(tokens)
+                            .when(agent_missing, |d| {
+                                d.child(inline_feedback_banner(
+                                    false,
+                                    ConnectionsMsg::ErrMissingBundledJdbcAgent.get(locale),
+                                    tokens,
+                                ))
+                            })
+                            .child(div().flex().flex_col().children(jdbc_rows)),
+                        tokens,
+                    ))
                     .child(env_section),
             )
             .into_any_element()
@@ -4499,7 +4519,7 @@ impl ConnectionsPanelView {
                 ));
         }
 
-        // Cool-slate master pane + 1px hairline right divider (`M3`)
+        // Neutral master pane + 1px hairline right divider (`M3`)
         let left_pane = div()
             .w(px(MASTER_LIST_PANE_WIDTH))
             .h_full()

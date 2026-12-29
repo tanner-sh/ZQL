@@ -1284,7 +1284,7 @@ impl Render for TableLifecyclePanel {
             );
 
         let footer_left = Button::new("lc-preview-btn")
-            .outline()
+            .secondary()
             .icon(IconName::Eye)
             .label(LifecycleMsg::BtnPreviewDdl.get(locale))
             .loading(self.busy)

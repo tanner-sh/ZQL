@@ -45,10 +45,10 @@ use zql_ui_shell::{
     MGMT_CONTENT_MAX_W, PanelEmpty, PanelLoading, ROW_LIST_TWO_LINE, SPACE_2XS, SPACE_LG, SPACE_MD,
     SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption, SelectTone, ThemeTokens,
     ToneSelectItem, WorkbenchEvent, active_mono_font, callout_box, callout_row, centered_content,
-    control_well_bg, flat_row, form_row, form_section, format_byte_size, group_header,
-    inline_feedback_banner, labeled_field, labeled_field_with_action, mono_code_badge,
-    neutral_badge, panel_toolbar, progress_bar, section_card, status_beacon, styled_form_select,
-    tinted_badge, zql_icon_button,
+    control_well_bg, flat_row, form_row, format_byte_size, group_header, inline_feedback_banner,
+    labeled_field, labeled_field_with_action, mono_code_badge, neutral_badge, progress_bar,
+    section_card, section_group, settings_card, status_beacon, styled_form_select, tinted_badge,
+    zql_icon_button,
 };
 
 const STORAGE_PROTOCOL_OPTIONS: &[&str] = &["SFTP", "FTP", "SMB", "NFS"];
@@ -2619,16 +2619,15 @@ impl BackupPanelView {
             .py(px(SPACE_LG))
             .child(
                 centered_content()
-                    .child(
-                        form_section(
-                            if self.editing_task_id.is_some() {
-                                BackupMsg::FormEditTaskTitle.get(locale)
-                            } else {
-                                BackupMsg::FormNewTaskTitle.get(locale)
-                            },
-                            None,
-                            tokens,
-                        )
+                    .child(section_group(
+                        if self.editing_task_id.is_some() {
+                            BackupMsg::FormEditTaskTitle.get(locale)
+                        } else {
+                            BackupMsg::FormNewTaskTitle.get(locale)
+                        },
+                        None,
+                        None,
+                        settings_card(tokens)
                         .child(
                             form_row()
                                 .child(labeled_field(
@@ -2786,7 +2785,8 @@ impl BackupPanelView {
                                         })),
                                 ),
                         ),
-                    )
+                        tokens,
+                    ))
                     .child(
                         section_card(tokens)
                             .child(group_header(
@@ -3426,7 +3426,7 @@ impl BackupPanelView {
             )
             .child(
                 Button::new("rst-browse-file")
-                    .outline()
+                    .secondary()
                     .icon(IconName::FolderOpen)
                     .label(BackupMsg::BtnChooseFile.get(locale))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -3511,12 +3511,11 @@ impl BackupPanelView {
             .py(px(SPACE_LG))
             .child(
                 centered_content()
-                    .child(
-                        form_section(
-                            BackupMsg::FormRestoreConfigTitle.get(locale),
-                            Some(BackupMsg::FormRestoreConfigDesc.get(locale).into()),
-                            tokens,
-                        )
+                    .child(section_group(
+                        BackupMsg::FormRestoreConfigTitle.get(locale),
+                        Some(BackupMsg::FormRestoreConfigDesc.get(locale).into()),
+                        None,
+                        settings_card(tokens)
                         .child(labeled_field_with_action(
                             BackupMsg::FieldRestoreFilePath.get(locale),
                             tinted_badge(
@@ -3573,7 +3572,7 @@ impl BackupPanelView {
                                 .gap(px(SPACE_MD))
                                 .child(
                                     Button::new("rst-preflight-btn")
-                                        .outline()
+                                        .secondary()
                                         .icon(IconName::Eye)
                                         .label(BackupMsg::BtnRestorePreflight.get(locale))
                                         .loading(self.busy)
@@ -3608,7 +3607,8 @@ impl BackupPanelView {
                                         ),
                                 ),
                         ),
-                    )
+                        tokens,
+                    ))
                     .when_some(pf, |d, p| {
                         let has_conflicts = !p.conflicting_tables.is_empty();
                         let banner_color = if !p.valid || has_conflicts {
@@ -4026,16 +4026,15 @@ impl BackupPanelView {
             .py(px(SPACE_LG))
             .child(
                 centered_content()
-                    .child(
-                        form_section(
-                            if self.editing_sp_id.is_some() {
-                                BackupMsg::FormEditStorageTitle.get(locale)
-                            } else {
-                                BackupMsg::FormAddStorageTitle.get(locale)
-                            },
-                            protocol_desc,
-                            tokens,
-                        )
+                    .child(section_group(
+                        if self.editing_sp_id.is_some() {
+                            BackupMsg::FormEditStorageTitle.get(locale)
+                        } else {
+                            BackupMsg::FormAddStorageTitle.get(locale)
+                        },
+                        protocol_desc,
+                        None,
+                        settings_card(tokens)
                         .child(
                             form_row()
                                 .child(labeled_field(
@@ -4280,7 +4279,7 @@ impl BackupPanelView {
                                 .gap(px(SPACE_MD))
                                 .child(
                                     Button::new("sp-test-draft-btn")
-                                        .outline()
+                                        .secondary()
                                         .icon(IconName::Plug)
                                         .label(BackupMsg::BtnTestConnection.get(locale))
                                         .loading(self.busy)
@@ -4324,7 +4323,8 @@ impl BackupPanelView {
                                         ),
                                 ),
                         ),
-                    )
+                        tokens,
+                    ))
                     .child(
                         section_card(tokens)
                             .child(group_header(
@@ -4504,14 +4504,14 @@ impl BackupPanelView {
             .px(px(SPACE_XL))
             .py(px(SPACE_LG))
             .child(
-                centered_content().child(
-                    form_section(
-                        BackupMsg::NativeToolsTitle.get(locale),
-                        Some(BackupMsg::NativeToolsDesc.get(locale).into()),
-                        tokens,
-                    )
-                    .child(
-                        panel_toolbar()
+                centered_content().child(section_group(
+                    BackupMsg::NativeToolsTitle.get(locale),
+                    Some(BackupMsg::NativeToolsDesc.get(locale).into()),
+                    Some(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_SM))
                             .child(neutral_badge(
                                 backup::format_native_tools_ready_count(
                                     tools.iter().filter(|t| t.available).count(),
@@ -4529,9 +4529,10 @@ impl BackupPanelView {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.detect_native_tools(window, cx);
                                     })),
-                            ),
-                    )
-                    .child(div().flex().flex_col().children(tools.into_iter().map(|t| {
+                            )
+                            .into_any_element(),
+                    ),
+                    settings_card(tokens).child(div().flex().flex_col().children(tools.into_iter().map(|t| {
                         flat_row(tokens)
                             .child(
                                 div()
@@ -4572,7 +4573,8 @@ impl BackupPanelView {
                                 neutral_badge(BackupMsg::ToolNotInstalled.get(locale), tokens)
                             })
                     }))),
-                ),
+                    tokens,
+                )),
             )
             .into_any_element()
     }
@@ -4594,8 +4596,6 @@ impl Render for BackupPanelView {
             .px(px(SPACE_XL))
             .pb(px(SPACE_MD))
             .bg(ThemeTokens::color(tokens.surface))
-            .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border))
             .flex()
             .items_center()
             .justify_between()

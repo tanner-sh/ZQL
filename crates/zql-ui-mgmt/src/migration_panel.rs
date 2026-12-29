@@ -46,12 +46,13 @@ use zql_store::{MigrationArtifactRecord, MigrationItemRecord, MigrationJobRecord
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, ConnectionSelectCallback, ConnectionSelectOptions, FONT_MD,
     FONT_SM, FONT_XS, ICON_SM, ICON_XS, MGMT_CONTENT_MAX_W, NotificationKind, PanelEmpty,
-    SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SegmentedControl, SegmentedOption,
-    SelectTone, ThemeTokens, ToneSelectItem, WorkbenchEvent, action_bar, callout_box, callout_row,
-    centered_content, connection_env_badge, connection_select_trigger, control_well_bg,
-    db_type_badge_for, flat_row, form_cell, form_row, form_section, format_byte_size, group_header,
+    SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SegmentedControl,
+    SegmentedOption, SelectTone, ThemeTokens, ToneSelectItem, WorkbenchEvent, action_bar,
+    callout_box, callout_row, centered_content, connection_env_badge, connection_select_trigger,
+    control_well_bg, db_type_badge_for, flat_row, form_cell, form_row, format_byte_size,
     inline_feedback_banner, labeled_field, list_row, mono_code_badge, neutral_badge, panel_toolbar,
-    progress_bar, section_card, segmented_meter, styled_form_select, tinted_badge,
+    progress_bar, section_card, section_group, segmented_meter, settings_card, styled_form_select,
+    tinted_badge,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1380,16 +1381,11 @@ impl MigrationPanelView {
                     ),
             );
 
-        // Keep `endpoints_section` without `overflow_hidden` so Select / connection dropdowns are
+        // Keep `endpoints_card` without `overflow_hidden` so Select / connection dropdowns are
         // never clipped; round the top PROD warning rail within the card corners instead.
-        let mut endpoints_section = form_section(
-            MigrationMsg::SectionEndpoints.get(locale),
-            Some(MigrationMsg::SectionEndpointsDesc.get(locale).into()),
-            tokens,
-        )
-        .relative();
+        let mut endpoints_card = settings_card(tokens).relative();
         if target_is_prod {
-            endpoints_section = endpoints_section.child(
+            endpoints_card = endpoints_card.child(
                 div()
                     .absolute()
                     .left(px(6.0))
@@ -1404,19 +1400,21 @@ impl MigrationPanelView {
         div()
             .flex()
             .flex_col()
-            .gap(px(SPACE_LG))
-            .child(
-                form_section(
-                    MigrationMsg::SectionExecutionMode.get(locale),
-                    Some(MigrationMsg::SectionExecutionModeDesc.get(locale).into()),
-                    tokens,
-                )
-                .child(div().w(px(360.0)).max_w_full().child(
+            .gap(px(SPACE_2XL))
+            .child(section_group(
+                MigrationMsg::SectionExecutionMode.get(locale),
+                Some(MigrationMsg::SectionExecutionModeDesc.get(locale).into()),
+                None,
+                settings_card(tokens).child(div().w(px(360.0)).max_w_full().child(
                     styled_form_select(&self.mode_select, tokens, false).id("mig-mode-select"),
                 )),
-            )
-            .child(
-                endpoints_section
+                tokens,
+            ))
+            .child(section_group(
+                MigrationMsg::SectionEndpoints.get(locale),
+                Some(MigrationMsg::SectionEndpointsDesc.get(locale).into()),
+                None,
+                endpoints_card
                     .child(
                         form_row()
                             .child(source_cell)
@@ -1437,7 +1435,8 @@ impl MigrationPanelView {
                             MigrationMsg::WarnTargetReadonly.get(locale),
                         ))
                     }),
-            )
+                tokens,
+            ))
     }
 
     fn render_wizard_step_1(
@@ -1449,18 +1448,16 @@ impl MigrationPanelView {
         div()
             .flex()
             .flex_col()
-            .gap(px(SPACE_LG))
-            .child(
-                form_section(
-                    MigrationMsg::SectionScopeAndConcurrency.get(locale),
-                    Some(
-                        MigrationMsg::SectionScopeAndConcurrencyDesc
-                            .get(locale)
-                            .into(),
-                    ),
-                    tokens,
-                )
-                .child(
+            .gap(px(SPACE_2XL))
+            .child(section_group(
+                MigrationMsg::SectionScopeAndConcurrency.get(locale),
+                Some(
+                    MigrationMsg::SectionScopeAndConcurrencyDesc
+                        .get(locale)
+                        .into(),
+                ),
+                None,
+                settings_card(tokens).child(
                     form_row()
                         .child(labeled_field(
                             MigrationMsg::FieldTables.get(locale),
@@ -1475,68 +1472,72 @@ impl MigrationPanelView {
                             tokens,
                         )),
                 ),
-            )
-            .child(
-                form_section(
-                    MigrationMsg::SectionPolicies.get(locale),
-                    Some(MigrationMsg::SectionPoliciesDesc.get(locale).into()),
-                    tokens,
-                )
-                .when(self.mode != MigrationWizardMode::ExportArtifact, |d| {
-                    let is_danger_conflict = matches!(
-                        self.conflict_mode,
-                        MigrationConflictMode::Truncate | MigrationConflictMode::Recreate
-                    );
-                    d.child(labeled_field(
-                        MigrationMsg::FieldConflictMode.get(locale),
-                        styled_form_select(&self.conflict_mode_select, tokens, is_danger_conflict)
+                tokens,
+            ))
+            .child(section_group(
+                MigrationMsg::SectionPolicies.get(locale),
+                Some(MigrationMsg::SectionPoliciesDesc.get(locale).into()),
+                None,
+                settings_card(tokens)
+                    .when(self.mode != MigrationWizardMode::ExportArtifact, |d| {
+                        let is_danger_conflict = matches!(
+                            self.conflict_mode,
+                            MigrationConflictMode::Truncate | MigrationConflictMode::Recreate
+                        );
+                        d.child(labeled_field(
+                            MigrationMsg::FieldConflictMode.get(locale),
+                            styled_form_select(
+                                &self.conflict_mode_select,
+                                tokens,
+                                is_danger_conflict,
+                            )
                             .id("mig-cm-select")
                             .into_any_element(),
-                        None,
-                        tokens,
-                    ))
-                })
-                .child(
-                    form_row()
-                        .child(labeled_field(
-                            MigrationMsg::FieldCasePolicy.get(locale),
-                            styled_form_select(&self.case_policy_select, tokens, false)
-                                .id("mig-cp-select")
-                                .into_any_element(),
                             None,
                             tokens,
                         ))
-                        .child(labeled_field(
-                            MigrationMsg::FieldVerifyLevel.get(locale),
-                            styled_form_select(&self.verify_level_select, tokens, false)
-                                .id("mig-vl-select")
-                                .into_any_element(),
-                            None,
-                            tokens,
-                        )),
-                )
-                .child(
-                    Checkbox::new("mig-create-indexes")
-                        .checked(self.create_indexes)
-                        .label(MigrationMsg::CheckboxCreateIndexes.get(locale))
-                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                            this.create_indexes = *checked;
-                            cx.notify();
-                        })),
-                ),
-            )
-            .child(
-                form_section(
-                    MigrationMsg::SectionTypeOverrides.get(locale),
-                    Some(MigrationMsg::SectionTypeOverridesDesc.get(locale).into()),
-                    tokens,
-                )
-                .child(
+                    })
+                    .child(
+                        form_row()
+                            .child(labeled_field(
+                                MigrationMsg::FieldCasePolicy.get(locale),
+                                styled_form_select(&self.case_policy_select, tokens, false)
+                                    .id("mig-cp-select")
+                                    .into_any_element(),
+                                None,
+                                tokens,
+                            ))
+                            .child(labeled_field(
+                                MigrationMsg::FieldVerifyLevel.get(locale),
+                                styled_form_select(&self.verify_level_select, tokens, false)
+                                    .id("mig-vl-select")
+                                    .into_any_element(),
+                                None,
+                                tokens,
+                            )),
+                    )
+                    .child(
+                        Checkbox::new("mig-create-indexes")
+                            .checked(self.create_indexes)
+                            .label(MigrationMsg::CheckboxCreateIndexes.get(locale))
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                this.create_indexes = *checked;
+                                cx.notify();
+                            })),
+                    ),
+                tokens,
+            ))
+            .child(section_group(
+                MigrationMsg::SectionTypeOverrides.get(locale),
+                Some(MigrationMsg::SectionTypeOverridesDesc.get(locale).into()),
+                None,
+                settings_card(tokens).child(
                     div()
                         .h(px(88.0))
                         .child(Editor::new(&self.overrides_editor).h_full().bordered(true)),
                 ),
-            )
+                tokens,
+            ))
     }
 
     fn render_wizard_step_2(
@@ -1635,64 +1636,64 @@ impl MigrationPanelView {
         div()
             .flex()
             .flex_col()
-            .gap(px(SPACE_LG))
-            .child(
-                form_section(
-                    MigrationMsg::SectionSummaryAndAssess.get(locale),
-                    Some(MigrationMsg::SectionSummaryAndAssessDesc.get(locale).into()),
-                    tokens,
-                )
-                .child(flow_summary_row)
-                .child(
-                    form_row()
-                        .child(
-                            form_cell()
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child(MigrationMsg::LabelExecutionMode.get(locale)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_MD))
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(ThemeTokens::color(tokens.text))
-                                        .child(mode_label),
-                                ),
-                        )
-                        .child(
-                            form_cell()
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_secondary))
-                                        .child(MigrationMsg::LabelPolicyAndVerify.get(locale)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_MD))
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(ThemeTokens::color(tokens.text))
-                                        .child(format_conflict_and_verify_summary(
-                                            conflict_label,
-                                            self.verify_level.as_str(),
-                                            locale,
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_SM))
-                                        .text_color(ThemeTokens::color(tokens.text_muted))
-                                        .child(if self.create_indexes {
-                                            MigrationMsg::AutoCreateSecondaryIndexes.get(locale)
-                                        } else {
-                                            MigrationMsg::SkipSecondaryIndexes.get(locale)
-                                        }),
-                                ),
-                        ),
-                ),
-            )
+            .gap(px(SPACE_2XL))
+            .child(section_group(
+                MigrationMsg::SectionSummaryAndAssess.get(locale),
+                Some(MigrationMsg::SectionSummaryAndAssessDesc.get(locale).into()),
+                None,
+                settings_card(tokens)
+                    .child(flow_summary_row)
+                    .child(
+                        form_row()
+                            .child(
+                                form_cell()
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child(MigrationMsg::LabelExecutionMode.get(locale)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_MD))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(mode_label),
+                                    ),
+                            )
+                            .child(
+                                form_cell()
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text_secondary))
+                                            .child(MigrationMsg::LabelPolicyAndVerify.get(locale)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_MD))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(ThemeTokens::color(tokens.text))
+                                            .child(format_conflict_and_verify_summary(
+                                                conflict_label,
+                                                self.verify_level.as_str(),
+                                                locale,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SM))
+                                            .text_color(ThemeTokens::color(tokens.text_muted))
+                                            .child(if self.create_indexes {
+                                                MigrationMsg::AutoCreateSecondaryIndexes.get(locale)
+                                            } else {
+                                                MigrationMsg::SkipSecondaryIndexes.get(locale)
+                                            }),
+                                    ),
+                            ),
+                    ),
+                tokens,
+            ))
             .child(if let Some(a) = self.assessment.clone() {
                 let total_tables = a.tables.len();
                 let show_all = self.assessment_show_all;
@@ -1714,7 +1715,7 @@ impl MigrationPanelView {
                         ))
                         .child(
                             Button::new("mig-assess-toggle-all")
-                                .outline()
+                                .secondary()
                                 .small()
                                 .label(if show_all {
                                     MigrationMsg::BtnCollapseTables.get(locale)
@@ -1728,73 +1729,73 @@ impl MigrationPanelView {
                         )
                         .into_any_element()
                 });
-                section_card(tokens)
-                    .child(group_header(
-                        format_assessment_result_header(total_tables, locale),
-                        (!a.execution_order.is_empty()).then(|| {
-                            SharedString::from(format_topological_order(
-                                &a.execution_order.join(" → "),
-                                locale,
+                section_group(
+                    format_assessment_result_header(total_tables, locale),
+                    (!a.execution_order.is_empty()).then(|| {
+                        SharedString::from(format_topological_order(
+                            &a.execution_order.join(" → "),
+                            locale,
+                        ))
+                    }),
+                    header_right,
+                    section_card(tokens)
+                        .when(!warnings.is_empty(), |d| {
+                            d.child(callout_box(tokens.warning).children(
+                                warnings.into_iter().map(|w| {
+                                    div()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.warning))
+                                        .child(format!("• {w}"))
+                                }),
                             ))
-                        }),
-                        header_right,
-                        tokens,
-                    ))
-                    .when(!warnings.is_empty(), |d| {
-                        d.child(
-                            callout_box(tokens.warning).children(warnings.into_iter().map(|w| {
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.warning))
-                                    .child(format!("• {w}"))
-                            })),
-                        )
-                    })
-                    .children(a.tables.into_iter().take(display_limit).map(|t| {
-                        let mono = mono_font.clone();
-                        let mapping_preview = t
-                            .column_mappings
-                            .iter()
-                            .take(6)
-                            .map(|m| {
-                                format!(
-                                    "{}: {} → {}",
-                                    m.source_column, m.source_type, m.target_type
+                        })
+                        .children(a.tables.into_iter().take(display_limit).map(|t| {
+                            let mono = mono_font.clone();
+                            let mapping_preview = t
+                                .column_mappings
+                                .iter()
+                                .take(6)
+                                .map(|m| {
+                                    format!(
+                                        "{}: {} → {}",
+                                        m.source_column, m.source_type, m.target_type
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            div()
+                                .py(px(SPACE_MD))
+                                .px(px(SPACE_MD))
+                                .border_b_1()
+                                .border_color(ThemeTokens::color(tokens.border_subtle))
+                                .flex()
+                                .flex_col()
+                                .gap(px(SPACE_2XS))
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_MD))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(ThemeTokens::color(tokens.text))
+                                        .child(format!("{} → {}", t.source_name, t.target_name)),
                                 )
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" · ");
-                        div()
-                            .py(px(SPACE_MD))
-                            .px(px(SPACE_MD))
-                            .border_b_1()
-                            .border_color(ThemeTokens::color(tokens.border_subtle))
-                            .flex()
-                            .flex_col()
-                            .gap(px(SPACE_2XS))
-                            .child(
-                                div()
-                                    .text_size(px(FONT_MD))
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child(format!("{} → {}", t.source_name, t.target_name)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(mapping_preview),
-                            )
-                            .child(
-                                div()
-                                    .font_family(mono)
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.code_keyword))
-                                    .truncate()
-                                    .child(t.target_create_ddl),
-                            )
-                    }))
-                    .into_any_element()
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                                        .child(mapping_preview),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono)
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.code_keyword))
+                                        .truncate()
+                                        .child(t.target_create_ddl),
+                                )
+                        })),
+                    tokens,
+                )
+                .into_any_element()
             } else {
                 PanelEmpty::render(
                     IconName::Eye,
@@ -1862,7 +1863,7 @@ impl MigrationPanelView {
                             .px(px(0.0))
                             .child(
                                 Button::new("mig-assess-btn")
-                                    .outline()
+                                    .secondary()
                                     .icon(IconName::Eye)
                                     .label(MigrationMsg::BtnAssessAndPreview.get(locale))
                                     .loading(self.busy)
@@ -1928,32 +1929,19 @@ impl MigrationPanelView {
             .overflow_y_scrollbar()
             .child(
                 centered_content()
-                    .child(
-                        section_card(tokens)
-                            .child(
-                                panel_toolbar()
-                                    .pb(px(SPACE_SM))
-                                    .border_b_1()
-                                    .border_color(ThemeTokens::color(tokens.border))
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_MD))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(format_jobs_section_title(jobs.len(), locale)),
-                                    )
-                                    .child(
-                                        Button::new("mig-refresh-jobs")
-                                            .outline()
-                                            .small()
-                                            .icon(IconName::RefreshCw)
-                                            .label(MigrationMsg::BtnRefresh.get(locale))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.reload_records(cx)
-                                            })),
-                                    ),
-                            )
-                            .child(if jobs.is_empty() {
+                    .child(section_group(
+                        format_jobs_section_title(jobs.len(), locale),
+                        None,
+                        Some(
+                            Button::new("mig-refresh-jobs")
+                                .secondary()
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .label(MigrationMsg::BtnRefresh.get(locale))
+                                .on_click(cx.listener(|this, _, _, cx| this.reload_records(cx)))
+                                .into_any_element(),
+                        ),
+                        section_card(tokens).child(if jobs.is_empty() {
                                 PanelEmpty::render(
                                     IconName::Layers,
                                     MigrationMsg::EmptyJobsTitle.get(locale),
@@ -2160,17 +2148,14 @@ impl MigrationPanelView {
                             }))
                             .into_any_element()
                             }),
-                    )
+                        tokens,
+                    ))
                     .when(!items.is_empty(), |d| {
-                        d.child(
-                            section_card(tokens)
-                                .child(group_header(
-                                    format_table_items_header(items.len(), locale),
-                                    None,
-                                    None,
-                                    tokens,
-                                ))
-                                .children(items.into_iter().map(|it| {
+                        d.child(section_group(
+                            format_table_items_header(items.len(), locale),
+                            None,
+                            None,
+                            section_card(tokens).children(items.into_iter().map(|it| {
                                     let st_up = it.status.trim().to_ascii_uppercase();
                                     let item_color = match st_up.as_str() {
                                         "COMPLETED" | "SUCCESS" => tokens.success,
@@ -2242,7 +2227,8 @@ impl MigrationPanelView {
                                                 .child(tinted_badge(it.status, item_color, tokens)),
                                         )
                                 })),
-                        )
+                            tokens,
+                        ))
                     })
                     .when_some(self.last_verification.clone(), |d, rep| {
                         let passed_cnt = rep.tables.iter().filter(|t| t.passed).count();
@@ -2303,157 +2289,122 @@ impl MigrationPanelView {
                     .when_some(self.report_editor.clone(), |d, ed| {
                         let md_copy = md_text.clone().unwrap_or_default();
                         let md_save = md_copy.clone();
-                        d.child(
-                            section_card(tokens)
-                                .child(group_header(
-                                    MigrationMsg::ReportMarkdownTitle.get(locale),
-                                    None,
-                                    Some(
-                                        div()
-                                            .flex()
-                                            .gap(px(SPACE_XS))
-                                            .child(
-                                                Button::new("mig-copy-md")
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::Copy)
-                                                    .label(MigrationMsg::BtnCopyReport.get(locale))
-                                                    .on_click(move |_, _, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                md_copy.clone(),
-                                                            ),
-                                                        );
-                                                    }),
-                                            )
-                                            .child(
-                                                Button::new("mig-save-md")
-                                                    .secondary()
-                                                    .small()
-                                                    .icon(IconName::Download)
-                                                    .label(MigrationMsg::BtnDownloadMd.get(locale))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            let data = md_save.clone();
-                                                            let default_dir = this
-                                                                .app_state
-                                                                .read(cx)
-                                                                .default_export_dir();
-                                                            let suggested = this
-                                                                .selected_job_id
-                                                                .map(|id| {
-                                                                    format!(
-                                                                        "migration-report-{id}.md"
+                        d.child(section_group(
+                            MigrationMsg::ReportMarkdownTitle.get(locale),
+                            None,
+                            Some(
+                                div()
+                                    .flex()
+                                    .gap(px(SPACE_XS))
+                                    .child(
+                                        Button::new("mig-copy-md")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Copy)
+                                            .label(MigrationMsg::BtnCopyReport.get(locale))
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    md_copy.clone(),
+                                                ));
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("mig-save-md")
+                                            .secondary()
+                                            .small()
+                                            .icon(IconName::Download)
+                                            .label(MigrationMsg::BtnDownloadMd.get(locale))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let data = md_save.clone();
+                                                let default_dir =
+                                                    this.app_state.read(cx).default_export_dir();
+                                                let suggested = this
+                                                    .selected_job_id
+                                                    .map(|id| format!("migration-report-{id}.md"))
+                                                    .unwrap_or_else(|| {
+                                                        "migration-report.md".to_string()
+                                                    });
+                                                let rx = cx.prompt_for_new_path(
+                                                    &default_dir,
+                                                    Some(&suggested),
+                                                );
+                                                let weak = cx.entity().downgrade();
+                                                cx.spawn_in(window, async move |_, cx| {
+                                                    let Ok(Ok(Some(path))) = rx.await else {
+                                                        return;
+                                                    };
+                                                    let res = run_on_tokio_result(async move {
+                                                        if let Some(parent) = path.parent() {
+                                                            tokio::fs::create_dir_all(parent)
+                                                                .await
+                                                                .map_err(|e| {
+                                                                    zql_core::ZqlError::internal(
+                                                                        e.to_string(),
                                                                     )
-                                                                })
-                                                                .unwrap_or_else(|| {
-                                                                    "migration-report.md"
-                                                                        .to_string()
-                                                                });
-                                                            let rx = cx.prompt_for_new_path(
-                                                                &default_dir,
-                                                                Some(&suggested),
-                                                            );
-                                                            let weak = cx.entity().downgrade();
-                                                            cx.spawn_in(window, async move |_, cx| {
-                                                                let Ok(Ok(Some(path))) = rx.await
-                                                                else {
-                                                                    return;
-                                                                };
-                                                                let res = run_on_tokio_result(
-                                                                    async move {
-                                                                        if let Some(parent) =
-                                                                            path.parent()
-                                                                        {
-                                                                            tokio::fs::create_dir_all(
-                                                                                parent,
-                                                                            )
-                                                                            .await
-                                                                            .map_err(|e| {
-                                                                                zql_core::ZqlError::internal(
-                                                                                    e.to_string(),
-                                                                                )
-                                                                            })?;
-                                                                        }
-                                                                        tokio::fs::write(
-                                                                            &path, data,
-                                                                        )
-                                                                        .await
-                                                                        .map_err(|e| {
-                                                                            zql_core::ZqlError::internal(
-                                                                                e.to_string(),
-                                                                            )
-                                                                        })?;
-                                                                        Ok(path)
-                                                                    },
+                                                                })?;
+                                                        }
+                                                        tokio::fs::write(&path, data)
+                                                            .await
+                                                            .map_err(|e| {
+                                                                zql_core::ZqlError::internal(
+                                                                    e.to_string(),
                                                                 )
-                                                                .await;
-                                                                update_weak(
-                                                                    &weak,
+                                                            })?;
+                                                        Ok(path)
+                                                    })
+                                                    .await;
+                                                    update_weak(&weak, cx, |this, _, cx| {
+                                                        let locale =
+                                                            this.app_state.read(cx).locale();
+                                                        match res {
+                                                            Ok(p) => {
+                                                                let ps = p.display().to_string();
+                                                                let msg = format_report_saved(
+                                                                    &ps, locale,
+                                                                );
+                                                                this.status_msg =
+                                                                    Some((true, msg.clone()));
+                                                                this.app_state.update(
                                                                     cx,
-                                                                    |this, _, cx| {
-                                                                        let locale = this
-                                                                            .app_state
-                                                                            .read(cx)
-                                                                            .locale();
-                                                                        match res {
-                                                                            Ok(p) => {
-                                                                                let ps = p
-                                                                                    .display()
-                                                                                    .to_string();
-                                                                                let msg =
-                                                                                    format_report_saved(
-                                                                                        &ps, locale,
-                                                                                    );
-                                                                                this.status_msg =
-                                                                                    Some((
-                                                                                        true,
-                                                                                        msg.clone(),
-                                                                                    ));
-                                                                                this.app_state
-                                                                                    .update(
-                                                                                        cx,
-                                                                                        |s, cx| {
-                                                                                            s.remember_export_dir(&p, cx);
-                                                                                            s.push_notification(
-                                                                                                NotificationKind::Success,
-                                                                                                MigrationMsg::ReportNotifTitle.get(locale),
-                                                                                                msg,
-                                                                                                Some(ps),
-                                                                                                cx,
-                                                                                            );
-                                                                                        },
-                                                                                    );
-                                                                            }
-                                                                            Err(err) => {
-                                                                                this.status_msg =
-                                                                                    Some((
-                                                                                        false,
-                                                                                        format_report_save_failed(
-                                                                                            &err.message,
-                                                                                            locale,
-                                                                                        ),
-                                                                                    ));
-                                                                            }
-                                                                        }
-                                                                        cx.notify();
+                                                                    |s, cx| {
+                                                                        s.remember_export_dir(
+                                                                            &p, cx,
+                                                                        );
+                                                                        s.push_notification(
+                                                                            NotificationKind::Success,
+                                                                            MigrationMsg::ReportNotifTitle.get(locale),
+                                                                            msg,
+                                                                            Some(ps),
+                                                                            cx,
+                                                                        );
                                                                     },
                                                                 );
-                                                            })
-                                                            .detach();
-                                                        },
-                                                    )),
-                                            )
-                                            .into_any_element(),
-                                    ),
-                                    tokens,
-                                ))
-                                .child(
-                                    div().h(px(200.0)).child(
-                                        Editor::new(&ed).h_full().bordered(true).readonly(true),
-                                    ),
+                                                            }
+                                                            Err(err) => {
+                                                                this.status_msg = Some((
+                                                                    false,
+                                                                    format_report_save_failed(
+                                                                        &err.message,
+                                                                        locale,
+                                                                    ),
+                                                                ));
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
+                                            })),
+                                    )
+                                    .into_any_element(),
+                            ),
+                            section_card(tokens).child(
+                                div().h(px(200.0)).child(
+                                    Editor::new(&ed).h_full().bordered(true).readonly(true),
                                 ),
-                        )
+                            ),
+                            tokens,
+                        ))
                     }),
             )
     }
@@ -2471,33 +2422,19 @@ impl MigrationPanelView {
             .min_w_0()
             .min_h_0()
             .overflow_y_scrollbar()
-            .child(
-                centered_content().child(
-                    section_card(tokens)
-                        .child(
-                            panel_toolbar()
-                                .pb(px(SPACE_SM))
-                                .border_b_1()
-                                .border_color(ThemeTokens::color(tokens.border))
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_MD))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(ThemeTokens::color(tokens.text))
-                                        .child(format_artifacts_section_title(arts.len(), locale)),
-                                )
-                                .child(
-                                    Button::new("mig-refresh-arts")
-                                        .outline()
-                                        .small()
-                                        .icon(IconName::RefreshCw)
-                                        .label(MigrationMsg::BtnRefresh.get(locale))
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.reload_records(cx)),
-                                        ),
-                                ),
-                        )
-                        .child(if arts.is_empty() {
+            .child(centered_content().child(section_group(
+                format_artifacts_section_title(arts.len(), locale),
+                None,
+                Some(
+                    Button::new("mig-refresh-arts")
+                        .secondary()
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .label(MigrationMsg::BtnRefresh.get(locale))
+                        .on_click(cx.listener(|this, _, _, cx| this.reload_records(cx)))
+                        .into_any_element(),
+                ),
+                section_card(tokens).child(if arts.is_empty() {
                             PanelEmpty::render(
                                 IconName::Folder,
                                 MigrationMsg::EmptyArtifactsTitle.get(locale),
@@ -2589,8 +2526,8 @@ impl MigrationPanelView {
                                 }))
                                 .into_any_element()
                         }),
-                ),
-            )
+                tokens,
+            )))
     }
 }
 

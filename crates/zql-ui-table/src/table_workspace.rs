@@ -2990,7 +2990,7 @@ impl TableWorkspaceView {
             )
             .child(
                 Button::new("imp-browse-file")
-                    .outline()
+                    .secondary()
                     .icon(IconName::FolderOpen)
                     .label(TableWorkspaceMsg::BtnBrowseFile.get(locale))
                     .disabled(busy)
@@ -3142,7 +3142,7 @@ impl TableWorkspaceView {
             );
 
         let footer_left = Button::new("imp-preview-btn")
-            .outline()
+            .secondary()
             .icon(IconName::Eye)
             .label(TableWorkspaceMsg::BtnPreviewImportSql.get(locale))
             .loading(previewing)

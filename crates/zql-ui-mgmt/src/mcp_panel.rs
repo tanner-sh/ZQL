@@ -58,10 +58,10 @@ use zql_ui_shell::{
     MGMT_CONTENT_MAX_W, OverlayCloseCallback, PanelEmpty, PanelLoading, SPACE_2XS, SPACE_LG,
     SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption, ThemeTokens,
     WorkbenchEvent, callout_box, centered_content, connection_avatar, connection_env_badge,
-    control_well_bg, db_type_monogram, flat_row, form_cell, form_row, form_section, group_header,
-    inline_feedback_banner, labeled_field, list_row, mono_code_badge, neutral_badge, panel_toolbar,
-    readonly_badge_for, section_card, settings_card, status_beacon, styled_form_select,
-    tinted_badge, zql_icon_button,
+    control_well_bg, db_type_monogram, flat_row, form_cell, form_row, inline_feedback_banner,
+    labeled_field, list_row, mono_code_badge, neutral_badge, panel_toolbar, readonly_badge_for,
+    section_card, section_group, settings_card, status_beacon, styled_form_select, tinted_badge,
+    zql_icon_button,
 };
 
 /// Only reuse an in-memory newly revealed API key for one-click IDE configuration when its
@@ -1965,168 +1965,168 @@ impl McpPanelView {
                                     )),
                             ),
                     )
-                    .child(
-                        form_section(
-                            McpMsg::SectionQueryLimitsTitle.get(locale),
-                            Some(McpMsg::SectionQueryLimitsSubtitle.get(locale).into()),
-                            tokens,
-                        )
-                        .child(
-                            form_row()
-                                .child(num_cell(
-                                    McpMsg::FieldDefaultQueryRows.get(locale),
-                                    &self.f_default_rows,
+                    .child(section_group(
+                        McpMsg::SectionQueryLimitsTitle.get(locale),
+                        Some(McpMsg::SectionQueryLimitsSubtitle.get(locale).into()),
+                        None,
+                        settings_card(tokens)
+                            .child(
+                                form_row()
+                                    .child(num_cell(
+                                        McpMsg::FieldDefaultQueryRows.get(locale),
+                                        &self.f_default_rows,
+                                    ))
+                                    .child(num_cell(
+                                        McpMsg::FieldMaxQueryRows.get(locale),
+                                        &self.f_max_rows,
+                                    )),
+                            )
+                            .child(
+                                form_row()
+                                    .child(num_cell(
+                                        McpMsg::FieldMaxResultCells.get(locale),
+                                        &self.f_max_cells,
+                                    ))
+                                    .child(num_cell(
+                                        McpMsg::FieldMaxResultTextChars.get(locale),
+                                        &self.f_max_text_chars,
+                                    )),
+                            )
+                            .child(
+                                form_row()
+                                    .child(num_cell(
+                                        McpMsg::FieldMaxCellTextChars.get(locale),
+                                        &self.f_max_cell_chars,
+                                    ))
+                                    .child(num_cell(
+                                        McpMsg::FieldMaxSqlChars.get(locale),
+                                        &self.f_max_sql_chars,
+                                    )),
+                            ),
+                        tokens,
+                    ))
+                    .child(section_group(
+                        McpMsg::SectionQuotasTitle.get(locale),
+                        Some(McpMsg::SectionQuotasSubtitle.get(locale).into()),
+                        None,
+                        settings_card(tokens)
+                            .child(
+                                form_row()
+                                    .child(num_cell(
+                                        McpMsg::FieldQueryTimeout.get(locale),
+                                        &self.f_query_timeout,
+                                    ))
+                                    .child(num_cell(
+                                        McpMsg::FieldExecTimeout.get(locale),
+                                        &self.f_exec_timeout,
+                                    )),
+                            )
+                            .child(
+                                form_row()
+                                    .child(num_cell(
+                                        McpMsg::FieldExportMaxKb.get(locale),
+                                        &self.f_export_kb,
+                                    ))
+                                    .child(num_cell(
+                                        McpMsg::FieldScriptMaxConc.get(locale),
+                                        &self.f_script_conc,
+                                    )),
+                            )
+                            .child(
+                                form_row()
+                                    .child(num_cell(
+                                        McpMsg::FieldMetaPageSize.get(locale),
+                                        &self.f_meta_page,
+                                    ))
+                                    .child(num_cell(
+                                        McpMsg::FieldMaxMetaPageSize.get(locale),
+                                        &self.f_max_meta_page,
+                                    )),
+                            )
+                            .child(
+                                form_row()
+                                    .child(num_cell(
+                                        McpMsg::FieldTablePageSize.get(locale),
+                                        &self.f_table_page,
+                                    ))
+                                    .child(num_cell(
+                                        McpMsg::FieldMaxTablePageSize.get(locale),
+                                        &self.f_max_table_page,
+                                    )),
+                            )
+                            .child(
+                                form_row()
+                                    .child(num_cell(
+                                        McpMsg::FieldSessionTtl.get(locale),
+                                        &self.f_session_ttl,
+                                    ))
+                                    .child(form_cell()),
+                            ),
+                        tokens,
+                    ))
+                    .child(section_group(
+                        format_origins_title(self.origins.len(), locale),
+                        Some(McpMsg::SectionOriginsSubtitle.get(locale).into()),
+                        None,
+                        settings_card(tokens)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_MD))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.new_origin_input)),
+                                    )
+                                    .child(
+                                        Button::new("mcp-add-origin")
+                                            .secondary()
+                                            .icon(IconName::Plus)
+                                            .label(McpMsg::AddOriginButton.get(locale))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.add_origin(window, cx);
+                                            })),
+                                    ),
+                            )
+                            .when(!self.origins.is_empty(), |d| {
+                                d.child(div().flex().flex_col().children(
+                                    self.origins.iter().enumerate().map(|(i, origin)| {
+                                        let orig_del = origin.clone();
+                                        flat_row(tokens)
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .text_size(px(FONT_MD))
+                                                    .text_color(ThemeTokens::color(tokens.text))
+                                                    .child(origin.clone()),
+                                            )
+                                            .child(
+                                                Button::new(("mcp-del-orig", i))
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(IconName::Trash)
+                                                    .label(McpMsg::RemoveButton.get(locale))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.remove_origin_confirmed(
+                                                                orig_del.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                    }),
                                 ))
-                                .child(num_cell(
-                                    McpMsg::FieldMaxQueryRows.get(locale),
-                                    &self.f_max_rows,
-                                )),
-                        )
-                        .child(
-                            form_row()
-                                .child(num_cell(
-                                    McpMsg::FieldMaxResultCells.get(locale),
-                                    &self.f_max_cells,
-                                ))
-                                .child(num_cell(
-                                    McpMsg::FieldMaxResultTextChars.get(locale),
-                                    &self.f_max_text_chars,
-                                )),
-                        )
-                        .child(
-                            form_row()
-                                .child(num_cell(
-                                    McpMsg::FieldMaxCellTextChars.get(locale),
-                                    &self.f_max_cell_chars,
-                                ))
-                                .child(num_cell(
-                                    McpMsg::FieldMaxSqlChars.get(locale),
-                                    &self.f_max_sql_chars,
-                                )),
-                        ),
-                    )
-                    .child(
-                        form_section(
-                            McpMsg::SectionQuotasTitle.get(locale),
-                            Some(McpMsg::SectionQuotasSubtitle.get(locale).into()),
-                            tokens,
-                        )
-                        .child(
-                            form_row()
-                                .child(num_cell(
-                                    McpMsg::FieldQueryTimeout.get(locale),
-                                    &self.f_query_timeout,
-                                ))
-                                .child(num_cell(
-                                    McpMsg::FieldExecTimeout.get(locale),
-                                    &self.f_exec_timeout,
-                                )),
-                        )
-                        .child(
-                            form_row()
-                                .child(num_cell(
-                                    McpMsg::FieldExportMaxKb.get(locale),
-                                    &self.f_export_kb,
-                                ))
-                                .child(num_cell(
-                                    McpMsg::FieldScriptMaxConc.get(locale),
-                                    &self.f_script_conc,
-                                )),
-                        )
-                        .child(
-                            form_row()
-                                .child(num_cell(
-                                    McpMsg::FieldMetaPageSize.get(locale),
-                                    &self.f_meta_page,
-                                ))
-                                .child(num_cell(
-                                    McpMsg::FieldMaxMetaPageSize.get(locale),
-                                    &self.f_max_meta_page,
-                                )),
-                        )
-                        .child(
-                            form_row()
-                                .child(num_cell(
-                                    McpMsg::FieldTablePageSize.get(locale),
-                                    &self.f_table_page,
-                                ))
-                                .child(num_cell(
-                                    McpMsg::FieldMaxTablePageSize.get(locale),
-                                    &self.f_max_table_page,
-                                )),
-                        )
-                        .child(
-                            form_row()
-                                .child(num_cell(
-                                    McpMsg::FieldSessionTtl.get(locale),
-                                    &self.f_session_ttl,
-                                ))
-                                .child(form_cell()),
-                        ),
-                    )
-                    .child(
-                        form_section(
-                            format_origins_title(self.origins.len(), locale),
-                            Some(McpMsg::SectionOriginsSubtitle.get(locale).into()),
-                            tokens,
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(SPACE_MD))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Input::new(&self.new_origin_input)),
-                                )
-                                .child(
-                                    Button::new("mcp-add-origin")
-                                        .secondary()
-                                        .icon(IconName::Plus)
-                                        .label(McpMsg::AddOriginButton.get(locale))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.add_origin(window, cx);
-                                        })),
-                                ),
-                        )
-                        .when(!self.origins.is_empty(), |d| {
-                            d.child(div().flex().flex_col().children(
-                                self.origins.iter().enumerate().map(|(i, origin)| {
-                                    let orig_del = origin.clone();
-                                    flat_row(tokens)
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .truncate()
-                                                .text_size(px(FONT_MD))
-                                                .text_color(ThemeTokens::color(tokens.text))
-                                                .child(origin.clone()),
-                                        )
-                                        .child(
-                                            Button::new(("mcp-del-orig", i))
-                                                .ghost()
-                                                .small()
-                                                .icon(IconName::Trash)
-                                                .label(McpMsg::RemoveButton.get(locale))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.remove_origin_confirmed(
-                                                            orig_del.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
-                                        )
-                                }),
-                            ))
-                        }),
-                    ),
+                            }),
+                        tokens,
+                    )),
             )
     }
 
@@ -2150,82 +2150,69 @@ impl McpPanelView {
             .overflow_y_scrollbar()
             .child(
                 centered_content()
-                    .child(
-                        settings_card(tokens)
-                            .child(
-                                panel_toolbar()
-                                    .pb(px(SPACE_SM))
-                                    .border_b_1()
-                                    .border_color(ThemeTokens::color(tokens.border))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(FONT_MD))
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(ThemeTokens::color(tokens.text))
-                                            .child(McpMsg::IssueNewAgentTitle.get(locale)),
-                                    )
-                                    .child(
-                                        Button::new("mcp-create-agent")
-                                            .primary()
-                                            .small()
-                                            .icon(IconName::Plus)
-                                            .label(McpMsg::CreateAgentButton.get(locale))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.create_agent(window, cx);
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                form_row()
-                                    .child(labeled_field(
-                                        McpMsg::FieldNewAgentId.get(locale),
-                                        Input::new(&self.new_agent_id_input).into_any_element(),
-                                        None,
-                                        tokens,
-                                    ))
-                                    .child(labeled_field(
-                                        McpMsg::FieldGlobalPrivileges.get(locale),
-                                        div()
-                                            .min_h(px(CONTROL_MD))
-                                            .flex()
-                                            .items_center()
-                                            .flex_wrap()
-                                            .gap(px(SPACE_LG))
-                                            .child(
-                                                Checkbox::new("mcp-new-prod")
-                                                    .checked(self.new_agent_allow_prod)
-                                                    .label(
-                                                        McpMsg::CheckboxAllowProduction.get(locale),
-                                                    )
-                                                    .on_change(cx.listener(
-                                                        |this, checked: &bool, _, cx| {
-                                                            this.new_agent_allow_prod = *checked;
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Checkbox::new("mcp-new-cmgmt")
-                                                    .checked(self.new_agent_allow_conn_mgmt)
-                                                    .label(
-                                                        McpMsg::CheckboxAllowConnMgmt.get(locale),
-                                                    )
-                                                    .on_change(cx.listener(
-                                                        |this, checked: &bool, _, cx| {
-                                                            this.new_agent_allow_conn_mgmt =
-                                                                *checked;
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                            )
-                                            .into_any_element(),
-                                        None,
-                                        tokens,
-                                    )),
-                            ),
-                    )
+                    .child(section_group(
+                        McpMsg::IssueNewAgentTitle.get(locale),
+                        None,
+                        Some(
+                            Button::new("mcp-create-agent")
+                                .primary()
+                                .small()
+                                .icon(IconName::Plus)
+                                .label(McpMsg::CreateAgentButton.get(locale))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.create_agent(window, cx);
+                                }))
+                                .into_any_element(),
+                        ),
+                        settings_card(tokens).child(
+                            form_row()
+                                .child(labeled_field(
+                                    McpMsg::FieldNewAgentId.get(locale),
+                                    Input::new(&self.new_agent_id_input).into_any_element(),
+                                    None,
+                                    tokens,
+                                ))
+                                .child(labeled_field(
+                                    McpMsg::FieldGlobalPrivileges.get(locale),
+                                    div()
+                                        .min_h(px(CONTROL_MD))
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap(px(SPACE_LG))
+                                        .child(
+                                            Checkbox::new("mcp-new-prod")
+                                                .checked(self.new_agent_allow_prod)
+                                                .label(
+                                                    McpMsg::CheckboxAllowProduction.get(locale),
+                                                )
+                                                .on_change(cx.listener(
+                                                    |this, checked: &bool, _, cx| {
+                                                        this.new_agent_allow_prod = *checked;
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            Checkbox::new("mcp-new-cmgmt")
+                                                .checked(self.new_agent_allow_conn_mgmt)
+                                                .label(
+                                                    McpMsg::CheckboxAllowConnMgmt.get(locale),
+                                                )
+                                                .on_change(cx.listener(
+                                                    |this, checked: &bool, _, cx| {
+                                                        this.new_agent_allow_conn_mgmt = *checked;
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                        .into_any_element(),
+                                    None,
+                                    tokens,
+                                )),
+                        ),
+                        tokens,
+                    ))
                     // One-time API Key reveal banner (security-critical highlight)
                     .when_some(revealed, |d, (aid, key)| {
                         let key_copy = key.clone();
@@ -2270,7 +2257,7 @@ impl McpPanelView {
                                             .flex_shrink_0()
                                             .child(
                                                 Button::new("mcp-revealed-open-grants")
-                                                    .outline()
+                                                    .secondary()
                                                     .small()
                                                     .icon(IconName::SlidersHorizontal)
                                                     .label(
@@ -2314,16 +2301,12 @@ impl McpPanelView {
                             ),
                         )
                     })
-                    // Grouped Agent & Connection Grant section card (summary row + right-side drawer)
-                    .child(
-                        section_card(tokens)
-                            .child(group_header(
-                                format_agents_list_title(agents.len(), locale),
-                                Some(McpMsg::AgentsListSubtitle.get(locale).into()),
-                                None,
-                                tokens,
-                            ))
-                            .child(if agents.is_empty() {
+                    // Grouped Agent & Connection Grant section (external caption + borderless card)
+                    .child(section_group(
+                        format_agents_list_title(agents.len(), locale),
+                        Some(McpMsg::AgentsListSubtitle.get(locale).into()),
+                        None,
+                        section_card(tokens).child(if agents.is_empty() {
                                 PanelEmpty::render(
                                     IconName::Key,
                                     McpMsg::EmptyAgentsTitle.get(locale),
@@ -2573,7 +2556,7 @@ impl McpPanelView {
                                                     )
                                                     .child(
                                                         Button::new(("mcp-ag-rot", ag_id_row))
-                                                            .outline()
+                                                            .secondary()
                                                             .small()
                                                             .icon(IconName::RefreshCw)
                                                             .label(
@@ -2714,7 +2697,8 @@ impl McpPanelView {
                                     }))
                                     .into_any_element()
                             }),
-                    ),
+                        tokens,
+                    )),
             )
     }
 
@@ -2814,7 +2798,7 @@ impl McpPanelView {
         let aid_for_bulk_revoke = agent.agent_id.clone();
         let ent_bulk = entity.clone();
         let bulk_menu_btn = Button::new("mcp-grant-drawer-bulk")
-            .outline()
+            .secondary()
             .small()
             .dropdown_caret(true)
             .label(McpMsg::GrantBulkActionsButton.get(locale))
@@ -2877,7 +2861,7 @@ impl McpPanelView {
                     )
                     .child(
                         Button::new("mcp-drawer-enable-prod")
-                            .outline()
+                            .secondary()
                             .small()
                             .icon(IconName::ShieldAlert)
                             .label(McpMsg::GrantDrawerEnableProdBtn.get(locale))
@@ -3538,12 +3522,11 @@ impl McpPanelView {
                                     })
                                     .child(
                                         Button::new(("mcp-client-install", ix))
+                                            .secondary()
                                             .small()
                                             .icon(IconName::Plug)
                                             .label(primary_btn_label)
                                             .loading(io_busy)
-                                            .when(client.installed, |b| b.secondary())
-                                            .when(!client.installed, |b| b.outline())
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.one_click_configure_client(
                                                     kind,
@@ -3595,7 +3578,7 @@ impl McpPanelView {
                                     )
                                     .child(
                                         Button::new(("mcp-client-grants", ix))
-                                            .outline()
+                                            .secondary()
                                             .small()
                                             .icon(IconName::SlidersHorizontal)
                                             .label(McpMsg::ClientManageGrantsBtn.get(locale))
@@ -3625,162 +3608,120 @@ impl McpPanelView {
             .overflow_y_scrollbar()
             .child(
                 centered_content()
-                    .child(
-                        section_card(tokens)
-                            .child(
-                                panel_toolbar()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_SM))
-                                            .flex_wrap()
-                                            .child(
-                                                div()
-                                                    .text_size(px(FONT_MD))
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(ThemeTokens::color(tokens.text))
-                                                    .child(
-                                                        McpMsg::DetectedClientsTitle.get(locale),
-                                                    ),
-                                            )
-                                            .child(tinted_badge(
-                                                format_installed_count(installed_count, locale),
-                                                tokens.primary,
-                                                tokens,
-                                            ))
-                                            .child(tinted_badge(
-                                                format_configured_count(configured_count, locale),
-                                                tokens.success,
-                                                tokens,
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new("mcp-redetect-clients")
-                                            .outline()
-                                            .small()
-                                            .icon(IconName::RefreshCw)
-                                            .label(McpMsg::RedetectButton.get(locale))
-                                            .loading(self.detecting_clients)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.refresh_detected_clients(window, cx);
-                                            })),
-                                    ),
-                            )
-                            .child(
+                    .child(section_group(
+                        McpMsg::DetectedClientsTitle.get(locale),
+                        Some(auto_config_hint.into()),
+                        Some(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_SM))
+                                .child(tinted_badge(
+                                    format_installed_count(installed_count, locale),
+                                    tokens.primary,
+                                    tokens,
+                                ))
+                                .child(tinted_badge(
+                                    format_configured_count(configured_count, locale),
+                                    tokens.success,
+                                    tokens,
+                                ))
+                                .child(
+                                    Button::new("mcp-redetect-clients")
+                                        .secondary()
+                                        .small()
+                                        .icon(IconName::RefreshCw)
+                                        .label(McpMsg::RedetectButton.get(locale))
+                                        .loading(self.detecting_clients)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.refresh_detected_clients(window, cx);
+                                        })),
+                                )
+                                .into_any_element(),
+                        ),
+                        section_card(tokens).child(
+                            if self.detecting_clients && self.detected_clients.is_empty() {
+                                PanelLoading::render(
+                                    McpMsg::DetectingClientsLoading.get(locale),
+                                    tokens,
+                                )
+                                .into_any_element()
+                            } else {
                                 div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(auto_config_hint),
-                            )
-                            .child(
-                                if self.detecting_clients && self.detected_clients.is_empty() {
-                                    PanelLoading::render(
-                                        McpMsg::DetectingClientsLoading.get(locale),
-                                        tokens,
-                                    )
+                                    .flex()
+                                    .flex_col()
+                                    .children(detected_rows)
                                     .into_any_element()
-                                } else {
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .children(detected_rows)
-                                        .into_any_element()
-                                },
-                            ),
-                    )
-                    .child(
-                        settings_card(tokens)
-                            .gap(px(SPACE_SM))
-                            .child(
-                                panel_toolbar()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(SPACE_MD))
-                                            .flex_wrap()
-                                            .child(
-                                                div()
-                                                    .text_size(px(FONT_MD))
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(ThemeTokens::color(tokens.text))
-                                                    .child(McpMsg::SnippetPreviewTitle.get(locale)),
-                                            )
-                                            .child(client_picker),
-                                    )
-                                    .child(
-                                        Button::new("mcp-copy-guide")
-                                            .primary()
-                                            .small()
-                                            .icon(IconName::Copy)
-                                            .label(McpMsg::CopySnippetButton.get(locale))
-                                            .on_click(move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_txt.clone(),
-                                                ));
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text_secondary))
-                                    .child(format_active_endpoint_hint(&endpoint, locale)),
-                            )
-                            .child(
-                                div().w_full().h(px(230.0)).child(
-                                    Editor::new(&self.guide_editor)
-                                        .h_full()
-                                        .bordered(true)
-                                        .readonly(true),
-                                ),
-                            ),
-                    )
-                    // UI-22: Persistent environment-variable recommendation (avoid inline plaintext keys)
-                    .child(
-                        section_card(tokens)
-                            .child(group_header(
-                                McpMsg::GuideEnvVarTitle.get(locale),
-                                Some(McpMsg::GuideEnvVarDesc.get(locale).into()),
-                                Some(
-                                    Button::new("mcp-copy-env-guide")
-                                        .outline()
+                            },
+                        ),
+                        tokens,
+                    ))
+                    .child(section_group(
+                        McpMsg::SnippetPreviewTitle.get(locale),
+                        Some(format_active_endpoint_hint(&endpoint, locale).into()),
+                        Some(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_SM))
+                                .child(client_picker)
+                                .child(
+                                    Button::new("mcp-copy-guide")
+                                        .primary()
                                         .small()
                                         .icon(IconName::Copy)
-                                        .label(McpMsg::BtnCopyEnvGuide.get(locale))
+                                        .label(McpMsg::CopySnippetButton.get(locale))
                                         .on_click(move |_, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
-                                                env_recommendation_copy.clone(),
+                                                copy_txt.clone(),
                                             ));
-                                        })
-                                        .into_any_element(),
-                                ),
-                                tokens,
-                            ))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .p(px(SPACE_MD))
-                                    .rounded(ThemeTokens::radius_md())
-                                    .bg(control_well_bg(tokens))
-                                    .border_1()
-                                    .border_color(ThemeTokens::color(tokens.border))
-                                    .font_family(mono_font.clone())
-                                    .text_size(px(FONT_SM))
-                                    .text_color(ThemeTokens::color(tokens.text))
-                                    .child(env_recommendation),
+                                        }),
+                                )
+                                .into_any_element(),
+                        ),
+                        settings_card(tokens).child(
+                            div().w_full().h(px(230.0)).child(
+                                Editor::new(&self.guide_editor)
+                                    .h_full()
+                                    .bordered(true)
+                                    .readonly(true),
                             ),
-                    )
+                        ),
+                        tokens,
+                    ))
+                    // UI-22: Persistent environment-variable recommendation (avoid inline plaintext keys)
+                    .child(section_group(
+                        McpMsg::GuideEnvVarTitle.get(locale),
+                        Some(McpMsg::GuideEnvVarDesc.get(locale).into()),
+                        Some(
+                            Button::new("mcp-copy-env-guide")
+                                .secondary()
+                                .small()
+                                .icon(IconName::Copy)
+                                .label(McpMsg::BtnCopyEnvGuide.get(locale))
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        env_recommendation_copy.clone(),
+                                    ));
+                                })
+                                .into_any_element(),
+                        ),
+                        section_card(tokens).child(
+                            div()
+                                .w_full()
+                                .font_family(mono_font.clone())
+                                .text_size(px(FONT_SM))
+                                .text_color(ThemeTokens::color(tokens.text))
+                                .child(env_recommendation),
+                        ),
+                        tokens,
+                    ))
                     // UI-22: MCP tool permission tiers + db_execute three safety gates
-                    .child(
+                    .child(section_group(
+                        McpMsg::GuideToolTiersTitle.get(locale),
+                        None,
+                        None,
                         section_card(tokens)
-                            .child(group_header(
-                                McpMsg::GuideToolTiersTitle.get(locale),
-                                None,
-                                None,
-                                tokens,
-                            ))
                             .child(
                                 flat_row(tokens)
                                     .child(tinted_badge(
@@ -3877,7 +3818,8 @@ impl McpPanelView {
                                             .child(McpMsg::GuideSafetyGate3.get(locale)),
                                     ),
                             ),
-                    ),
+                        tokens,
+                    )),
             )
     }
 }
