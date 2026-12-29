@@ -48,6 +48,21 @@ zql_core::define_messages! {
             "唯讀連線不可寫入",
             "Read-only conn"
         ),
+        GrantProdRequiresAllowSub => (
+            "需先开启允许生产连接",
+            "須先開啟允許正式環境連線",
+            "Requires Allow Prod"
+        ),
+        ErrAgentDisabledCannotConfigure => (
+            "所选 Agent 已停用，请先启用或改选其他 Agent。",
+            "所選 Agent 已停用，請先啟用或改選其他 Agent。",
+            "Selected Agent is disabled; enable it or choose another Agent."
+        ),
+        ErrBulkNoEligibleReadOnly => (
+            "当前筛选结果中没有可新增为只读的非生产连接。",
+            "目前篩選結果中沒有可新增為唯讀的非正式環境連線。",
+            "No eligible ungranted non-PROD connections in the current view."
+        ),
         ConfirmRotateKeyTitle => (
             "确认轮换 Agent 访问密钥",
             "確認輪替 Agent 存取金鑰",
@@ -272,10 +287,73 @@ zql_core::define_messages! {
         CopyKeyButton => ("复制密钥", "複製金鑰", "Copy Key"),
         DismissButton => ("收起", "收合", "Dismiss"),
         AgentsListSubtitle => (
-            "按连接下拉直选权限级别：未授权 / 只读 / 读写 / 完全访问",
-            "依連線下拉直選權限層級：未授權 / 唯讀 / 讀寫 / 完全存取",
-            "Select per-connection access level: None / Read-Only / Read/Write / Full"
+            "查看各 Agent 已授权连接摘要，点击「配置授权」在右侧抽屉按连接精细设置权限",
+            "檢視各 Agent 已授權連線摘要，點擊「設定授權」於右側抽屜依連線精細設定權限",
+            "Review granted connections per Agent, or open \"Manage Access\" to configure per-connection permissions"
         ),
+        ConfigureGrantsButton => ("配置授权", "設定授權", "Manage Access"),
+        NoConnectionsGranted => ("未授权任何连接", "未授權任何連線", "No connections granted"),
+        NoConnectionsConfiguredTitle => (
+            "尚未创建任何数据库连接",
+            "尚未建立任何資料庫連線",
+            "No Database Connections"
+        ),
+        NoConnectionsConfiguredSubtitle => (
+            "请先前往「连接管理」添加数据库连接，再在此为 MCP Agent 分配访问权限",
+            "請先前往「連線管理」新增資料庫連線，再於此為 MCP Agent 分配存取權限",
+            "Add a connection in Connection Manager before assigning MCP Agent access"
+        ),
+        GrantDrawerSearchPlaceholder => (
+            "搜索连接名、分组、主机或方言…",
+            "搜尋連線名稱、分組、主機或方言…",
+            "Search connection, group, host, or dialect..."
+        ),
+        GrantFilterAll => ("全部连接", "全部連線", "All Connections"),
+        GrantFilterGranted => ("仅看已授权", "僅看已授權", "Granted Only"),
+        GrantFilterUngranted => ("仅看未授权", "僅看未授權", "Ungranted Only"),
+        GrantFilterProd => ("仅 PROD", "僅 PROD", "PROD Only"),
+        GrantFilterTest => ("仅 TEST", "僅 TEST", "TEST Only"),
+        GrantFilterDev => ("仅 DEV", "僅 DEV", "DEV Only"),
+        GrantDrawerProdBlockedNotice => (
+            "未开启「允许生产连接」特权：MCP 服务端将拦截该 Agent 对所有 PROD 连接的读写访问。",
+            "未開啟「允許正式環境連線」特權：MCP 服務端將攔截該 Agent 對所有 PROD 連線的讀寫存取。",
+            "\"Allow Production\" is off: MCP Server blocks all PROD connection access for this Agent."
+        ),
+        GrantDrawerEnableProdBtn => ("开启生产访问", "開啟正式環境存取", "Allow Prod"),
+        GrantDrawerProdBlockedBadge => ("受生产开关拦截", "受正式環境開關攔截", "Blocked: Prod Off"),
+        GrantBulkActionsButton => ("批量操作", "批次操作", "Bulk Actions"),
+        GrantBulkGrantVisibleReadOnly => (
+            "将可见非生产连接设为只读",
+            "將可見非正式環境連線設為唯讀",
+            "Set Visible Non-PROD Read-Only"
+        ),
+        GrantBulkRevokeAll => (
+            "撤销此 Agent 全部连接授权",
+            "撤銷此 Agent 全部連線授權",
+            "Revoke All Grants"
+        ),
+        ConfirmBulkRevokeTitle => (
+            "确认撤销全部连接授权",
+            "確認撤銷全部連線授權",
+            "Confirm Revoke All Grants"
+        ),
+        BtnConfirmRevoke => ("确认撤销", "確認撤銷", "Revoke All"),
+        GrantDrawerEmptyFilterTitle => (
+            "没有符合筛选条件的连接",
+            "沒有符合篩選條件的連線",
+            "No Matching Connections"
+        ),
+        GrantDrawerEmptyFilterSubtitle => (
+            "尝试清空搜索词或切换筛选条件",
+            "嘗試清空搜尋關鍵字或切換篩選條件",
+            "Clear the search query or switch filters"
+        ),
+        GrantDrawerFooterHint => (
+            "权限变更即时生效并记录至审计链",
+            "權限變更即時生效並記錄至稽核鏈",
+            "Changes apply immediately and are logged to the audit chain"
+        ),
+        BtnDone => ("完成", "完成", "Done"),
         EmptyAgentsTitle => (
             "尚未签发任何 MCP Agent 密钥",
             "尚未簽發任何 MCP Agent 金鑰",
@@ -285,11 +363,6 @@ zql_core::define_messages! {
             "在上方输入 Agent 标识并点击「创建 Agent 并签发密钥」后，即可在此配置连接级权限",
             "在上方輸入 Agent 識別碼並點擊「建立 Agent 並簽發金鑰」後，即可在此設定連線層級權限",
             "Enter an Agent ID above and click \"Create Agent & Issue Key\" to configure per-connection access"
-        ),
-        ConnectionGrantsLabel => (
-            "连接授权：",
-            "連線授權：",
-            "Connection grants:"
         ),
         GrantNone => ("未授权", "未授權", "None"),
         GrantReadOnly => ("只读", "唯讀", "Read-Only"),
@@ -318,6 +391,27 @@ zql_core::define_messages! {
         ClientStatusNotDetected => ("未检测到", "未偵測到", "Not Detected"),
         UpdateConfigButton => ("更新配置", "更新設定", "Update Config"),
         OneClickConfigButton => ("一键配置", "一鍵設定", "Auto-Configure"),
+        ClientBindingWillAutoCreate => (
+            "未建档 · 首次一键配置自动创建（零连接授权）",
+            "未建檔 · 首次一鍵設定自動建立（零連線授權）",
+            "Not created · auto-created on setup (0 grants)"
+        ),
+        ClientBindingDisabledSub => (
+            "已停用 · 不可用于一键配置",
+            "已停用 · 不可用於一鍵設定",
+            "Disabled · cannot configure"
+        ),
+        ClientBindingTooltip => (
+            "选择一键配置写入的 MCP Agent 身份（默认使用客户端专属隔离 Agent，也可改选已有自定义 Agent）",
+            "選擇一鍵設定寫入的 MCP Agent 身分（預設使用用戶端專屬隔離 Agent，亦可改選現有自訂 Agent）",
+            "Choose which MCP Agent key to write (defaults to an isolated per-client Agent; existing custom Agents can also be selected)"
+        ),
+        ClientManageGrantsTooltip => (
+            "打开该 Agent 的连接授权配置抽屉",
+            "開啟該 Agent 的連線授權設定抽屜",
+            "Open connection grants drawer for this Agent"
+        ),
+        ClientManageGrantsBtn => ("去授权", "去授權", "Grants"),
         PreviewSnippetTooltip => (
             "在下方预览此客户端配置片段",
             "在下方預覽此用戶端設定片段",
@@ -469,7 +563,7 @@ pub fn format_client_config_installed(
                 .unwrap_or_default();
             let agent_hint = if auto_created {
                 format!(
-                    "，已自动创建最小权限 Agent「{agent_id}」（请前往「Agents 与授权」按需开放只读连接）"
+                    "，已自动创建最小权限 Agent「{agent_id}」（初始零连接授权，可点击「去授权」或前往「Agents 与授权」开放连接）"
                 )
             } else {
                 format!("（使用 Agent「{agent_id}」密钥）")
@@ -482,7 +576,7 @@ pub fn format_client_config_installed(
                 .unwrap_or_default();
             let agent_hint = if auto_created {
                 format!(
-                    "，已自動建立最小權限 Agent「{agent_id}」（請前往「Agents 與授權」按需開放唯讀連線）"
+                    "，已自動建立最小權限 Agent「{agent_id}」（初始零連線授權，可點擊「去授權」或前往「Agents 與授權」開放連線）"
                 )
             } else {
                 format!("（使用 Agent「{agent_id}」金鑰）")
@@ -495,7 +589,7 @@ pub fn format_client_config_installed(
                 .unwrap_or_default();
             let agent_hint = if auto_created {
                 format!(
-                    "; auto-created least-privilege Agent \"{agent_id}\" (grant read-only connections in \"Agents & Access\" as needed)"
+                    "; auto-created least-privilege Agent \"{agent_id}\" (0 grants initially; click \"Grants\" or open \"Agents & Access\" to allow connections)"
                 )
             } else {
                 format!(" (using Agent \"{agent_id}\" key)")
@@ -595,25 +689,271 @@ pub fn format_agent_key_rotated(agent_id: &str, locale: Locale) -> String {
 pub fn format_auto_config_hint(revealed_agent_id: Option<&str>, locale: Locale) -> String {
     match (revealed_agent_id, locale) {
         (Some(aid), Locale::ZhCn) => format!(
-            "当前将使用 Agent「{aid}」的刚签发密钥写入配置；写入前自动备份原文件为 .zql.bak，保留其他 MCP 配置不变。"
+            "每行默认绑定客户端专属隔离 Agent（首次自动创建：零连接授权、禁生产），也可按需切换为已有自定义 Agent；当前内存保留 Agent「{aid}」刚签发的明文密钥，绑定该 Agent 时可免轮换直接写入。写入前自动备份原文件为 .zql.bak。"
         ),
         (Some(aid), Locale::ZhTw) => format!(
-            "目前將使用 Agent「{aid}」剛簽發的金鑰寫入設定；寫入前自動備份原檔案為 .zql.bak，保留其他 MCP 設定不變。"
+            "每列預設綁定用戶端專屬隔離 Agent（首次自動建立：零連線授權、禁正式環境），亦可按需切換為現有自訂 Agent；目前記憶體保留 Agent「{aid}」剛簽發的明文金鑰，綁定該 Agent 時可免輪替直接寫入。寫入前自動備份原檔案為 .zql.bak。"
         ),
         (Some(aid), Locale::En) => format!(
-            "Will configure using the newly issued key for Agent \"{aid}\". Existing files are backed up to .zql.bak while preserving other MCP servers."
+            "Each client defaults to an isolated dedicated Agent (auto-created with 0 grants, no PROD), or you can select an existing custom Agent. A live key for \"{aid}\" is ready to reuse without rotation. Existing files are backed up to .zql.bak."
         ),
         (None, Locale::ZhCn) => {
-            "一键配置时将自动为未建档工具创建同名最小权限（默认只读、禁生产）Agent 密钥；写入前自动备份原文件为 .zql.bak，保留其他 MCP 配置不变。"
+            "每行默认绑定客户端专属隔离 Agent（首次自动创建：零连接授权、禁生产），也可下拉改选已有自定义 Agent；写入前自动备份原文件为 .zql.bak，保留其他 MCP 配置不变。"
                 .to_string()
         }
         (None, Locale::ZhTw) => {
-            "一鍵設定時將自動為未建檔工具建立同名最小權限（預設唯讀、禁正式環境）Agent 金鑰；寫入前自動備份原檔案為 .zql.bak，保留其他 MCP 設定不變。"
+            "每列預設綁定用戶端專屬隔離 Agent（首次自動建立：零連線授權、禁正式環境），亦可下拉改選現有自訂 Agent；寫入前自動備份原檔案為 .zql.bak，保留其他 MCP 設定不變。"
                 .to_string()
         }
         (None, Locale::En) => {
-            "One-click setup auto-creates a least-privilege Agent key (read-only, no production) if none exists. Existing files are backed up to .zql.bak while preserving other MCP servers."
+            "Each client defaults to an isolated dedicated Agent (auto-created with 0 grants, no PROD), or you can select an existing custom Agent. Existing files are backed up to .zql.bak while preserving other MCP servers."
                 .to_string()
+        }
+    }
+}
+
+pub fn format_grant_drawer_title(agent_id: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("连接授权 · {agent_id}"),
+        Locale::ZhTw => format!("連線授權 · {agent_id}"),
+        Locale::En => format!("Connection Grants · {agent_id}"),
+    }
+}
+
+pub fn format_granted_ratio(granted: usize, total: usize, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("已授权 {granted}/{total}"),
+        Locale::ZhTw => format!("已授權 {granted}/{total}"),
+        Locale::En => format!("{granted}/{total} Granted"),
+    }
+}
+
+pub fn format_more_grants_badge(extra: usize, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("+{extra} 个连接"),
+        Locale::ZhTw => format!("+{extra} 個連線"),
+        Locale::En => format!("+{extra} more"),
+    }
+}
+
+pub fn format_grant_drawer_showing(shown: usize, total: usize, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("显示 {shown} / {total} 个连接"),
+        Locale::ZhTw => format!("顯示 {shown} / {total} 個連線"),
+        Locale::En => format!("Showing {shown} / {total}"),
+    }
+}
+
+pub fn format_confirm_bulk_revoke_desc(
+    agent_id: &str,
+    granted_count: usize,
+    locale: Locale,
+) -> String {
+    match locale {
+        Locale::ZhCn => format!(
+            "确定要撤销 Agent「{agent_id}」当前的全部 {granted_count} 条连接授权吗？撤销后该 Agent 将无法访问任何连接。"
+        ),
+        Locale::ZhTw => format!(
+            "確定要撤銷 Agent「{agent_id}」目前的全部 {granted_count} 筆連線授權嗎？撤銷後該 Agent 將無法存取任何連線。"
+        ),
+        Locale::En => format!(
+            "Revoke all {granted_count} connection grants for Agent \"{agent_id}\"? It will lose access to every connection immediately."
+        ),
+    }
+}
+
+pub fn format_bulk_granted_readonly(
+    agent_id: &str,
+    added: usize,
+    skipped_prod: usize,
+    locale: Locale,
+) -> String {
+    match locale {
+        Locale::ZhCn => {
+            if skipped_prod > 0 {
+                format!(
+                    "已为 Agent「{agent_id}」批量授予 {added} 个非生产连接只读权限（已自动跳过 {skipped_prod} 个 PROD 连接）"
+                )
+            } else {
+                format!("已为 Agent「{agent_id}」批量授予 {added} 个连接只读权限")
+            }
+        }
+        Locale::ZhTw => {
+            if skipped_prod > 0 {
+                format!(
+                    "已為 Agent「{agent_id}」批次授予 {added} 個非正式環境連線唯讀權限（已自動略過 {skipped_prod} 個 PROD 連線）"
+                )
+            } else {
+                format!("已為 Agent「{agent_id}」批次授予 {added} 個連線唯讀權限")
+            }
+        }
+        Locale::En => {
+            if skipped_prod > 0 {
+                format!(
+                    "Granted Read-Only on {added} non-PROD connection(s) for \"{agent_id}\" (skipped {skipped_prod} PROD)"
+                )
+            } else {
+                format!("Granted Read-Only on {added} connection(s) for \"{agent_id}\"")
+            }
+        }
+    }
+}
+
+pub fn format_bulk_revoked_all(agent_id: &str, count: usize, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("已撤销 Agent「{agent_id}」的全部 {count} 条连接授权"),
+        Locale::ZhTw => format!("已撤銷 Agent「{agent_id}」的全部 {count} 筆連線授權"),
+        Locale::En => format!("Revoked all {count} connection grant(s) for \"{agent_id}\""),
+    }
+}
+
+pub fn format_client_binding_dedicated_label(default_agent_id: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("{default_agent_id}（专属默认）"),
+        Locale::ZhTw => format!("{default_agent_id}（專屬預設）"),
+        Locale::En => format!("{default_agent_id} (Dedicated)"),
+    }
+}
+
+pub fn format_client_binding_grants_sub(
+    granted: usize,
+    allow_prod: bool,
+    allow_conn_mgmt: bool,
+    has_live_key: bool,
+    locale: Locale,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    match locale {
+        Locale::ZhCn => {
+            parts.push(if granted == 0 {
+                "0 个连接授权".to_string()
+            } else {
+                format!("已授权 {granted} 个连接")
+            });
+            if allow_prod {
+                parts.push("允许生产".to_string());
+            }
+            if allow_conn_mgmt {
+                parts.push("连接管理".to_string());
+            }
+            if has_live_key {
+                parts.push("可免轮换复用密钥".to_string());
+            }
+        }
+        Locale::ZhTw => {
+            parts.push(if granted == 0 {
+                "0 個連線授權".to_string()
+            } else {
+                format!("已授權 {granted} 個連線")
+            });
+            if allow_prod {
+                parts.push("允許正式環境".to_string());
+            }
+            if allow_conn_mgmt {
+                parts.push("連線管理".to_string());
+            }
+            if has_live_key {
+                parts.push("可免輪替重用金鑰".to_string());
+            }
+        }
+        Locale::En => {
+            parts.push(if granted == 0 {
+                "0 grants".to_string()
+            } else if granted == 1 {
+                "1 grant".to_string()
+            } else {
+                format!("{granted} grants")
+            });
+            if allow_prod {
+                parts.push("PROD".to_string());
+            }
+            if allow_conn_mgmt {
+                parts.push("Conn Mgmt".to_string());
+            }
+            if has_live_key {
+                parts.push("Live key".to_string());
+            }
+        }
+    }
+    parts.join(" · ")
+}
+
+pub fn format_rotate_and_install_custom_desc(
+    agent_id: &str,
+    allow_prod: bool,
+    allow_conn_mgmt: bool,
+    granted: usize,
+    locale: Locale,
+) -> String {
+    let privilege_warn = match (allow_prod, allow_conn_mgmt, locale) {
+        (false, false, _) => String::new(),
+        (true, true, Locale::ZhCn) => {
+            "警告：该自定义 Agent 已开启「允许生产连接」和「允许连接管理」高危特权，请确认将此密钥写入本机客户端配置。"
+                .to_string()
+        }
+        (true, false, Locale::ZhCn) => {
+            "警告：该自定义 Agent 已开启「允许生产连接」高危特权，请确认将此密钥写入本机客户端配置。"
+                .to_string()
+        }
+        (false, true, Locale::ZhCn) => {
+            "提示：该自定义 Agent 已开启「允许连接管理」特权，请确认将此密钥写入本机客户端配置。"
+                .to_string()
+        }
+        (true, true, Locale::ZhTw) => {
+            "警告：此自訂 Agent 已開啟「允許正式環境連線」與「允許連線管理」高風險特權，請確認將此金鑰寫入本機用戶端設定。"
+                .to_string()
+        }
+        (true, false, Locale::ZhTw) => {
+            "警告：此自訂 Agent 已開啟「允許正式環境連線」高風險特權，請確認將此金鑰寫入本機用戶端設定。"
+                .to_string()
+        }
+        (false, true, Locale::ZhTw) => {
+            "提示：此自訂 Agent 已開啟「允許連線管理」特權，請確認將此金鑰寫入本機用戶端設定。"
+                .to_string()
+        }
+        (true, true, Locale::En) => {
+            "Warning: This custom Agent has Production Access and Connection Management enabled. Confirm writing its key to local client config."
+                .to_string()
+        }
+        (true, false, Locale::En) => {
+            "Warning: This custom Agent has Production Access enabled. Confirm writing its key to local client config."
+                .to_string()
+        }
+        (false, true, Locale::En) => {
+            "Note: This custom Agent has Connection Management enabled. Confirm writing its key to local client config."
+                .to_string()
+        }
+    };
+    match locale {
+        Locale::ZhCn => {
+            let base = format!(
+                "已选择自定义 Agent「{agent_id}」（当前已授权 {granted} 个连接）。因本地仅保存不可逆密钥哈希，一键写入需要轮换该 Agent 密钥，正在使用旧密钥的其他客户端将立即失效。"
+            );
+            if privilege_warn.is_empty() {
+                base
+            } else {
+                format!("{base}\n{privilege_warn}")
+            }
+        }
+        Locale::ZhTw => {
+            let base = format!(
+                "已選擇自訂 Agent「{agent_id}」（目前已授權 {granted} 個連線）。因本機僅儲存不可逆金鑰雜湊，一鍵寫入需要輪替該 Agent 金鑰，正在使用舊金鑰的其他用戶端將立即失效。"
+            );
+            if privilege_warn.is_empty() {
+                base
+            } else {
+                format!("{base}\n{privilege_warn}")
+            }
+        }
+        Locale::En => {
+            let base = format!(
+                "Selected custom Agent \"{agent_id}\" ({granted} connection grant(s)). Because only an irreversible key hash is stored locally, one-click setup must rotate its API key, invalidating any other client using the old key."
+            );
+            if privilege_warn.is_empty() {
+                base
+            } else {
+                format!("{base}\n{privilege_warn}")
+            }
         }
     }
 }
@@ -834,6 +1174,21 @@ pub fn assert_all_valid() {
             format_agent_key_rotated("codex", loc),
             format_auto_config_hint(Some("codex"), loc),
             format_auto_config_hint(None, loc),
+            format_grant_drawer_title("mine", loc),
+            format_granted_ratio(2, 7, loc),
+            format_more_grants_badge(3, loc),
+            format_grant_drawer_showing(5, 7, loc),
+            format_confirm_bulk_revoke_desc("mine", 3, loc),
+            format_bulk_granted_readonly("mine", 4, 0, loc),
+            format_bulk_granted_readonly("mine", 3, 2, loc),
+            format_bulk_revoked_all("mine", 3, loc),
+            format_client_binding_dedicated_label("cursor", loc),
+            format_client_binding_grants_sub(0, false, false, false, loc),
+            format_client_binding_grants_sub(2, true, true, true, loc),
+            format_rotate_and_install_custom_desc("mine", false, false, 2, loc),
+            format_rotate_and_install_custom_desc("mine", true, true, 2, loc),
+            format_rotate_and_install_custom_desc("mine", true, false, 1, loc),
+            format_rotate_and_install_custom_desc("mine", false, true, 0, loc),
             format_client_stale_subtitle("mcp.json", "http://127.0.0.1:9999/mcp", loc),
             format_installed_count(1, loc),
             format_installed_count(4, loc),

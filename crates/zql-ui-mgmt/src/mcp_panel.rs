@@ -1,15 +1,18 @@
 use crate::i18n::mcp::{
     McpMsg, format_active_endpoint_hint, format_agent_created, format_agent_deleted,
     format_agent_key_rotated, format_agents_list_title, format_auto_config_hint,
-    format_client_config_installed, format_client_config_uninstalled, format_client_stale_subtitle,
-    format_configured_count, format_confirm_delete_agent_desc,
+    format_bulk_granted_readonly, format_bulk_revoked_all, format_client_binding_dedicated_label,
+    format_client_binding_grants_sub, format_client_config_installed,
+    format_client_config_uninstalled, format_client_stale_subtitle, format_configured_count,
+    format_confirm_bulk_revoke_desc, format_confirm_delete_agent_desc,
     format_confirm_enable_conn_mgmt_desc, format_confirm_enable_prod_desc,
     format_confirm_remove_origin_desc, format_confirm_rotate_key_desc,
     format_confirm_uninstall_client_desc, format_err_invalid_limit_field,
-    format_err_limit_bounds_conflict, format_installed_count, format_onetime_key_banner,
-    format_origin_added, format_origin_removed, format_origins_title,
-    format_prod_grant_confirm_action, format_rotate_and_install_desc,
-    format_rotate_and_install_title, format_sub_tab_agents,
+    format_err_limit_bounds_conflict, format_grant_drawer_showing, format_grant_drawer_title,
+    format_granted_ratio, format_installed_count, format_more_grants_badge,
+    format_onetime_key_banner, format_origin_added, format_origin_removed, format_origins_title,
+    format_prod_grant_confirm_action, format_rotate_and_install_custom_desc,
+    format_rotate_and_install_desc, format_rotate_and_install_title, format_sub_tab_agents,
 };
 pub use crate::mcp_clients::{
     DetectedMcpClient, McpClientConfigStatus, McpClientGuideKind, build_mcp_client_guide_json,
@@ -23,14 +26,14 @@ use crate::runtime::{
 };
 use crate::select_item::PlainSelectItem;
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    AppContext as _, ClipboardItem, Context, Deferred, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
-        input::{Editor, EditorState, Input, InputState},
+        input::{Editor, EditorState, Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
         searchable_list::SearchableVec,
@@ -41,21 +44,39 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use zql_core::i18n::Locale;
-use zql_core::{ConnectionProfile, Environment, McpAccessLevel};
+use zql_core::{ConnectionProfile, DbType, Environment, McpAccessLevel};
 use zql_ops::AppServices;
 use zql_store::{McpAgentRecord, McpSettings, NewAuditEvent, validate_mcp_settings};
 use zql_ui_shell::{
-    AppState, CONTROL_MD, CONTROL_SM, ConfirmationPrompt, DropdownOption, DropdownSelect,
-    DropdownTone, FONT_MD, FONT_MONO, FONT_SM, ICON_SM, MGMT_CONTENT_MAX_W, PanelEmpty,
-    PanelLoading, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SegmentedControl,
-    SegmentedOption, ThemeTokens, WorkbenchEvent, callout_box, centered_content, control_well_bg,
-    flat_row, form_cell, form_row, form_section, group_header, inline_feedback_banner,
-    labeled_field, list_row, mono_code_badge, neutral_badge, panel_toolbar, readonly_badge_for,
-    section_card, settings_card, status_beacon, styled_form_select, tinted_badge, zql_icon_button,
+    AppState, CONTROL_MD, CONTROL_SM, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, DrawerShell,
+    DropdownOption, DropdownSelect, DropdownTone, FONT_MD, FONT_MONO, FONT_SM, ICON_SM,
+    MGMT_CONTENT_MAX_W, OverlayCloseCallback, PanelEmpty, PanelLoading, SPACE_2XS, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption, ThemeTokens,
+    WorkbenchEvent, callout_box, centered_content, connection_avatar, connection_env_badge,
+    control_well_bg, db_type_monogram, flat_row, form_cell, form_row, form_section, group_header,
+    inline_feedback_banner, labeled_field, list_row, mono_code_badge, neutral_badge, panel_toolbar,
+    readonly_badge_for, section_card, settings_card, status_beacon, styled_form_select,
+    tinted_badge, zql_icon_button,
 };
+
+/// Only reuse an in-memory newly revealed API key for one-click IDE configuration when its
+/// `agent_id` matches the explicitly targeted agent identifier (`P1-10`).
+pub(crate) fn reusable_revealed_key_for_agent<'a>(
+    revealed: Option<&'a (String, String)>,
+    target_agent_id: &str,
+) -> Option<(&'a str, &'a str)> {
+    let (aid, key) = revealed?;
+    if aid.eq_ignore_ascii_case(target_agent_id) {
+        Some((aid.as_str(), key.as_str()))
+    } else {
+        None
+    }
+}
 
 /// Only reuse an in-memory newly revealed API key for one-click IDE configuration when its
 /// `agent_id` matches the target client's dedicated agent identifier (`P1-10`).
@@ -63,12 +84,284 @@ pub(crate) fn reusable_revealed_key_for_client(
     revealed: Option<&(String, String)>,
     kind: McpClientGuideKind,
 ) -> Option<(&str, &str)> {
-    let (aid, key) = revealed?;
-    if aid.eq_ignore_ascii_case(kind.default_agent_id()) {
-        Some((aid.as_str(), key.as_str()))
-    } else {
-        None
+    reusable_revealed_key_for_agent(revealed, kind.default_agent_id())
+}
+
+/// Filter options inside the right-hand Agent Connection Grants drawer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GrantDrawerFilter {
+    All,
+    GrantedOnly,
+    UngrantedOnly,
+    EnvProd,
+    EnvTest,
+    EnvDev,
+}
+
+/// Selected Agent binding for a local MCP client one-click setup row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClientAgentBinding {
+    /// Default isolated per-client Agent (`kind.default_agent_id()`).
+    DedicatedDefault,
+    /// Explicitly chosen existing custom Agent (e.g. `"mine"`).
+    Existing(String),
+}
+
+/// Outcome of resolving which Agent key to write during one-click client configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OneClickAgentResolution {
+    ReuseRevealedKey {
+        agent_id: String,
+        api_key: String,
+    },
+    AutoCreateDedicated {
+        agent_id: String,
+    },
+    ConfirmRotateExisting {
+        agent_id: String,
+        is_custom_agent: bool,
+        allow_production: bool,
+        allow_connection_management: bool,
+        granted_connections: usize,
+    },
+    AgentDisabled {
+        agent_id: String,
+    },
+}
+
+/// Resolve the exact Agent action for one-click client configuration while preserving `P1-10`
+/// isolation for `DedicatedDefault` and supporting explicit existing custom Agent selection.
+pub(crate) fn resolve_one_click_agent_action(
+    kind: McpClientGuideKind,
+    binding: &ClientAgentBinding,
+    agents: &[McpAgentRecord],
+    revealed: Option<&(String, String)>,
+) -> OneClickAgentResolution {
+    let default_id = kind.default_agent_id();
+    let (target_agent_id, is_custom_agent) = match binding {
+        ClientAgentBinding::DedicatedDefault => (default_id.to_string(), false),
+        ClientAgentBinding::Existing(chosen) => {
+            if let Some(found) = agents
+                .iter()
+                .find(|a| a.agent_id.eq_ignore_ascii_case(chosen))
+            {
+                let custom = !found.agent_id.eq_ignore_ascii_case(default_id);
+                (found.agent_id.clone(), custom)
+            } else {
+                // Fall back to dedicated default if the previously selected custom Agent was deleted.
+                (default_id.to_string(), false)
+            }
+        }
+    };
+
+    let existing_record = agents
+        .iter()
+        .find(|a| a.agent_id.eq_ignore_ascii_case(&target_agent_id));
+
+    if let Some(rec) = existing_record
+        && !rec.enabled
+    {
+        return OneClickAgentResolution::AgentDisabled {
+            agent_id: rec.agent_id.clone(),
+        };
     }
+
+    if let Some((aid, key)) = reusable_revealed_key_for_agent(revealed, &target_agent_id) {
+        return OneClickAgentResolution::ReuseRevealedKey {
+            agent_id: aid.to_string(),
+            api_key: key.to_string(),
+        };
+    }
+
+    match existing_record {
+        None => OneClickAgentResolution::AutoCreateDedicated {
+            agent_id: target_agent_id,
+        },
+        Some(rec) => OneClickAgentResolution::ConfirmRotateExisting {
+            agent_id: rec.agent_id.clone(),
+            is_custom_agent,
+            allow_production: rec.allow_production,
+            allow_connection_management: rec.allow_connection_management,
+            granted_connections: rec.connections.len(),
+        },
+    }
+}
+
+fn grant_level_rank(level: Option<McpAccessLevel>) -> u8 {
+    match level {
+        Some(McpAccessLevel::Full) => 0,
+        Some(McpAccessLevel::DataWrite) => 1,
+        Some(McpAccessLevel::ReadOnly) => 2,
+        None => 3,
+    }
+}
+
+fn truncate_display_name(name: &str, max_chars: usize) -> String {
+    let mut chars = name.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+/// Return an Agent's granted connections sorted by privilege severity (`Full > DataWrite > ReadOnly`)
+/// then connection name, so highest-risk grants appear first in summaries.
+pub(crate) fn sorted_agent_grants<'a>(
+    agent: &McpAgentRecord,
+    connections: &'a [ConnectionProfile],
+) -> Vec<(&'a ConnectionProfile, McpAccessLevel)> {
+    let mut rows: Vec<(&ConnectionProfile, McpAccessLevel)> = agent
+        .connections
+        .iter()
+        .filter_map(|g| {
+            connections
+                .iter()
+                .find(|c| c.id == g.connection_id)
+                .map(|c| (c, g.access_level))
+        })
+        .collect();
+    rows.sort_by(|(a_conn, a_lvl), (b_conn, b_lvl)| {
+        grant_level_rank(Some(*a_lvl))
+            .cmp(&grant_level_rank(Some(*b_lvl)))
+            .then_with(|| a_conn.name.to_lowercase().cmp(&b_conn.name.to_lowercase()))
+    });
+    rows
+}
+
+/// Build a concise secondary line for a connection (`[Group · ]Dialect · endpoint`), stripping
+/// JDBC prefix, query strings, and any embedded credential segment.
+pub(crate) fn summarize_connection_endpoint(conn: &ConnectionProfile) -> String {
+    let dialect_name = match conn.db_type {
+        DbType::Sqlite => "SQLite",
+        DbType::MySql => "MySQL",
+        DbType::MariaDb => "MariaDB",
+        DbType::PostgreSql => "PostgreSQL",
+        DbType::Oracle => "Oracle",
+        DbType::Dameng => "Dameng",
+        DbType::OceanBaseMySql => "OceanBase (MySQL)",
+        DbType::OceanBaseOracle => "OceanBase (Oracle)",
+        DbType::SqlServer => "SQL Server",
+        DbType::ClickHouse => "ClickHouse",
+        DbType::H2 => "H2",
+    };
+
+    let raw = conn.jdbc_url.trim();
+    let stripped = raw
+        .strip_prefix("jdbc:")
+        .unwrap_or(raw)
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .or_else(|| {
+            raw.strip_prefix("jdbc:")
+                .and_then(|s| s.split_once(':'))
+                .map(|(_, rest)| rest)
+        })
+        .unwrap_or(raw);
+    let no_query = stripped
+        .split(&['?', ';'][..])
+        .next()
+        .unwrap_or(stripped)
+        .trim();
+    let no_creds = match no_query.rsplit_once('@') {
+        Some((_, host_part)) if !host_part.is_empty() => host_part,
+        _ => no_query,
+    };
+
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(group) = conn.group_name.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+        parts.push(group);
+    }
+    parts.push(dialect_name);
+    if !no_creds.is_empty() {
+        parts.push(no_creds);
+    }
+    parts.join(" · ")
+}
+
+/// Filter and sort connections for the right-hand Connection Grants drawer:
+/// granted connections appear first (highest privilege first), then ungranted; within each tier
+/// connections are sorted by group name and connection name.
+pub(crate) fn filter_and_sort_connections_for_drawer<'a>(
+    connections: &'a [ConnectionProfile],
+    agent: &McpAgentRecord,
+    query: &str,
+    filter: GrantDrawerFilter,
+) -> Vec<&'a ConnectionProfile> {
+    let q = query.trim().to_lowercase();
+    let level_for = |cid: i64| {
+        agent
+            .connections
+            .iter()
+            .find(|g| g.connection_id == cid)
+            .map(|g| g.access_level)
+    };
+
+    let mut items: Vec<&ConnectionProfile> = connections
+        .iter()
+        .filter(|c| {
+            let lvl = level_for(c.id);
+            let passes_filter = match filter {
+                GrantDrawerFilter::All => true,
+                GrantDrawerFilter::GrantedOnly => lvl.is_some(),
+                GrantDrawerFilter::UngrantedOnly => lvl.is_none(),
+                GrantDrawerFilter::EnvProd => c.environment == Environment::Prod,
+                GrantDrawerFilter::EnvTest => c.environment == Environment::Test,
+                GrantDrawerFilter::EnvDev => c.environment == Environment::Dev,
+            };
+            if !passes_filter {
+                return false;
+            }
+            if q.is_empty() {
+                return true;
+            }
+            let endpoint_summary = summarize_connection_endpoint(c).to_lowercase();
+            c.name.to_lowercase().contains(&q)
+                || c.group_name
+                    .as_deref()
+                    .is_some_and(|g| g.to_lowercase().contains(&q))
+                || endpoint_summary.contains(&q)
+                || db_type_monogram(c.db_type).to_lowercase().contains(&q)
+        })
+        .collect();
+
+    items.sort_by(|a, b| {
+        grant_level_rank(level_for(a.id))
+            .cmp(&grant_level_rank(level_for(b.id)))
+            .then_with(|| {
+                let ga = a.group_name.as_deref().unwrap_or("").to_lowercase();
+                let gb = b.group_name.as_deref().unwrap_or("").to_lowercase();
+                ga.cmp(&gb)
+            })
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    items
+}
+
+/// Bulk-grant `ReadOnly` to currently visible ungranted non-`PROD` connections without downgrading
+/// existing higher grants or silently touching any `PROD` connection.
+pub(crate) fn compute_bulk_readonly_grants(
+    existing: &[(i64, McpAccessLevel)],
+    visible_connections: &[ConnectionProfile],
+) -> (Vec<(i64, McpAccessLevel)>, usize, usize) {
+    let mut grants: Vec<(i64, McpAccessLevel)> = existing.to_vec();
+    let mut added = 0usize;
+    let mut skipped_prod = 0usize;
+
+    for conn in visible_connections {
+        if grants.iter().any(|(id, _)| *id == conn.id) {
+            continue;
+        }
+        if conn.environment == Environment::Prod {
+            skipped_prod += 1;
+            continue;
+        }
+        grants.push((conn.id, McpAccessLevel::ReadOnly));
+        added += 1;
+    }
+
+    (grants, added, skipped_prod)
 }
 
 /// Validate a proposed per-connection MCP access level grant change (`UI-17`).
@@ -253,21 +546,27 @@ pub struct McpPanelView {
     f_max_table_page: Entity<InputState>,
     f_session_ttl: Entity<InputState>,
 
-    // Agents
+    // Agents & Connection Grants drawer
     agents: Vec<McpAgentRecord>,
     new_agent_id_input: Entity<InputState>,
     new_agent_allow_prod: bool,
     new_agent_allow_conn_mgmt: bool,
     revealed_api_key: Option<(String, String)>, // (agent_id, api_key)
+    grant_drawer_agent_id: Option<String>,
+    grant_drawer_focus: FocusHandle,
+    grant_search_input: Entity<InputState>,
+    grant_filter: GrantDrawerFilter,
 
-    // Client guides & auto-detected local agents
+    // Client guides, custom Agent bindings & auto-detected local agents
     guide_kind: McpClientGuideKind,
     guide_kind_user_selected: bool,
     guide_kind_select: Entity<SelectState<SearchableVec<PlainSelectItem<McpClientGuideKind>>>>,
     guide_editor: Entity<EditorState>,
+    client_agent_bindings: HashMap<McpClientGuideKind, ClientAgentBinding>,
     detected_clients: Vec<DetectedMcpClient>,
     detecting_clients: bool,
     detect_generation: u64,
+    auto_detect_clients: bool,
     client_io_busy: bool,
 
     status_msg: Option<(bool, String)>,
@@ -295,6 +594,16 @@ impl McpPanelView {
     pub fn new(
         services: Arc<AppServices>,
         app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_auto_detect(services, app_state, true, window, cx)
+    }
+
+    fn new_with_auto_detect(
+        services: Arc<AppServices>,
+        app_state: Entity<AppState>,
+        auto_detect_clients: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -382,6 +691,20 @@ impl McpPanelView {
                 .default_value(guide_text)
         });
 
+        let grant_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(McpMsg::GrantDrawerSearchPlaceholder.get(initial_locale))
+        });
+        let grant_search_sub = cx.subscribe_in(
+            &grant_search_input,
+            window,
+            |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+
         let app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
         let lang_sub = cx.subscribe_in(
             &app_state,
@@ -400,6 +723,13 @@ impl McpPanelView {
                         this.new_agent_id_input.update(cx, |input, cx| {
                             input.set_placeholder(
                                 McpMsg::AgentIdInputPlaceholder.get(locale),
+                                window,
+                                cx,
+                            );
+                        });
+                        this.grant_search_input.update(cx, |input, cx| {
+                            input.set_placeholder(
+                                McpMsg::GrantDrawerSearchPlaceholder.get(locale),
                                 window,
                                 cx,
                             );
@@ -456,19 +786,27 @@ impl McpPanelView {
             new_agent_allow_prod: false,
             new_agent_allow_conn_mgmt: false,
             revealed_api_key: None,
+            grant_drawer_agent_id: None,
+            grant_drawer_focus: cx.focus_handle(),
+            grant_search_input,
+            grant_filter: GrantDrawerFilter::All,
             guide_kind: initial_guide_kind,
             guide_kind_user_selected: false,
             guide_kind_select,
             guide_editor,
+            client_agent_bindings: HashMap::new(),
             detected_clients: Vec::new(),
             detecting_clients: false,
             detect_generation: 0,
+            auto_detect_clients,
             client_io_busy: false,
             status_msg: None,
-            _subs: vec![guide_sub, app_state_sub, lang_sub],
+            _subs: vec![guide_sub, grant_search_sub, app_state_sub, lang_sub],
         };
         // Run filesystem/PATH client detection asynchronously on Tokio blocking pool (`P2-17`).
-        view.refresh_detected_clients_for(initial_locale, window, cx);
+        if auto_detect_clients {
+            view.refresh_detected_clients_for(initial_locale, window, cx);
+        }
         view
     }
 
@@ -511,7 +849,201 @@ impl McpPanelView {
             .list_mcp_allowed_origins()
             .unwrap_or_default();
         self.agents = self.services.store.list_mcp_agents().unwrap_or_default();
+
+        if let Some(ref open_id) = self.grant_drawer_agent_id
+            && !self
+                .agents
+                .iter()
+                .any(|a| a.agent_id.eq_ignore_ascii_case(open_id))
+        {
+            self.grant_drawer_agent_id = None;
+        }
+
+        let live_agents = &self.agents;
+        self.client_agent_bindings.retain(|_, binding| match binding {
+            ClientAgentBinding::DedicatedDefault => true,
+            ClientAgentBinding::Existing(aid) => live_agents
+                .iter()
+                .any(|a| a.agent_id.eq_ignore_ascii_case(aid)),
+        });
+
         cx.notify();
+    }
+
+    fn open_grants_drawer(
+        &mut self,
+        agent_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.grant_drawer_agent_id = Some(agent_id);
+        self.grant_filter = GrantDrawerFilter::All;
+        self.status_msg = None;
+        self.grant_search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        window.focus(&self.grant_drawer_focus, cx);
+        cx.notify();
+    }
+
+    fn close_grants_drawer(&mut self, cx: &mut Context<Self>) {
+        if self.grant_drawer_agent_id.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn effective_binding_for_client(&self, kind: McpClientGuideKind) -> ClientAgentBinding {
+        match self.client_agent_bindings.get(&kind) {
+            Some(ClientAgentBinding::Existing(aid))
+                if self
+                    .agents
+                    .iter()
+                    .any(|a| a.agent_id.eq_ignore_ascii_case(aid)) =>
+            {
+                ClientAgentBinding::Existing(aid.clone())
+            }
+            _ => ClientAgentBinding::DedicatedDefault,
+        }
+    }
+
+    fn effective_binding_agent_id(&self, kind: McpClientGuideKind) -> String {
+        match self.effective_binding_for_client(kind) {
+            ClientAgentBinding::DedicatedDefault => kind.default_agent_id().to_string(),
+            ClientAgentBinding::Existing(aid) => aid,
+        }
+    }
+
+    fn set_client_agent_binding(
+        &mut self,
+        kind: McpClientGuideKind,
+        binding: ClientAgentBinding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match binding {
+            ClientAgentBinding::DedicatedDefault => {
+                self.client_agent_bindings.remove(&kind);
+            }
+            ClientAgentBinding::Existing(aid) => {
+                if aid.eq_ignore_ascii_case(kind.default_agent_id()) {
+                    self.client_agent_bindings.remove(&kind);
+                } else {
+                    self.client_agent_bindings
+                        .insert(kind, ClientAgentBinding::Existing(aid));
+                }
+            }
+        }
+        if self.guide_kind == kind {
+            self.update_guide_text(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn bulk_grant_visible_readonly(
+        &mut self,
+        agent: &McpAgentRecord,
+        visible_connections: Vec<ConnectionProfile>,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = self.app_state.read(cx).locale();
+        let existing: Vec<(i64, McpAccessLevel)> = agent
+            .connections
+            .iter()
+            .map(|g| (g.connection_id, g.access_level))
+            .collect();
+        let (next_grants, added, skipped_prod) =
+            compute_bulk_readonly_grants(&existing, &visible_connections);
+        if added == 0 {
+            self.status_msg = Some((
+                false,
+                McpMsg::ErrBulkNoEligibleReadOnly.get(locale).to_string(),
+            ));
+            cx.notify();
+            return;
+        }
+        let agent_id = agent.agent_id.clone();
+        match self
+            .services
+            .store
+            .set_mcp_agent_connections(&agent_id, &next_grants)
+        {
+            Ok(_) => {
+                let _ = self.services.store.append_audit_log(&NewAuditEvent {
+                    actor: "desktop".into(),
+                    action: "MCP_AGENT_GRANT_BULK_READONLY".into(),
+                    target: Some(format!("mcp_agent:{agent_id}")),
+                    detail: Some(format!("added={added}, skipped_prod={skipped_prod}")),
+                    ..Default::default()
+                });
+                self.status_msg = Some((
+                    true,
+                    format_bulk_granted_readonly(&agent_id, added, skipped_prod, locale),
+                ));
+                self.reload_all(cx);
+            }
+            Err(err) => {
+                self.status_msg = Some((false, err.message));
+                cx.notify();
+            }
+        }
+    }
+
+    fn bulk_revoke_all_grants_confirmed(
+        &mut self,
+        agent_id: String,
+        granted_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if granted_count == 0 {
+            return;
+        }
+        let locale = self.app_state.read(cx).locale();
+        let app_state = self.app_state.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let confirmed = request_confirmation(
+                app_state,
+                ConfirmationPrompt::NoticeConfirm {
+                    title: McpMsg::ConfirmBulkRevokeTitle.get(locale).into(),
+                    description: format_confirm_bulk_revoke_desc(&agent_id, granted_count, locale),
+                    confirm_label: McpMsg::BtnConfirmRevoke.get(locale).into(),
+                    danger: true,
+                },
+                cx,
+            )
+            .await;
+            if confirmed.is_none() {
+                return;
+            }
+            update_weak(&weak, cx, |this, _, cx| {
+                let cur_locale = this.app_state.read(cx).locale();
+                match this
+                    .services
+                    .store
+                    .set_mcp_agent_connections(&agent_id, &[])
+                {
+                    Ok(_) => {
+                        let _ = this.services.store.append_audit_log(&NewAuditEvent {
+                            actor: "desktop".into(),
+                            action: "MCP_AGENT_GRANT_BULK_REVOKE".into(),
+                            target: Some(format!("mcp_agent:{agent_id}")),
+                            detail: Some(format!("revoked_count={granted_count}")),
+                            ..Default::default()
+                        });
+                        this.status_msg = Some((
+                            true,
+                            format_bulk_revoked_all(&agent_id, granted_count, cur_locale),
+                        ));
+                        this.reload_all(cx);
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -742,6 +1274,9 @@ impl McpPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.auto_detect_clients {
+            return;
+        }
         let endpoint = self.live_mcp_endpoint_url(cx);
         self.detect_generation = self.detect_generation.wrapping_add(1);
         let detect_gen = self.detect_generation;
@@ -782,7 +1317,8 @@ impl McpPanelView {
     }
 
     fn update_guide_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let key = reusable_revealed_key_for_client(self.revealed_api_key.as_ref(), self.guide_kind)
+        let target_agent_id = self.effective_binding_agent_id(self.guide_kind);
+        let key = reusable_revealed_key_for_agent(self.revealed_api_key.as_ref(), &target_agent_id)
             .map(|(_, k)| k)
             .unwrap_or("");
         let endpoint = self.live_mcp_endpoint_url(cx);
@@ -868,107 +1404,130 @@ impl McpPanelView {
         if self.client_io_busy {
             return;
         }
-        // Only reuse revealed_api_key if its agent_id matches this client's dedicated Agent (`P1-10`).
-        if let Some((aid, key)) =
-            reusable_revealed_key_for_client(self.revealed_api_key.as_ref(), kind)
-        {
-            let aid_owned = aid.to_string();
-            let key_owned = key.to_string();
-            self.write_client_config_with_key(
-                ClientConfigWriteParams {
-                    kind,
-                    config_path,
-                    agent_id: aid_owned,
-                    api_key: key_owned,
-                    auto_created: false,
-                },
-                window,
-                cx,
-            );
-            return;
-        }
-
-        let target_agent_id = kind.default_agent_id().to_string();
-        let existing_agent = self
-            .agents
-            .iter()
-            .any(|a| a.agent_id.eq_ignore_ascii_case(&target_agent_id));
-
-        if !existing_agent {
-            match self
-                .services
-                .store
-                .create_mcp_agent(&target_agent_id, false, false, &[])
-            {
-                Ok(created) => {
-                    let aid = created.agent.agent_id.clone();
-                    let key = created.api_key.clone();
-                    self.revealed_api_key = Some((aid.clone(), key.clone()));
-                    self.reload_all(cx);
-                    self.write_client_config_with_key(
-                        ClientConfigWriteParams {
-                            kind,
-                            config_path,
-                            agent_id: aid,
-                            api_key: key,
-                            auto_created: true,
-                        },
-                        window,
-                        cx,
-                    );
-                }
-                Err(err) => {
-                    self.status_msg = Some((false, err.message));
-                    cx.notify();
-                }
+        let binding = self.effective_binding_for_client(kind);
+        match resolve_one_click_agent_action(
+            kind,
+            &binding,
+            &self.agents,
+            self.revealed_api_key.as_ref(),
+        ) {
+            OneClickAgentResolution::AgentDisabled { .. } => {
+                let locale = self.app_state.read(cx).locale();
+                self.status_msg = Some((
+                    false,
+                    McpMsg::ErrAgentDisabledCannotConfigure
+                        .get(locale)
+                        .to_string(),
+                ));
+                cx.notify();
             }
-            return;
-        }
-
-        // 同名 Agent 已存在且内存中无该 Agent 的明文密钥（仅存哈希），请求用户确认轮换该客户端专属密钥后再写入
-        let app_state = self.app_state.clone();
-        let locale = self.app_state.read(cx).locale();
-        let weak = cx.entity().downgrade();
-        let aid_confirm = target_agent_id.clone();
-        cx.spawn_in(window, async move |_, cx| {
-            let prompt = ConfirmationPrompt::NoticeConfirm {
-                title: format_rotate_and_install_title(
-                    &aid_confirm,
-                    kind.label_for(locale),
-                    locale,
-                ),
-                description: format_rotate_and_install_desc(&aid_confirm, locale),
-                confirm_label: McpMsg::ConfirmRotateAndConfigure.get(locale).into(),
-                danger: false,
-            };
-            let confirmed = request_confirmation(app_state, prompt, cx).await;
-            if confirmed.is_none() {
-                return;
+            OneClickAgentResolution::ReuseRevealedKey { agent_id, api_key } => {
+                self.write_client_config_with_key(
+                    ClientConfigWriteParams {
+                        kind,
+                        config_path,
+                        agent_id,
+                        api_key,
+                        auto_created: false,
+                    },
+                    window,
+                    cx,
+                );
             }
-            update_weak(&weak, cx, |this, window, cx| {
-                match this.services.store.rotate_mcp_agent_key(&aid_confirm) {
-                    Ok(new_key) => {
-                        this.revealed_api_key = Some((aid_confirm.clone(), new_key.clone()));
-                        this.write_client_config_with_key(
+            OneClickAgentResolution::AutoCreateDedicated { agent_id } => {
+                match self
+                    .services
+                    .store
+                    .create_mcp_agent(&agent_id, false, false, &[])
+                {
+                    Ok(created) => {
+                        let aid = created.agent.agent_id.clone();
+                        let key = created.api_key.clone();
+                        self.revealed_api_key = Some((aid.clone(), key.clone()));
+                        self.reload_all(cx);
+                        self.write_client_config_with_key(
                             ClientConfigWriteParams {
                                 kind,
                                 config_path,
-                                agent_id: aid_confirm.clone(),
-                                api_key: new_key,
-                                auto_created: false,
+                                agent_id: aid,
+                                api_key: key,
+                                auto_created: true,
                             },
                             window,
                             cx,
                         );
                     }
                     Err(err) => {
-                        this.status_msg = Some((false, err.message));
+                        self.status_msg = Some((false, err.message));
                         cx.notify();
                     }
                 }
-            });
-        })
-        .detach();
+            }
+            OneClickAgentResolution::ConfirmRotateExisting {
+                agent_id,
+                is_custom_agent,
+                allow_production,
+                allow_connection_management,
+                granted_connections,
+            } => {
+                let app_state = self.app_state.clone();
+                let locale = self.app_state.read(cx).locale();
+                let weak = cx.entity().downgrade();
+                let aid_confirm = agent_id;
+                let description = if is_custom_agent {
+                    format_rotate_and_install_custom_desc(
+                        &aid_confirm,
+                        allow_production,
+                        allow_connection_management,
+                        granted_connections,
+                        locale,
+                    )
+                } else {
+                    format_rotate_and_install_desc(&aid_confirm, locale)
+                };
+                let danger = is_custom_agent && (allow_production || allow_connection_management);
+                cx.spawn_in(window, async move |_, cx| {
+                    let prompt = ConfirmationPrompt::NoticeConfirm {
+                        title: format_rotate_and_install_title(
+                            &aid_confirm,
+                            kind.label_for(locale),
+                            locale,
+                        ),
+                        description,
+                        confirm_label: McpMsg::ConfirmRotateAndConfigure.get(locale).into(),
+                        danger,
+                    };
+                    let confirmed = request_confirmation(app_state, prompt, cx).await;
+                    if confirmed.is_none() {
+                        return;
+                    }
+                    update_weak(&weak, cx, |this, window, cx| {
+                        match this.services.store.rotate_mcp_agent_key(&aid_confirm) {
+                            Ok(new_key) => {
+                                this.revealed_api_key =
+                                    Some((aid_confirm.clone(), new_key.clone()));
+                                this.write_client_config_with_key(
+                                    ClientConfigWriteParams {
+                                        kind,
+                                        config_path,
+                                        agent_id: aid_confirm.clone(),
+                                        api_key: new_key,
+                                        auto_created: false,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                this.status_msg = Some((false, err.message));
+                                cx.notify();
+                            }
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     fn one_click_uninstall_client(
@@ -1670,6 +2229,7 @@ impl McpPanelView {
                     // One-time API Key reveal banner (security-critical highlight)
                     .when_some(revealed, |d, (aid, key)| {
                         let key_copy = key.clone();
+                        let aid_grant = aid.clone();
                         let mono = mono_font.clone();
                         d.child(
                             callout_box(tokens.warning).child(
@@ -1709,6 +2269,24 @@ impl McpPanelView {
                                             .gap(px(SPACE_XS))
                                             .flex_shrink_0()
                                             .child(
+                                                Button::new("mcp-revealed-open-grants")
+                                                    .outline()
+                                                    .small()
+                                                    .icon(IconName::SlidersHorizontal)
+                                                    .label(
+                                                        McpMsg::ConfigureGrantsButton.get(locale),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.open_grants_drawer(
+                                                                aid_grant.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
                                                 Button::new("mcp-copy-key")
                                                     .secondary()
                                                     .small()
@@ -1736,7 +2314,7 @@ impl McpPanelView {
                             ),
                         )
                     })
-                    // Grouped Agent & Connection Grant section card
+                    // Grouped Agent & Connection Grant section card (summary row + right-side drawer)
                     .child(
                         section_card(tokens)
                             .child(group_header(
@@ -1754,17 +2332,18 @@ impl McpPanelView {
                                 )
                                 .into_any_element()
                             } else {
+                                let total_conns = connections.len();
                                 div()
                                     .flex()
                                     .flex_col()
                                     .children(agents.into_iter().map(|ag| {
                                         let ag_id_row = ag.id as usize;
+                                        let aid_drawer = ag.agent_id.clone();
                                         let aid_rot = ag.agent_id.clone();
                                         let aid_menu = ag.agent_id.clone();
                                         let en = ag.enabled;
                                         let allow_p = ag.allow_production;
                                         let allow_c = ag.allow_connection_management;
-                                        let ag_for_grants = ag.clone();
                                         let ent_menu = entity.clone();
 
                                         let prefix_len: usize = ag
@@ -1777,6 +2356,123 @@ impl McpPanelView {
                                             "zql_mcp_{}••••",
                                             &ag.agent_id[..prefix_len]
                                         );
+
+                                        let granted_rows = sorted_agent_grants(&ag, &connections);
+                                        let granted_count = granted_rows.len();
+                                        const MAX_SUMMARY_PILLS: usize = 4;
+                                        let extra_count =
+                                            granted_count.saturating_sub(MAX_SUMMARY_PILLS);
+
+                                        let mut summary_strip = div()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(SPACE_XS))
+                                            .flex_wrap();
+
+                                        if total_conns == 0 {
+                                            summary_strip = summary_strip.child(
+                                                div()
+                                                    .text_size(px(FONT_SM))
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_muted,
+                                                    ))
+                                                    .child(
+                                                        McpMsg::NoConnectionsConfiguredTitle
+                                                            .get(locale),
+                                                    ),
+                                            );
+                                        } else if granted_count == 0 {
+                                            summary_strip = summary_strip
+                                                .child(neutral_badge(
+                                                    format_granted_ratio(0, total_conns, locale),
+                                                    tokens,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(FONT_SM))
+                                                        .text_color(ThemeTokens::color(
+                                                            tokens.text_muted,
+                                                        ))
+                                                        .child(
+                                                            McpMsg::NoConnectionsGranted
+                                                                .get(locale),
+                                                        ),
+                                                );
+                                        } else {
+                                            let has_high_risk = granted_rows.iter().any(|(_, l)| {
+                                                matches!(
+                                                    l,
+                                                    McpAccessLevel::DataWrite
+                                                        | McpAccessLevel::Full
+                                                )
+                                            });
+                                            let ratio_accent = if has_high_risk {
+                                                tokens.warning
+                                            } else {
+                                                tokens.primary
+                                            };
+                                            summary_strip = summary_strip.child(tinted_badge(
+                                                format_granted_ratio(
+                                                    granted_count,
+                                                    total_conns,
+                                                    locale,
+                                                ),
+                                                ratio_accent,
+                                                tokens,
+                                            ));
+                                            for (conn, lvl) in
+                                                granted_rows.iter().take(MAX_SUMMARY_PILLS)
+                                            {
+                                                let lvl_label = match lvl {
+                                                    McpAccessLevel::ReadOnly => {
+                                                        McpMsg::GrantReadOnly.get(locale)
+                                                    }
+                                                    McpAccessLevel::DataWrite => {
+                                                        McpMsg::GrantDataWrite.get(locale)
+                                                    }
+                                                    McpAccessLevel::Full => {
+                                                        McpMsg::GrantFull.get(locale)
+                                                    }
+                                                };
+                                                let blocked_prod =
+                                                    conn.environment == Environment::Prod
+                                                        && !allow_p;
+                                                let pill_accent = if blocked_prod {
+                                                    tokens.warning
+                                                } else {
+                                                    match lvl {
+                                                        McpAccessLevel::ReadOnly => tokens.primary,
+                                                        McpAccessLevel::DataWrite => tokens.warning,
+                                                        McpAccessLevel::Full => tokens.danger,
+                                                    }
+                                                };
+                                                let short_name =
+                                                    truncate_display_name(&conn.name, 22);
+                                                let pill_text = if blocked_prod {
+                                                    format!(
+                                                        "{} · {} ({})",
+                                                        short_name,
+                                                        lvl_label,
+                                                        McpMsg::GrantDrawerProdBlockedBadge
+                                                            .get(locale)
+                                                    )
+                                                } else if conn.environment == Environment::Prod {
+                                                    format!("PROD · {} · {}", short_name, lvl_label)
+                                                } else {
+                                                    format!("{} · {}", short_name, lvl_label)
+                                                };
+                                                summary_strip = summary_strip.child(
+                                                    tinted_badge(pill_text, pill_accent, tokens),
+                                                );
+                                            }
+                                            if extra_count > 0 {
+                                                summary_strip = summary_strip.child(neutral_badge(
+                                                    format_more_grants_badge(extra_count, locale),
+                                                    tokens,
+                                                ));
+                                            }
+                                        }
 
                                         list_row(("mcp-ag-row", ag_id_row), false, tokens)
                                             .items_start()
@@ -1848,140 +2544,7 @@ impl McpPanelView {
                                                                 ))
                                                             }),
                                                     )
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(SPACE_MD))
-                                                            .flex_wrap()
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(FONT_SM))
-                                                                    .text_color(ThemeTokens::color(
-                                                                        tokens.text_secondary,
-                                                                    ))
-                                                                    .child(
-                                                                        McpMsg::ConnectionGrantsLabel
-                                                                            .get(locale),
-                                                                    ),
-                                                            )
-                                                            .children(connections.iter().map(|c| {
-                                                                let cid = c.id;
-                                                                let is_ro = c.readonly;
-                                                                let lvl = ag_for_grants
-                                                                    .connections
-                                                                    .iter()
-                                                                    .find(|g| g.connection_id == cid)
-                                                                    .map(|g| g.access_level);
-                                                                let ent_grant = entity.clone();
-                                                                let grant_opts = [
-                                                                    (
-                                                                        "none",
-                                                                        None,
-                                                                        McpMsg::GrantNone,
-                                                                        DropdownTone::Normal,
-                                                                        false,
-                                                                    ),
-                                                                    (
-                                                                        "ro",
-                                                                        Some(McpAccessLevel::ReadOnly),
-                                                                        McpMsg::GrantReadOnly,
-                                                                        DropdownTone::SemanticDot(
-                                                                            tokens.primary,
-                                                                        ),
-                                                                        false,
-                                                                    ),
-                                                                    (
-                                                                        "rw",
-                                                                        Some(McpAccessLevel::DataWrite),
-                                                                        McpMsg::GrantDataWrite,
-                                                                        DropdownTone::SemanticDot(
-                                                                            tokens.warning,
-                                                                        ),
-                                                                        is_ro,
-                                                                    ),
-                                                                    (
-                                                                        "full",
-                                                                        Some(McpAccessLevel::Full),
-                                                                        McpMsg::GrantFull,
-                                                                        DropdownTone::Danger,
-                                                                        is_ro,
-                                                                    ),
-                                                                ]
-                                                                .into_iter()
-                                                                .map(|(key, target_lvl, msg, tone, disabled_ro)| {
-                                                                    let ag_c =
-                                                                        ag_for_grants.clone();
-                                                                    let ent = ent_grant.clone();
-                                                                    let mut opt = DropdownOption::new(
-                                                                        SharedString::from(format!(
-                                                                            "mcp-gr-{ag_id_row}-{cid}-{key}"
-                                                                        )),
-                                                                        msg.get(locale),
-                                                                    )
-                                                                    .selected(lvl == target_lvl)
-                                                                    .tone(tone)
-                                                                    .disabled(disabled_ro)
-                                                                    .on_select(move |window, cx| {
-                                                                        let ag_ref = ag_c.clone();
-                                                                        ent.update(cx, |this, cx| {
-                                                                            this.set_agent_connection_grant(
-                                                                                &ag_ref,
-                                                                                cid,
-                                                                                target_lvl,
-                                                                                window,
-                                                                                cx,
-                                                                            );
-                                                                        });
-                                                                    });
-                                                                    if disabled_ro {
-                                                                        opt = opt.subtitle(
-                                                                            McpMsg::GrantReadonlyDisabledSub
-                                                                                .get(locale),
-                                                                        );
-                                                                    }
-                                                                    opt
-                                                                });
-
-                                                                div()
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap(px(SPACE_XS))
-                                                                    .child(
-                                                                        div()
-                                                                            .max_w(px(160.0))
-                                                                            .overflow_hidden()
-                                                                            .truncate()
-                                                                            .text_size(px(FONT_SM))
-                                                                            .font_weight(
-                                                                                gpui_kit::FontWeight::MEDIUM,
-                                                                            )
-                                                                            .text_color(
-                                                                                ThemeTokens::color(
-                                                                                    tokens.text,
-                                                                                ),
-                                                                            )
-                                                                            .child(c.name.clone()),
-                                                                    )
-                                                                    .when(is_ro, |d| {
-                                                                        d.child(readonly_badge_for(
-                                                                            locale, tokens,
-                                                                        ))
-                                                                    })
-                                                                    .child(
-                                                                        DropdownSelect::new(
-                                                                            SharedString::from(
-                                                                                format!(
-                                                                                    "mcp-gr-{ag_id_row}-{cid}"
-                                                                                ),
-                                                                            ),
-                                                                        )
-                                                                        .sm()
-                                                                        .locale(locale)
-                                                                        .items(grant_opts),
-                                                                    )
-                                                            })),
-                                                    ),
+                                                    .child(summary_strip),
                                             )
                                             .child(
                                                 div()
@@ -1990,8 +2553,27 @@ impl McpPanelView {
                                                     .gap(px(SPACE_XS))
                                                     .flex_shrink_0()
                                                     .child(
-                                                        Button::new(("mcp-ag-rot", ag_id_row))
+                                                        Button::new(("mcp-ag-grants", ag_id_row))
                                                             .secondary()
+                                                            .small()
+                                                            .icon(IconName::SlidersHorizontal)
+                                                            .label(
+                                                                McpMsg::ConfigureGrantsButton
+                                                                    .get(locale),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.open_grants_drawer(
+                                                                        aid_drawer.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new(("mcp-ag-rot", ag_id_row))
+                                                            .outline()
                                                             .small()
                                                             .icon(IconName::RefreshCw)
                                                             .label(
@@ -2136,6 +2718,510 @@ impl McpPanelView {
             )
     }
 
+    fn render_grants_drawer(
+        &self,
+        tokens: &ThemeTokens,
+        locale: Locale,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Deferred> {
+        let open_id = self.grant_drawer_agent_id.as_ref()?;
+        let agent = self
+            .agents
+            .iter()
+            .find(|a| a.agent_id.eq_ignore_ascii_case(open_id))?
+            .clone();
+
+        let connections = self.app_state.read(cx).connections.clone();
+        let total_conns = connections.len();
+        let granted_count = agent
+            .connections
+            .iter()
+            .filter(|g| connections.iter().any(|c| c.id == g.connection_id))
+            .count();
+        let has_prod_conns = connections
+            .iter()
+            .any(|c| c.environment == Environment::Prod);
+        let search_query = self.grant_search_input.read(cx).value().to_string();
+        let filtered_refs = filter_and_sort_connections_for_drawer(
+            &connections,
+            &agent,
+            &search_query,
+            self.grant_filter,
+        );
+        let filtered_conns: Vec<ConnectionProfile> =
+            filtered_refs.into_iter().cloned().collect();
+        let shown_count = filtered_conns.len();
+
+        let entity = cx.entity().clone();
+        let close_ent = entity.clone();
+        let on_close: OverlayCloseCallback = Rc::new(move |_window, cx| {
+            close_ent.update(cx, |this, cx| this.close_grants_drawer(cx));
+        });
+
+        let filter_opts = [
+            (GrantDrawerFilter::All, "all", McpMsg::GrantFilterAll, DropdownTone::Normal),
+            (
+                GrantDrawerFilter::GrantedOnly,
+                "granted",
+                McpMsg::GrantFilterGranted,
+                DropdownTone::SemanticDot(tokens.primary),
+            ),
+            (
+                GrantDrawerFilter::UngrantedOnly,
+                "ungranted",
+                McpMsg::GrantFilterUngranted,
+                DropdownTone::Normal,
+            ),
+            (
+                GrantDrawerFilter::EnvProd,
+                "prod",
+                McpMsg::GrantFilterProd,
+                DropdownTone::Danger,
+            ),
+            (
+                GrantDrawerFilter::EnvTest,
+                "test",
+                McpMsg::GrantFilterTest,
+                DropdownTone::SemanticDot(tokens.env_test),
+            ),
+            (
+                GrantDrawerFilter::EnvDev,
+                "dev",
+                McpMsg::GrantFilterDev,
+                DropdownTone::SemanticDot(tokens.success),
+            ),
+        ]
+        .into_iter()
+        .map(|(f, key, msg, tone)| {
+            let ent = entity.clone();
+            DropdownOption::new(
+                SharedString::from(format!("mcp-grant-filter-{key}")),
+                msg.get(locale),
+            )
+            .selected(self.grant_filter == f)
+            .tone(tone)
+            .on_select(move |_, cx| {
+                ent.update(cx, |this, cx| {
+                    this.grant_filter = f;
+                    cx.notify();
+                });
+            })
+        });
+
+        let ag_for_bulk_ro = agent.clone();
+        let visible_for_bulk_ro = filtered_conns.clone();
+        let aid_for_bulk_revoke = agent.agent_id.clone();
+        let ent_bulk = entity.clone();
+        let bulk_menu_btn = Button::new("mcp-grant-drawer-bulk")
+            .outline()
+            .small()
+            .dropdown_caret(true)
+            .label(McpMsg::GrantBulkActionsButton.get(locale))
+            .dropdown_menu(move |menu: PopupMenu, _, _| {
+                let ag_ro = ag_for_bulk_ro.clone();
+                let vis_ro = visible_for_bulk_ro.clone();
+                let aid_rev = aid_for_bulk_revoke.clone();
+                let e_ro = ent_bulk.clone();
+                let e_rev = ent_bulk.clone();
+                menu.min_w(px(260.0))
+                    .item(
+                        PopupMenuItem::new(McpMsg::GrantBulkGrantVisibleReadOnly.get(locale))
+                            .icon(IconName::ShieldCheck)
+                            .disabled(vis_ro.is_empty())
+                            .on_click(move |_, _, cx| {
+                                let ag_c = ag_ro.clone();
+                                let vis_c = vis_ro.clone();
+                                e_ro.update(cx, |this, cx| {
+                                    this.bulk_grant_visible_readonly(&ag_c, vis_c, cx);
+                                });
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(McpMsg::GrantBulkRevokeAll.get(locale))
+                            .icon(IconName::Trash)
+                            .danger()
+                            .disabled(granted_count == 0)
+                            .on_click(move |_, window, cx| {
+                                let aid_c = aid_rev.clone();
+                                e_rev.update(cx, |this, cx| {
+                                    this.bulk_revoke_all_grants_confirmed(
+                                        aid_c,
+                                        granted_count,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+            });
+
+        let ag_for_enable_prod = agent.clone();
+        let prod_blocked_banner = (has_prod_conns && !agent.allow_production).then(|| {
+            callout_box(tokens.warning).child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(SPACE_MD))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(px(FONT_SM))
+                            .text_color(ThemeTokens::color(tokens.text))
+                            .child(McpMsg::GrantDrawerProdBlockedNotice.get(locale)),
+                    )
+                    .child(
+                        Button::new("mcp-drawer-enable-prod")
+                            .outline()
+                            .small()
+                            .icon(IconName::ShieldAlert)
+                            .label(McpMsg::GrantDrawerEnableProdBtn.get(locale))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.update_agent_flags_with_guard(
+                                    AgentFlagsUpdate {
+                                        agent_id: ag_for_enable_prod.agent_id.clone(),
+                                        next_enabled: ag_for_enable_prod.enabled,
+                                        next_allow_prod: true,
+                                        next_allow_conn_mgmt: ag_for_enable_prod
+                                            .allow_connection_management,
+                                        enabling_prod: true,
+                                        enabling_conn_mgmt: false,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+        });
+
+        let list_body = if total_conns == 0 {
+            PanelEmpty::render(
+                IconName::Database,
+                McpMsg::NoConnectionsConfiguredTitle.get(locale),
+                Some(McpMsg::NoConnectionsConfiguredSubtitle.get(locale).into()),
+                tokens,
+            )
+            .into_any_element()
+        } else if filtered_conns.is_empty() {
+            PanelEmpty::render(
+                IconName::Search,
+                McpMsg::GrantDrawerEmptyFilterTitle.get(locale),
+                Some(McpMsg::GrantDrawerEmptyFilterSubtitle.get(locale).into()),
+                tokens,
+            )
+            .into_any_element()
+        } else {
+            let ag_id_row = agent.id as usize;
+            let allow_prod = agent.allow_production;
+            div()
+                .id("mcp-grants-drawer-list")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scrollbar()
+                .child(div().flex().flex_col().children(filtered_conns.into_iter().map(
+                    |conn| {
+                        let cid = conn.id;
+                        let is_ro = conn.readonly;
+                        let is_prod = conn.environment == Environment::Prod;
+                        let prod_write_blocked = is_prod && !allow_prod;
+                        let lvl = agent
+                            .connections
+                            .iter()
+                            .find(|g| g.connection_id == cid)
+                            .map(|g| g.access_level);
+                        let meta_line = summarize_connection_endpoint(&conn);
+                        let ent_grant = entity.clone();
+
+                        let grant_opts = [
+                            (
+                                "none",
+                                None,
+                                McpMsg::GrantNone,
+                                DropdownTone::Normal,
+                                false,
+                                None,
+                            ),
+                            (
+                                "ro",
+                                Some(McpAccessLevel::ReadOnly),
+                                McpMsg::GrantReadOnly,
+                                DropdownTone::SemanticDot(tokens.primary),
+                                false,
+                                None,
+                            ),
+                            (
+                                "rw",
+                                Some(McpAccessLevel::DataWrite),
+                                McpMsg::GrantDataWrite,
+                                DropdownTone::SemanticDot(tokens.warning),
+                                is_ro || prod_write_blocked,
+                                if is_ro {
+                                    Some(McpMsg::GrantReadonlyDisabledSub)
+                                } else if prod_write_blocked {
+                                    Some(McpMsg::GrantProdRequiresAllowSub)
+                                } else {
+                                    None
+                                },
+                            ),
+                            (
+                                "full",
+                                Some(McpAccessLevel::Full),
+                                McpMsg::GrantFull,
+                                DropdownTone::Danger,
+                                is_ro || prod_write_blocked,
+                                if is_ro {
+                                    Some(McpMsg::GrantReadonlyDisabledSub)
+                                } else if prod_write_blocked {
+                                    Some(McpMsg::GrantProdRequiresAllowSub)
+                                } else {
+                                    None
+                                },
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(key, target_lvl, msg, tone, disabled, sub_msg)| {
+                            let ag_c = agent.clone();
+                            let ent = ent_grant.clone();
+                            let mut opt = DropdownOption::new(
+                                SharedString::from(format!(
+                                    "mcp-drawer-gr-{ag_id_row}-{cid}-{key}"
+                                )),
+                                msg.get(locale),
+                            )
+                            .selected(lvl == target_lvl)
+                            .tone(tone)
+                            .disabled(disabled)
+                            .on_select(move |window, cx| {
+                                let ag_ref = ag_c.clone();
+                                ent.update(cx, |this, cx| {
+                                    this.set_agent_connection_grant(
+                                        &ag_ref,
+                                        cid,
+                                        target_lvl,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            });
+                            if let Some(sub) = sub_msg {
+                                opt = opt.subtitle(sub.get(locale));
+                            }
+                            opt
+                        });
+
+                        flat_row(tokens)
+                            .py(px(SPACE_SM))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_MD))
+                                    .child(connection_avatar(
+                                        Some(conn.db_type),
+                                        Some(conn.environment),
+                                        28.0,
+                                        tokens,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(SPACE_2XS))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(SPACE_XS))
+                                                    .flex_wrap()
+                                                    .child(
+                                                        div()
+                                                            .max_w(px(230.0))
+                                                            .overflow_hidden()
+                                                            .truncate()
+                                                            .text_size(px(FONT_MD))
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::MEDIUM,
+                                                            )
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text,
+                                                            ))
+                                                            .child(conn.name.clone()),
+                                                    )
+                                                    .child(connection_env_badge(
+                                                        conn.environment,
+                                                        &conn.tags,
+                                                        tokens,
+                                                    ))
+                                                    .when(is_ro, |d| {
+                                                        d.child(readonly_badge_for(locale, tokens))
+                                                    })
+                                                    .when(prod_write_blocked, |d| {
+                                                        d.child(tinted_badge(
+                                                            McpMsg::GrantDrawerProdBlockedBadge
+                                                                .get(locale),
+                                                            tokens.warning,
+                                                            tokens,
+                                                        ))
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .truncate()
+                                                    .text_size(px(FONT_SM))
+                                                    .text_color(ThemeTokens::color(
+                                                        tokens.text_muted,
+                                                    ))
+                                                    .child(meta_line),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div().w(px(124.0)).flex_shrink_0().child(
+                                    DropdownSelect::new(SharedString::from(format!(
+                                        "mcp-drawer-gr-{ag_id_row}-{cid}"
+                                    )))
+                                    .sm()
+                                    .full_width()
+                                    .locale(locale)
+                                    .items(grant_opts),
+                                ),
+                            )
+                    },
+                )))
+                .into_any_element()
+        };
+
+        let mut drawer = DrawerShell::new(
+            "mcp-agent-grants-drawer",
+            IconName::ShieldCheck,
+            format_grant_drawer_title(&agent.agent_id, locale),
+        )
+        .width(DRAWER_BROWSE_WIDTH)
+        .icon_color(if agent.allow_production {
+            tokens.danger
+        } else {
+            tokens.primary
+        })
+        .locale(locale)
+        .focus_handle(self.grant_drawer_focus.clone())
+        .on_close(on_close)
+        .header_badge(tinted_badge(
+            format_granted_ratio(granted_count, total_conns, locale),
+            if granted_count > 0 {
+                tokens.primary
+            } else {
+                tokens.text_muted
+            },
+            tokens,
+        ));
+
+        if agent.allow_production {
+            drawer = drawer.header_badge(tinted_badge(
+                McpMsg::BadgeAllowProduction.get(locale),
+                tokens.danger,
+                tokens,
+            ));
+        }
+        if agent.allow_connection_management {
+            drawer = drawer.header_badge(tinted_badge(
+                McpMsg::BadgeAllowConnMgmt.get(locale),
+                tokens.warning,
+                tokens,
+            ));
+        }
+
+        let done_ent = entity.clone();
+        let footer_left = div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_SM))
+            .child(neutral_badge(
+                format_grant_drawer_showing(shown_count, total_conns, locale),
+                tokens,
+            ))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(FONT_SM))
+                    .text_color(ThemeTokens::color(tokens.text_muted))
+                    .child(McpMsg::GrantDrawerFooterHint.get(locale)),
+            )
+            .into_any_element();
+
+        let footer_right = Button::new("mcp-grants-drawer-done")
+            .primary()
+            .small()
+            .label(McpMsg::BtnDone.get(locale))
+            .on_click(move |_, _, cx| {
+                done_ent.update(cx, |this, cx| this.close_grants_drawer(cx));
+            })
+            .into_any_element();
+
+        Some(
+            drawer
+                .body(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .p(px(SPACE_XL))
+                        .flex()
+                        .flex_col()
+                        .gap(px(SPACE_MD))
+                        .when_some(self.status_msg.clone(), |d, (ok, msg)| {
+                            d.child(inline_feedback_banner(ok, msg, tokens))
+                        })
+                        .when_some(prod_blocked_banner, |d, b| d.child(b))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_SM))
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(&self.grant_search_input)
+                                            .small()
+                                            .cleanable(true),
+                                    ),
+                                )
+                                .child(
+                                    div().w(px(140.0)).flex_shrink_0().child(
+                                        DropdownSelect::new("mcp-grant-drawer-filter")
+                                            .sm()
+                                            .full_width()
+                                            .locale(locale)
+                                            .items(filter_opts),
+                                    ),
+                                )
+                                .child(div().flex_shrink_0().child(bulk_menu_btn)),
+                        )
+                        .child(list_body),
+                )
+                .footer(Some(footer_left), Some(footer_right))
+                .render(window, tokens),
+        )
+    }
+
     fn render_guides_tab(
         &self,
         tokens: &ThemeTokens,
@@ -2160,11 +3246,13 @@ impl McpPanelView {
         let env_recommendation_copy = env_recommendation.clone();
         let io_busy = self.client_io_busy;
         let auto_config_hint = format_auto_config_hint(
-            reusable_revealed_key_for_client(self.revealed_api_key.as_ref(), self.guide_kind)
-                .map(|(aid, _)| aid),
+            self.revealed_api_key.as_ref().map(|(aid, _)| aid.as_str()),
             locale,
         );
         let mono_font = cx.theme().mono_font_family.clone();
+        let all_agents = self.agents.clone();
+        let revealed_ref = self.revealed_api_key.clone();
+        let entity = cx.entity().clone();
 
         let client_picker = div().w(px(280.0)).child(
             styled_form_select(&self.guide_kind_select, tokens, false)
@@ -2231,17 +3319,163 @@ impl McpPanelView {
                 let path_install = path.clone();
                 let path_uninstall = path;
 
-                flat_row(tokens)
+                // Per-client target Agent binding selector (default: isolated dedicated Agent,
+                // optional: any existing custom Agent).
+                let current_binding = self.effective_binding_for_client(kind);
+                let default_aid = kind.default_agent_id();
+                let dedicated_record = all_agents
+                    .iter()
+                    .find(|a| a.agent_id.eq_ignore_ascii_case(default_aid));
+
+                let mut binding_options: Vec<DropdownOption> = Vec::new();
+                {
+                    let ent_sel = entity.clone();
+                    let dedicated_live =
+                        reusable_revealed_key_for_client(revealed_ref.as_ref(), kind).is_some();
+                    let (ded_tone, ded_sub, ded_disabled) = match dedicated_record {
+                        None => (
+                            DropdownTone::Normal,
+                            McpMsg::ClientBindingWillAutoCreate.get(locale).to_string(),
+                            false,
+                        ),
+                        Some(rec) if !rec.enabled => (
+                            DropdownTone::Normal,
+                            McpMsg::ClientBindingDisabledSub.get(locale).to_string(),
+                            true,
+                        ),
+                        Some(rec) => {
+                            let tone = if rec.allow_production {
+                                DropdownTone::Danger
+                            } else if rec.allow_connection_management {
+                                DropdownTone::SemanticDot(tokens.warning)
+                            } else {
+                                DropdownTone::SemanticDot(tokens.primary)
+                            };
+                            (
+                                tone,
+                                format_client_binding_grants_sub(
+                                    rec.connections.len(),
+                                    rec.allow_production,
+                                    rec.allow_connection_management,
+                                    dedicated_live,
+                                    locale,
+                                ),
+                                false,
+                            )
+                        }
+                    };
+                    binding_options.push(
+                        DropdownOption::new(
+                            SharedString::from(format!("mcp-bind-{ix}-default")),
+                            format_client_binding_dedicated_label(default_aid, locale),
+                        )
+                        .icon(IconName::Key)
+                        .selected(matches!(
+                            current_binding,
+                            ClientAgentBinding::DedicatedDefault
+                        ))
+                        .tone(ded_tone)
+                        .disabled(ded_disabled)
+                        .subtitle(ded_sub)
+                        .on_select(move |window, cx| {
+                            ent_sel.update(cx, |this, cx| {
+                                this.set_client_agent_binding(
+                                    kind,
+                                    ClientAgentBinding::DedicatedDefault,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                    );
+                }
+
+                for ag in &all_agents {
+                    if ag.agent_id.eq_ignore_ascii_case(default_aid) {
+                        continue;
+                    }
+                    let aid_opt = ag.agent_id.clone();
+                    let ent_sel = entity.clone();
+                    let is_selected = matches!(
+                        &current_binding,
+                        ClientAgentBinding::Existing(sel) if sel.eq_ignore_ascii_case(&aid_opt)
+                    );
+                    let has_live =
+                        reusable_revealed_key_for_agent(revealed_ref.as_ref(), &aid_opt).is_some();
+                    let tone = if !ag.enabled {
+                        DropdownTone::Normal
+                    } else if ag.allow_production {
+                        DropdownTone::Danger
+                    } else if ag.allow_connection_management {
+                        DropdownTone::SemanticDot(tokens.warning)
+                    } else {
+                        DropdownTone::SemanticDot(tokens.primary)
+                    };
+                    let sub = if !ag.enabled {
+                        McpMsg::ClientBindingDisabledSub.get(locale).to_string()
+                    } else {
+                        format_client_binding_grants_sub(
+                            ag.connections.len(),
+                            ag.allow_production,
+                            ag.allow_connection_management,
+                            has_live,
+                            locale,
+                        )
+                    };
+                    binding_options.push(
+                        DropdownOption::new(
+                            SharedString::from(format!("mcp-bind-{ix}-ag-{}", ag.id)),
+                            aid_opt.clone(),
+                        )
+                        .icon(IconName::Key)
+                        .selected(is_selected)
+                        .tone(tone)
+                        .disabled(!ag.enabled)
+                        .subtitle(sub)
+                        .on_select(move |window, cx| {
+                            let target = aid_opt.clone();
+                            ent_sel.update(cx, |this, cx| {
+                                this.set_client_agent_binding(
+                                    kind,
+                                    ClientAgentBinding::Existing(target),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                    );
+                }
+
+                let selected_agent_id = match &current_binding {
+                    ClientAgentBinding::DedicatedDefault => default_aid.to_string(),
+                    ClientAgentBinding::Existing(aid) => aid.clone(),
+                };
+                let selected_agent_exists = all_agents
+                    .iter()
+                    .any(|a| a.agent_id.eq_ignore_ascii_case(&selected_agent_id));
+                let aid_for_grants_btn = selected_agent_id.clone();
+
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .py(px(SPACE_SM))
+                    .border_b_1()
+                    .border_color(ThemeTokens::color(tokens.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_XS))
                     .child(
                         div()
+                            .w_full()
                             .min_w_0()
-                            .flex_1()
-                            .overflow_hidden()
                             .flex()
-                            .flex_col()
-                            .gap(px(SPACE_2XS))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_MD))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .flex_1()
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_SM))
@@ -2262,68 +3496,123 @@ impl McpPanelView {
                             )
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_XS))
+                                    .flex_shrink_0()
+                                    .child(
+                                        zql_icon_button(
+                                            ("mcp-client-preview", ix),
+                                            IconName::Code,
+                                        )
+                                        .tooltip(McpMsg::PreviewSnippetTooltip.get(locale))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.guide_kind = kind;
+                                            this.guide_kind_user_selected = true;
+                                            this.guide_kind_select.update(cx, |s, cx| {
+                                                s.set_selected_value(&kind, window, cx);
+                                            });
+                                            this.update_guide_text(window, cx);
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .when(is_configured, |d| {
+                                        d.child(
+                                            Button::new(("mcp-client-remove", ix))
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::Trash)
+                                                .label(McpMsg::RemoveButton.get(locale))
+                                                .disabled(io_busy)
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.one_click_uninstall_client(
+                                                            kind,
+                                                            path_uninstall.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(("mcp-client-install", ix))
+                                            .small()
+                                            .icon(IconName::Plug)
+                                            .label(primary_btn_label)
+                                            .loading(io_busy)
+                                            .when(client.installed, |b| b.secondary())
+                                            .when(!client.installed, |b| b.outline())
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.one_click_configure_client(
+                                                    kind,
+                                                    path_install.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SPACE_MD))
+                            .child(
+                                div()
                                     .min_w_0()
+                                    .flex_1()
                                     .overflow_hidden()
                                     .truncate()
                                     .font_family(mono_font.clone())
                                     .text_size(px(FONT_SM))
                                     .text_color(ThemeTokens::color(tokens.text_muted))
                                     .child(subtitle),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_XS))
-                            .flex_shrink_0()
-                            .child(
-                                zql_icon_button(("mcp-client-preview", ix), IconName::Code)
-                                    .tooltip(McpMsg::PreviewSnippetTooltip.get(locale))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.guide_kind = kind;
-                                        this.guide_kind_user_selected = true;
-                                        this.guide_kind_select.update(cx, |s, cx| {
-                                            s.set_selected_value(&kind, window, cx);
-                                        });
-                                        this.update_guide_text(window, cx);
-                                        cx.notify();
-                                    })),
                             )
-                            .when(is_configured, |d| {
-                                d.child(
-                                    Button::new(("mcp-client-remove", ix))
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Trash)
-                                        .label(McpMsg::RemoveButton.get(locale))
-                                        .disabled(io_busy)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.one_click_uninstall_client(
-                                                kind,
-                                                path_uninstall.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                            })
                             .child(
-                                Button::new(("mcp-client-install", ix))
-                                    .small()
-                                    .icon(IconName::Plug)
-                                    .label(primary_btn_label)
-                                    .loading(io_busy)
-                                    .when(client.installed, |b| b.secondary())
-                                    .when(!client.installed, |b| b.outline())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.one_click_configure_client(
-                                            kind,
-                                            path_install.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(SPACE_XS))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div().w(px(204.0)).child(
+                                            DropdownSelect::new(SharedString::from(format!(
+                                                "mcp-client-bind-{ix}"
+                                            )))
+                                            .sm()
+                                            .full_width()
+                                            .menu_min_width(280.0)
+                                            .tooltip(McpMsg::ClientBindingTooltip.get(locale))
+                                            .locale(locale)
+                                            .items(binding_options),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new(("mcp-client-grants", ix))
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::SlidersHorizontal)
+                                            .label(McpMsg::ClientManageGrantsBtn.get(locale))
+                                            .disabled(!selected_agent_exists)
+                                            .tooltip(if selected_agent_exists {
+                                                McpMsg::ClientManageGrantsTooltip.get(locale)
+                                            } else {
+                                                McpMsg::ClientBindingWillAutoCreate.get(locale)
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_grants_drawer(
+                                                    aid_for_grants_btn.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
                             ),
                     )
             });
@@ -2594,7 +3883,7 @@ impl McpPanelView {
 }
 
 impl Render for McpPanelView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (tokens, locale) = {
             let app_state = self.app_state.read(cx);
             (app_state.tokens(), app_state.locale())
@@ -2645,6 +3934,7 @@ impl Render for McpPanelView {
                 .render_guides_tab(&tokens, locale, cx)
                 .into_any_element(),
         };
+        let grants_drawer = self.render_grants_drawer(&tokens, locale, window, cx);
 
         div()
             .size_full()
@@ -2680,6 +3970,7 @@ impl Render for McpPanelView {
                     .overflow_hidden()
                     .child(content),
             )
+            .when_some(grants_drawer, |d, drawer| d.child(drawer))
     }
 }
 
@@ -2922,5 +4213,548 @@ mod tests {
         let mut bad_export = valid_raw;
         bad_export.export_max_kilobytes = "16".into();
         assert!(parse_and_validate_mcp_settings(&bad_export, &base, Locale::En).is_err());
+    }
+
+    fn make_test_conn(
+        id: i64,
+        name: &str,
+        db_type: DbType,
+        env: Environment,
+        readonly: bool,
+        group: Option<&str>,
+        jdbc_url: &str,
+    ) -> ConnectionProfile {
+        use zql_core::{DriverMode, SshTunnelSummary};
+        ConnectionProfile {
+            id,
+            name: name.into(),
+            db_type,
+            jdbc_url: jdbc_url.into(),
+            username: "app".into(),
+            environment: env,
+            readonly,
+            driver_mode: DriverMode::Auto,
+            group_name: group.map(ToString::to_string),
+            tags: vec![],
+            default_schema: None,
+            init_sql: None,
+            description: None,
+            ssh: SshTunnelSummary::default(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    fn make_test_agent(
+        id: i64,
+        agent_id: &str,
+        enabled: bool,
+        allow_prod: bool,
+        allow_conn_mgmt: bool,
+        grants: &[(i64, McpAccessLevel)],
+    ) -> McpAgentRecord {
+        use zql_store::McpAgentConnectionGrant;
+        McpAgentRecord {
+            id,
+            agent_id: agent_id.into(),
+            enabled,
+            allow_production: allow_prod,
+            allow_connection_management: allow_conn_mgmt,
+            connections: grants
+                .iter()
+                .map(|&(cid, lvl)| McpAgentConnectionGrant {
+                    agent_id: agent_id.into(),
+                    connection_id: cid,
+                    access_level: lvl,
+                })
+                .collect(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_one_click_agent_action_preserves_isolation_and_supports_custom_agents() {
+        let mine = make_test_agent(
+            1,
+            "mine",
+            true,
+            true,
+            true,
+            &[(10, McpAccessLevel::ReadOnly), (20, McpAccessLevel::DataWrite)],
+        );
+        let cursor_agent = make_test_agent(2, "cursor", true, false, false, &[]);
+        let disabled_agent = make_test_agent(3, "legacy", false, false, false, &[]);
+        let agents = vec![mine, cursor_agent, disabled_agent];
+
+        let revealed_mine = ("mine".to_string(), "zql_mcp_mine_live".to_string());
+
+        // 1. DedicatedDefault MUST NOT leak custom agent `mine`'s live key to Codex (`P1-10`).
+        assert_eq!(
+            resolve_one_click_agent_action(
+                McpClientGuideKind::CodexCli,
+                &ClientAgentBinding::DedicatedDefault,
+                &agents,
+                Some(&revealed_mine),
+            ),
+            OneClickAgentResolution::AutoCreateDedicated {
+                agent_id: "codex".into(),
+            }
+        );
+
+        // 2. DedicatedDefault for an existing dedicated agent without matching live key asks to rotate.
+        assert_eq!(
+            resolve_one_click_agent_action(
+                McpClientGuideKind::Cursor,
+                &ClientAgentBinding::DedicatedDefault,
+                &agents,
+                Some(&revealed_mine),
+            ),
+            OneClickAgentResolution::ConfirmRotateExisting {
+                agent_id: "cursor".into(),
+                is_custom_agent: false,
+                allow_production: false,
+                allow_connection_management: false,
+                granted_connections: 0,
+            }
+        );
+
+        // 3. Explicit custom Agent `mine` WITH matching live key reuses key directly without rotation.
+        assert_eq!(
+            resolve_one_click_agent_action(
+                McpClientGuideKind::CodexCli,
+                &ClientAgentBinding::Existing("mine".into()),
+                &agents,
+                Some(&revealed_mine),
+            ),
+            OneClickAgentResolution::ReuseRevealedKey {
+                agent_id: "mine".into(),
+                api_key: "zql_mcp_mine_live".into(),
+            }
+        );
+
+        // 4. Explicit custom Agent `mine` WITHOUT live key prompts rotation with privilege warnings.
+        assert_eq!(
+            resolve_one_click_agent_action(
+                McpClientGuideKind::CodexCli,
+                &ClientAgentBinding::Existing("mine".into()),
+                &agents,
+                None,
+            ),
+            OneClickAgentResolution::ConfirmRotateExisting {
+                agent_id: "mine".into(),
+                is_custom_agent: true,
+                allow_production: true,
+                allow_connection_management: true,
+                granted_connections: 2,
+            }
+        );
+
+        // 5. Disabled custom Agent is blocked.
+        assert_eq!(
+            resolve_one_click_agent_action(
+                McpClientGuideKind::CodexCli,
+                &ClientAgentBinding::Existing("legacy".into()),
+                &agents,
+                None,
+            ),
+            OneClickAgentResolution::AgentDisabled {
+                agent_id: "legacy".into(),
+            }
+        );
+
+        // 6. Deleted/stale custom Agent binding gracefully falls back to client's DedicatedDefault.
+        assert_eq!(
+            resolve_one_click_agent_action(
+                McpClientGuideKind::CodexCli,
+                &ClientAgentBinding::Existing("deleted-agent".into()),
+                &agents,
+                Some(&revealed_mine),
+            ),
+            OneClickAgentResolution::AutoCreateDedicated {
+                agent_id: "codex".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn drawer_filter_and_sort_prioritizes_highest_grants_and_matches_metadata() {
+        let conns = vec![
+            make_test_conn(
+                1,
+                "alpha-dev",
+                DbType::PostgreSql,
+                Environment::Dev,
+                false,
+                Some("Core"),
+                "jdbc:postgresql://10.0.0.1:5432/app?sslmode=require",
+            ),
+            make_test_conn(
+                2,
+                "zeta-prod",
+                DbType::Oracle,
+                Environment::Prod,
+                false,
+                Some("Clearing"),
+                "jdbc:oracle:thin:@//10.0.0.9:1521/ORCL",
+            ),
+            make_test_conn(
+                3,
+                "beta-test",
+                DbType::OceanBaseOracle,
+                Environment::Test,
+                true,
+                Some("Accounting"),
+                "jdbc:oceanbase://10.0.0.5:2881/fbip",
+            ),
+            make_test_conn(
+                4,
+                "gamma-dev",
+                DbType::Sqlite,
+                Environment::Dev,
+                false,
+                None,
+                "jdbc:sqlite:/tmp/demo.db",
+            ),
+        ];
+        let agent = make_test_agent(
+            1,
+            "mine",
+            true,
+            true,
+            false,
+            &[
+                (1, McpAccessLevel::ReadOnly),
+                (2, McpAccessLevel::Full),
+                (3, McpAccessLevel::DataWrite),
+            ],
+        );
+
+        // Granted connections sorted by severity: Full(2) > DataWrite(3) > ReadOnly(1) > None(4).
+        let all_ids: Vec<i64> =
+            filter_and_sort_connections_for_drawer(&conns, &agent, "", GrantDrawerFilter::All)
+                .into_iter()
+                .map(|c| c.id)
+                .collect();
+        assert_eq!(all_ids, vec![2, 3, 1, 4]);
+
+        let granted_ids: Vec<i64> = filter_and_sort_connections_for_drawer(
+            &conns,
+            &agent,
+            "",
+            GrantDrawerFilter::GrantedOnly,
+        )
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+        assert_eq!(granted_ids, vec![2, 3, 1]);
+
+        let ungranted_ids: Vec<i64> = filter_and_sort_connections_for_drawer(
+            &conns,
+            &agent,
+            "",
+            GrantDrawerFilter::UngrantedOnly,
+        )
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+        assert_eq!(ungranted_ids, vec![4]);
+
+        // Search by group name and host/dialect.
+        let by_group: Vec<i64> = filter_and_sort_connections_for_drawer(
+            &conns,
+            &agent,
+            "accounting",
+            GrantDrawerFilter::All,
+        )
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+        assert_eq!(by_group, vec![3]);
+
+        let by_env: Vec<i64> =
+            filter_and_sort_connections_for_drawer(&conns, &agent, "", GrantDrawerFilter::EnvProd)
+                .into_iter()
+                .map(|c| c.id)
+                .collect();
+        assert_eq!(by_env, vec![2]);
+
+        // Endpoint summary hides JDBC query parameters and retains group + dialect + host.
+        assert_eq!(
+            summarize_connection_endpoint(&conns[0]),
+            "Core · PostgreSQL · 10.0.0.1:5432/app"
+        );
+        assert_eq!(
+            summarize_connection_endpoint(&conns[3]),
+            "SQLite · /tmp/demo.db"
+        );
+    }
+
+    #[test]
+    fn bulk_readonly_grants_skip_prod_and_preserve_higher_existing_grants() {
+        let conns = vec![
+            make_test_conn(
+                1,
+                "dev-existing-write",
+                DbType::PostgreSql,
+                Environment::Dev,
+                false,
+                None,
+                "jdbc:postgresql://localhost:5432/a",
+            ),
+            make_test_conn(
+                2,
+                "prod-ungranted",
+                DbType::PostgreSql,
+                Environment::Prod,
+                false,
+                None,
+                "jdbc:postgresql://localhost:5432/b",
+            ),
+            make_test_conn(
+                3,
+                "test-ungranted",
+                DbType::MySql,
+                Environment::Test,
+                false,
+                None,
+                "jdbc:mysql://localhost:3306/c",
+            ),
+            make_test_conn(
+                4,
+                "dev-ro-ungranted",
+                DbType::Sqlite,
+                Environment::Dev,
+                true,
+                None,
+                "jdbc:sqlite:/tmp/d.db",
+            ),
+        ];
+
+        let existing = vec![(1, McpAccessLevel::DataWrite)];
+        let (next, added, skipped_prod) = compute_bulk_readonly_grants(&existing, &conns);
+        assert_eq!(added, 2);
+        assert_eq!(skipped_prod, 1);
+        assert_eq!(
+            next,
+            vec![
+                (1, McpAccessLevel::DataWrite),
+                (3, McpAccessLevel::ReadOnly),
+                (4, McpAccessLevel::ReadOnly),
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn mcp_panel_agents_drawer_and_custom_client_binding_render_cleanly(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{AppContext as _, base::Root, px, size, test::TestWindowExt as _};
+        use zql_core::i18n::LanguagePreference;
+        use zql_core::{ConnectionRequest, DriverMode};
+        use zql_store::Store;
+        use zql_ui_shell::ThemeMode;
+
+        cx.update(gpui_kit::init);
+        cx.update(zql_ui_shell::register_keybindings);
+
+        let store = Arc::new(Store::open_in_memory("mcp-panel-ui-test").unwrap());
+        let c_dev = store
+            .create_connection(&ConnectionRequest {
+                name: "clearing-dev".into(),
+                db_type: DbType::Sqlite,
+                jdbc_url: "jdbc:sqlite::memory:".into(),
+                username: String::new(),
+                password: None,
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: DriverMode::Auto,
+                group_name: Some("Clearing".into()),
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+        let c_test = store
+            .create_connection(&ConnectionRequest {
+                name: "valuation-test".into(),
+                db_type: DbType::PostgreSql,
+                jdbc_url: "jdbc:postgresql://127.0.0.1:5432/val".into(),
+                username: "app".into(),
+                password: None,
+                environment: Environment::Test,
+                readonly: true,
+                driver_mode: DriverMode::Auto,
+                group_name: Some("Accounting".into()),
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+        let c_prod = store
+            .create_connection(&ConnectionRequest {
+                name: "core-prod".into(),
+                db_type: DbType::Oracle,
+                jdbc_url: "jdbc:oracle:thin:@//127.0.0.1:1521/ORCL".into(),
+                username: "ops".into(),
+                password: None,
+                environment: Environment::Prod,
+                readonly: false,
+                driver_mode: DriverMode::Auto,
+                group_name: Some("Clearing".into()),
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+
+        let created_mine = store
+            .create_mcp_agent("mine", true, true, &[(c_dev.id, McpAccessLevel::ReadOnly)])
+            .unwrap();
+        let _created_cursor = store.create_mcp_agent("cursor", false, false, &[]).unwrap();
+
+        let services = AppServices::from_store(store.clone());
+
+        let mut panel_slot = None;
+        let mut state_slot = None;
+        let window = cx.open_window(size(px(1440.0), px(900.0)), |window, cx| {
+            let app_state = cx.new(|_| {
+                let mut st = AppState::new(None);
+                st.connections = vec![c_dev.clone(), c_test.clone(), c_prod.clone()];
+                st
+            });
+            let panel = cx.new(|cx| {
+                let mut v = McpPanelView::new_with_auto_detect(
+                    services.clone(),
+                    app_state.clone(),
+                    false,
+                    window,
+                    cx,
+                );
+                v.revealed_api_key = Some(("mine".into(), created_mine.api_key.clone()));
+                v.detected_clients = vec![
+                    DetectedMcpClient {
+                        kind: McpClientGuideKind::CodexCli,
+                        installed: true,
+                        detected_via: Some("CLI: /usr/local/bin/codex".into()),
+                        config_path: PathBuf::from("/tmp/codex/config.toml"),
+                        status: McpClientConfigStatus::NotConfigured,
+                    },
+                    DetectedMcpClient {
+                        kind: McpClientGuideKind::Cursor,
+                        installed: true,
+                        detected_via: Some("App: /Applications/Cursor.app".into()),
+                        config_path: PathBuf::from("/tmp/cursor/mcp.json"),
+                        status: McpClientConfigStatus::ConfiguredCurrent,
+                    },
+                ];
+                v
+            });
+            state_slot = Some(app_state);
+            panel_slot = Some(panel.clone());
+            Root::new(panel, window, cx)
+        });
+        let panel = panel_slot.unwrap();
+        let app_state = state_slot.unwrap();
+
+        // 1. Render Agents tab and open the right-hand Connection Grants drawer for `mine`.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            panel.update(cx, |this, cx| {
+                this.sub_tab = McpSubTab::Agents;
+                this.open_grants_drawer("mine".into(), window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 2. Verify bulk ReadOnly inside drawer skips PROD and grants ungranted non-PROD.
+        cx.update_window(window.into(), |_, window, cx| {
+            panel.update(cx, |this, cx| {
+                let mine = this
+                    .agents
+                    .iter()
+                    .find(|a| a.agent_id == "mine")
+                    .cloned()
+                    .unwrap();
+                this.bulk_grant_visible_readonly(
+                    &mine,
+                    vec![c_dev.clone(), c_test.clone(), c_prod.clone()],
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let reloaded_mine = store.get_mcp_agent("mine").unwrap();
+        assert_eq!(reloaded_mine.connections.len(), 2);
+        assert!(
+            reloaded_mine
+                .connections
+                .iter()
+                .any(|g| g.connection_id == c_test.id && g.access_level == McpAccessLevel::ReadOnly)
+        );
+        assert!(
+            !reloaded_mine
+                .connections
+                .iter()
+                .any(|g| g.connection_id == c_prod.id)
+        );
+
+        // 3. Close drawer, switch to Guides tab, bind Codex CLI to custom Agent `mine`,
+        //    and verify snippet preview populates `mine`'s live key while Cursor stays isolated.
+        cx.update_window(window.into(), |_, window, cx| {
+            panel.update(cx, |this, cx| {
+                this.close_grants_drawer(cx);
+                this.sub_tab = McpSubTab::Guides;
+                this.guide_kind = McpClientGuideKind::CodexCli;
+                this.set_client_agent_binding(
+                    McpClientGuideKind::CodexCli,
+                    ClientAgentBinding::Existing("mine".into()),
+                    window,
+                    cx,
+                );
+                let snippet = this.guide_editor.read(cx).value().to_string();
+                assert!(
+                    snippet.contains(&created_mine.api_key),
+                    "Codex snippet should include custom bound Agent `mine` live key"
+                );
+                assert_eq!(
+                    this.effective_binding_for_client(McpClientGuideKind::Cursor),
+                    ClientAgentBinding::DedicatedDefault
+                );
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 4. Exercise narrow window (1040x760), Dark theme, and zh-TW / English locales with drawer open.
+        for (mode, lang) in [
+            (ThemeMode::Dark, LanguagePreference::ZhTw),
+            (ThemeMode::Light, LanguagePreference::En),
+        ] {
+            cx.update_window(window.into(), |_, window, cx| {
+                app_state.update(cx, |s, cx| {
+                    s.set_theme_mode(mode, cx);
+                    s.set_language_preference(lang, cx);
+                });
+                panel.update(cx, |this, cx| {
+                    this.open_grants_drawer("mine".into(), window, cx);
+                });
+                window.render_frame(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
     }
 }
