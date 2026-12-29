@@ -1144,6 +1144,7 @@ pub struct WorkbenchRootView {
     overlay_focus: OverlayFocusTracker<FocusHandle>,
     prev_explorer_collapsed: bool,
     prev_active_tab_id: Option<DocumentTabId>,
+    update_download_cancel: Option<tokio_util::sync::CancellationToken>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1223,6 +1224,7 @@ impl WorkbenchRootView {
             overlay_focus: OverlayFocusTracker::default(),
             prev_explorer_collapsed: app_state.read(cx).explorer_collapsed,
             prev_active_tab_id: app_state.read(cx).active_tab_id.clone(),
+            update_download_cancel: None,
             _subscriptions: vec![app_sub, app_obs, appearance_sub],
         };
 
@@ -1529,6 +1531,143 @@ impl WorkbenchRootView {
         })
         .detach();
         false
+    }
+
+    fn trigger_install_ready_update(&mut self, cx: &mut Context<Self>) {
+        let (locale, state_snapshot) = {
+            let st = self.app_state.read(cx);
+            (st.locale(), st.app_update.clone())
+        };
+        let zql_ui_shell::AppUpdateState::ReadyToInstall {
+            release,
+            installer_path,
+            verified_sha256,
+            can_auto_replace,
+        } = state_snapshot
+        else {
+            return;
+        };
+
+        if !can_auto_replace {
+            match crate::updates::open_downloaded_installer(&installer_path, locale) {
+                Ok(()) => {
+                    self.app_state.update(cx, |s, cx| {
+                        s.set_status(
+                            WorkspaceStatus {
+                                kind: StatusKind::Success,
+                                text: AppMsg::UpdateInstallerOpened.get(locale).to_string(),
+                                detail: None,
+                            },
+                            cx,
+                        );
+                    });
+                }
+                Err(err) => {
+                    self.app_state.update(cx, |s, cx| {
+                        s.set_app_update(
+                            zql_ui_shell::AppUpdateState::Error {
+                                message: err,
+                                release: Some(release),
+                            },
+                            cx,
+                        );
+                    });
+                }
+            }
+            return;
+        }
+
+        let Some(expected_sha256) = verified_sha256 else {
+            self.app_state.update(cx, |s, cx| {
+                s.set_app_update(
+                    zql_ui_shell::AppUpdateState::Error {
+                        message: AppMsg::UpdateChecksumMissing.get(locale).to_string(),
+                        release: Some(release),
+                    },
+                    cx,
+                );
+            });
+            return;
+        };
+
+        let reasons = self.quit_guard_reasons(cx);
+        if reasons.is_empty() {
+            self.apply_macos_replace_and_quit(release, installer_path, expected_sha256, cx);
+            return;
+        }
+        if self.app_state.read(cx).pending_confirmation.is_some() {
+            return;
+        }
+        let prompt = ConfirmationPrompt::NoticeConfirm {
+            title: AppMsg::UpdateInstallConfirmTitle.get(locale).to_string(),
+            description: i18n::format_quit_confirm_description(&reasons, locale),
+            confirm_label: AppMsg::UpdateInstallConfirmAction.get(locale).to_string(),
+            danger: true,
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.app_state
+            .update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(_)) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.apply_macos_replace_and_quit(release, installer_path, expected_sha256, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn apply_macos_replace_and_quit(
+        &mut self,
+        release: zql_ui_shell::UpdateReleaseInfo,
+        installer_path: PathBuf,
+        expected_sha256: String,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = self.app_state.read(cx).locale();
+        self.app_state.update(cx, |s, cx| {
+            s.set_app_update(
+                zql_ui_shell::AppUpdateState::Installing {
+                    release: release.clone(),
+                },
+                cx,
+            );
+        });
+        let rt = self.tokio_rt.clone();
+        let shutdown_handle = self.shutdown_handle.clone();
+        cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn_blocking(move || {
+                    crate::updates::stage_and_spawn_macos_app_replace(
+                        &installer_path,
+                        &expected_sha256,
+                        locale,
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| Err(AppMsg::UpdateExtractFailed.get(locale).to_string()));
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    this.force_quit_confirmed = true;
+                    this.cancel_running_tab_views_for_quit(cx);
+                    this.app_state.read(cx).flush_sql_session();
+                    shutdown_handle.shutdown();
+                    cx.quit();
+                }
+                Err(err) => {
+                    this.app_state.update(cx, |s, cx| {
+                        s.set_app_update(
+                            zql_ui_shell::AppUpdateState::Error {
+                                message: err,
+                                release: Some(release),
+                            },
+                            cx,
+                        );
+                    });
+                }
+            });
+        })
+        .detach();
     }
 
     fn start_backend_event_listener(&mut self, cx: &mut Context<Self>) {
@@ -3276,7 +3415,51 @@ impl WorkbenchRootView {
                 }
             }
             WorkbenchEvent::CheckUpdates => {
-                crate::updates::request(window, cx, true);
+                crate::updates::check_updates_into_state(
+                    self.app_state.clone(),
+                    self.tokio_rt.clone(),
+                    true,
+                    true,
+                    window,
+                    cx,
+                );
+            }
+            WorkbenchEvent::DownloadUpdate => {
+                if let Some(prev) = self.update_download_cancel.take() {
+                    prev.cancel();
+                }
+                let token = tokio_util::sync::CancellationToken::new();
+                self.update_download_cancel = Some(token.clone());
+                let updates_dir = self.services.store.home().root().join("updates");
+                crate::updates::start_download_update(
+                    self.app_state.clone(),
+                    updates_dir,
+                    self.tokio_rt.clone(),
+                    token,
+                    window,
+                    cx,
+                );
+            }
+            WorkbenchEvent::CancelUpdateDownload => {
+                if let Some(token) = self.update_download_cancel.take() {
+                    token.cancel();
+                }
+            }
+            WorkbenchEvent::InstallUpdate => {
+                self.trigger_install_ready_update(cx);
+            }
+            WorkbenchEvent::OpenUpdateReleasePage => {
+                let url = self
+                    .app_state
+                    .read(cx)
+                    .app_update
+                    .release()
+                    .map(|r| r.html_url.clone());
+                if let Some(url) = url
+                    && crate::updates::is_valid_https_url(&url)
+                {
+                    cx.open_url(&url);
+                }
             }
             WorkbenchEvent::OpenDataSearch {
                 connection_id,
@@ -4357,8 +4540,18 @@ impl Render for WorkbenchRootView {
                     s.open_settings(Some(SettingsSection::About), cx);
                 });
             }))
-            .on_action(cx.listener(|_, _: &CheckUpdates, window, cx| {
-                crate::updates::request(window, cx, true);
+            .on_action(cx.listener(|this, _: &CheckUpdates, window, cx| {
+                this.app_state.update(cx, |s, cx| {
+                    s.open_settings(Some(SettingsSection::About), cx);
+                });
+                crate::updates::check_updates_into_state(
+                    this.app_state.clone(),
+                    this.tokio_rt.clone(),
+                    true,
+                    true,
+                    window,
+                    cx,
+                );
             }))
             .on_action(cx.listener(|this, _: &OpenDataDir, _, cx| {
                 let dir = this.services.store.home().root().to_path_buf();

@@ -1222,6 +1222,10 @@ pub enum WorkbenchEvent {
     OpenLogsDir,
     InstallZqlCli,
     CheckUpdates,
+    DownloadUpdate,
+    CancelUpdateDownload,
+    InstallUpdate,
+    OpenUpdateReleasePage,
     CancelBackgroundTask(String),
     /// Request focusing/opening the workspace view hosting a specific background task
     /// (especially `SQL_FILE` execution drawer or `COMMAND_WINDOW` console tab).
@@ -1241,6 +1245,84 @@ pub enum WorkbenchEvent {
     KeybindingsChanged,
     LanguageChanged(Locale),
     RestoreFocus,
+}
+
+/// Matched downloadable release asset for the current OS / CPU architecture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateAssetInfo {
+    pub name: String,
+    pub download_url: String,
+    pub size_bytes: Option<u64>,
+    /// `true` when running inside a writable macOS `.app` bundle and the asset is a `.zip` bundle
+    /// eligible for verified atomic in-place replacement.
+    pub can_auto_replace: bool,
+}
+
+/// Metadata parsed from a GitHub Release (or compatible HTTPS release feed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateReleaseInfo {
+    pub tag_name: String,
+    pub version: String,
+    pub html_url: String,
+    pub published_at: Option<String>,
+    pub release_notes: String,
+    pub asset: Option<UpdateAssetInfo>,
+    pub checksums_url: Option<String>,
+}
+
+/// Live lifecycle state of ZQL's built-in software updater.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum AppUpdateState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        checked_version: String,
+    },
+    Available(UpdateReleaseInfo),
+    Downloading {
+        release: UpdateReleaseInfo,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    Verifying {
+        release: UpdateReleaseInfo,
+    },
+    ReadyToInstall {
+        release: UpdateReleaseInfo,
+        installer_path: PathBuf,
+        verified_sha256: Option<String>,
+        can_auto_replace: bool,
+    },
+    Installing {
+        release: UpdateReleaseInfo,
+    },
+    Error {
+        message: String,
+        release: Option<UpdateReleaseInfo>,
+    },
+}
+
+impl AppUpdateState {
+    /// Returns the tag name when an update is available or downloaded and ready to install.
+    pub fn actionable_tag(&self) -> Option<&str> {
+        match self {
+            Self::Available(r) | Self::ReadyToInstall { release: r, .. } => Some(&r.tag_name),
+            _ => None,
+        }
+    }
+
+    pub fn release(&self) -> Option<&UpdateReleaseInfo> {
+        match self {
+            Self::Available(r)
+            | Self::Downloading { release: r, .. }
+            | Self::Verifying { release: r }
+            | Self::ReadyToInstall { release: r, .. }
+            | Self::Installing { release: r } => Some(r),
+            Self::Error { release, .. } => release.as_ref(),
+            Self::Idle | Self::Checking | Self::UpToDate { .. } => None,
+        }
+    }
 }
 
 /// Resolve the effective startup [`Locale`] in priority order:
@@ -1355,6 +1437,7 @@ pub struct AppState {
     pub editor_font_family: Option<String>,
     pub editor_font_size: f32,
     pub auto_check_updates: bool,
+    pub app_update: AppUpdateState,
     pub sql_page_size: usize,
     pub result_copy_format: String,
     pub sql_format: SqlFormatOptions,
@@ -1534,6 +1617,7 @@ impl AppState {
             editor_font_family: prefs.editor_font_family,
             editor_font_size: prefs.editor_font_size.clamp(12.0, 20.0),
             auto_check_updates: prefs.auto_check_updates,
+            app_update: AppUpdateState::Idle,
             sql_page_size: if prefs.sql_page_size == 0 {
                 zql_store::preferences::default_sql_page_size()
             } else {
@@ -2755,6 +2839,13 @@ impl AppState {
         if self.auto_check_updates != enabled {
             self.auto_check_updates = enabled;
             self.persist_preferences();
+            cx.notify();
+        }
+    }
+
+    pub fn set_app_update(&mut self, state: AppUpdateState, cx: &mut Context<Self>) {
+        if self.app_update != state {
+            self.app_update = state;
             cx.notify();
         }
     }

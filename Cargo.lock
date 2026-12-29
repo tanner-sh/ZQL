@@ -11640,7 +11640,7 @@ dependencies = [
 
 [[package]]
 name = "zql-app"
-version = "1.0.3"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -11649,6 +11649,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tokio-util",
  "tracing",
@@ -11668,7 +11669,7 @@ dependencies = [
 
 [[package]]
 name = "zql-cli"
-version = "1.0.3"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -11688,7 +11689,7 @@ dependencies = [
 
 [[package]]
 name = "zql-core"
-version = "1.0.3"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -11703,7 +11704,7 @@ dependencies = [
 
 [[package]]
 name = "zql-dialects"
-version = "1.0.3"
+version = "0.1.0"
 dependencies = [
  "serde",
  "sqlparser",
@@ -11712,7 +11713,7 @@ dependencies = [
 
 [[package]]
 name = "zql-engine"
-version = "1.0.3"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -11748,7 +11749,7 @@ dependencies = [
 
 [[package]]
 name = "zql-ops"
-version = "1.0.3"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -11782,7 +11783,7 @@ dependencies = [
 
 [[package]]
 name = "zql-server"
-version = "1.0.3"
+version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -11809,7 +11810,7 @@ dependencies = [
 
 [[package]]
 name = "zql-store"
-version = "1.0.3"
+version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -11832,7 +11833,7 @@ dependencies = [
 
 [[package]]
 name = "zql-ui-mgmt"
-version = "1.0.3"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -11851,7 +11852,7 @@ dependencies = [
 
 [[package]]
 name = "zql-ui-shell"
-version = "1.0.3"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -11866,7 +11867,7 @@ dependencies = [
 
 [[package]]
 name = "zql-ui-sql"
-version = "1.0.3"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -11882,7 +11883,7 @@ dependencies = [
 
 [[package]]
 name = "zql-ui-table"
-version = "1.0.3"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "csv",

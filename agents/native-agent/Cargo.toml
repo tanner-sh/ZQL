@@ -2,7 +2,7 @@
 
 [package]
 name = "zql-native-agent"
-version = "1.0.3"
+version = "0.1.0"
 edition = "2024"
 description = "ZQL Tier 2 standalone out-of-process native database driver agent (Oracle / OceanBase-Oracle / Dameng DM8 / H2)"
 license = "MIT OR Apache-2.0"

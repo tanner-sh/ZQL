@@ -308,18 +308,39 @@ zql_core::define_messages! {
         ),
         AboutUpdatesGroup => ("更新", "更新", "Updates"),
         AboutUpdatesGroupSub => (
-            "自动更新与在线升级通道将在后续版本完善",
-            "自動更新與線上升級通道將於後續版本完善",
-            "Automatic updates and online upgrade channels will be expanded in future releases"
+            "通过 GitHub Releases 检查稳定版更新，支持校验安装包并升级",
+            "透過 GitHub Releases 檢查穩定版更新，支援驗證安裝套件並升級",
+            "Check stable releases via GitHub Releases with SHA-256 verification and in-app upgrades"
         ),
         AboutAutoCheckLabel => ("自动检查更新", "自動檢查更新", "Check for Updates Automatically"),
         AboutAutoCheckSub => (
-            "启动时自动检查稳定版发布通知（后续版本生效）",
-            "啟動時自動檢查穩定版發布通知（後續版本生效）",
-            "Check for stable release notifications on startup (upcoming)"
+            "启动时静默检查稳定版发布，发现新版本时在状态栏提示",
+            "啟動時靜默檢查穩定版發佈，發現新版本時於狀態列提示",
+            "Silently check for stable releases on startup and show a status bar badge when available"
         ),
         AboutSoftwareUpdateLabel => ("软件更新", "軟體更新", "Software Update"),
         AboutCheckUpdatesBtn => ("检查更新", "檢查更新", "Check for Updates"),
+        AboutRecheckUpdatesBtn => ("重新检查", "重新檢查", "Check Again"),
+        AboutCheckingUpdates => ("正在检查更新…", "正在檢查更新…", "Checking for updates…"),
+        AboutDownloadUpdateBtn => ("下载更新", "下載更新", "Download Update"),
+        AboutDownloadAndUpgradeBtn => ("下载并升级", "下載並升級", "Download & Upgrade"),
+        AboutInstallAndRestartBtn => ("安装并重启", "安裝並重新啟動", "Install & Restart"),
+        AboutOpenInstallerBtn => ("打开安装包", "開啟安裝套件", "Open Installer"),
+        AboutViewReleaseBtn => ("查看发布页", "檢視發佈頁", "View Release"),
+        AboutCancelDownloadBtn => ("取消", "取消", "Cancel"),
+        AboutRetryBtn => ("重试", "重試", "Retry"),
+        AboutVerifyingLabel => (
+            "正在校验安装包 SHA-256 完整性…",
+            "正在驗證安裝套件 SHA-256 完整性…",
+            "Verifying package SHA-256 checksum…"
+        ),
+        AboutInstallingLabel => (
+            "正在应用更新并准备重启…",
+            "正在套用更新並準備重新啟動…",
+            "Applying update and preparing to restart…"
+        ),
+        AboutSha256VerifiedBadge => ("SHA-256 已校验", "SHA-256 已驗證", "SHA-256 verified"),
+        AboutReleaseNotesHeading => ("更新说明", "更新說明", "Release Notes"),
         AboutLinksGroup => ("链接", "連結", "Links"),
         AboutChangelogTitle => ("更新日志", "更新日誌", "Changelog"),
         AboutChangelogDesc => (
@@ -514,6 +535,80 @@ pub fn format_about_current_version(version: &str, locale: Locale) -> String {
     }
 }
 
+pub fn format_about_up_to_date(version: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("已是最新版本（v{version}）"),
+        Locale::ZhTw => format!("已是最新版本（v{version}）"),
+        Locale::En => format!("Up to date (v{version})"),
+    }
+}
+
+pub fn format_about_new_version(tag: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("发现新版本 {tag}"),
+        Locale::ZhTw => format!("發現新版本 {tag}"),
+        Locale::En => format!("New version available: {tag}"),
+    }
+}
+
+pub fn format_about_downloading(
+    downloaded: &str,
+    total: Option<&str>,
+    pct: Option<u8>,
+    locale: Locale,
+) -> String {
+    match (locale, total, pct) {
+        (Locale::ZhCn, Some(total), Some(pct)) => {
+            format!("正在下载更新… {pct}%（{downloaded} / {total}）")
+        }
+        (Locale::ZhCn, _, _) => format!("正在下载更新…（已下载 {downloaded}）"),
+        (Locale::ZhTw, Some(total), Some(pct)) => {
+            format!("正在下載更新… {pct}%（{downloaded} / {total}）")
+        }
+        (Locale::ZhTw, _, _) => format!("正在下載更新…（已下載 {downloaded}）"),
+        (Locale::En, Some(total), Some(pct)) => {
+            format!("Downloading update… {pct}% ({downloaded} / {total})")
+        }
+        (Locale::En, _, _) => format!("Downloading update… ({downloaded})"),
+    }
+}
+
+pub fn format_about_ready_to_install(
+    tag: &str,
+    can_auto_replace: bool,
+    locale: Locale,
+) -> String {
+    match (locale, can_auto_replace) {
+        (Locale::ZhCn, true) => format!("{tag} 已下载并就绪，可立即替换并重启应用"),
+        (Locale::ZhCn, false) => format!("{tag} 安装包已下载就绪，点击打开安装"),
+        (Locale::ZhTw, true) => format!("{tag} 已下載並就緒，可立即替換並重新啟動應用程式"),
+        (Locale::ZhTw, false) => format!("{tag} 安裝套件已下載就緒，點擊開啟安裝"),
+        (Locale::En, true) => format!("{tag} is ready — install and restart to finish upgrading"),
+        (Locale::En, false) => format!("{tag} package downloaded — open the installer to upgrade"),
+    }
+}
+
+pub fn format_about_asset_meta(
+    name: &str,
+    size: Option<&str>,
+    published: Option<&str>,
+    locale: Locale,
+) -> String {
+    let mut parts = vec![name.to_string()];
+    if let Some(sz) = size {
+        parts.push(sz.to_string());
+    }
+    if let Some(date) = published {
+        let label = match locale {
+            Locale::ZhCn => format!("发布于 {date}"),
+            Locale::ZhTw => format!("發佈於 {date}"),
+            Locale::En => format!("Published {date}"),
+        };
+        parts.push(label);
+    }
+    parts.join(" · ")
+}
+
 pub fn format_archive_write_failed(err: &str, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => format!("写入归档失败：{err}"),
@@ -657,7 +752,14 @@ pub fn assert_all_valid() {
             format_shortcut_customized_count(1, loc),
             format_shortcut_customized_count(3, loc),
             format_shortcut_reset_single("Run SQL", loc),
-            format_about_current_version("1.0.3", loc),
+            format_about_current_version("0.1.0", loc),
+            format_about_up_to_date("0.1.0", loc),
+            format_about_new_version("v0.2.0", loc),
+            format_about_downloading("12.4 MB", Some("27.5 MB"), Some(45), loc),
+            format_about_downloading("12.4 MB", None, None, loc),
+            format_about_ready_to_install("v0.2.0", true, loc),
+            format_about_ready_to_install("v0.2.0", false, loc),
+            format_about_asset_meta("ZQL-0.2.0-macos-arm64.zip", Some("27.5 MB"), Some("2026-12-29"), loc),
             format_archive_write_failed("EACCES", loc),
             format_archive_read_failed("ENOENT", loc),
             format_archive_invalid_format("EOF", loc),

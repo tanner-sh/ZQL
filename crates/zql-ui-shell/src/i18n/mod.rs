@@ -124,6 +124,8 @@ mod tests {
                 status_bar::format_bell_tooltip(0, 4, loc),
                 status_bar::format_notif_error_badge(1, loc),
                 status_bar::format_notif_error_badge(2, loc),
+                status_bar::format_update_available_tooltip("v0.2.0", false, loc),
+                status_bar::format_update_available_tooltip("v0.2.0", true, loc),
                 palettes::format_switch_conn_title("demo", "SQLite", loc),
                 palettes::format_object_count(1, loc),
                 palettes::format_object_count(8, loc),

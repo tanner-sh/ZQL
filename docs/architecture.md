@@ -185,7 +185,7 @@
 ### 5.1 本地端点发现（`<home>/runtime/cli-endpoint.json`）
 `zql-server` 绑定 `127.0.0.1:<port>`（默认 `15173`，端口被占时回退临时端口）后以 `0600` 权限原子写入：
 ```json
-{ "url": "http://127.0.0.1:15173", "port": 15173, "pid": 12345, "startedAt": "2026-12-20T00:00:00Z", "version": "1.0.3" }
+{ "url": "http://127.0.0.1:15173", "port": 15173, "pid": 12345, "startedAt": "2026-12-20T00:00:00Z", "version": "0.1.0" }
 ```
 服务关闭或句柄 `Drop` 时由 `EndpointFileGuard` 清理该文件。
 

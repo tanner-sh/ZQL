@@ -27,6 +27,7 @@ serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
+sha2.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tray-icon = { version = "0.27", default-features = false }

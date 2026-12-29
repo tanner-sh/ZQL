@@ -6,6 +6,7 @@ use crate::{
         status_bar::{
             format_active_tx_badge, format_bell_tooltip, format_cursor_position,
             format_notif_error_badge, format_notif_tab_label, format_status_schema_tooltip,
+            format_update_available_tooltip,
         },
     },
     layout::progress_bar,
@@ -16,8 +17,8 @@ use crate::{
         status_beacon, status_dot, tinted_badge, window_overlay, zql_icon_button,
     },
     state::{
-        ActiveOperations, ActiveTxStatus, AppState, DocumentTabId, EditorCursorModel,
-        NotificationKind, NotificationTab, WorkbenchEvent,
+        ActiveOperations, ActiveTxStatus, AppState, AppUpdateState, DocumentTabId,
+        EditorCursorModel, NotificationKind, NotificationTab, SettingsSection, WorkbenchEvent,
     },
     theme::{
         BADGE_HEIGHT, CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_SM, ICON_XS, SHELL_INSET,
@@ -60,6 +61,7 @@ struct StatusBarWatchFingerprint {
     active_tx_badge: Option<ActiveTxStatus>,
     has_trailing_status: bool,
     custom_shortcuts_revision: u64,
+    update_badge: Option<(String, bool)>,
 }
 
 impl StatusBarWatchFingerprint {
@@ -87,6 +89,13 @@ impl StatusBarWatchFingerprint {
             active_tx_badge: state.active_tx_badge.clone(),
             has_trailing_status: state.trailing_status.is_some(),
             custom_shortcuts_revision: state.custom_shortcuts_revision,
+            update_badge: match &state.app_update {
+                AppUpdateState::Available(r) => Some((r.tag_name.clone(), false)),
+                AppUpdateState::ReadyToInstall { release, .. } => {
+                    Some((release.tag_name.clone(), true))
+                }
+                _ => None,
+            },
         }
     }
 }
@@ -159,6 +168,7 @@ impl Render for WorkspaceStatusBarView {
             is_dark,
             has_mcp_endpoint,
             settings_sc,
+            update_badge,
         ) = {
             let state = self.app_state.read(cx);
             let connection = state.execution_connection();
@@ -189,6 +199,13 @@ impl Render for WorkspaceStatusBarView {
                 state.theme_mode.is_dark(),
                 state.trailing_status.is_some(),
                 state.effective_shortcut_display("view.settings"),
+                match &state.app_update {
+                    AppUpdateState::Available(r) => Some((r.tag_name.clone(), false)),
+                    AppUpdateState::ReadyToInstall { release, .. } => {
+                        Some((release.tag_name.clone(), true))
+                    }
+                    _ => None,
+                },
             )
         };
 
@@ -430,6 +447,52 @@ impl Render for WorkspaceStatusBarView {
             .items_center()
             .gap(px(SPACE_XS))
             .flex_shrink_0();
+
+        if let Some((update_tag, ready_to_install)) = update_badge {
+            let accent = if ready_to_install {
+                tokens.success
+            } else {
+                tokens.primary
+            };
+            let (fg, bg, border) = tokens.badge_tint(accent);
+            let hover_bg = ThemeTokens::color(tokens.surface_hover);
+            let tip = format_update_available_tooltip(&update_tag, ready_to_install, locale);
+            right = right.child(
+                div()
+                    .id("status-update-available-pill")
+                    .h(px(CONTROL_SM))
+                    .px(px(SPACE_SM))
+                    .rounded(ThemeTokens::radius_sm())
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.app_state.update(cx, |s, cx| {
+                            s.open_settings(Some(SettingsSection::About), cx);
+                        });
+                    }))
+                    .child(
+                        Icon::new(IconName::Download)
+                            .size(px(ICON_XS))
+                            .flex_shrink_0()
+                            .text_color(fg),
+                    )
+                    .child(
+                        div()
+                            .font_family(active_mono_font())
+                            .text_size(px(FONT_SM))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .child(update_tag),
+                    ),
+            );
+        }
 
         if let Some(first_task) = active_ops.tasks.first() {
             let pct_label = first_task

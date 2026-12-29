@@ -2,9 +2,10 @@
 //! with `McpPanelView` and `ConfigArchivePanelView` to form the System Settings workspace.
 
 use crate::i18n::settings::{
-    SettingsMsg, format_about_current_version, format_language_preference_label,
-    format_rows_per_page, format_shortcut_conflict, format_shortcut_customized_count,
-    format_shortcut_reset_single, format_shortcut_updated,
+    SettingsMsg, format_about_asset_meta, format_about_current_version, format_about_downloading,
+    format_about_new_version, format_about_ready_to_install, format_about_up_to_date,
+    format_language_preference_label, format_rows_per_page, format_shortcut_conflict,
+    format_shortcut_customized_count, format_shortcut_reset_single, format_shortcut_updated,
 };
 use crate::runtime::update_weak;
 use crate::select_item::PlainSelectItem;
@@ -35,13 +36,15 @@ use zql_core::{
 use zql_dialects::SqlFormatter;
 use zql_ops::AppServices;
 use zql_ui_shell::{
-    ALL_SHORTCUT_DESCRIPTORS, AppState, FONT_MD, FONT_SM, FONT_XL, ICON_SM, ICON_XS, PanelEmpty,
-    ROW_SETTING, ROW_SETTING_TWO_LINE, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM,
-    SPACE_XL, SPACE_XS, ShortcutCategory, ThemeMode, ThemeTokens, WorkbenchEvent, centered_content,
-    effective_shortcut_raw, find_shortcut_conflict, format_keystroke_for_display,
-    inline_feedback_banner, kbd_chip, keystroke_to_binding_str_for, mono_code_badge, neutral_badge,
-    plain_select_slot, section_group, setting_row, setting_row_with_action, settings_group,
-    settings_list, styled_plain_select, tinted_badge, zql_brand_icon, zql_icon_button,
+    ALL_SHORTCUT_DESCRIPTORS, AppState, AppUpdateState, FONT_MD, FONT_SM, FONT_XL, ICON_SM,
+    ICON_XS, PanelEmpty, ROW_SETTING, ROW_SETTING_TWO_LINE, SPACE_2XL, SPACE_2XS, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, ShortcutCategory, ThemeMode, ThemeTokens,
+    WorkbenchEvent, centered_content, control_well_bg, effective_shortcut_raw,
+    find_shortcut_conflict, format_byte_size, format_keystroke_for_display,
+    inline_feedback_banner, inline_spinner, kbd_chip, keystroke_to_binding_str_for,
+    mono_code_badge, neutral_badge, plain_select_slot, progress_bar, section_group, setting_row,
+    setting_row_with_action, settings_group, settings_list, styled_plain_select, tinted_badge,
+    zql_brand_icon, zql_icon_button,
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -1975,9 +1978,14 @@ impl AboutSettingsPanelView {
 
 impl Render for AboutSettingsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, locale, auto_check_updates) = {
+        let (tokens, locale, auto_check_updates, app_update) = {
             let st = self.app_state.read(cx);
-            (st.tokens(), st.locale(), st.auto_check_updates)
+            (
+                st.tokens(),
+                st.locale(),
+                st.auto_check_updates,
+                st.app_update.clone(),
+            )
         };
         let platform_tag = format!("{} · {}", std::env::consts::OS, std::env::consts::ARCH);
 
@@ -2037,15 +2045,314 @@ impl Render for AboutSettingsPanelView {
             }))
             .into_any_element();
 
-        let check_update_btn = Button::new("settings-check-updates")
-            .secondary()
-            .small()
-            .label(SettingsMsg::AboutCheckUpdatesBtn.get(locale))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.app_state
-                    .update(cx, |_, cx| cx.emit(WorkbenchEvent::CheckUpdates));
-            }))
-            .into_any_element();
+        let (update_subtitle, update_action_control) = match &app_update {
+            AppUpdateState::Idle => (
+                format_about_current_version(APP_VERSION, locale),
+                Button::new("settings-check-updates")
+                    .secondary()
+                    .small()
+                    .label(SettingsMsg::AboutCheckUpdatesBtn.get(locale))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.app_state
+                            .update(cx, |_, cx| cx.emit(WorkbenchEvent::CheckUpdates));
+                    }))
+                    .into_any_element(),
+            ),
+            AppUpdateState::Checking => (
+                SettingsMsg::AboutCheckingUpdates.get(locale).to_string(),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .child(inline_spinner(tokens.primary))
+                    .into_any_element(),
+            ),
+            AppUpdateState::UpToDate { checked_version } => (
+                format_about_up_to_date(checked_version, locale),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .child(
+                        Icon::new(IconName::CircleCheck)
+                            .size(px(ICON_SM))
+                            .text_color(ThemeTokens::color(tokens.success)),
+                    )
+                    .child(
+                        Button::new("settings-recheck-updates")
+                            .secondary()
+                            .small()
+                            .label(SettingsMsg::AboutRecheckUpdatesBtn.get(locale))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.app_state
+                                    .update(cx, |_, cx| cx.emit(WorkbenchEvent::CheckUpdates));
+                            })),
+                    )
+                    .into_any_element(),
+            ),
+            AppUpdateState::Available(release) => {
+                let mut actions = div().flex().items_center().gap(px(SPACE_XS));
+                if let Some(asset) = &release.asset {
+                    let dl_label = if asset.can_auto_replace {
+                        SettingsMsg::AboutDownloadAndUpgradeBtn.get(locale)
+                    } else {
+                        SettingsMsg::AboutDownloadUpdateBtn.get(locale)
+                    };
+                    actions = actions
+                        .child(
+                            Button::new("settings-update-view-release")
+                                .secondary()
+                                .small()
+                                .label(SettingsMsg::AboutViewReleaseBtn.get(locale))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.app_state.update(cx, |_, cx| {
+                                        cx.emit(WorkbenchEvent::OpenUpdateReleasePage)
+                                    });
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-update-download")
+                                .primary()
+                                .small()
+                                .label(dl_label)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.app_state.update(cx, |_, cx| {
+                                        cx.emit(WorkbenchEvent::DownloadUpdate)
+                                    });
+                                })),
+                        );
+                } else {
+                    actions = actions.child(
+                        Button::new("settings-update-view-release-primary")
+                            .primary()
+                            .small()
+                            .label(SettingsMsg::AboutViewReleaseBtn.get(locale))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.app_state.update(cx, |_, cx| {
+                                    cx.emit(WorkbenchEvent::OpenUpdateReleasePage)
+                                });
+                            })),
+                    );
+                }
+                (
+                    format_about_new_version(&release.tag_name, locale),
+                    actions.into_any_element(),
+                )
+            }
+            AppUpdateState::Downloading {
+                downloaded_bytes,
+                total_bytes,
+                ..
+            } => {
+                let dl_str = format_byte_size(*downloaded_bytes);
+                let total_str = total_bytes.map(format_byte_size);
+                let pct = total_bytes
+                    .filter(|&t| t > 0)
+                    .map(|t| ((*downloaded_bytes).saturating_mul(100) / t).min(100) as u8);
+                (
+                    format_about_downloading(&dl_str, total_str.as_deref(), pct, locale),
+                    Button::new("settings-update-cancel-dl")
+                        .secondary()
+                        .small()
+                        .label(SettingsMsg::AboutCancelDownloadBtn.get(locale))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app_state.update(cx, |_, cx| {
+                                cx.emit(WorkbenchEvent::CancelUpdateDownload)
+                            });
+                        }))
+                        .into_any_element(),
+                )
+            }
+            AppUpdateState::Verifying { .. } => (
+                SettingsMsg::AboutVerifyingLabel.get(locale).to_string(),
+                div()
+                    .flex()
+                    .items_center()
+                    .child(inline_spinner(tokens.primary))
+                    .into_any_element(),
+            ),
+            AppUpdateState::ReadyToInstall {
+                release,
+                can_auto_replace,
+                ..
+            } => {
+                let install_label = if *can_auto_replace {
+                    SettingsMsg::AboutInstallAndRestartBtn.get(locale)
+                } else {
+                    SettingsMsg::AboutOpenInstallerBtn.get(locale)
+                };
+                (
+                    format_about_ready_to_install(&release.tag_name, *can_auto_replace, locale),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_XS))
+                        .child(
+                            Button::new("settings-update-ready-release")
+                                .secondary()
+                                .small()
+                                .label(SettingsMsg::AboutViewReleaseBtn.get(locale))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.app_state.update(cx, |_, cx| {
+                                        cx.emit(WorkbenchEvent::OpenUpdateReleasePage)
+                                    });
+                                })),
+                        )
+                        .child(
+                            Button::new("settings-update-install")
+                                .primary()
+                                .small()
+                                .label(install_label)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.app_state
+                                        .update(cx, |_, cx| cx.emit(WorkbenchEvent::InstallUpdate));
+                                })),
+                        )
+                        .into_any_element(),
+                )
+            }
+            AppUpdateState::Installing { .. } => (
+                SettingsMsg::AboutInstallingLabel.get(locale).to_string(),
+                div()
+                    .flex()
+                    .items_center()
+                    .child(inline_spinner(tokens.primary))
+                    .into_any_element(),
+            ),
+            AppUpdateState::Error { .. } => (
+                format_about_current_version(APP_VERSION, locale),
+                Button::new("settings-update-retry")
+                    .secondary()
+                    .small()
+                    .label(SettingsMsg::AboutRetryBtn.get(locale))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.app_state
+                            .update(cx, |_, cx| cx.emit(WorkbenchEvent::CheckUpdates));
+                    }))
+                    .into_any_element(),
+            ),
+        };
+
+        let update_detail_section: Option<gpui_kit::AnyElement> = match &app_update {
+            AppUpdateState::Error { message, .. } => Some(
+                div()
+                    .w_full()
+                    .pt(px(SPACE_SM))
+                    .pb(px(SPACE_MD))
+                    .border_t_1()
+                    .border_color(ThemeTokens::color(tokens.border))
+                    .child(inline_feedback_banner(false, message.clone(), &tokens))
+                    .into_any_element(),
+            ),
+            AppUpdateState::Available(release)
+            | AppUpdateState::Downloading { release, .. }
+            | AppUpdateState::Verifying { release }
+            | AppUpdateState::ReadyToInstall { release, .. }
+            | AppUpdateState::Installing { release } => {
+                let verified = matches!(
+                    &app_update,
+                    AppUpdateState::ReadyToInstall {
+                        verified_sha256: Some(_),
+                        ..
+                    }
+                );
+                let dl_progress: Option<Option<f32>> = match &app_update {
+                    AppUpdateState::Downloading {
+                        downloaded_bytes,
+                        total_bytes,
+                        ..
+                    } => Some(total_bytes.filter(|&t| t > 0).map(|total| {
+                        ((*downloaded_bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
+                    })),
+                    _ => None,
+                };
+                let asset_meta = release.asset.as_ref().map(|a| {
+                    let size_str = a.size_bytes.map(format_byte_size);
+                    let pub_date = release
+                        .published_at
+                        .as_deref()
+                        .map(|d| d.split('T').next().unwrap_or(d));
+                    format_about_asset_meta(&a.name, size_str.as_deref(), pub_date, locale)
+                });
+                let mut box_el = div()
+                    .w_full()
+                    .py(px(SPACE_MD))
+                    .border_t_1()
+                    .border_color(ThemeTokens::color(tokens.border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_SM))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(SPACE_SM))
+                            .child(tinted_badge(
+                                release.tag_name.clone(),
+                                tokens.primary,
+                                &tokens,
+                            ))
+                            .when(verified, |d| {
+                                d.child(tinted_badge(
+                                    SettingsMsg::AboutSha256VerifiedBadge.get(locale),
+                                    tokens.success,
+                                    &tokens,
+                                ))
+                            })
+                            .when_some(asset_meta, |d, meta| {
+                                d.child(
+                                    div()
+                                        .text_size(px(FONT_SM))
+                                        .text_color(ThemeTokens::color(tokens.text_muted))
+                                        .child(meta),
+                                )
+                            }),
+                    );
+                if let Some(pct_opt) = dl_progress {
+                    box_el = box_el.child(progress_bar(
+                        "settings-update-progress",
+                        pct_opt,
+                        tokens.primary,
+                        6.0,
+                    ));
+                }
+                if !release.release_notes.is_empty()
+                    && matches!(
+                        &app_update,
+                        AppUpdateState::Available(_) | AppUpdateState::ReadyToInstall { .. }
+                    )
+                {
+                    box_el = box_el.child(
+                        div()
+                            .w_full()
+                            .p(px(SPACE_MD))
+                            .rounded(ThemeTokens::radius_md())
+                            .bg(control_well_bg(&tokens))
+                            .flex()
+                            .flex_col()
+                            .gap(px(SPACE_XS))
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(ThemeTokens::color(tokens.text_secondary))
+                                    .child(SettingsMsg::AboutReleaseNotesHeading.get(locale)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SM))
+                                    .text_color(ThemeTokens::color(tokens.text))
+                                    .child(release.release_notes.clone()),
+                            ),
+                    );
+                }
+                Some(box_el.into_any_element())
+            }
+            AppUpdateState::Idle | AppUpdateState::Checking | AppUpdateState::UpToDate { .. } => {
+                None
+            }
+        };
 
         let link_row = |id: &'static str,
                         icon: IconName,
@@ -2138,11 +2445,12 @@ impl Render for AboutSettingsPanelView {
                             ))
                             .child(setting_row(
                                 SettingsMsg::AboutSoftwareUpdateLabel.get(locale),
-                                Some(format_about_current_version(APP_VERSION, locale).into()),
-                                check_update_btn,
-                                true,
+                                Some(update_subtitle.into()),
+                                update_action_control,
+                                update_detail_section.is_none(),
                                 &tokens,
-                            )),
+                            ))
+                            .when_some(update_detail_section, |list, detail| list.child(detail)),
                         &tokens,
                     ))
                     .child(settings_group(

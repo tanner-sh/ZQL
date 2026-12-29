@@ -188,3 +188,14 @@ pub fn format_notif_error_badge(error_count: usize, locale: Locale) -> String {
         ),
     }
 }
+
+pub fn format_update_available_tooltip(tag: &str, ready_to_install: bool, locale: Locale) -> String {
+    match (locale, ready_to_install) {
+        (Locale::ZhCn, true) => format!("新版本 {tag} 已下载就绪 — 点击前往「关于」安装升级"),
+        (Locale::ZhCn, false) => format!("发现新版本 {tag} — 点击前往「关于」查看并升级"),
+        (Locale::ZhTw, true) => format!("新版本 {tag} 已下載就緒 — 點擊前往「關於」安裝升級"),
+        (Locale::ZhTw, false) => format!("發現新版本 {tag} — 點擊前往「關於」檢視並升級"),
+        (Locale::En, true) => format!("ZQL {tag} is ready to install — click to open About"),
+        (Locale::En, false) => format!("Update available: {tag} — click to open About"),
+    }
+}

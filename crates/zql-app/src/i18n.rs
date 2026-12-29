@@ -125,9 +125,9 @@ zql_core::define_messages! {
             "Release payload exceeds 1 MiB."
         ),
         UpdateSourceUnconfigured => (
-            "尚未配置发布源。可通过 ZQL_UPDATE_URL 指定发行信息的 HTTPS 地址。",
-            "尚未設定發佈來源。可透過 ZQL_UPDATE_URL 指定發佈資訊的 HTTPS 網址。",
-            "No update source configured. Set ZQL_UPDATE_URL to an HTTPS release endpoint."
+            "已通过 ZQL_UPDATE_URL 禁用联网检查更新。",
+            "已透過 ZQL_UPDATE_URL 停用連線檢查更新。",
+            "Online update checks are disabled via ZQL_UPDATE_URL."
         ),
         UpdateCheckFailed => (
             "检查更新失败。",
@@ -138,6 +138,76 @@ zql_core::define_messages! {
             "没有可用的稳定版更新。",
             "沒有可用的穩定版更新。",
             "No stable updates available."
+        ),
+        UpdateNoReleasePublished => (
+            "暂无已发布的稳定版本。",
+            "暫無已發佈的穩定版本。",
+            "No stable release has been published yet."
+        ),
+        UpdateRateLimited => (
+            "请求过于频繁（GitHub API 限流），请稍后重试。",
+            "請求過於頻繁（GitHub API 限流），請稍後重試。",
+            "GitHub API rate limit reached. Please try again later."
+        ),
+        UpdateDownloadCancelled => (
+            "已取消更新下载。",
+            "已取消更新下載。",
+            "Update download cancelled."
+        ),
+        UpdateDownloadTooLarge => (
+            "安装包体积超出安全上限（512 MiB）。",
+            "安裝套件大小超出安全上限（512 MiB）。",
+            "Update package exceeds the 512 MiB safety limit."
+        ),
+        UpdateChecksumMissing => (
+            "SHA256SUMS.txt 中未找到该安装包的校验记录。",
+            "SHA256SUMS.txt 中找不到該安裝套件的驗證記錄。",
+            "Checksum entry for this package was not found in SHA256SUMS.txt."
+        ),
+        UpdateChecksumMismatch => (
+            "安装包 SHA-256 校验不匹配，已自动删除不完整或异常文件。",
+            "安裝套件 SHA-256 驗證不相符，已自動刪除不完整或異常檔案。",
+            "Package SHA-256 checksum mismatch. The downloaded file was removed."
+        ),
+        UpdateChecksumFetchFailed => (
+            "无法获取 SHA256SUMS.txt 校验文件。",
+            "無法取得 SHA256SUMS.txt 驗證檔案。",
+            "Failed to fetch SHA256SUMS.txt checksum manifest."
+        ),
+        UpdateExtractFailed => (
+            "解压更新归档失败，请打开安装包手动安装。",
+            "解壓縮更新封存檔失敗，請開啟安裝套件手動安裝。",
+            "Failed to extract update archive. Open the downloaded package to install manually."
+        ),
+        UpdateBundleInvalid => (
+            "更新归档中未找到有效的 ZQL.app 应用包。",
+            "更新封存檔中找不到有效的 ZQL.app 應用程式套件。",
+            "No valid ZQL.app bundle was found inside the update archive."
+        ),
+        UpdateCodesignInvalid => (
+            "新版本应用包签名校验未通过，已中止自动替换。",
+            "新版本應用程式套件簽章驗證未通過，已中止自動替換。",
+            "Code signature verification failed for the new app bundle; auto-upgrade aborted."
+        ),
+        UpdateInstallerOpened => (
+            "已打开更新安装包，请按提示完成安装。",
+            "已開啟更新安裝套件，請依提示完成安裝。",
+            "Opened the downloaded update package. Follow the prompt to finish installing."
+        ),
+        UpdateNoMatchingAsset => (
+            "该版本未附带适用于当前平台的安装包，请前往发布页手动下载。",
+            "該版本未附帶適用於目前平台的安裝套件，請前往發佈頁手動下載。",
+            "No installer asset matches this platform. Please download from the release page."
+        ),
+        UpdateInstallConfirmTitle => (
+            "安装更新并重启 ZQL？",
+            "安裝更新並重新啟動 ZQL？",
+            "Install Update and Restart ZQL?"
+        ),
+        UpdateInstallConfirmAction => (
+            "放弃并重启升级",
+            "捨棄並重啟升級",
+            "Discard & Upgrade"
         ),
         UpdateButtonAck => ("知道了", "知道了", "OK"),
         UpdateButtonLater => ("稍后再说", "稍後再說", "Later"),
@@ -354,25 +424,19 @@ pub fn format_update_http_status(status: impl fmt::Display, locale: Locale) -> S
     }
 }
 
-pub fn format_update_new_version_title(tag: &str, locale: Locale) -> String {
+pub fn format_update_io_error(err: impl fmt::Display, locale: Locale) -> String {
     match locale {
-        Locale::ZhCn => format!("发现新版本 ZQL {tag}"),
-        Locale::ZhTw => format!("發現新版本 ZQL {tag}"),
-        Locale::En => format!("New Version Available: ZQL {tag}"),
+        Locale::ZhCn => format!("更新文件读写失败：{err}"),
+        Locale::ZhTw => format!("更新檔案讀寫失敗：{err}"),
+        Locale::En => format!("Failed to read or write update file: {err}"),
     }
 }
 
-pub fn format_update_new_version_detail(current: &str, url: &str, locale: Locale) -> String {
+pub fn format_update_launch_installer_failed(err: impl fmt::Display, locale: Locale) -> String {
     match locale {
-        Locale::ZhCn => {
-            format!("当前版本 {current}。将在浏览器中打开下载页，安装包需手动安装。\n{url}")
-        }
-        Locale::ZhTw => {
-            format!("目前版本 {current}。將在瀏覽器中開啟下載頁面，安裝套件需手動安裝。\n{url}")
-        }
-        Locale::En => format!(
-            "Current version: {current}. The download page will open in your browser; please install the package manually.\n{url}"
-        ),
+        Locale::ZhCn => format!("无法打开安装包：{err}"),
+        Locale::ZhTw => format!("無法開啟安裝套件：{err}"),
+        Locale::En => format!("Failed to launch update installer: {err}"),
     }
 }
 
@@ -567,8 +631,8 @@ mod tests {
                 format_runtime_write_lock_failed("io", loc),
                 format_runtime_tokio_init_failed("os", loc),
                 format_update_http_status(503, loc),
-                format_update_new_version_title("v1.2.3", loc),
-                format_update_new_version_detail("1.0.0", "https://example.org/dl", loc),
+                format_update_io_error("permission denied", loc),
+                format_update_launch_installer_failed("not found", loc),
                 format_close_guard_dirty(1, loc),
                 format_close_guard_dirty(3, loc),
                 format_close_guard_running(1, loc),

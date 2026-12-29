@@ -99,15 +99,15 @@ pub use sql_highlighter::{
     sql_highlighter_factory,
 };
 pub use state::{
-    ActiveOperations, ActiveTxStatus, AppState, BackgroundTaskSummary, CatalogObjectItem,
-    CellViewerRequest, ConfirmationPrompt, ConfirmationResult, DocumentTab, DocumentTabId,
-    EditorCursorStatus, ErrorLogEntry, ExplorerColumnItem, HeaderDockAction, HeaderDockMenuItem,
-    HeaderDockModel, HeaderDockState, NamespaceListState, NotificationEntry, NotificationKind,
-    NotificationTab, PendingConfirmation, SchemaCatalog, SettingsSection, TableColumnCacheKey,
-    TableColumnsEntry, WorkbenchEvent, WorkspaceToolKind, default_sql_delimiter_label,
-    is_settings_section, is_system_schema, management_tab_title, management_tab_title_for,
-    normalize_schema_key, resolve_configured_default_schema, resolve_effective_default_schema,
-    resolve_startup_locale,
+    ActiveOperations, ActiveTxStatus, AppState, AppUpdateState, BackgroundTaskSummary,
+    CatalogObjectItem, CellViewerRequest, ConfirmationPrompt, ConfirmationResult, DocumentTab,
+    DocumentTabId, EditorCursorStatus, ErrorLogEntry, ExplorerColumnItem, HeaderDockAction,
+    HeaderDockMenuItem, HeaderDockModel, HeaderDockState, NamespaceListState, NotificationEntry,
+    NotificationKind, NotificationTab, PendingConfirmation, SchemaCatalog, SettingsSection,
+    TableColumnCacheKey, TableColumnsEntry, UpdateAssetInfo, UpdateReleaseInfo, WorkbenchEvent,
+    WorkspaceToolKind, default_sql_delimiter_label, is_settings_section, is_system_schema,
+    management_tab_title, management_tab_title_for, normalize_schema_key,
+    resolve_configured_default_schema, resolve_effective_default_schema, resolve_startup_locale,
 };
 pub use status_bar::{BackgroundTasksPopoverView, WorkspaceStatusBarView};
 pub use tab_strip::{DocumentTabStripView, can_close_tab};

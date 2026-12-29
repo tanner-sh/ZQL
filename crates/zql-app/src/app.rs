@@ -379,12 +379,24 @@ pub fn run_desktop_app(runtime: DesktopRuntime, preloaded_prefs: Option<UserPref
                 window.focus(&focus, cx);
 
                 let auto_check_updates = app_state.read(cx).auto_check_updates;
-                if should_auto_check_updates_on_startup(
-                    auto_check_updates,
-                    quit_after_ms,
-                    cfg!(debug_assertions),
-                ) {
-                    crate::updates::request_with_preference(window, cx, false, auto_check_updates);
+                let has_visual_script = std::env::var("ZQL_VISUAL_SCRIPT")
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty());
+                if !has_visual_script
+                    && should_auto_check_updates_on_startup(
+                        auto_check_updates,
+                        quit_after_ms,
+                        cfg!(debug_assertions),
+                    )
+                {
+                    crate::updates::check_updates_into_state(
+                        app_state.clone(),
+                        rt_for_win.clone(),
+                        false,
+                        auto_check_updates,
+                        window,
+                        cx,
+                    );
                 }
                 // 将系统托盘图标 CPU 超采样光栅化与菜单注册延后至首窗口构建之后，不阻塞冷启动首帧呈现。
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
