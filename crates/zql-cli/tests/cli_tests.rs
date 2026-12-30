@@ -2865,6 +2865,7 @@ fn p2_2_insecure_http_warning_profile_url_hygiene_and_token_stdin() {
     // 6. `profile set --token-stdin` & URL change credential hygiene
     let dir = temp_dir("p2-2-hygiene");
     let path = dir.join("profiles.json");
+    let ca_path = dir.join("ca.pem").to_string_lossy().into_owned();
 
     // Create profile using --token-stdin
     let create_args = ProfileSetArgs {
@@ -2874,7 +2875,7 @@ fn p2_2_insecure_http_warning_profile_url_hygiene_and_token_stdin() {
         token_stdin: true,
         headers: vec!["X-Gw=env:GW_KEY".into()],
         clear_headers: false,
-        ca: Some("/tmp/ca.pem".into()),
+        ca: Some(ca_path.clone()),
         cert: None,
         key: None,
         basic_user: Some("gwuser".into()),
@@ -2973,7 +2974,7 @@ fn p2_2_insecure_http_warning_profile_url_hygiene_and_token_stdin() {
         corp.basic_auth.is_none(),
         "old Basic Auth must be cleared on URL change"
     );
-    assert_eq!(corp.ca_file.as_deref(), Some("/tmp/ca.pem"));
+    assert_eq!(corp.ca_file.as_deref(), Some(ca_path.as_str()));
 
     // Changing URL while explicitly re-setting new credentials keeps ONLY the new credentials
     let change_and_reset_args = ProfileSetArgs {
