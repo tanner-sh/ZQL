@@ -2556,15 +2556,16 @@ mod tests {
             assert_eq!(items[ix].preference, pref);
         }
 
-        // Verify preference transitions match AppState::apply_language_preference semantics.
+        // Verify preference transitions match AppState::apply_language_preference semantics
+        // regardless of host OS locale (e.g. English CI runners vs Chinese developer machines).
         let mut state = AppState::new(None);
+        let prev_locale = state.locale();
         let (changed, next_loc) = state.apply_language_preference(LanguagePreference::En);
-        assert!(changed || state.locale() == Locale::En);
+        assert!(changed);
         assert_eq!(state.language_preference(), LanguagePreference::En);
         assert_eq!(state.locale(), Locale::En);
-        if changed {
-            assert_eq!(next_loc, Some(Locale::En));
-        }
+        let expected_en_change = (prev_locale != Locale::En).then_some(Locale::En);
+        assert_eq!(next_loc, expected_en_change);
 
         let (changed_tw, next_tw) = state.apply_language_preference(LanguagePreference::ZhTw);
         assert!(changed_tw);
@@ -2572,10 +2573,12 @@ mod tests {
         assert_eq!(state.language_preference(), LanguagePreference::ZhTw);
         assert_eq!(state.locale(), Locale::ZhTw);
 
-        let (changed_sys, _) = state.apply_language_preference(LanguagePreference::System);
+        let (changed_sys, next_sys) = state.apply_language_preference(LanguagePreference::System);
         assert!(changed_sys);
         assert_eq!(state.language_preference(), LanguagePreference::System);
         assert_eq!(state.locale(), state.system_locale());
+        let expected_sys_change = (state.system_locale() != Locale::ZhTw).then_some(state.system_locale());
+        assert_eq!(next_sys, expected_sys_change);
     }
 
     #[test]

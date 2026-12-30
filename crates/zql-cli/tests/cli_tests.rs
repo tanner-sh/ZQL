@@ -3771,7 +3771,7 @@ fn p12_profiles_concurrent_file_locking_prevents_lost_updates() {
 #[tokio::test]
 async fn p12_export_preserves_symlinks_permissions_and_quiet_truncation_warnings() {
     use std::process::Command as ProcessCommand;
-    use zql_cli::commands::export::{resolve_export_target_path, write_export_stream_to_path};
+    use zql_cli::commands::export::write_export_stream_to_path;
     use zql_core::i18n::Locale;
 
     let dir = temp_dir("export-symlink");
@@ -3799,6 +3799,7 @@ async fn p12_export_preserves_symlinks_permissions_and_quiet_truncation_warnings
     #[cfg(unix)]
     {
         use std::os::unix::fs::{PermissionsExt, symlink};
+        use zql_cli::commands::export::resolve_export_target_path;
         let real_dir = dir.join("targets");
         fs::create_dir_all(&real_dir).unwrap();
         let target_file = real_dir.join("report.csv");
