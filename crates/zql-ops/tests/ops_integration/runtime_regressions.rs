@@ -775,29 +775,30 @@ async fn wave2b_backup_mount_reuse_retention_scope_url_sanitization_and_cancel_p
     );
 
     // P2-14: Invalid URL with inline password is redacted in backup endpoint parse errors
-    let bad_pg = env
-        .services
-        .store
-        .create_connection(&ConnectionRequest {
-            name: "bad-url-pg".into(),
-            db_type: DbType::PostgreSql,
-            jdbc_url: "jdbc:postgresql:broken?password=QuerySecret888&token=TokSecret999".into(),
-            username: "admin".into(),
-            password: Some("SecretField".into()),
-            environment: Environment::Dev,
-            readonly: false,
-            driver_mode: zql_core::DriverMode::Native,
-            group_name: None,
-            tags: None,
-            default_schema: None,
-            init_sql: None,
-            description: None,
-            ssh: None,
-        })
-        .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let bad_pg = env
+            .services
+            .store
+            .create_connection(&ConnectionRequest {
+                name: "bad-url-pg".into(),
+                db_type: DbType::PostgreSql,
+                jdbc_url: "jdbc:postgresql:broken?password=QuerySecret888&token=TokSecret999"
+                    .into(),
+                username: "admin".into(),
+                password: Some("SecretField".into()),
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: zql_core::DriverMode::Native,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
         let fake_pg_dump = env.root.join("pg_dump");
         std::fs::write(&fake_pg_dump, "#!/bin/sh\necho 'pg_dump 16.0'\n").unwrap();
         std::fs::set_permissions(&fake_pg_dump, std::fs::Permissions::from_mode(0o755)).unwrap();

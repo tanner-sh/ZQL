@@ -806,6 +806,7 @@ async fn p0_03_mcp_self_metadata_url_blocks_bare_uri_symlink_relative_and_dbtype
     let zql_shm = zql_db.with_file_name("zql.db-shm");
     let secrets_key = home.root().join("secrets").join("zql-master.key");
 
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut attack_urls = vec![
         zql_db.display().to_string(),
         zql_wal.display().to_string(),

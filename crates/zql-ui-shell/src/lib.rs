@@ -1303,9 +1303,10 @@ mod tests {
     fn shortcut_override_conflict_detection_and_normalization_work() {
         let mut overrides = std::collections::BTreeMap::new();
         assert_eq!(normalize_binding_str("Shift-Cmd-F"), "shift-cmd-f");
-        assert!(find_shortcut_conflict("sql.format", "cmd-enter", &overrides).is_some());
+        let default_exec = effective_shortcut_raw("sql.execute", &overrides);
+        assert!(find_shortcut_conflict("sql.format", &default_exec, &overrides).is_some());
         // TableUndo lives in `EditableTable` context, so it does not conflict with global context
-        assert!(find_shortcut_conflict("table.undo", "cmd-enter", &overrides).is_none());
+        assert!(find_shortcut_conflict("table.undo", &default_exec, &overrides).is_none());
         overrides.insert("sql.format".into(), "cmd-alt-l".into());
         assert_eq!(
             effective_shortcut_raw("sql.format", &overrides),
