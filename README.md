@@ -20,7 +20,7 @@
     <img src="https://img.shields.io/badge/%E7%95%8C%E9%9D%A2%E8%AF%AD%E8%A8%80-%E7%AE%80%20%C2%B7%20%E7%B9%81%20%C2%B7%20EN-4b5563?style=flat-square" alt="简繁英三语" />
   </a>
   <a href="https://github.com/tanner-sh/ZQL/releases/latest">
-    <img src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-macOS%20Apple%20Silicon-18191c?style=flat-square" alt="macOS Apple Silicon" />
+    <img src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-18191c?style=flat-square" alt="macOS · Windows · Linux" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-Apache--2.0-374151?style=flat-square" alt="Apache-2.0" />
@@ -197,13 +197,15 @@ zql repl
 
 ### 下载安装包
 
-前往 [**GitHub Releases**](https://github.com/tanner-sh/ZQL/releases/latest) 下载最新版本安装包：
+前往 [**GitHub Releases**](https://github.com/tanner-sh/ZQL/releases/latest) 下载对应平台的最新版本安装包（均内置 `zql` 命令行工具与通用 JDBC 代理，并附带 `SHA256SUMS.txt` 校验清单）：
 
-- **macOS (Apple Silicon)**：下载 `ZQL-0.1.0-macos-arm64.dmg`，双击打开并将 **ZQL.app** 拖入 `Applications` 文件夹即可使用（已内置 `zql` 命令行工具与通用 JDBC 代理）。
-- **内置在线升级**：打开 **「系统设置 → 关于」** 或菜单栏 **「检查更新…」**，应用会自动向 GitHub Releases 检查稳定版更新，支持 `SHA-256` 完整性校验与一键升级重启。
+- **macOS (Apple Silicon / Intel)**：下载 `ZQL-0.1.0-macos-arm64.dmg`（M 系列）或 `ZQL-0.1.0-macos-x64.dmg`（Intel），双击打开并将 **ZQL.app** 拖入 `Applications` 即可使用。
+- **Windows (x64)**：下载 `ZQL-0.1.0-windows-x64.zip`，解压后直接运行 `zql-app.exe`（同目录附带 `zql.exe`）。
+- **Linux (x64)**：下载 `ZQL-0.1.0-linux-x64.tar.gz`，解压后运行 `./install.sh` 安装至 `~/.local`，或直接运行 `bin/zql-app`（支持 X11 与 Wayland）。
+- **内置在线升级**：打开 **「系统设置 → 关于」** 或菜单栏 **「检查更新…」**，应用会自动向 GitHub Releases 检查稳定版更新，支持 `SHA-256` 完整性校验、macOS 一键替换重启与其他平台下载打开安装包。
 
 > [!NOTE]
-> 当前 `v0.1.0` macOS 安装包尚未进行 Apple 开发者公证。首次打开若系统提示无法验证开发者，请在「应用程序」中右键点击 **ZQL.app** 选择 **「打开」**，或在「系统设置 → 隐私与安全性」中允许运行。Windows 与 Linux 发行包正在规划补齐中；需要自行编译或打包请参阅 [开发与打包指南](docs/development.md)。
+> 当前 `v0.1.0` macOS 安装包尚未进行 Apple 开发者公证。首次打开若系统提示无法验证开发者，请在「应用程序」中右键点击 **ZQL.app** 选择 **「打开」**，或在「系统设置 → 隐私与安全性」中允许运行。需要自行编译或自定义打包请参阅 [开发与打包指南](docs/development.md)。
 
 ### 1 分钟零配置体验（内置 SQLite）
 

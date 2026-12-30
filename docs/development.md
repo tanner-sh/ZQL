@@ -42,16 +42,38 @@ zql repl
 
 ---
 
-## 2. macOS 发行打包
+## 2. 跨平台打包与 CI/CD 自动发版
 
-仓库内置 [scripts/package_macos.sh](../scripts/package_macos.sh)，使用根 `Cargo.toml` 的 `[profile.dist]`（全程序 LTO 优化）自动构建 `zql-app`、`zql` CLI 并打包 `zql-jdbc-agent.jar`，输出 `ZQL.app`、`.dmg`、`.zip`（供内置升级器自动校验替换）与 `SHA256SUMS.txt`：
+仓库通过 GitHub Actions 维护持续集成与跨平台发布流水线，并保留本地打包脚本供离线或自定义构建使用：
+
+### GitHub Actions 流水线
+
+- **持续集成（[`.github/workflows/ci.yml`](../.github/workflows/ci.yml)）**：推送或 PR 到 `main` 时自动在 macOS、Linux（无 OpenSSL 依赖）、Windows 上运行 `cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`、`agents/native-agent` 与 `agents/jdbc-agent` 测试，并检查纯 Rust `ring` 依赖树红线。
+- **跨平台 CD 发布（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）**：推送 `vX.Y.Z` 标签或手动触发 `workflow_dispatch` 后自动执行：
+  1. 校验标签版本与根 `Cargo.toml`、`agents/native-agent/Cargo.toml`、`agents/jdbc-agent/pom.xml` 一致，并构建/测试一次通用 `zql-jdbc-agent.jar`；
+  2. 并行打包 **macOS (`arm64` + `x64`)**、**Windows (`x64`)** 与 **Linux (`x64`)** 产物；
+  3. 汇总全部平台产物生成统一 `SHA256SUMS.txt` 并自动创建或更新 GitHub Release（与内置升级器无缝对接）。
+  - 如需启用 macOS 正式开发者签名，可在仓库 Secrets 中配置 `MACOS_CERTIFICATE_BASE64`、`MACOS_CERTIFICATE_PASSWORD` 与 `MACOS_CODESIGN_IDENTITY`；未配置时自动降级为 ad-hoc 签名。
+
+### 本地手动打包脚本
+
+均使用根 `Cargo.toml` 的 `[profile.dist]`（全程序 LTO 优化）独立构建 `zql-app` 与 `zql` CLI 并内嵌 `zql-jdbc-agent.jar`：
 
 ```sh
+# 1. 构建通用 JDBC 代理（需要 JDK 17+）
 sh agents/jdbc-agent/build.sh
+
+# 2. macOS（输出 dist/macos/：ZQL.app、.dmg、.zip 与 SHA256SUMS.txt）
 ./scripts/package_macos.sh --zip
+
+# 3. Linux（输出 dist/linux/：.tar.gz 与 SHA256SUMS.txt）
+./scripts/package_linux.sh
 ```
 
-产物默认输出至 `dist/macos/`。可通过 `ZQL_CODESIGN_IDENTITY` 传入开发者证书签名（缺省执行 ad-hoc 签名）。更多参数可运行 `./scripts/package_macos.sh --help` 查看。
+```powershell
+# Windows PowerShell（输出 dist/windows/：.zip 与 SHA256SUMS.txt）
+pwsh -File scripts/package_windows.ps1
+```
 
 ---
 

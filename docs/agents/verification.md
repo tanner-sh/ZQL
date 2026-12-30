@@ -81,6 +81,16 @@ cargo run -p zql-app
 | macOS 打包本地化检查 | `bash -n scripts/package_macos.sh` 及生成 `Info.plist` 的 `plutil -lint` | 确认 `CFBundleLocalizations`（`zh_CN` / `zh_TW` / `en`）与 `zh-Hans.lproj` / `zh-Hant.lproj` / `en.lproj` 结构有效 |
 | 3 语种桌面真机视觉验收 | 隔离 `ZQL_HOME` 启动真实 `zql-app`（配合 `ZQL_LANG` / `ZQL_VISUAL_SCRIPT`） | 覆盖 `zh-CN` / `zh-TW` / `en` × 宽/窄窗 × 浅/深双主题，核验设置页语言下拉与 `Esc` 键位分层、热切换即时生效（原生菜单/托盘/标签/占位符/表格/编辑器）、英文防裁切与繁中字形显示 |
 
+### CI / CD 自动化流水线与排查
+
+- **工作流定义**：
+  - [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)：在 `macos-latest`、`ubuntu-24.04`（不安装 `libssl-dev`，硬验证零 OpenSSL 红线）、`windows-latest` 与 Java 17 环境下自动执行 `clippy -D warnings`、全仓测试、依赖树红线校验与外置代理测试。
+  - [`.github/workflows/release.yml`](../../.github/workflows/release.yml)：推送 `v*.*.*` 标签或手动 `workflow_dispatch` 时校验三处版本一致、构建 `zql-jdbc-agent.jar`，并行产出 macOS (`arm64`/`x64`)、Windows (`x64`)、Linux (`x64`) 安装包与统一 `SHA256SUMS.txt` 并发布至 GitHub Releases。
+- **常见排查要点**：
+  - **工具链升级引发新 `clippy` 告警**：GitHub Actions 使用 `dtolnay/rust-toolchain@stable`，若远端 `rustc` 高于本机版本导致新 lint（如 `unnecessary_lazy_evaluations`、`items_after_test_module`）或 Windows/Linux `#[cfg]` 分支特有的 `needless_return`/`needless_bool`/`collapsible_if`，使用 `gh run view <id> --log-failed` 定位具体文件后直接修复，禁止全局放宽 lint。
+  - **macOS 托管 Runner 排队超时**：GitHub 公共 `macos-latest`（Apple Silicon）高峰期可能排队；若 CI 中单 job 出现 `The job was not acquired by Runner`，重新触发 `gh run rerun <id> --failed` 即可，无需切换回已下线的旧标签（如 `macos-14`）。
+  - **版本一致性门禁失败**：发版前确认根 `Cargo.toml`、`agents/native-agent/Cargo.toml`、`agents/jdbc-agent/pom.xml` 三者版本号与目标 Git Tag（去 `v` 前缀）完全一致。
+
 ---
 
 ## 3. 证据边界与反自评规则
