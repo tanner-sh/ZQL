@@ -472,7 +472,7 @@ fn format_whole_sql_after_blur_restores_focus_and_supports_cmd_z_undo_and_redo(
     let redo_key = if cfg!(target_os = "macos") {
         "cmd-shift-z"
     } else {
-        "ctrl-shift-z"
+        "ctrl-y"
     };
 
     // Immediately pressing Cmd+Z / Ctrl+Z without clicking back into the editor must undo the format.

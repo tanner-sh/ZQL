@@ -1616,6 +1616,7 @@ impl DbSession for AgentSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use zql_core::DriverMode;
 
     #[cfg(unix)]
