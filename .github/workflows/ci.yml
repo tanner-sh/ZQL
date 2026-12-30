@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  rust-macos:
+    name: Rust (macOS arm64)
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-macos-arm64
+
+      - name: Verify pure-Rust TLS dependency red line
+        run: |
+          if cargo tree --workspace --locked -e normal,build | grep -E 'openssl-sys|aws-lc-sys|aws-lc-rs|\bcmake\b'; then
+            echo "错误：工作区依赖树中出现禁止的非 ring TLS 或 CMake 依赖！" >&2
+            exit 1
+          fi
+
+      - name: Workspace clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Workspace tests (incl. i18n guard)
+        run: cargo test --workspace --locked
+
+      - name: Native agent clippy & tests
+        working-directory: agents/native-agent
+        run: |
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+
+      - name: Validate packaging scripts syntax
+        run: |
+          bash -n scripts/package_macos.sh
+          bash -n scripts/package_linux.sh
+
+  rust-linux:
+    name: Rust (Linux x64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux GPUI build dependencies (zero OpenSSL)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-xkb-dev \
+            libxcb-randr0-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libx11-dev \
+            libx11-xcb-dev
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-linux-x64
+
+      - name: Workspace clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Workspace tests
+        run: cargo test --workspace --locked
+
+  rust-windows:
+    name: Rust (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-windows-x64
+
+      - name: Workspace clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Workspace tests
+        run: cargo test --workspace --locked
+
+  jdbc-agent:
+    name: JDBC Agent (Java 17)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Build zql-jdbc-agent.jar
+        run: sh agents/jdbc-agent/build.sh
+
+      - name: Test zql-jdbc-agent
+        run: mvn -B -f agents/jdbc-agent/pom.xml test

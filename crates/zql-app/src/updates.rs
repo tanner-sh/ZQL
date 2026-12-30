@@ -365,6 +365,7 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+#[allow(dead_code)]
 pub fn compute_file_sha256(path: &Path) -> std::io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
