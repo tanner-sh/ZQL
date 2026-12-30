@@ -97,7 +97,75 @@ fn same_file(a: &Path, b: &Path) -> ZqlResult<bool> {
         let b = b.metadata().map_err(io_err)?;
         Ok(a.dev() == b.dev() && a.ino() == b.ino())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+
+        #[repr(C)]
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct ByHandleFileInformation {
+            file_attributes: u32,
+            creation_time: FileTime,
+            last_access_time: FileTime,
+            last_write_time: FileTime,
+            volume_serial_number: u32,
+            file_size_high: u32,
+            file_size_low: u32,
+            number_of_links: u32,
+            file_index_high: u32,
+            file_index_low: u32,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetFileInformationByHandle(
+                file_handle: *mut std::ffi::c_void,
+                file_info: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+
+        let file_id = |path: &Path| -> ZqlResult<(u32, u32, u32)> {
+            // 仅查询文件元数据并允许所有共享模式，兼容已被 SQLite 打开的文件并准确识别 NTFS 硬链接。
+            let file = std::fs::OpenOptions::new()
+                .access_mode(0)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .open(path)
+                .map_err(io_err)?;
+            let mut info = ByHandleFileInformation::default();
+            // SAFETY: `file.as_raw_handle()` 是有效的已打开 Win32 句柄，`info` 已初始化且在本次调用内有效。
+            let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+            if ok == 0 {
+                return Err(io_err(std::io::Error::last_os_error()));
+            }
+            Ok((
+                info.volume_serial_number,
+                info.file_index_high,
+                info.file_index_low,
+            ))
+        };
+
+        let left = file_id(a)?;
+        let right = file_id(b)?;
+        if left == (0, 0, 0) || right == (0, 0, 0) {
+            return Ok(a.canonicalize().map_err(io_err)? == b.canonicalize().map_err(io_err)?);
+        }
+        Ok(left == right)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         Ok(a.canonicalize().map_err(io_err)? == b.canonicalize().map_err(io_err)?)
     }

@@ -49,10 +49,18 @@ async fn mount_compatibility_and_no_network_downgrade() {
                 .is_ok()
         );
         let mut remote = profile(kind);
-        remote.base_path = req.base_path;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         remote.port = Some(listener.local_addr().unwrap().port().into());
         drop(listener);
+        if cfg!(windows) {
+            // Windows 本机路径含盘符与反斜杠，配置远端共享/导出时必须在校验阶段直接拒绝，不可降级为本机挂载目录。
+            let mut with_local_path = remote.clone();
+            with_local_path.base_path = req.base_path;
+            assert!(matches!(adapter(with_local_path), Err(e) if e.status == 400));
+            remote.base_path = Some("backup".into());
+        } else {
+            remote.base_path = req.base_path;
+        }
         let storage = adapter(remote).unwrap();
         let error = storage.test_connection().await.unwrap_err();
         assert_eq!(error.status, 502);
