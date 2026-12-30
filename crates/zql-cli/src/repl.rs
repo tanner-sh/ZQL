@@ -1178,13 +1178,12 @@ pub fn save_history_secure(editor: &mut DefaultEditor, history_path: &Path) {
 
     if write_res.is_err() {
         let _ = fs::remove_file(&temp_path);
-        return;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(history_path, fs::Permissions::from_mode(0o600));
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(history_path, fs::Permissions::from_mode(0o600));
+        }
     }
 }
 

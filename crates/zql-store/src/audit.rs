@@ -1260,6 +1260,153 @@ impl AuditWebhookService {
     }
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlertStatus {
+    pub enabled: bool,
+    pub webhook_configured: bool,
+    pub signed: bool,
+    pub cooldown_seconds: u64,
+    pub actions: Vec<String>,
+}
+pub(crate) struct AlertSettings {
+    status: AlertStatus,
+    service: Option<AuditWebhookService>,
+}
+pub fn parse_alert_actions(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+impl Store {
+    pub fn configure_alerts_from_env(&self) {
+        self.configure_alerts_from_lookup(|key| {
+            std::env::var(format!("ZQL_AUDIT_ALERT_{key}"))
+                .or_else(|_| std::env::var(format!("APP_AUDIT_ALERT_{key}")))
+                .unwrap_or_default()
+        });
+    }
+
+    pub(crate) fn configure_alerts_from_lookup(&self, var: impl Fn(&str) -> String) {
+        let enabled = matches!(var("ENABLED").to_ascii_lowercase().as_str(), "true" | "1");
+        let secret = var("SIGNING_SECRET");
+        let parsed_actions = parse_alert_actions(&var("ACTIONS"));
+        let actions = (!parsed_actions.is_empty()).then_some(parsed_actions);
+        let config = AuditWebhookConfig {
+            url: var("WEBHOOK_URL").trim().into(),
+            hmac_secret: (!secret.trim().is_empty()).then_some(secret),
+            queue_capacity: var("QUEUE_CAPACITY")
+                .parse::<usize>()
+                .unwrap_or(100)
+                .clamp(1, 4096),
+            cooldown: Duration::from_secs(var("COOLDOWN_SECONDS").parse::<u64>().unwrap_or(30)),
+            max_per_minute: var("MAX_EVENTS_PER_MINUTE")
+                .parse::<usize>()
+                .unwrap_or(60)
+                .clamp(1, 2000),
+        };
+        self.configure_alerts_with_private_policy(
+            enabled,
+            config,
+            actions,
+            allow_private_webhook_from_env(),
+        );
+    }
+
+    pub fn configure_alerts(&self, enabled: bool, config: AuditWebhookConfig) {
+        self.configure_alerts_with_private_policy(
+            enabled,
+            config,
+            None,
+            allow_private_webhook_from_env(),
+        );
+    }
+
+    pub fn configure_alerts_with_actions(
+        &self,
+        enabled: bool,
+        config: AuditWebhookConfig,
+        actions: Option<Vec<String>>,
+    ) {
+        self.configure_alerts_with_private_policy(
+            enabled,
+            config,
+            actions,
+            allow_private_webhook_from_env(),
+        );
+    }
+
+    /// Configure audit alerts allowing private/loopback webhook endpoints (for controlled local tests).
+    pub fn configure_alerts_allow_private(&self, enabled: bool, config: AuditWebhookConfig) {
+        self.configure_alerts_with_private_policy(enabled, config, None, true);
+    }
+
+    fn configure_alerts_with_private_policy(
+        &self,
+        enabled: bool,
+        config: AuditWebhookConfig,
+        actions: Option<Vec<String>>,
+        allow_private: bool,
+    ) {
+        self.alerts.get_or_init(|| {
+            let mut status = Self::default_alert_status();
+            if let Some(custom_actions) = actions
+                && !custom_actions.is_empty()
+            {
+                status.actions = custom_actions;
+            }
+            status.webhook_configured = !config.url.trim().is_empty();
+            status.signed = config
+                .hmac_secret
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            status.cooldown_seconds = config.cooldown.as_secs();
+            status.enabled = enabled
+                && tokio::runtime::Handle::try_current().is_ok()
+                && AuditWebhookService::validate_webhook_url_with_options(
+                    &config.url,
+                    allow_private,
+                )
+                .is_ok();
+            let service = status
+                .enabled
+                .then(|| AuditWebhookService::start_with_private_policy(config, allow_private));
+            AlertSettings { status, service }
+        });
+    }
+    fn default_alert_status() -> AlertStatus {
+        AlertStatus {
+            enabled: false,
+            webhook_configured: false,
+            signed: false,
+            cooldown_seconds: 30,
+            actions: [
+                "AUTH_LOGIN_FAILED",
+                "AUTHORIZATION_DENIED",
+                "CONNECTION_ACCESS_DENIED",
+                "USER_ROLE_CHANGE",
+                "USER_DISABLE",
+                "CONNECTION_ACCESS_UPDATE",
+                "AUDIT_ALERT_TEST",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        }
+    }
+    pub fn alert_status(&self) -> AlertStatus {
+        self.alerts
+            .get()
+            .map_or_else(Self::default_alert_status, |s| s.status.clone())
+    }
+}
+
 #[cfg(test)]
 mod regression_tests {
     use super::*;
@@ -1408,152 +1555,5 @@ mod regression_tests {
         // After cooldown expires, next enqueue triggers pruning
         assert!(svc2.try_enqueue_at(base_ev("FRESH"), t0 + Duration::from_secs(20)));
         assert_eq!(svc2.cooldown_key_count(), 1);
-    }
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AlertStatus {
-    pub enabled: bool,
-    pub webhook_configured: bool,
-    pub signed: bool,
-    pub cooldown_seconds: u64,
-    pub actions: Vec<String>,
-}
-pub(crate) struct AlertSettings {
-    status: AlertStatus,
-    service: Option<AuditWebhookService>,
-}
-pub fn parse_alert_actions(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for part in raw.split(',') {
-        let trimmed = part.trim();
-        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
-            out.push(trimmed.to_string());
-        }
-    }
-    out
-}
-
-impl Store {
-    pub fn configure_alerts_from_env(&self) {
-        self.configure_alerts_from_lookup(|key| {
-            std::env::var(format!("ZQL_AUDIT_ALERT_{key}"))
-                .or_else(|_| std::env::var(format!("APP_AUDIT_ALERT_{key}")))
-                .unwrap_or_default()
-        });
-    }
-
-    pub(crate) fn configure_alerts_from_lookup(&self, var: impl Fn(&str) -> String) {
-        let enabled = matches!(var("ENABLED").to_ascii_lowercase().as_str(), "true" | "1");
-        let secret = var("SIGNING_SECRET");
-        let parsed_actions = parse_alert_actions(&var("ACTIONS"));
-        let actions = (!parsed_actions.is_empty()).then_some(parsed_actions);
-        let config = AuditWebhookConfig {
-            url: var("WEBHOOK_URL").trim().into(),
-            hmac_secret: (!secret.trim().is_empty()).then_some(secret),
-            queue_capacity: var("QUEUE_CAPACITY")
-                .parse::<usize>()
-                .unwrap_or(100)
-                .clamp(1, 4096),
-            cooldown: Duration::from_secs(var("COOLDOWN_SECONDS").parse::<u64>().unwrap_or(30)),
-            max_per_minute: var("MAX_EVENTS_PER_MINUTE")
-                .parse::<usize>()
-                .unwrap_or(60)
-                .clamp(1, 2000),
-        };
-        self.configure_alerts_with_private_policy(
-            enabled,
-            config,
-            actions,
-            allow_private_webhook_from_env(),
-        );
-    }
-
-    pub fn configure_alerts(&self, enabled: bool, config: AuditWebhookConfig) {
-        self.configure_alerts_with_private_policy(
-            enabled,
-            config,
-            None,
-            allow_private_webhook_from_env(),
-        );
-    }
-
-    pub fn configure_alerts_with_actions(
-        &self,
-        enabled: bool,
-        config: AuditWebhookConfig,
-        actions: Option<Vec<String>>,
-    ) {
-        self.configure_alerts_with_private_policy(
-            enabled,
-            config,
-            actions,
-            allow_private_webhook_from_env(),
-        );
-    }
-
-    /// Configure audit alerts allowing private/loopback webhook endpoints (for controlled local tests).
-    pub fn configure_alerts_allow_private(&self, enabled: bool, config: AuditWebhookConfig) {
-        self.configure_alerts_with_private_policy(enabled, config, None, true);
-    }
-
-    fn configure_alerts_with_private_policy(
-        &self,
-        enabled: bool,
-        config: AuditWebhookConfig,
-        actions: Option<Vec<String>>,
-        allow_private: bool,
-    ) {
-        self.alerts.get_or_init(|| {
-            let mut status = Self::default_alert_status();
-            if let Some(custom_actions) = actions
-                && !custom_actions.is_empty()
-            {
-                status.actions = custom_actions;
-            }
-            status.webhook_configured = !config.url.trim().is_empty();
-            status.signed = config
-                .hmac_secret
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
-            status.cooldown_seconds = config.cooldown.as_secs();
-            status.enabled = enabled
-                && tokio::runtime::Handle::try_current().is_ok()
-                && AuditWebhookService::validate_webhook_url_with_options(
-                    &config.url,
-                    allow_private,
-                )
-                .is_ok();
-            let service = status
-                .enabled
-                .then(|| AuditWebhookService::start_with_private_policy(config, allow_private));
-            AlertSettings { status, service }
-        });
-    }
-    fn default_alert_status() -> AlertStatus {
-        AlertStatus {
-            enabled: false,
-            webhook_configured: false,
-            signed: false,
-            cooldown_seconds: 30,
-            actions: [
-                "AUTH_LOGIN_FAILED",
-                "AUTHORIZATION_DENIED",
-                "CONNECTION_ACCESS_DENIED",
-                "USER_ROLE_CHANGE",
-                "USER_DISABLE",
-                "CONNECTION_ACCESS_UPDATE",
-                "AUDIT_ALERT_TEST",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-        }
-    }
-    pub fn alert_status(&self) -> AlertStatus {
-        self.alerts
-            .get()
-            .map_or_else(Self::default_alert_status, |s| s.status.clone())
     }
 }
