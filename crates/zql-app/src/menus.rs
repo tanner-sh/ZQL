@@ -8,8 +8,9 @@ use std::process::{Command, Stdio};
 use zql_core::ManagementSection;
 use zql_core::i18n::{Locale, current_locale};
 use zql_ui_shell::shortcuts::{
-    CloseActiveTab, NewSqlTab, OpenCommandPalette, OpenManagementCenter, OpenObjectSearch,
-    ToggleExplorer, ToggleTheme,
+    CloseActiveTab, DeleteLine, DuplicateLine, FindInEditor, FindReplace, JoinLines, MoveLineDown,
+    MoveLineUp, NewSqlTab, OpenCommandPalette, OpenManagementCenter, OpenObjectSearch,
+    ToggleBlockComment, ToggleCase, ToggleExplorer, ToggleLineComment, ToggleTheme,
 };
 
 gpui_kit::actions!(
@@ -118,6 +119,21 @@ pub(crate) fn build_menus(locale: Locale) -> Vec<Menu> {
                 SelectAll,
                 OsAction::SelectAll,
             ),
+            MenuItem::separator(),
+            MenuItem::action(AppMsg::MenuFind.get(locale), FindInEditor),
+            MenuItem::action(AppMsg::MenuFindReplace.get(locale), FindReplace),
+            MenuItem::separator(),
+            MenuItem::action(AppMsg::MenuToggleLineComment.get(locale), ToggleLineComment),
+            MenuItem::action(
+                AppMsg::MenuToggleBlockComment.get(locale),
+                ToggleBlockComment,
+            ),
+            MenuItem::action(AppMsg::MenuDuplicateLine.get(locale), DuplicateLine),
+            MenuItem::action(AppMsg::MenuDeleteLine.get(locale), DeleteLine),
+            MenuItem::action(AppMsg::MenuMoveLineUp.get(locale), MoveLineUp),
+            MenuItem::action(AppMsg::MenuMoveLineDown.get(locale), MoveLineDown),
+            MenuItem::action(AppMsg::MenuJoinLines.get(locale), JoinLines),
+            MenuItem::action(AppMsg::MenuToggleCase.get(locale), ToggleCase),
         ]),
         Menu::new(AppMsg::MenuView.get(locale)).items(vec![
             MenuItem::action(AppMsg::MenuToggleExplorer.get(locale), ToggleExplorer),
@@ -355,7 +371,7 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(action_count, 35, "expected 35 action items across 6 groups");
+            assert_eq!(action_count, 45, "expected 45 action items across 6 groups");
         }
 
         // Verify distinct localized group titles

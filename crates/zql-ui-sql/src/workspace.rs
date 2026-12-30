@@ -36,11 +36,11 @@ use zql_engine::{
     EngineHub, SqlExecuteRequest, SqlPageRequest, SqlScriptRequest, SqlTransactionInfo,
 };
 use zql_ui_shell::{
-    ActiveTxStatus, AppState, CONTROL_SM, ConfirmationPrompt, DockBadgeTone, DocumentTab,
-    DocumentTabId, FONT_MD, FONT_SM, FOOTER_BAR_HEIGHT, HeaderDockAction, HeaderDockState, ICON_SM,
-    PaneResizer, SHELL_INSET, SHELL_VERTICAL_CHROME, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
-    TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
-    elapsed_accent, hairline_v,
+    ActiveTxStatus, AppState, CONTROL_SM, CaseTransform, ConfirmationPrompt, DockBadgeTone,
+    DocumentTab, DocumentTabId, FONT_MD, FONT_SM, FOOTER_BAR_HEIGHT, HeaderDockAction,
+    HeaderDockState, ICON_SM, MoveLineDirection, PaneResizer, SHELL_INSET, SHELL_VERTICAL_CHROME,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens,
+    WIDE_DOCK_BREAKPOINT, WorkbenchEvent, elapsed_accent, hairline_v,
     shortcuts::{ExecuteScript, ExecuteSql, FormatSql},
     status_beacon, status_dot, tinted_badge, workspace_footer_bar, workspace_toolbar,
     zql_icon_button, zql_tool_button,
@@ -818,6 +818,78 @@ impl SqlWorkspaceView {
         }
         self.editor
             .update(cx, |ed, cx| ed.goto_definition_under_cursor(cx))
+    }
+
+    pub fn toggle_line_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.is_blocked_by_overlay(cx) {
+            return false;
+        }
+        self.editor
+            .update(cx, |ed, cx| ed.toggle_line_comment(window, cx))
+    }
+
+    pub fn toggle_block_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.is_blocked_by_overlay(cx) {
+            return false;
+        }
+        self.editor
+            .update(cx, |ed, cx| ed.toggle_block_comment(window, cx))
+    }
+
+    pub fn open_find(&mut self, replace_mode: bool, cx: &mut Context<Self>) {
+        if self.is_blocked_by_overlay(cx) {
+            return;
+        }
+        self.editor
+            .update(cx, |ed, cx| ed.open_find(replace_mode, cx));
+    }
+
+    pub fn duplicate_line(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.is_blocked_by_overlay(cx) {
+            return false;
+        }
+        self.editor
+            .update(cx, |ed, cx| ed.duplicate_line(window, cx))
+    }
+
+    pub fn delete_line(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.is_blocked_by_overlay(cx) {
+            return false;
+        }
+        self.editor.update(cx, |ed, cx| ed.delete_line(window, cx))
+    }
+
+    pub fn move_line(
+        &mut self,
+        direction: MoveLineDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.is_blocked_by_overlay(cx) {
+            return false;
+        }
+        self.editor
+            .update(cx, |ed, cx| ed.move_line(direction, window, cx))
+    }
+
+    pub fn join_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.is_blocked_by_overlay(cx) {
+            return false;
+        }
+        self.editor.update(cx, |ed, cx| ed.join_lines(window, cx))
+    }
+
+    pub fn transform_case(
+        &mut self,
+        mode: CaseTransform,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.is_blocked_by_overlay(cx) {
+            return false;
+        }
+        self.editor
+            .update(cx, |ed, cx| ed.transform_case(mode, window, cx))
     }
 
     pub fn with_cancel_file(mut self, callback: SqlFileCancelHook) -> Self {

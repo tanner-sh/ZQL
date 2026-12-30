@@ -45,8 +45,9 @@ use zql_ui_shell::{
     DropdownSelect, DropdownTone, ErrorBanner, FONT_MD, FONT_SM, FONT_XS, HeaderDockAction,
     HeaderDockState, ICON_SM, MODAL_FORM_WIDTH, ModalShell, PanelEmpty, PanelLoading, ROW_LIST,
     SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, SegmentedControl, SegmentedOption,
-    ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, active_mono_font, db_type_badge_for,
-    hairline_v, inline_feedback_banner, key_badge, matched_text, metadata_row, object_type_badge,
+    ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent, active_mono_font, bind_sql_editor_actions,
+    db_type_badge_for, hairline_v, inline_feedback_banner, key_badge, matched_text, metadata_row,
+    object_type_badge,
     status_dot, sub_toolbar, tinted_badge, type_chip, workspace_toolbar, zql_icon_button,
     zql_tool_button,
 };
@@ -231,6 +232,10 @@ pub struct SchemaObjectManagerView {
 pub type SchemaObjectView = SchemaObjectManagerView;
 
 impl SchemaObjectManagerView {
+    pub fn source_editor(&self) -> Entity<EditorState> {
+        self.source_editor.clone()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         engine: Arc<EngineHub>,
@@ -1549,18 +1554,23 @@ impl Render for SchemaObjectManagerView {
         );
 
         let inspector_body = match self.sub_tab {
-            InspectorSubTab::Source => div()
-                .flex_1()
-                .min_h_0()
-                .bg(ThemeTokens::color(tokens.surface))
-                .overflow_hidden()
-                .child(
-                    Editor::new(&self.source_editor)
-                        .h_full()
-                        .appearance(false)
-                        .bordered(false),
-                )
-                .into_any_element(),
+            InspectorSubTab::Source => bind_sql_editor_actions(
+                div()
+                    .id("so-source-editor-host")
+                    .flex_1()
+                    .min_h_0()
+                    .bg(ThemeTokens::color(tokens.surface))
+                    .overflow_hidden(),
+                self.source_editor.clone(),
+                self.app_state.clone(),
+            )
+            .child(
+                Editor::new(&self.source_editor)
+                    .h_full()
+                    .appearance(false)
+                    .bordered(false),
+            )
+            .into_any_element(),
             InspectorSubTab::Parameters => {
                 if using_introspected {
                     let mut sorted = self.introspected_params.clone();

@@ -24,7 +24,8 @@ use zql_ui_shell::{
     DropdownSelect, FONT_SM, HeaderDockAction, HeaderDockMenuItem, HeaderDockState, ICON_SM,
     ICON_XS, PaneResizer, SHELL_INSET, SHELL_VERTICAL_CHROME, SPACE_LG, SPACE_MD, SPACE_SM,
     SPACE_XS, TAB_STRIP_HEIGHT, TOOLBAR_HEIGHT, ThemeTokens, WIDE_DOCK_BREAKPOINT, WorkbenchEvent,
-    connection_avatar, connection_env_badge, db_type_badge_for, hairline_v, readonly_badge_for,
+    bind_sql_editor_actions, connection_avatar, connection_env_badge, db_type_badge_for,
+    hairline_v, readonly_badge_for,
     shortcuts::{ExecuteScript, ExecuteSql},
     status_beacon, tinted_badge, workspace_toolbar, zql_icon_button, zql_tool_button,
 };
@@ -185,6 +186,10 @@ impl CommandConsoleView {
 
     pub fn sql_text(&self, cx: &gpui_kit::App) -> String {
         self.editor_state.read(cx).value().to_string()
+    }
+
+    pub fn editor_state(&self) -> Entity<EditorState> {
+        self.editor_state.clone()
     }
 
     pub fn is_running(&self) -> bool {
@@ -1220,16 +1225,20 @@ impl Render for CommandConsoleView {
         let editor_px =
             (available_h * self.editor_split_ratio).clamp(120.0, (available_h - 100.0).max(120.0));
 
-        let mut root = div()
-            .id("cmd-console-root")
-            .size_full()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .bg(ThemeTokens::color(tokens.surface))
-            .flex()
-            .flex_col()
-            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+        let mut root = bind_sql_editor_actions(
+            div()
+                .id("cmd-console-root")
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .bg(ThemeTokens::color(tokens.surface))
+                .flex()
+                .flex_col(),
+            self.editor_state.clone(),
+            self.app_state.clone(),
+        )
+        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                 if !this.resizing_split {
                     return;
                 }

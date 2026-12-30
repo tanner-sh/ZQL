@@ -17,6 +17,7 @@ pub mod palettes;
 pub mod primitives;
 pub mod select;
 pub mod shortcuts;
+pub mod sql_editor_ops;
 pub mod sql_highlighter;
 pub mod state;
 pub mod status_bar;
@@ -93,6 +94,13 @@ pub use shortcuts::{
     format_keystroke_for_display, keystroke_to_binding_str, keystroke_to_binding_str_for,
     normalize_binding_str, register_keybindings, register_keybindings_with_overrides,
     shortcut_descriptor,
+};
+pub use sql_editor_ops::{
+    CaseTransform, EditorTextEdit, MoveLineDirection, apply_editor_text_edit,
+    bind_sql_editor_actions, compute_delete_line, compute_duplicate_line_or_selection,
+    compute_join_lines, compute_move_lines, compute_toggle_block_comment,
+    compute_toggle_line_comment, compute_transform_case, focused_code_editor, open_editor_search,
+    open_search_on_focused_input,
 };
 pub use sql_highlighter::{
     LineState, SqlHighlightHandle, SqlLexicalPolicy, ZqlSqlHighlighter, configure_sql_editor,
@@ -1313,6 +1321,104 @@ mod tests {
             "alt-cmd-l"
         );
         assert!(find_shortcut_conflict("sql.execute", "alt-cmd-l", &overrides).is_some());
+    }
+
+    #[test]
+    fn p0_editor_shortcuts_are_unique_customizable_and_conflict_checked() {
+        let empty = std::collections::BTreeMap::new();
+        let mut seen = std::collections::HashMap::<(Option<&str>, String), &str>::new();
+        for desc in ALL_SHORTCUT_DESCRIPTORS {
+            let active = effective_shortcut_raw(desc.id, &empty);
+            if active.is_empty() {
+                continue;
+            }
+            assert_eq!(
+                active,
+                normalize_binding_str(&active),
+                "effective default for {} must be canonical",
+                desc.id
+            );
+            if let Some(prev) = seen.insert((desc.context, active.clone()), desc.id) {
+                panic!(
+                    "duplicate default shortcut `{active}` in context {:?} for `{prev}` and `{}`",
+                    desc.context, desc.id
+                );
+            }
+        }
+
+        // Verify requested defaults and customizability
+        for id in [
+            "sql.toggle_comment",
+            "sql.toggle_block_comment",
+            "sql.find",
+            "sql.find_replace",
+            "sql.duplicate_line",
+            "sql.delete_line",
+            "sql.move_line_up",
+            "sql.move_line_down",
+            "sql.join_lines",
+            "sql.toggle_case",
+        ] {
+            let desc = shortcut_descriptor(id).unwrap_or_else(|| panic!("missing descriptor {id}"));
+            assert!(desc.customizable, "{id} must be customizable in Settings");
+            assert_eq!(desc.category_kind, ShortcutCategory::SqlEditor);
+        }
+        assert_eq!(
+            shortcut_descriptor("sql.find_replace")
+                .unwrap()
+                .default_macos,
+            "alt-cmd-f"
+        );
+        assert_eq!(
+            shortcut_descriptor("sql.duplicate_line")
+                .unwrap()
+                .default_macos,
+            "shift-cmd-d"
+        );
+        assert_eq!(
+            shortcut_descriptor("sql.toggle_comment")
+                .unwrap()
+                .default_macos,
+            "cmd-/"
+        );
+
+        // Normalized default conflict detection catches `shift-cmd-f` vs `sql.format` (`cmd-shift-f`)
+        let fmt_conflict = find_shortcut_conflict(
+            "sql.find_replace",
+            if cfg!(target_os = "macos") {
+                "shift-cmd-f"
+            } else {
+                "ctrl-shift-f"
+            },
+            &empty,
+        );
+        assert_eq!(fmt_conflict.map(|d| d.id), Some("sql.format"));
+
+        // Overriding find_replace frees old binding and registers the new one
+        let mut custom = std::collections::BTreeMap::new();
+        custom.insert("sql.find_replace".into(), "cmd-alt-r".into());
+        assert_eq!(effective_shortcut_raw("sql.find_replace", &custom), "alt-cmd-r");
+        assert!(find_shortcut_conflict("sql.duplicate_line", "alt-cmd-r", &custom).is_some());
+
+        // Command palette exposes all P0 editing commands with trilingual searchability
+        use zql_core::command_palette::filter_commands;
+        use zql_core::i18n::Locale;
+        let en_cmds = default_workbench_commands_for(true, Locale::En);
+        assert!(
+            filter_commands(&en_cmds, "批量注释", &[])
+                .iter()
+                .any(|c| c.command.id == "sql.toggle_comment")
+        );
+        assert!(
+            filter_commands(&en_cmds, "replace", &[])
+                .iter()
+                .any(|c| c.command.id == "sql.find_replace")
+        );
+        assert!(
+            filter_commands(&en_cmds, "复制行", &[])
+                .iter()
+                .any(|c| c.command.id == "sql.duplicate_line")
+        );
     }
 
     #[test]

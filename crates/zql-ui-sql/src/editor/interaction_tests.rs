@@ -896,3 +896,295 @@ fn unset_schema_with_empty_namespaces_never_adopts_sidebar_catalog(cx: &mut Test
         assert!(view.tab_schema_catalog.is_none());
     });
 }
+
+#[gpui_kit::test]
+fn p0_editor_shortcuts_batch_comment_lines_case_and_find_replace_work_end_to_end(
+    cx: &mut TestAppContext,
+) {
+    let editor = EditorWindow::open(cx);
+    let mod_key =
+        |mac: &'static str, other: &'static str| if cfg!(target_os = "macos") { mac } else { other };
+
+    // 1. Batch line comment (`Cmd+/` / `Ctrl+/`) across multiple selected lines + single-step undo
+    let multi_sql = "SELECT id\nFROM users\nWHERE active = 1";
+    editor.dispatch(cx, |window, cx| {
+        editor.view.update(cx, |v, cx| {
+            v.set_sql(multi_sql, window, cx);
+            v.editor_state.update(cx, |st, cx| {
+                st.set_selected_range(0..multi_sql.len(), cx);
+                st.focus(window, cx);
+            });
+        });
+    });
+
+    editor.press(cx, mod_key("cmd-/", "ctrl-/"));
+    cx.update(|cx| {
+        assert_eq!(
+            editor.view.read(cx).sql_text(cx),
+            "-- SELECT id\n-- FROM users\n-- WHERE active = 1"
+        );
+    });
+
+    // Second toggle uncomments all lines back
+    editor.press(cx, mod_key("cmd-/", "ctrl-/"));
+    cx.update(|cx| {
+        assert_eq!(editor.view.read(cx).sql_text(cx), multi_sql);
+    });
+
+    // Single-step Undo restores the commented state atomically
+    editor.press(cx, mod_key("cmd-z", "ctrl-z"));
+    cx.update(|cx| {
+        assert_eq!(
+            editor.view.read(cx).sql_text(cx),
+            "-- SELECT id\n-- FROM users\n-- WHERE active = 1"
+        );
+    });
+
+    // 2. Block comment (`Alt+Shift+A`) wraps and unwraps selection
+    let block_sql = "SELECT a, b FROM users";
+    let lo = block_sql.find("a, b").unwrap();
+    let hi = lo + 4;
+    editor.dispatch(cx, |window, cx| {
+        editor.view.update(cx, |v, cx| {
+            v.set_sql(block_sql, window, cx);
+            v.editor_state.update(cx, |st, cx| {
+                st.set_selected_range(lo..hi, cx);
+                st.focus(window, cx);
+            });
+        });
+    });
+    editor.press(cx, "alt-shift-a");
+    cx.update(|cx| {
+        assert_eq!(
+            editor.view.read(cx).sql_text(cx),
+            "SELECT /* a, b */ FROM users"
+        );
+    });
+    editor.press(cx, "alt-shift-a");
+    cx.update(|cx| {
+        assert_eq!(editor.view.read(cx).sql_text(cx), block_sql);
+    });
+
+    // 3. Duplicate line (`Cmd+Shift+D` / `Ctrl+Shift+D`), move line up/down (`Alt+Up/Down`),
+    //    join lines (`Ctrl+Shift+J`), delete line (`Cmd+Shift+K` / `Ctrl+Shift+K`), toggle case (`Cmd+Shift+U` / `Ctrl+Shift+U`)
+    let line_sql = "select 1\nselect 2";
+    editor.dispatch(cx, |window, cx| {
+        editor.view.update(cx, |v, cx| {
+            v.set_sql(line_sql, window, cx);
+            v.editor_state.update(cx, |st, cx| {
+                st.set_selected_range(2..2, cx);
+                st.focus(window, cx);
+            });
+        });
+    });
+    editor.press(cx, mod_key("shift-cmd-u", "ctrl-shift-u"));
+    cx.update(|cx| {
+        assert_eq!(editor.view.read(cx).sql_text(cx), "SELECT 1\nselect 2");
+    });
+
+    editor.press(cx, mod_key("shift-cmd-d", "ctrl-shift-d"));
+    cx.update(|cx| {
+        assert_eq!(
+            editor.view.read(cx).sql_text(cx),
+            "SELECT 1\nSELECT 1\nselect 2"
+        );
+    });
+
+    editor.press(cx, "alt-down");
+    cx.update(|cx| {
+        assert_eq!(
+            editor.view.read(cx).sql_text(cx),
+            "SELECT 1\nselect 2\nSELECT 1"
+        );
+    });
+
+    editor.press(cx, "alt-up");
+    cx.update(|cx| {
+        assert_eq!(
+            editor.view.read(cx).sql_text(cx),
+            "SELECT 1\nSELECT 1\nselect 2"
+        );
+    });
+
+    editor.press(cx, mod_key("shift-cmd-k", "ctrl-shift-k"));
+    cx.update(|cx| {
+        assert_eq!(editor.view.read(cx).sql_text(cx), "SELECT 1\nselect 2");
+    });
+
+    editor.dispatch(cx, |window, cx| {
+        let ed_state = editor.view.read(cx).editor_state.clone();
+        ed_state.update(cx, |st, cx| {
+            st.set_selected_range(0..0, cx);
+            st.focus(window, cx);
+        });
+    });
+    editor.press(cx, "ctrl-shift-j");
+    cx.update(|cx| {
+        assert_eq!(editor.view.read(cx).sql_text(cx), "SELECT 1 select 2");
+    });
+
+    // 4. Find & Replace (`Alt+Cmd+F` on macOS / `Ctrl+H` elsewhere) opens SearchPanel in replace mode
+    editor.press(cx, mod_key("alt-cmd-f", "ctrl-h"));
+    cx.update(|cx| {
+        let session = editor.view.read(cx).editor_state.read(cx).search_session();
+        assert!(session.open, "find & replace shortcut must open search panel");
+        assert!(
+            session.replace_mode,
+            "find & replace shortcut must enable replace mode"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn p0_editor_shortcuts_honor_runtime_custom_overrides_and_readonly_guard(
+    cx: &mut TestAppContext,
+) {
+    use std::collections::BTreeMap;
+
+    let editor = EditorWindow::open(cx);
+    let mod_key =
+        |mac: &'static str, other: &'static str| if cfg!(target_os = "macos") { mac } else { other };
+
+    // Rebind line comment, duplicate line, and find/replace at runtime (mirroring Settings panel)
+    let mut overrides = BTreeMap::new();
+    overrides.insert("sql.toggle_comment".into(), "alt-cmd-c".into());
+    overrides.insert("sql.duplicate_line".into(), "alt-cmd-d".into());
+    overrides.insert("sql.find_replace".into(), "alt-cmd-r".into());
+    editor.dispatch(cx, |_, cx| {
+        zql_ui_shell::register_keybindings_with_overrides(&overrides, cx);
+    });
+
+    editor.dispatch(cx, |window, cx| {
+        editor.view.update(cx, |v, cx| {
+            v.set_sql("SELECT 42", window, cx);
+            v.editor_state.update(cx, |st, cx| {
+                st.set_selected_range(0..0, cx);
+                st.focus(window, cx);
+            });
+        });
+    });
+
+    // Old default `cmd-/` / `ctrl-/` no longer comments after customization
+    editor.press(cx, mod_key("cmd-/", "ctrl-/"));
+    cx.update(|cx| {
+        assert_eq!(editor.view.read(cx).sql_text(cx), "SELECT 42");
+    });
+
+    // New custom binding `alt-cmd-c` comments cleanly
+    editor.press(cx, "alt-cmd-c");
+    cx.update(|cx| {
+        assert_eq!(editor.view.read(cx).sql_text(cx), "-- SELECT 42");
+    });
+
+    // New custom binding `alt-cmd-d` duplicates line
+    editor.press(cx, "alt-cmd-d");
+    cx.update(|cx| {
+        assert_eq!(
+            editor.view.read(cx).sql_text(cx),
+            "-- SELECT 42\n-- SELECT 42"
+        );
+    });
+
+    // New custom binding `alt-cmd-r` opens Find & Replace
+    editor.press(cx, "alt-cmd-r");
+    cx.update(|cx| {
+        let session = editor.view.read(cx).editor_state.read(cx).search_session();
+        assert!(session.open && session.replace_mode);
+    });
+}
+
+#[gpui_kit::test]
+fn readonly_sql_editor_rejects_p0_edit_actions_while_allowing_find(cx: &mut TestAppContext) {
+    use gpui_kit::{
+        InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
+        component::input::{Editor, EditorState},
+        div,
+    };
+    use zql_ui_shell::{bind_sql_editor_actions, configure_sql_editor};
+
+    struct ReadonlyHarness {
+        editor: Entity<EditorState>,
+        app_state: Entity<AppState>,
+    }
+
+    impl Render for ReadonlyHarness {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut gpui_kit::Context<Self>,
+        ) -> impl IntoElement {
+            bind_sql_editor_actions(
+                div().id("ro-sql-host").size_full(),
+                self.editor.clone(),
+                self.app_state.clone(),
+            )
+            .child(Editor::new(&self.editor).h_full().readonly(true))
+        }
+    }
+
+    cx.update(gpui_kit::init);
+    cx.update(zql_ui_shell::register_keybindings);
+
+    let mut ed_slot = None;
+    let window = cx.open_window(size(px(800.), px(400.)), |window, cx| {
+        let app_state = cx.new(|_| AppState::new(None));
+        let editor = cx.new(|cx| {
+            configure_sql_editor(EditorState::new(window, cx), None)
+                .searchable(true)
+                .default_value("SELECT 42")
+        });
+        ed_slot = Some(editor.clone());
+        let view = cx.new(|_| ReadonlyHarness { editor, app_state });
+        Root::new(view, window, cx)
+    });
+    let editor = ed_slot.unwrap();
+    let mod_key =
+        |mac: &'static str, other: &'static str| if cfg!(target_os = "macos") { mac } else { other };
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.activate_window();
+        window.render_frame(cx);
+        editor.update(cx, |st, cx| {
+            st.set_selected_range(0..9, cx);
+            st.focus(window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Every mutating P0 shortcut must be a no-op on a readonly editor
+    for key in [
+        mod_key("cmd-/", "ctrl-/"),
+        "alt-shift-a",
+        mod_key("shift-cmd-d", "ctrl-shift-d"),
+        mod_key("shift-cmd-k", "ctrl-shift-k"),
+        mod_key("shift-cmd-u", "ctrl-shift-u"),
+    ] {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.press(key, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(
+                editor.read(cx).value().as_ref(),
+                "SELECT 42",
+                "readonly editor must reject {key}"
+            );
+        });
+    }
+
+    // Find (`Cmd+F` / `Ctrl+F`) still works on readonly editors (with replace disabled)
+    cx.update_window(window.into(), |_, window, cx| {
+        window.press(mod_key("cmd-f", "ctrl-f"), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let session = editor.read(cx).search_session();
+        assert!(session.open, "find must open on readonly editor");
+        assert!(!session.replace_mode, "readonly editor must not open replace mode");
+    });
+}

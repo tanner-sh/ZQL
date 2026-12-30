@@ -18,8 +18,8 @@ use gpui_kit::{
         Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{
-            Editor, EditorState, Enter, Escape, GutterStyle, IndentInline, InputEvent, MoveDown,
-            MoveUp, Rope, RopeExt as _,
+            Copy, Cut, Editor, EditorState, Enter, Escape, GutterStyle, IndentInline, InputEvent,
+            MoveDown, MoveUp, Paste, Rope, RopeExt as _, SelectAll,
         },
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
@@ -47,12 +47,20 @@ use zql_core::{
 use zql_dialects::{SqlFormatter, SqlSplitter};
 use zql_engine::{CompleteSchemaCatalog, EngineHub};
 use zql_ui_shell::{
-    AppState, BREADCRUMB_HEIGHT, CONTROL_SM, CatalogObjectItem, ConnectionSelectCallback,
-    DocumentTab, DocumentTabId, EditorCursorStatus, FONT_SM, ICON_SM, ICON_XS, SPACE_MD, SPACE_SM,
-    SPACE_XS, SchemaCatalog, ThemeTokens, WorkbenchEvent, active_mono_font, connection_avatar,
-    connection_env_badge, is_staging_tags, normalize_schema_key, populate_connection_menu_for,
-    readonly_badge_for, resolve_effective_default_schema,
-    shortcuts::{ExecuteScript, ExecuteSql, GoToDefinition, TriggerCompletion},
+    AppState, BREADCRUMB_HEIGHT, CONTROL_SM, CaseTransform, CatalogObjectItem,
+    ConnectionSelectCallback, DocumentTab, DocumentTabId, EditorCursorStatus, EditorTextEdit,
+    FONT_SM, ICON_SM, ICON_XS, MoveLineDirection, SPACE_MD, SPACE_SM, SPACE_XS, SchemaCatalog,
+    ThemeTokens, WorkbenchEvent, active_mono_font, apply_editor_text_edit, compute_delete_line,
+    compute_duplicate_line_or_selection, compute_join_lines, compute_move_lines,
+    compute_toggle_block_comment, compute_toggle_line_comment, compute_transform_case,
+    connection_avatar, connection_env_badge, is_staging_tags, normalize_schema_key,
+    open_editor_search, populate_connection_menu_for, readonly_badge_for,
+    resolve_effective_default_schema,
+    shortcuts::{
+        DeleteLine, DuplicateLine, ExecuteScript, ExecuteSql, FindInEditor, FindReplace, FormatSql,
+        GoToDefinition, JoinLines, MoveLineDown, MoveLineUp, ToggleBlockComment, ToggleCase,
+        ToggleLineComment, TriggerCompletion,
+    },
     status_beacon, tinted_badge, zql_icon_button,
 };
 
@@ -2275,6 +2283,86 @@ impl SqlEditorView {
         }
     }
 
+    /// Apply a pure SQL editor text transformation as a single atomic undo step while
+    /// keeping completion popup, intelligence cache, and status bar cursor synchronized.
+    fn apply_text_edit(
+        &mut self,
+        compute: impl FnOnce(&str, usize, usize) -> Option<EditorTextEdit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.app_state.read(cx).has_blocking_overlay() {
+            return false;
+        }
+        self.dismiss_completions(cx);
+        self.accepting_completion = true;
+        let changed = apply_editor_text_edit(&self.editor_state, compute, window, cx);
+        if changed {
+            self.bump_buffer_revision();
+            self.recompute_intelligence(false, cx);
+            self.sync_cursor_to_status_bar(cx);
+            cx.notify();
+        } else {
+            self.accepting_completion = false;
+        }
+        changed
+    }
+
+    pub fn toggle_line_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.apply_text_edit(compute_toggle_line_comment, window, cx)
+    }
+
+    pub fn toggle_block_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.apply_text_edit(compute_toggle_block_comment, window, cx)
+    }
+
+    pub fn open_find(&mut self, replace_mode: bool, cx: &mut Context<Self>) {
+        if self.app_state.read(cx).has_blocking_overlay() {
+            return;
+        }
+        self.dismiss_completions(cx);
+        open_editor_search(&self.editor_state, replace_mode, cx);
+        cx.notify();
+    }
+
+    pub fn duplicate_line(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.apply_text_edit(compute_duplicate_line_or_selection, window, cx)
+    }
+
+    pub fn delete_line(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.apply_text_edit(compute_delete_line, window, cx)
+    }
+
+    pub fn move_line(
+        &mut self,
+        direction: MoveLineDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.apply_text_edit(
+            |text, start, end| compute_move_lines(text, start, end, direction),
+            window,
+            cx,
+        )
+    }
+
+    pub fn join_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.apply_text_edit(compute_join_lines, window, cx)
+    }
+
+    pub fn transform_case(
+        &mut self,
+        mode: CaseTransform,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.apply_text_edit(
+            |text, start, end| compute_transform_case(text, start, end, mode),
+            window,
+            cx,
+        )
+    }
+
     /// Jump cursor & select the next unknown object diagnostic inside the editor.
     pub fn jump_to_next_diagnostic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.diagnostics.is_empty() {
@@ -3750,17 +3838,44 @@ impl Render for SqlEditorView {
                 .inset_0()
             }))
             .context_menu(move |menu: PopupMenu, _, cx| {
-                let (has_selection, target_sql, wrap_enabled) = {
+                let (
+                    editor_focus,
+                    editable,
+                    has_raw_selection,
+                    has_selection,
+                    has_buffer,
+                    has_ident,
+                    target_sql,
+                    wrap_enabled,
+                ) = {
                     let ed = editor_entity.read(cx);
-                    let sel = ed.editor_state.read(cx).selected_text().to_string();
+                    let st = ed.editor_state.read(cx);
+                    let focus = st.focus_handle(cx);
+                    let editable = st.is_editable();
+                    let sel_range = st.selected_range();
+                    let has_raw_sel = !sel_range.is_empty();
+                    let sel = st.selected_text().to_string();
                     let has_sel = !sel.trim().is_empty();
+                    let full = st.value().to_string();
+                    let has_buf = !full.is_empty();
+                    let has_id =
+                        has_sel || !identifier_at_cursor(&full, st.cursor()).is_empty();
                     let sql = if has_sel {
                         sel
                     } else {
                         let dt = ed.db_type(cx);
                         ed.statement_under_cursor_or_selection(dt, cx)
                     };
-                    (has_sel, sql, ed.soft_wrap)
+                    (
+                        focus,
+                        editable,
+                        has_raw_sel,
+                        has_sel,
+                        has_buf,
+                        has_id,
+                        sql,
+                        ed.soft_wrap,
+                    )
                 };
                 let has_sql = !target_sql.trim().is_empty();
                 let st_run = app_state_ctx.clone();
@@ -3771,7 +3886,67 @@ impl Render for SqlEditorView {
                 let sql_for_snip = target_sql.clone();
                 let sql_for_copy = target_sql;
 
-                menu.min_w(px(240.0))
+                let copy_item = if has_raw_selection {
+                    PopupMenuItem::new(EditorMsg::CtxCopy.get(locale))
+                        .icon(IconName::Copy)
+                        .action(Box::new(Copy))
+                } else {
+                    PopupMenuItem::new(EditorMsg::CtxCopyCurrent.get(locale))
+                        .icon(IconName::Copy)
+                        .disabled(!has_sql)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(sql_for_copy.clone()));
+                        })
+                };
+
+                menu.action_context(editor_focus)
+                    .min_w(px(260.0))
+                    .item(
+                        PopupMenuItem::new(if has_selection {
+                            EditorMsg::CtxRunSelection.get(locale)
+                        } else {
+                            EditorMsg::CtxRunCurrent.get(locale)
+                        })
+                        .icon(IconName::Play)
+                        .action(Box::new(ExecuteSql))
+                        .disabled(!has_sql)
+                        .on_click(move |_, _, cx| {
+                            st_run.update(cx, |_, cx| {
+                                cx.emit(WorkbenchEvent::HeaderDockActionClicked("sql.run".into()));
+                            });
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(EditorMsg::CtxExplain.get(locale))
+                            .icon(IconName::Zap)
+                            .disabled(!has_sql)
+                            .on_click(move |_, _, cx| {
+                                st_exp.update(cx, |_, cx| {
+                                    cx.emit(WorkbenchEvent::HeaderDockActionClicked(
+                                        "sql.explain".into(),
+                                    ));
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(EditorMsg::CtxFormatSql.get(locale))
+                            .icon(IconName::TextAlignStart)
+                            .action(Box::new(FormatSql))
+                            .disabled(!editable || !has_sql)
+                            .on_click(move |_, _, cx| {
+                                st_fmt.update(cx, |_, cx| {
+                                    cx.emit(WorkbenchEvent::HeaderDockActionClicked(
+                                        "sql.format".into(),
+                                    ));
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(EditorMsg::CtxGotoDefinition.get(locale))
+                            .icon(IconName::Link)
+                            .action(Box::new(GoToDefinition))
+                            .disabled(!has_ident),
+                    )
                     .item(
                         PopupMenuItem::new(if has_selection {
                             EditorMsg::CtxAddSnippetSelection.get(locale)
@@ -3788,55 +3963,54 @@ impl Render for SqlEditorView {
                     )
                     .separator()
                     .item(
-                        PopupMenuItem::new(if has_selection {
-                            EditorMsg::CtxRunSelection.get(locale)
-                        } else {
-                            EditorMsg::CtxRunCurrent.get(locale)
-                        })
-                        .icon(IconName::Play)
-                        .disabled(!has_sql)
-                        .on_click(move |_, _, cx| {
-                            st_run.update(cx, |_, cx| {
-                                cx.emit(WorkbenchEvent::HeaderDockActionClicked("sql.run".into()));
-                            });
-                        }),
+                        PopupMenuItem::new(EditorMsg::CtxToggleLineComment.get(locale))
+                            .icon(IconName::Code)
+                            .action(Box::new(ToggleLineComment))
+                            .disabled(!editable),
                     )
                     .item(
-                        PopupMenuItem::new(EditorMsg::CtxFormatSql.get(locale))
-                            .icon(IconName::TextAlignStart)
-                            .disabled(!has_sql)
-                            .on_click(move |_, _, cx| {
-                                st_fmt.update(cx, |_, cx| {
-                                    cx.emit(WorkbenchEvent::HeaderDockActionClicked(
-                                        "sql.format".into(),
-                                    ));
-                                });
-                            }),
+                        PopupMenuItem::new(EditorMsg::CtxToggleBlockComment.get(locale))
+                            .icon(IconName::Braces)
+                            .action(Box::new(ToggleBlockComment))
+                            .disabled(!editable),
                     )
                     .item(
-                        PopupMenuItem::new(EditorMsg::CtxExplain.get(locale))
-                            .icon(IconName::Zap)
-                            .disabled(!has_sql)
-                            .on_click(move |_, _, cx| {
-                                st_exp.update(cx, |_, cx| {
-                                    cx.emit(WorkbenchEvent::HeaderDockActionClicked(
-                                        "sql.explain".into(),
-                                    ));
-                                });
-                            }),
+                        PopupMenuItem::new(EditorMsg::CtxToggleCase.get(locale))
+                            .icon(IconName::CaseSensitive)
+                            .action(Box::new(ToggleCase))
+                            .disabled(!editable || !has_ident),
                     )
                     .separator()
                     .item(
-                        PopupMenuItem::new(if has_selection {
-                            EditorMsg::CtxCopySelection.get(locale)
-                        } else {
-                            EditorMsg::CtxCopyCurrent.get(locale)
-                        })
-                        .icon(IconName::Copy)
-                        .disabled(!has_sql)
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(sql_for_copy.clone()));
-                        }),
+                        PopupMenuItem::new(EditorMsg::CtxFind.get(locale))
+                            .icon(IconName::Search)
+                            .action(Box::new(FindInEditor)),
+                    )
+                    .item(
+                        PopupMenuItem::new(EditorMsg::CtxFindReplace.get(locale))
+                            .icon(IconName::Replace)
+                            .action(Box::new(FindReplace))
+                            .disabled(!editable),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(EditorMsg::CtxCut.get(locale))
+                            .icon(IconName::Scissors)
+                            .action(Box::new(Cut))
+                            .disabled(!editable || !has_raw_selection),
+                    )
+                    .item(copy_item)
+                    .item(
+                        PopupMenuItem::new(EditorMsg::CtxPaste.get(locale))
+                            .icon(IconName::ClipboardPaste)
+                            .action(Box::new(Paste))
+                            .disabled(!editable),
+                    )
+                    .item(
+                        PopupMenuItem::new(EditorMsg::CtxSelectAll.get(locale))
+                            .icon(IconName::Check)
+                            .action(Box::new(SelectAll))
+                            .disabled(!has_buffer),
                     )
                     .separator()
                     .item(
@@ -3866,6 +4040,36 @@ impl Render for SqlEditorView {
                     return;
                 }
                 this.goto_definition_under_cursor(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLineComment, window, cx| {
+                this.toggle_line_comment(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBlockComment, window, cx| {
+                this.toggle_block_comment(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FindInEditor, _, cx| {
+                this.open_find(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FindReplace, _, cx| {
+                this.open_find(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DuplicateLine, window, cx| {
+                this.duplicate_line(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DeleteLine, window, cx| {
+                this.delete_line(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MoveLineUp, window, cx| {
+                this.move_line(MoveLineDirection::Up, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MoveLineDown, window, cx| {
+                this.move_line(MoveLineDirection::Down, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &JoinLines, window, cx| {
+                this.join_lines(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCase, window, cx| {
+                this.transform_case(CaseTransform::Toggle, window, cx);
             }))
             .on_action(cx.listener(|this, _: &TriggerCompletion, _, cx| {
                 if this.app_state.read(cx).has_blocking_overlay() {

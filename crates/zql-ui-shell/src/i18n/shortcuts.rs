@@ -40,6 +40,44 @@ zql_core::define_messages! {
         ),
         SqlExecuteScript => ("执行整个 SQL 脚本", "執行整個 SQL 指令碼", "Execute entire SQL script"),
         SqlFormat => ("格式化当前 SQL", "格式化目前 SQL", "Format current SQL"),
+        SqlToggleComment => (
+            "切换行注释（批量 --）",
+            "切換行註解（批次 --）",
+            "Toggle line comment (--)"
+        ),
+        SqlToggleBlockComment => (
+            "切换块注释（/* ... */）",
+            "切換區塊註解（/* ... */）",
+            "Toggle block comment (/* ... */)"
+        ),
+        SqlFind => ("页内查找", "頁內尋找", "Find in editor"),
+        SqlFindReplace => ("查找并替换", "尋找與取代", "Find and replace"),
+        SqlDuplicateLine => (
+            "复制当前行或选区",
+            "複製目前行或選取內容",
+            "Duplicate line or selection"
+        ),
+        SqlDeleteLine => (
+            "删除当前行或选中行",
+            "刪除目前行或選取行",
+            "Delete line(s)"
+        ),
+        SqlMoveLineUp => (
+            "向上移动当前行 / 选中行",
+            "向上移動目前行 / 選取行",
+            "Move line(s) up"
+        ),
+        SqlMoveLineDown => (
+            "向下移动当前行 / 选中行",
+            "向下移動目前行 / 選取行",
+            "Move line(s) down"
+        ),
+        SqlJoinLines => ("合并当前行与下一行", "合併目前行與下一行", "Join lines"),
+        SqlToggleCase => (
+            "切换选中或当前词大小写",
+            "切換選取或游標詞大小寫",
+            "Toggle case (UPPER / lower)"
+        ),
         SqlCompletion => ("触发智能补全浮层", "觸發智慧補全浮層", "Trigger autocomplete popup"),
         SqlGotoDef => (
             "跳转到光标处对象定义",

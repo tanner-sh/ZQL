@@ -29,22 +29,27 @@ use zql_ops::{ActiveOperationItem, AppServices, BackendEvent, OperationKind};
 use zql_ui_mgmt::{ManagementDrawerView, WorkspaceToolView};
 use zql_ui_shell::{
     ActiveOperations, AppState, BackgroundTaskSummary, BackgroundTaskTarget,
-    BackgroundTasksPopoverView, CatalogObjectItem, CellViewerModal, CommandPaletteModal,
-    ConfirmationPrompt, DocumentTab, DocumentTabId, DocumentTabStripView, ExplorerColumnItem,
-    FONT_LG, FONT_MD, FONT_SM, HeaderDockState, HeaderDockView, ICON_MD, NotificationTab,
-    ObjectSearchModal, ROW_LIST, ResourceExplorerView, SHELL_INSET, SPACE_2XL, SPACE_LG, SPACE_MD,
-    SPACE_SM, SPACE_XS, SchemaCatalog, SettingsSection, TAB_STRIP_HEIGHT, ThemeTokens,
-    TypedConfirmationModal, WorkbenchEvent, WorkspaceStatusBarView, background_task_target,
-    connection_avatar, connection_env_badge,
+    BackgroundTasksPopoverView, CaseTransform, CatalogObjectItem, CellViewerModal,
+    CommandPaletteModal, ConfirmationPrompt, DocumentTab, DocumentTabId, DocumentTabStripView,
+    EditorTextEdit, ExplorerColumnItem, FONT_LG, FONT_MD, FONT_SM, HeaderDockState, HeaderDockView,
+    ICON_MD, MoveLineDirection, NotificationTab, ObjectSearchModal, ROW_LIST, ResourceExplorerView,
+    SHELL_INSET, SPACE_2XL, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SchemaCatalog, SettingsSection,
+    TAB_STRIP_HEIGHT, ThemeTokens, TypedConfirmationModal, WorkbenchEvent, WorkspaceStatusBarView,
+    apply_editor_text_edit, background_task_target, compute_delete_line,
+    compute_duplicate_line_or_selection, compute_join_lines, compute_move_lines,
+    compute_toggle_block_comment, compute_toggle_line_comment, compute_transform_case,
+    connection_avatar, connection_env_badge, focused_code_editor,
     i18n::explorer::format_table_structure_tab_title,
     i18n::shell::format_sql_tab_title,
-    is_staging_tags, is_system_schema, kbd_chip, normalize_schema_key, readonly_badge_for,
-    resolve_effective_default_schema,
+    is_staging_tags, is_system_schema, kbd_chip, normalize_schema_key, open_editor_search,
+    open_search_on_focused_input, readonly_badge_for, resolve_effective_default_schema,
     shortcuts::{
         ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
-        ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, ExecuteScript,
-        ExecuteSql, FormatSql, NewSqlTab, OpenCommandPalette, OpenManagementCenter,
-        OpenObjectSearch, RefreshExplorer, SaveActiveTab, ToggleExplorer, ToggleTheme,
+        ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, DeleteLine,
+        DuplicateLine, ExecuteScript, ExecuteSql, FindInEditor, FindReplace, FormatSql, JoinLines,
+        MoveLineDown, MoveLineUp, NewSqlTab, OpenCommandPalette, OpenManagementCenter,
+        OpenObjectSearch, RefreshExplorer, SaveActiveTab, ToggleBlockComment, ToggleCase,
+        ToggleExplorer, ToggleLineComment, ToggleTheme,
     },
     zql_brand_emblem,
 };
@@ -2891,6 +2896,96 @@ impl WorkbenchRootView {
         }
     }
 
+    fn trigger_active_sql_edit(
+        &mut self,
+        compute: impl FnOnce(&str, usize, usize) -> Option<EditorTextEdit>,
+        sql_op: impl FnOnce(&mut SqlWorkspaceView, &mut Window, &mut Context<SqlWorkspaceView>) -> bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_blocking_overlay(cx) {
+            return;
+        }
+        let active_id = self.app_state.read(cx).active_tab_id.clone();
+        let active_tab_view = active_id
+            .as_ref()
+            .and_then(|id| self.tab_views.get(id).cloned());
+        if let Some(focused_ed) = focused_code_editor(window, cx) {
+            // Route through `SqlWorkspaceView` when the focused editor belongs to the active SQL
+            // tab so completions, intelligence cache, and status bar stay in sync.
+            if let Some(TabView::Sql(ref sql_view)) = active_tab_view {
+                let active_ed = sql_view.read(cx).editor.read(cx).editor_state.clone();
+                if active_ed == focused_ed {
+                    sql_view.update(cx, |ws, cx| {
+                        sql_op(ws, window, cx);
+                    });
+                    return;
+                }
+            }
+            apply_editor_text_edit(&focused_ed, compute, window, cx);
+            return;
+        }
+        match active_tab_view {
+            Some(TabView::Sql(sql_view)) => {
+                sql_view.update(cx, |ws, cx| {
+                    sql_op(ws, window, cx);
+                });
+            }
+            Some(TabView::CommandWindow(cmd_view)) => {
+                let ed = cmd_view.read(cx).editor_state();
+                apply_editor_text_edit(&ed, compute, window, cx);
+            }
+            Some(TabView::SchemaObject(so_view)) => {
+                let ed = so_view.read(cx).source_editor();
+                apply_editor_text_edit(&ed, compute, window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn trigger_active_find(
+        &mut self,
+        replace_mode: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_blocking_overlay(cx) {
+            return;
+        }
+        let active_id = self.app_state.read(cx).active_tab_id.clone();
+        let active_tab_view = active_id
+            .as_ref()
+            .and_then(|id| self.tab_views.get(id).cloned());
+        if let Some(focused_ed) = focused_code_editor(window, cx) {
+            if let Some(TabView::Sql(ref sql_view)) = active_tab_view {
+                let active_ed = sql_view.read(cx).editor.read(cx).editor_state.clone();
+                if active_ed == focused_ed {
+                    sql_view.update(cx, |ws, cx| ws.open_find(replace_mode, cx));
+                    return;
+                }
+            }
+            open_editor_search(&focused_ed, replace_mode, cx);
+            return;
+        }
+        if open_search_on_focused_input(replace_mode, window, cx) {
+            return;
+        }
+        match active_tab_view {
+            Some(TabView::Sql(sql_view)) => {
+                sql_view.update(cx, |ws, cx| ws.open_find(replace_mode, cx));
+            }
+            Some(TabView::CommandWindow(cmd_view)) => {
+                let ed = cmd_view.read(cx).editor_state();
+                open_editor_search(&ed, replace_mode, cx);
+            }
+            Some(TabView::SchemaObject(so_view)) => {
+                let ed = so_view.read(cx).source_editor();
+                open_editor_search(&ed, replace_mode, cx);
+            }
+            _ => {}
+        }
+    }
+
     fn trigger_active_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_blocking_overlay(cx) {
             return;
@@ -3533,6 +3628,56 @@ impl WorkbenchRootView {
                 "sql.execute" => self.trigger_active_sql_execute(false, window, cx),
                 "sql.execute_script" => self.trigger_active_sql_execute(true, window, cx),
                 "sql.format" => self.trigger_active_sql_format(window, cx),
+                "sql.toggle_comment" => self.trigger_active_sql_edit(
+                    compute_toggle_line_comment,
+                    |ws, w, cx| ws.toggle_line_comment(w, cx),
+                    window,
+                    cx,
+                ),
+                "sql.toggle_block_comment" => self.trigger_active_sql_edit(
+                    compute_toggle_block_comment,
+                    |ws, w, cx| ws.toggle_block_comment(w, cx),
+                    window,
+                    cx,
+                ),
+                "sql.find" => self.trigger_active_find(false, window, cx),
+                "sql.find_replace" => self.trigger_active_find(true, window, cx),
+                "sql.duplicate_line" => self.trigger_active_sql_edit(
+                    compute_duplicate_line_or_selection,
+                    |ws, w, cx| ws.duplicate_line(w, cx),
+                    window,
+                    cx,
+                ),
+                "sql.delete_line" => self.trigger_active_sql_edit(
+                    compute_delete_line,
+                    |ws, w, cx| ws.delete_line(w, cx),
+                    window,
+                    cx,
+                ),
+                "sql.move_line_up" => self.trigger_active_sql_edit(
+                    |t, s, e| compute_move_lines(t, s, e, MoveLineDirection::Up),
+                    |ws, w, cx| ws.move_line(MoveLineDirection::Up, w, cx),
+                    window,
+                    cx,
+                ),
+                "sql.move_line_down" => self.trigger_active_sql_edit(
+                    |t, s, e| compute_move_lines(t, s, e, MoveLineDirection::Down),
+                    |ws, w, cx| ws.move_line(MoveLineDirection::Down, w, cx),
+                    window,
+                    cx,
+                ),
+                "sql.join_lines" => self.trigger_active_sql_edit(
+                    compute_join_lines,
+                    |ws, w, cx| ws.join_lines(w, cx),
+                    window,
+                    cx,
+                ),
+                "sql.toggle_case" => self.trigger_active_sql_edit(
+                    |t, s, e| compute_transform_case(t, s, e, CaseTransform::Toggle),
+                    |ws, w, cx| ws.transform_case(CaseTransform::Toggle, w, cx),
+                    window,
+                    cx,
+                ),
                 "sql.explain" => self.with_active_sql_view(cx, |ws, cx| ws.trigger_explain(cx)),
                 "sql.goto_def" => {
                     self.with_active_sql_view(cx, |ws, cx| {
@@ -4462,6 +4607,76 @@ impl Render for WorkbenchRootView {
             }))
             .on_action(cx.listener(|this, _: &FormatSql, window, cx| {
                 this.trigger_active_sql_format(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLineComment, window, cx| {
+                this.trigger_active_sql_edit(
+                    compute_toggle_line_comment,
+                    |ws, w, cx| ws.toggle_line_comment(w, cx),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBlockComment, window, cx| {
+                this.trigger_active_sql_edit(
+                    compute_toggle_block_comment,
+                    |ws, w, cx| ws.toggle_block_comment(w, cx),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &FindInEditor, window, cx| {
+                this.trigger_active_find(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FindReplace, window, cx| {
+                this.trigger_active_find(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DuplicateLine, window, cx| {
+                this.trigger_active_sql_edit(
+                    compute_duplicate_line_or_selection,
+                    |ws, w, cx| ws.duplicate_line(w, cx),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &DeleteLine, window, cx| {
+                this.trigger_active_sql_edit(
+                    compute_delete_line,
+                    |ws, w, cx| ws.delete_line(w, cx),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &MoveLineUp, window, cx| {
+                this.trigger_active_sql_edit(
+                    |t, s, e| compute_move_lines(t, s, e, MoveLineDirection::Up),
+                    |ws, w, cx| ws.move_line(MoveLineDirection::Up, w, cx),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &MoveLineDown, window, cx| {
+                this.trigger_active_sql_edit(
+                    |t, s, e| compute_move_lines(t, s, e, MoveLineDirection::Down),
+                    |ws, w, cx| ws.move_line(MoveLineDirection::Down, w, cx),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &JoinLines, window, cx| {
+                this.trigger_active_sql_edit(
+                    compute_join_lines,
+                    |ws, w, cx| ws.join_lines(w, cx),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCase, window, cx| {
+                this.trigger_active_sql_edit(
+                    |t, s, e| compute_transform_case(t, s, e, CaseTransform::Toggle),
+                    |ws, w, cx| ws.transform_case(CaseTransform::Toggle, w, cx),
+                    window,
+                    cx,
+                );
             }))
             .on_action(cx.listener(|this, _: &SaveActiveTab, window, cx| {
                 this.trigger_active_save(window, cx);

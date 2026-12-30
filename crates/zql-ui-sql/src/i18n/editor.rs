@@ -30,6 +30,20 @@ zql_core::define_messages! {
         CtxRunSelection => ("执行选中语句", "執行選取陳述式", "Run Selected SQL"),
         CtxRunCurrent => ("执行当前语句", "執行目前陳述式", "Run Current Statement"),
         CtxFormatSql => ("格式化 SQL", "格式化 SQL", "Format SQL"),
+        CtxGotoDefinition => ("跳转到对象定义", "跳轉至物件定義", "Go to Definition"),
+        CtxToggleLineComment => ("切换行注释 (--)", "切換行註解 (--)", "Toggle Line Comment"),
+        CtxToggleBlockComment => (
+            "切换块注释 (/* ... */)",
+            "切換區塊註解 (/* ... */)",
+            "Toggle Block Comment"
+        ),
+        CtxToggleCase => ("切换大小写", "切換大小寫", "Toggle Case"),
+        CtxFind => ("查找…", "尋找…", "Find…"),
+        CtxFindReplace => ("查找并替换…", "尋找與取代…", "Find and Replace…"),
+        CtxCut => ("剪切", "剪下", "Cut"),
+        CtxCopy => ("复制", "複製", "Copy"),
+        CtxPaste => ("粘贴", "貼上", "Paste"),
+        CtxSelectAll => ("全选", "全選", "Select All"),
         CtxExplain => (
             "查看执行计划 (EXPLAIN)",
             "檢視執行計畫 (EXPLAIN)",

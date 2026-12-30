@@ -12,10 +12,12 @@ use crate::{
     },
     shortcuts::{
         ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
-        ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, ExecuteScript,
-        ExecuteSql, FormatSql, GoToDefinition, NewSqlTab, OpenCommandPalette, OpenManagementCenter,
-        OpenObjectSearch, RefreshExplorer, SaveActiveTab, TableRedo, TableUndo, ToggleExplorer,
-        ToggleTheme, TriggerCompletion,
+        ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, DeleteLine,
+        DuplicateLine, ExecuteScript, ExecuteSql, FindInEditor, FindReplace, FormatSql,
+        GoToDefinition, JoinLines, MoveLineDown, MoveLineUp, NewSqlTab, OpenCommandPalette,
+        OpenManagementCenter, OpenObjectSearch, RefreshExplorer, SaveActiveTab, TableRedo,
+        TableUndo, ToggleBlockComment, ToggleCase, ToggleExplorer, ToggleLineComment, ToggleTheme,
+        TriggerCompletion,
     },
     theme::{
         DRAWER_FORM_WIDTH, FONT_LG, FONT_SM, ICON_MD, MODAL_FORM_WIDTH, MODAL_WIDE_WIDTH,
@@ -139,6 +141,20 @@ pub fn guard_overlay_backdrop(
         .on_action(|_: &ExecuteSql, _, _| {})
         .on_action(|_: &ExecuteScript, _, _| {})
         .on_action(|_: &FormatSql, _, _| {})
+        .on_action(|_: &ToggleLineComment, _, _| {})
+        .on_action(|_: &ToggleBlockComment, _, _| {})
+        .on_action(|_: &FindInEditor, window, cx| {
+            crate::sql_editor_ops::open_search_on_focused_input(false, window, cx);
+        })
+        .on_action(|_: &FindReplace, window, cx| {
+            crate::sql_editor_ops::open_search_on_focused_input(true, window, cx);
+        })
+        .on_action(|_: &DuplicateLine, _, _| {})
+        .on_action(|_: &DeleteLine, _, _| {})
+        .on_action(|_: &MoveLineUp, _, _| {})
+        .on_action(|_: &MoveLineDown, _, _| {})
+        .on_action(|_: &JoinLines, _, _| {})
+        .on_action(|_: &ToggleCase, _, _| {})
         .on_action(|_: &GoToDefinition, _, _| {})
         .on_action(|_: &TriggerCompletion, _, _| {})
         .on_action(|_: &TableUndo, _, _| {})
