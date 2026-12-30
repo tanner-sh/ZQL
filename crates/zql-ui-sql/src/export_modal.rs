@@ -617,7 +617,7 @@ impl SqlExportModal {
                     .map(|c| c.db_type);
                 let row_count = selected_override
                     .as_ref()
-                    .map_or_else(|| res.rows.len(), Vec::len);
+                    .map_or(res.rows.len(), Vec::len);
                 let opts = ExportOptions {
                     target_table,
                     csv_bom,

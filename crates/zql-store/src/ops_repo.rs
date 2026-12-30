@@ -720,8 +720,8 @@ impl Store {
                     retention_count, storage_profile_id, remote_path, enabled, created_at
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
             };
-            let final_arg = existing.map_or_else(
-                || rusqlite::types::Value::Text(now),
+            let final_arg = existing.map_or(
+                rusqlite::types::Value::Text(now),
                 rusqlite::types::Value::Integer,
             );
             let changed = tx

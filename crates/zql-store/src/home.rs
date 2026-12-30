@@ -59,10 +59,10 @@ impl AppHome {
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
-            if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-                if !xdg.is_empty() {
-                    return Ok(PathBuf::from(xdg).join("zql"));
-                }
+            if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+                && !xdg.is_empty()
+            {
+                return Ok(PathBuf::from(xdg).join("zql"));
             }
             let home = std::env::var_os("HOME").ok_or_else(|| {
                 ZqlError::new(
