@@ -40,6 +40,9 @@ jobs:
             exit 1
           fi
 
+      - name: Verify standalone zql-cli build (feature isolation guard)
+        run: cargo check --locked -p zql-cli --bin zql
+
       - name: Workspace clippy (-D warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 

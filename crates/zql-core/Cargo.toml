@@ -11,6 +11,8 @@ doctest = false
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
+# 显式开启 flate2 默认 rust_backend 特性，供 zip 的 deflate-flate2 在独立编译 zql-core / zql-cli 时使用，勿删
+flate2.workspace = true
 hmac.workspace = true
 quick-xml.workspace = true
 serde.workspace = true
