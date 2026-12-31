@@ -5,22 +5,23 @@ use std::future::Future;
 use std::time::Duration;
 use uuid::Uuid;
 use zql_core::i18n::Locale;
+use zql_core::{DbType, SqlFormatOptions};
 
 use crate::cli::{
     ScriptCommand, ScriptSubmitArgs, ScriptTxModeArg, SqlCommand, SqlExecArgs, SqlExplainArgs,
-    SqlQueryArgs, TxCommand,
+    SqlFmtArgs, SqlQueryArgs, TxCommand,
 };
 use crate::client::{ApiClient, RequestOptions, encode_query_component};
 use crate::commands::{
-    CommandContext, bind_sql_params_for_db, params_to_json_map, parse_sql_params, read_sql_input,
-    resolve_conn_arg, resolve_connection,
+    CommandContext, bind_sql_params_for_db, params_to_json_map, parse_sql_params,
+    read_raw_sql_input, read_sql_input, resolve_conn_arg, resolve_connection,
 };
 use crate::errors::{CliError, CliResult};
 use crate::format::{format_key_value, format_tabular};
 use crate::i18n::{self, CliMsg};
 use crate::types::{
-    ActiveTransactionResponseDto, ConnectionDto, OutputFormat, SqlFileTaskDto, SqlResultDto,
-    SqlScriptResultDto, SqlTransactionDto,
+    ActiveTransactionResponseDto, ConnectionDto, OutputFormat, SqlFileTaskDto,
+    SqlFormatResponseDto, SqlResultDto, SqlScriptResultDto, SqlTransactionDto,
 };
 
 const CANCEL_REQUEST_TIMEOUT_SECS: u64 = 5;
@@ -93,13 +94,315 @@ where
 }
 
 pub async fn handle_sql_command(ctx: &CommandContext, action: &SqlCommand) -> CliResult<()> {
+    handle_sql_command_with_format(ctx, action, None).await
+}
+
+pub async fn handle_sql_command_with_format(
+    ctx: &CommandContext,
+    action: &SqlCommand,
+    explicit_format: Option<OutputFormat>,
+) -> CliResult<()> {
     match action {
         SqlCommand::Query(args) => handle_sql_query(ctx, args).await,
         SqlCommand::Exec(args) => handle_sql_exec(ctx, args).await,
         SqlCommand::Explain(args) => handle_sql_explain(ctx, args).await,
+        SqlCommand::Fmt(args) => handle_sql_fmt(ctx, args, explicit_format).await,
         SqlCommand::Tx { action } => handle_tx_command(ctx, action).await,
         SqlCommand::Script { action } => handle_script_command(ctx, action).await,
     }
+}
+
+/// Format SQL via `POST /api/sql/format`, supporting inline SQL, `--file`, and stdin.
+///
+/// In `--check` mode, compares normalized input and formatted output without modifying any file,
+/// emitting a clear diff report and exiting with `ExitCode::DiffDetected (4)` on mismatch.
+pub async fn handle_sql_fmt(
+    ctx: &CommandContext,
+    args: &SqlFmtArgs,
+    explicit_format: Option<OutputFormat>,
+) -> CliResult<()> {
+    let locale = ctx.locale();
+    if args.dialect.is_some() && args.connection.is_some() {
+        return Err(CliError::usage(
+            "CONFLICTING_DIALECT",
+            CliMsg::ConflictingDialect.get(locale),
+        ));
+    }
+
+    let (raw_sql, source_label) = read_raw_sql_input(
+        args.inline_sql.as_deref(),
+        args.sql.as_deref(),
+        args.file.as_deref(),
+        true,
+        locale,
+    )?;
+
+    let db_type: Option<DbType> = if let Some(raw_dialect) = args.dialect.as_deref() {
+        Some(parse_db_type_dialect(raw_dialect, locale)?)
+    } else if let Some(conn_ref) = args.connection.as_deref() {
+        let conn = resolve_connection(&ctx.client, conn_ref).await?;
+        parse_db_type_dialect(&conn.db_type, locale).ok()
+    } else {
+        None
+    };
+
+    let options: Option<SqlFormatOptions> = if args.style.is_some()
+        || args.indent.is_some()
+        || args.keyword_case.is_some()
+        || args.comma.is_some()
+    {
+        let mut opt = SqlFormatOptions::default();
+        if let Some(s) = args.style {
+            opt.style = s.into();
+        }
+        if let Some(i) = args.indent {
+            opt.indent = i.into();
+        }
+        if let Some(kc) = args.keyword_case {
+            opt.keyword_case = kc.into();
+        }
+        if let Some(c) = args.comma {
+            opt.comma_position = c.into();
+        }
+        Some(opt)
+    } else {
+        None
+    };
+
+    let mut body = Map::new();
+    body.insert("sql".into(), json!(raw_sql));
+    if let Some(dt) = db_type {
+        body.insert("dbType".into(), json!(dt));
+    }
+    if let Some(opt) = options {
+        body.insert("options".into(), json!(opt));
+    }
+
+    let mut opts = RequestOptions::post();
+    opts.json_body = Some(Value::Object(body));
+
+    let resp: SqlFormatResponseDto = ctx.client.request_json("/api/sql/format", &opts).await?;
+
+    let orig_norm = normalize_sql_for_format_check(&raw_sql);
+    let fmt_norm = normalize_sql_for_format_check(&resp.sql);
+    let changed = orig_norm != fmt_norm;
+
+    if args.check {
+        let diff_text = if changed {
+            Some(build_unified_line_diff(&orig_norm, &fmt_norm, &source_label))
+        } else {
+            None
+        };
+        let rendered = render_sql_fmt_check_output(
+            explicit_format,
+            locale,
+            ctx.quiet,
+            &source_label,
+            changed,
+            diff_text.as_deref(),
+            &resp.sql,
+        );
+        if !rendered.is_empty() {
+            println!("{rendered}");
+        }
+        if changed {
+            return Err(CliError::diff_detected(
+                "SQL_FORMAT_DIFF",
+                i18n::format_sql_fmt_diff_error(&source_label, locale),
+            ));
+        }
+        return Ok(());
+    }
+
+    let rendered = render_sql_fmt_output(explicit_format, &resp.sql);
+    println!("{rendered}");
+    Ok(())
+}
+
+/// Normalize line endings (`CRLF`/`CR` -> `LF`) and a single POSIX trailing newline (plus leading
+/// UTF-8 BOM if present) so files formatted with a standard final newline match formatter output.
+pub fn normalize_sql_for_format_check(raw: &str) -> String {
+    let without_bom = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let lf = without_bom.replace("\r\n", "\n").replace('\r', "\n");
+    lf.strip_suffix('\n').unwrap_or(&lf).to_string()
+}
+
+/// Parse a user-supplied dialect name (canonical code or common alias) into [`DbType`].
+pub fn parse_db_type_dialect(raw: &str, locale: Locale) -> CliResult<DbType> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "postgresql" | "postgres" | "pg" => Ok(DbType::PostgreSql),
+        "mysql" => Ok(DbType::MySql),
+        "mariadb" => Ok(DbType::MariaDb),
+        "sqlite" | "sqlite3" => Ok(DbType::Sqlite),
+        "sqlserver" | "mssql" => Ok(DbType::SqlServer),
+        "oracle" | "ora" => Ok(DbType::Oracle),
+        "dm" | "dameng" | "dm8" => Ok(DbType::Dameng),
+        "oceanbase-mysql" | "oceanbase_mysql" | "ob-mysql" => Ok(DbType::OceanBaseMySql),
+        "oceanbase-oracle" | "oceanbase_oracle" | "ob-oracle" => Ok(DbType::OceanBaseOracle),
+        "clickhouse" | "ch" => Ok(DbType::ClickHouse),
+        "h2" => Ok(DbType::H2),
+        other => Err(CliError::usage(
+            "INVALID_DIALECT",
+            i18n::format_invalid_dialect(other, locale),
+        )),
+    }
+}
+
+/// Render non-`--check` `zql sql fmt` output. Defaults to raw formatted SQL when `--format` is not
+/// explicitly specified so shell redirection (`zql sql fmt -f a.sql > b.sql`) works cleanly.
+pub fn render_sql_fmt_output(explicit_format: Option<OutputFormat>, formatted_sql: &str) -> String {
+    let trimmed = formatted_sql.trim_end_matches(['\r', '\n']);
+    match explicit_format {
+        Some(OutputFormat::Json) => {
+            serde_json::to_string_pretty(&json!({ "sql": trimmed })).unwrap_or_default()
+        }
+        Some(OutputFormat::Ndjson) => {
+            serde_json::to_string(&json!({ "sql": trimmed })).unwrap_or_default()
+        }
+        Some(OutputFormat::Csv) => format_tabular(
+            OutputFormat::Csv,
+            &["sql".to_string()],
+            &[vec![Value::String(trimmed.to_string())]],
+            None,
+        ),
+        Some(OutputFormat::Markdown) => format!("```sql\n{trimmed}\n```"),
+        None | Some(OutputFormat::Table) => trimmed.to_string(),
+    }
+}
+
+/// Render `zql sql fmt --check` output across all formats.
+pub fn render_sql_fmt_check_output(
+    explicit_format: Option<OutputFormat>,
+    locale: Locale,
+    quiet: bool,
+    source_label: &str,
+    changed: bool,
+    diff_text: Option<&str>,
+    formatted_sql: &str,
+) -> String {
+    match explicit_format {
+        Some(OutputFormat::Json) => serde_json::to_string_pretty(&json!({
+            "source": source_label,
+            "formatted": !changed,
+            "changed": changed,
+            "diff": diff_text,
+            "sql": formatted_sql,
+        }))
+        .unwrap_or_default(),
+        Some(OutputFormat::Ndjson) => serde_json::to_string(&json!({
+            "source": source_label,
+            "formatted": !changed,
+            "changed": changed,
+            "diff": diff_text,
+        }))
+        .unwrap_or_default(),
+        Some(OutputFormat::Csv) => format_tabular(
+            OutputFormat::Csv,
+            &[
+                "source".to_string(),
+                "formatted".to_string(),
+                "changed".to_string(),
+            ],
+            &[vec![
+                Value::String(source_label.to_string()),
+                Value::Bool(!changed),
+                Value::Bool(changed),
+            ]],
+            None,
+        ),
+        Some(OutputFormat::Markdown) => {
+            if !changed {
+                format!(
+                    "**{}**: `{source_label}`",
+                    CliMsg::LabelSqlFmtCheckPassed.get(locale)
+                )
+            } else {
+                let diff = diff_text.unwrap_or_default();
+                format!(
+                    "### {}: `{source_label}`\n\n```diff\n{diff}\n```",
+                    CliMsg::LabelSqlFmtCheckFailedHeading.get(locale)
+                )
+            }
+        }
+        None | Some(OutputFormat::Table) => {
+            if !changed {
+                if quiet {
+                    String::new()
+                } else {
+                    CliMsg::LabelSqlFmtCheckPassed.get(locale).to_string()
+                }
+            } else {
+                diff_text.unwrap_or_default().to_string()
+            }
+        }
+    }
+}
+
+/// Build a concise unified-style line diff between `original` and `formatted` SQL text.
+pub fn build_unified_line_diff(original: &str, formatted: &str, source_label: &str) -> String {
+    let orig_lines: Vec<&str> = original.split('\n').collect();
+    let fmt_lines: Vec<&str> = formatted.split('\n').collect();
+
+    let mut out = Vec::new();
+    out.push(format!("--- {source_label} (original)"));
+    out.push(format!("+++ {source_label} (formatted)"));
+    out.push(format!(
+        "@@ -1,{} +1,{} @@",
+        orig_lines.len(),
+        fmt_lines.len()
+    ));
+
+    let m = orig_lines.len();
+    let n = fmt_lines.len();
+    // Guard memory for unusually large scripts by falling back to linear comparison.
+    if m.saturating_mul(n) > 2_000_000 {
+        for line in &orig_lines {
+            out.push(format!("-{line}"));
+        }
+        for line in &fmt_lines {
+            out.push(format!("+{line}"));
+        }
+        return out.join("\n");
+    }
+
+    // Standard DP LCS table for minimal line diff
+    let cols = n + 1;
+    let mut dp = vec![0u32; (m + 1) * cols];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i * cols + j] = if orig_lines[i] == fmt_lines[j] {
+                dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+            };
+        }
+    }
+
+    let mut i = 0;
+    let mut j = 0;
+    while i < m && j < n {
+        if orig_lines[i] == fmt_lines[j] {
+            out.push(format!(" {}", orig_lines[i]));
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+            out.push(format!("-{}", orig_lines[i]));
+            i += 1;
+        } else {
+            out.push(format!("+{}", fmt_lines[j]));
+            j += 1;
+        }
+    }
+    while i < m {
+        out.push(format!("-{}", orig_lines[i]));
+        i += 1;
+    }
+    while j < n {
+        out.push(format!("+{}", fmt_lines[j]));
+        j += 1;
+    }
+
+    out.join("\n")
 }
 
 pub async fn handle_sql_query(ctx: &CommandContext, args: &SqlQueryArgs) -> CliResult<()> {
@@ -532,7 +835,7 @@ fn validate_tx_path(id: &str, locale: Locale) -> CliResult<String> {
 fn render_transaction(ctx: &CommandContext, tx: Option<&SqlTransactionDto>) {
     let locale = ctx.locale();
     let Some(t) = tx else {
-        if ctx.format == OutputFormat::Table {
+        if ctx.format.is_human() {
             println!("{}", CliMsg::NoActiveTransaction.get(locale));
         } else {
             let raw = json!({ "transaction": null });
@@ -541,9 +844,9 @@ fn render_transaction(ctx: &CommandContext, tx: Option<&SqlTransactionDto>) {
         return;
     };
 
-    let is_table = ctx.format == OutputFormat::Table;
+    let is_human = ctx.format.is_human();
     let key = |msg: CliMsg, machine: &str| -> String {
-        if is_table {
+        if is_human {
             msg.get(locale).to_string()
         } else {
             machine.to_string()
@@ -756,9 +1059,9 @@ fn is_script_task_unsuccessful(task: &SqlFileTaskDto) -> bool {
 
 fn render_script_task(ctx: &CommandContext, task: &SqlFileTaskDto) {
     let locale = ctx.locale();
-    let is_table = ctx.format == OutputFormat::Table;
+    let is_human = ctx.format.is_human();
     let key = |msg: CliMsg, machine: &str| -> String {
-        if is_table {
+        if is_human {
             msg.get(locale).to_string()
         } else {
             machine.to_string()
@@ -837,7 +1140,7 @@ pub fn render_sql_result(ctx: &CommandContext, result: &SqlResultDto) {
                     result.affected_rows, result.elapsed_ms
                 );
             }
-            OutputFormat::Table | OutputFormat::Json => {
+            OutputFormat::Table | OutputFormat::Markdown | OutputFormat::Json => {
                 println!(
                     "{}",
                     i18n::format_sql_affected_rows(result.affected_rows, result.elapsed_ms, locale)
@@ -955,7 +1258,7 @@ pub fn render_sql_script_result(
                 eprintln!("{}", CliMsg::WarnQueryTruncated.get(locale));
             }
         }
-        OutputFormat::Table => {
+        OutputFormat::Table | OutputFormat::Markdown => {
             for stmt in script.results.iter().filter(|s| s.status == "SUCCESS") {
                 if script.results.len() > 1 {
                     println!("{}", i18n::format_statement_index(stmt.index, locale));

@@ -1,8 +1,11 @@
 pub mod api;
 pub mod auth;
+pub mod completions;
 pub mod conn;
+pub mod diff;
 pub mod export;
 pub mod meta;
+pub mod snapshot;
 pub mod sql;
 pub mod status;
 
@@ -201,6 +204,60 @@ pub fn read_sql_input(
     Err(CliError::usage(
         "MISSING_SQL",
         CliMsg::MissingSqlInput.text(),
+    ))
+}
+
+/// Read raw SQL text without trimming leading/trailing whitespace (preserving exact input for
+/// formatting diff checks), returning `(raw_sql, source_label)`.
+pub fn read_raw_sql_input(
+    inline_pos: Option<&str>,
+    sql_flag: Option<&str>,
+    file: Option<&str>,
+    allow_stdin: bool,
+    locale: Locale,
+) -> CliResult<(String, String)> {
+    let source_count = usize::from(inline_pos.is_some())
+        + usize::from(sql_flag.is_some())
+        + usize::from(file.is_some());
+    if source_count > 1 {
+        return Err(CliError::usage(
+            "CONFLICTING_SQL_INPUT",
+            CliMsg::ConflictingSqlFmtInput.get(locale),
+        ));
+    }
+    if let Some(inline) = inline_pos.or(sql_flag) {
+        if inline.trim().is_empty() {
+            return Err(CliError::usage("EMPTY_SQL", CliMsg::EmptySql.get(locale)));
+        }
+        return Ok((inline.to_string(), "<inline>".to_string()));
+    }
+    if let Some(path) = file {
+        let content = fs::read_to_string(path).map_err(|err| {
+            CliError::usage(
+                "FILE_READ_FAILED",
+                i18n::format_sql_file_read_failed(path, err),
+            )
+        })?;
+        if content.trim().is_empty() {
+            return Err(CliError::usage(
+                "EMPTY_SQL",
+                i18n::format_sql_file_empty(path),
+            ));
+        }
+        return Ok((content, path.to_string()));
+    }
+    if allow_stdin && !std::io::stdin().is_terminal() {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf).map_err(|err| {
+            CliError::usage("STDIN_READ_FAILED", i18n::format_stdin_sql_read_failed(err))
+        })?;
+        if !buf.trim().is_empty() {
+            return Ok((buf, "<stdin>".to_string()));
+        }
+    }
+    Err(CliError::usage(
+        "MISSING_SQL",
+        CliMsg::MissingSqlInput.get(locale),
     ))
 }
 

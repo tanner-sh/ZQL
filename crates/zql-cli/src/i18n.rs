@@ -27,9 +27,9 @@ zql_core::define_messages! {
             "Explicit server base URL (pairs only with ZQL_TOKEN, never inherits profile credentials)"
         ),
         ArgFormatHelp => (
-            "输出格式：table | json | ndjson | csv（`zql export` 时表示导出格式）",
-            "輸出格式：table | json | ndjson | csv（`zql export` 時表示匯出格式）",
-            "Output format: table | json | ndjson | csv (or export format for `zql export`)"
+            "输出格式：table | json | ndjson | csv | markdown（`zql export` 时表示导出格式）",
+            "輸出格式：table | json | ndjson | csv | markdown（`zql export` 時表示匯出格式）",
+            "Output format: table | json | ndjson | csv | markdown (or export format for `zql export`)"
         ),
         ArgLangHelp => (
             "显示语言：zh-CN | zh-TW | en | system（支持 ZQL_LANG 环境变量与 BCP-47 别名）",
@@ -117,9 +117,9 @@ zql_core::define_messages! {
             "Test database connection connectivity"
         ),
         CmdSqlAbout => (
-            "执行 SQL 查询、写入、EXPLAIN 执行计划、手动事务与后台脚本",
-            "執行 SQL 查詢、寫入、EXPLAIN 執行計畫、手動交易與背景指令碼",
-            "Execute SQL queries, mutations, EXPLAIN plans, transactions, and background scripts"
+            "执行 SQL 查询、写入、EXPLAIN 执行计划、格式化、手动事务与后台脚本",
+            "執行 SQL 查詢、寫入、EXPLAIN 執行計畫、格式化、手動交易與背景指令碼",
+            "Execute SQL queries, mutations, EXPLAIN plans, formatting, transactions, and background scripts"
         ),
         CmdSqlQueryAbout => (
             "执行只读 SQL 查询",
@@ -135,6 +135,11 @@ zql_core::define_messages! {
             "查看 SQL 执行计划（EXPLAIN）",
             "檢視 SQL 執行計畫（EXPLAIN）",
             "Show SQL execution plan (EXPLAIN)"
+        ),
+        CmdSqlFmtAbout => (
+            "格式化 SQL 或在 CI 中校验格式规范（--check）",
+            "格式化 SQL 或在 CI 中驗證格式規範（--check）",
+            "Format SQL or verify formatting compliance (--check)"
         ),
         CmdSqlTxAbout => (
             "管理跨命令手动事务",
@@ -225,6 +230,213 @@ zql_core::define_messages! {
             "已认证原始 REST API 通道（仅允许 `/api/*` 相对路径）",
             "已驗證原始 REST API 通道（僅允許 `/api/*` 相對路徑）",
             "Raw authenticated REST API escape hatch (/api/* relative paths only)"
+        ),
+        CmdDiffAbout => (
+            "对比数据库结构与表数据，支持 CI/CD 漂移门禁",
+            "比對資料庫結構與資料表資料，支援 CI/CD 漂移門禁",
+            "Compare database schemas and table data with CI/CD drift gating"
+        ),
+        CmdDiffSchemaAbout => (
+            "对比两个连接之间的数据库结构并可选生成迁移 DDL",
+            "比對兩個連線之間的資料庫結構並可選產生遷移 DDL",
+            "Compare schemas between two connections and optionally emit migration DDL"
+        ),
+        CmdDiffDataAbout => (
+            "按主键或指定键列逐行对比两张表的数据差异",
+            "依主鍵或指定鍵欄位逐列比對兩張資料表的資料差異",
+            "Compare table rows between two connections by key columns"
+        ),
+        CmdSnapshotAbout => (
+            "采集、列举结构快照并检测相对基线的结构漂移",
+            "擷取、列舉結構快照並偵測相對於基準的結構漂移",
+            "Capture, list, and detect schema drift against snapshots"
+        ),
+        CmdSnapshotCaptureAbout => (
+            "采集当前结构快照并按 SHA-256 去重归档",
+            "擷取目前結構快照並依 SHA-256 去重封存",
+            "Capture a deduplicated schema snapshot"
+        ),
+        CmdSnapshotLsAbout => (
+            "列举指定连接已保存的结构快照时间线",
+            "列舉指定連線已儲存的結構快照時間軸",
+            "List saved schema snapshots for a connection"
+        ),
+        CmdSnapshotDriftAbout => (
+            "对比基线快照与当前实时结构（或目标快照）的漂移情况",
+            "比對基準快照與目前即時結構（或目標快照）的漂移情況",
+            "Check schema drift from a baseline snapshot to live schema or a target snapshot"
+        ),
+        CmdCompletionsAbout => (
+            "生成 bash、zsh、fish 或 powershell 的 Shell 自动补全脚本",
+            "產生 bash、zsh、fish 或 powershell 的 Shell 自動補全指令碼",
+            "Generate shell completion scripts for bash, zsh, fish, or powershell"
+        ),
+
+        // ── Argument help for diff / snapshot / sql fmt / completions ──────
+        ArgDiffSourceHelp => (
+            "源数据库连接名称或数字 ID",
+            "來源資料庫連線名稱或數字 ID",
+            "Source connection name or numeric ID"
+        ),
+        ArgDiffTargetHelp => (
+            "目标数据库连接名称或数字 ID",
+            "目標資料庫連線名稱或數字 ID",
+            "Target connection name or numeric ID"
+        ),
+        ArgDiffSourceSchemaHelp => (
+            "源 Schema / 数据库名",
+            "來源 Schema / 資料庫名稱",
+            "Source schema / database name"
+        ),
+        ArgDiffTargetSchemaHelp => (
+            "目标 Schema / 数据库名",
+            "目標 Schema / 資料庫名稱",
+            "Target schema / database name"
+        ),
+        ArgDiffTablesHelp => (
+            "仅对比指定表名（可重复传入或以逗号分隔）",
+            "僅比對指定資料表名稱（可重複傳入或以逗號分隔）",
+            "Limit comparison to specific table names (repeatable or comma-separated)"
+        ),
+        ArgDiffIncludeDropsHelp => (
+            "为仅在目标库存在的表生成 DROP TABLE 语句（默认关闭）",
+            "為僅存在於目標庫的資料表產生 DROP TABLE 陳述式（預設關閉）",
+            "Emit DROP TABLE statements for tables only present in target (off by default)"
+        ),
+        ArgDiffDdlHelp => (
+            "在输出中附带生成的迁移 DDL 脚本",
+            "在輸出中附帶產生的遷移 DDL 指令碼",
+            "Include generated migration DDL script in output"
+        ),
+        ArgDiffShowIdenticalHelp => (
+            "在表格与 Markdown 输出中也列出无差异的一致表",
+            "在表格與 Markdown 輸出中也列出無差異的一致資料表",
+            "Also list identical tables in table and markdown output"
+        ),
+        ArgDiffFailOnDriftHelp => (
+            "检测到差异或漂移时以退出码 4 结束（无差异返回 0）",
+            "偵測到差異或漂移時以結束代碼 4 結束（無差異回傳 0）",
+            "Exit with code 4 when differences or drift are detected (0 when clean)"
+        ),
+        ArgDiffDataTableHelp => (
+            "源表名（支持 `schema.table` 简写）",
+            "來源資料表名稱（支援 `schema.table` 簡寫）",
+            "Source table name (supports `schema.table` shorthand)"
+        ),
+        ArgDiffDataTargetTableHelp => (
+            "目标表名（默认与源表同名，支持 `schema.table`）",
+            "目標資料表名稱（預設與來源表同名，支援 `schema.table`）",
+            "Target table name (defaults to source table; supports `schema.table`)"
+        ),
+        ArgDiffDataKeyHelp => (
+            "显式指定对比键列（可重复或逗号分隔，默认使用主键）",
+            "明確指定比對鍵欄位（可重複或逗號分隔，預設使用主鍵）",
+            "Explicit key columns (repeatable or comma-separated; defaults to primary key)"
+        ),
+        ArgDiffDataIncludeDeletesHelp => (
+            "为仅目标库存在的行生成 DELETE 同步语句（默认关闭）",
+            "為僅存在於目標庫的資料列產生 DELETE 同步陳述式（預設關閉）",
+            "Include DELETE statements for target-only rows in sync script (off by default)"
+        ),
+        ArgDiffDataMaxRowsHelp => (
+            "单侧最多对比的行数上限",
+            "單側最多比對的資料列數上限",
+            "Maximum rows to compare per side"
+        ),
+        ArgDiffDataScriptHelp => (
+            "在输出中附带生成的同步 SQL 脚本",
+            "在輸出中附帶產生的同步 SQL 指令碼",
+            "Include generated sync SQL script in output"
+        ),
+        ArgSnapshotConnPosHelp => (
+            "连接名称或数字 ID（若已提供 --connection 则可省略）",
+            "連線名稱或數字 ID（若已提供 --connection 則可省略）",
+            "Connection name or numeric ID (optional if --connection is given)"
+        ),
+        ArgSnapshotConnFlagHelp => (
+            "连接名称或数字 ID",
+            "連線名稱或數字 ID",
+            "Connection name or numeric ID"
+        ),
+        ArgSnapshotSchemaHelp => (
+            "目标 Schema / 命名空间（留空表示默认命名空间）",
+            "目標 Schema / 命名空間（留空表示預設命名空間）",
+            "Target schema / namespace (defaults to connection default)"
+        ),
+        ArgSnapshotLabelHelp => (
+            "快照备注标签（例如发布版本号或 Git SHA）",
+            "快照備註標籤（例如發佈版本號或 Git SHA）",
+            "Optional snapshot label (e.g. release tag or Git SHA)"
+        ),
+        ArgSnapshotLimitHelp => (
+            "最多返回的快照条数（上限 200）",
+            "最多回傳的快照筆數（上限 200）",
+            "Maximum number of snapshots to list (max 200)"
+        ),
+        ArgSnapshotIdHelp => (
+            "基线快照 ID（若提供 --connection 则自动取该连接最新快照）",
+            "基準快照 ID（若提供 --connection 則自動取該連線最新快照）",
+            "Baseline snapshot ID (optional when --connection is used to check latest snapshot)"
+        ),
+        ArgSnapshotTargetIdHelp => (
+            "与指定目标快照 ID 对比而非当前实时结构",
+            "與指定目標快照 ID 比對而非目前即時結構",
+            "Compare against a target snapshot ID instead of live schema"
+        ),
+        ArgSqlFmtSqlPosHelp => (
+            "内联 SQL 文本（也可使用 -c/--sql、-f/--file 或 stdin）",
+            "內嵌 SQL 文字（也可使用 -c/--sql、-f/--file 或 stdin）",
+            "Inline SQL text (alternative to -c/--sql, -f/--file, or stdin)"
+        ),
+        ArgSqlFmtSqlFlagHelp => (
+            "内联 SQL 文本",
+            "內嵌 SQL 文字",
+            "Inline SQL statement"
+        ),
+        ArgSqlFmtFileHelp => (
+            "待格式化的 SQL 文件路径",
+            "待格式化的 SQL 檔案路徑",
+            "Path to SQL file to format or check"
+        ),
+        ArgSqlFmtDialectHelp => (
+            "SQL 方言（如 postgresql、mysql、sqlite、oracle、sqlserver、clickhouse 等）",
+            "SQL 方言（如 postgresql、mysql、sqlite、oracle、sqlserver、clickhouse 等）",
+            "SQL dialect (postgresql, mysql, mariadb, sqlite, sqlserver, oracle, dm, clickhouse, h2, ...)"
+        ),
+        ArgSqlFmtConnHelp => (
+            "从指定连接自动推断 SQL 方言",
+            "從指定連線自動推斷 SQL 方言",
+            "Infer SQL dialect from a saved connection"
+        ),
+        ArgSqlFmtStyleHelp => (
+            "排版风格：standard | river | compact",
+            "排版風格：standard | river | compact",
+            "Formatting style: standard | river | compact"
+        ),
+        ArgSqlFmtIndentHelp => (
+            "缩进方式：spaces2 | spaces4 | tab",
+            "縮排方式：spaces2 | spaces4 | tab",
+            "Indentation unit: spaces2 | spaces4 | tab"
+        ),
+        ArgSqlFmtKeywordCaseHelp => (
+            "关键字大小写：upper | lower | preserve",
+            "關鍵字大小寫：upper | lower | preserve",
+            "Keyword casing: upper | lower | preserve"
+        ),
+        ArgSqlFmtCommaHelp => (
+            "多行列表逗号位置：trailing | leading",
+            "多行清單逗號位置：trailing | leading",
+            "Comma position in multiline lists: trailing | leading"
+        ),
+        ArgSqlFmtCheckHelp => (
+            "仅检查是否已符合格式规范，不一致时输出差异并以退出码 4 结束（绝不修改文件）",
+            "僅檢查是否已符合格式規範，不一致時輸出差異並以結束代碼 4 結束（絕不修改檔案）",
+            "Check formatting without modifying files; exit with code 4 if formatting differs"
+        ),
+        ArgCompletionsShellHelp => (
+            "目标 Shell 类型：bash | zsh | fish | powershell",
+            "目標 Shell 類型：bash | zsh | fish | powershell",
+            "Target shell: bash | zsh | fish | powershell"
         ),
 
         // ── HTTP client & error mapping (`client.rs`) ──────────────────────
@@ -646,6 +858,100 @@ zql_core::define_messages! {
         ColFailedCount => ("失败数", "失敗數", "Failed"),
         ColUnexecutedCount => ("未执行数", "未執行數", "Unexecuted"),
         ColMessage => ("消息", "訊息", "Message"),
+        ColField => ("字段", "欄位", "Field"),
+        ColValue => ("值", "值", "Value"),
+        ColTable => ("表", "資料表", "Table"),
+        ColColumnChanges => ("列变更", "欄位變更", "Column Changes"),
+        ColIndexChanges => ("索引变更", "索引變更", "Index Changes"),
+        ColKeyValues => ("主键值", "主鍵值", "Key"),
+        ColChange => ("变更类型", "變更類型", "Change"),
+        ColColumns => ("涉及列", "涉及欄位", "Columns"),
+        ColSourceValues => ("源值", "來源值", "Source"),
+        ColTargetValues => ("目标值", "目標值", "Target"),
+        ColLabel => ("标签", "標籤", "Label"),
+        ColTables => ("表数", "資料表數", "Tables"),
+        ColChecksum => ("校验和", "雜湊碼", "Checksum"),
+        ColCapturedAt => ("采集时间", "擷取時間", "Captured At"),
+        ColCapturedBy => ("采集者", "擷取者", "Captured By"),
+        ColLastSeenAt => ("最近出现", "最近出現", "Last Seen At"),
+        ColChanged => ("是否变更", "是否變更", "Changed"),
+        ColSource => ("来源", "來源", "Source"),
+        ColFormatted => ("已格式化", "已格式化", "Formatted"),
+
+        // ── Diff / Snapshot / SQL Format domain labels & errors ────────────
+        LabelAdded => ("新增", "新增", "Added"),
+        LabelRemoved => ("删除", "移除", "Removed"),
+        LabelModified => ("修改", "修改", "Modified"),
+        LabelIdentical => ("一致", "一致", "Identical"),
+        LabelOnlyInSource => ("仅源库", "僅來源", "Only in Source"),
+        LabelOnlyInTarget => ("仅目标库", "僅目標", "Only in Target"),
+        LabelDifferent => ("存在差异", "存在差異", "Different"),
+        LabelDriftDetected => ("检测到漂移", "偵測到漂移", "Drift detected"),
+        LabelNoDrift => ("无漂移", "無漂移", "No drift"),
+        LabelMigrationDdl => ("迁移 DDL", "遷移 DDL", "Migration DDL"),
+        LabelSyncScript => ("同步 SQL 脚本", "同步 SQL 指令碼", "Sync SQL Script"),
+        LabelWarnings => ("警告", "警告", "Warnings"),
+        LabelAuditEvents => ("相关审计事件", "相關稽核事件", "Related Audit Events"),
+        LabelLiveSchema => ("当前实时结构", "目前即時結構", "Live Schema"),
+        LabelYes => ("是", "是", "yes"),
+        LabelNo => ("否", "否", "no"),
+        LabelUnchanged => ("未变化（已去重）", "未變更（已去重）", "unchanged (deduplicated)"),
+        LabelNewSnapshot => ("新快照", "新快照", "new snapshot"),
+        LabelSqlFmtCheckPassed => (
+            "SQL 格式检查通过（已符合格式规范）。",
+            "SQL 格式檢查通過（已符合格式規範）。",
+            "SQL formatting check passed (already formatted)."
+        ),
+        LabelSqlFmtCheckFailedHeading => (
+            "SQL 格式检查未通过",
+            "SQL 格式檢查未通過",
+            "SQL formatting check failed"
+        ),
+        LabelNoSchemaDiff => (
+            "未检测到结构差异。",
+            "未偵測到結構差異。",
+            "No schema differences detected."
+        ),
+        LabelNoDataDiff => (
+            "未检测到数据差异。",
+            "未偵測到資料差異。",
+            "No data differences detected."
+        ),
+        LabelNoSnapshots => (
+            "暂无已保存的结构快照。",
+            "尚無已儲存的結構快照。",
+            "No schema snapshots found."
+        ),
+        WarnDataDiffTruncated => (
+            "警告：数据对比结果已达到服务端上限并截断。",
+            "警告：資料比對結果已達到伺服器上限並截斷。",
+            "Warning: data diff results reached server limit and were truncated."
+        ),
+        InvalidLimit => (
+            "--limit 必须为大于 0 的正整数。",
+            "--limit 必須為大於 0 的正整數。",
+            "--limit must be a positive integer greater than 0."
+        ),
+        ConflictingDialect => (
+            "不能同时指定 --dialect 和 --connection。",
+            "不能同時指定 --dialect 與 --connection。",
+            "Cannot specify both --dialect and --connection."
+        ),
+        ConflictingSnapshotTarget => (
+            "请仅传入位置参数 <id> 或 --connection <conn>，不可同时指定。",
+            "請僅傳入位置參數 <id> 或 --connection <conn>，不可同時指定。",
+            "Specify either positional <id> or --connection <conn>, not both."
+        ),
+        MissingSnapshotTarget => (
+            "缺少基线目标：请传入快照 <id> 或指定 --connection <conn>。",
+            "缺少基準目標：請傳入快照 <id> 或指定 --connection <conn>。",
+            "Missing baseline target: pass snapshot <id> or specify --connection <conn>."
+        ),
+        ConflictingSqlFmtInput => (
+            "请仅通过位置参数 <SQL>、-c/--sql 或 -f/--file 之一提供 SQL，不可同时指定。",
+            "請僅透過位置參數 <SQL>、-c/--sql 或 -f/--file 之一提供 SQL，不可同時指定。",
+            "Specify SQL via only one of positional <SQL>, -c/--sql, or -f/--file."
+        ),
     }
 }
 
@@ -821,13 +1127,15 @@ pub fn format_invalid_locale(raw: &str, locale: Locale) -> String {
 pub fn format_invalid_output_format(other: &str) -> String {
     match current_locale() {
         Locale::ZhCn => {
-            format!("不支持的输出格式 '{other}'（可选：table、json、ndjson、csv）。")
+            format!("不支持的输出格式 '{other}'（可选：table、json、ndjson、csv、markdown）。")
         }
         Locale::ZhTw => {
-            format!("不支援的輸出格式 '{other}'（可選：table、json、ndjson、csv）。")
+            format!("不支援的輸出格式 '{other}'（可選：table、json、ndjson、csv、markdown）。")
         }
         Locale::En => {
-            format!("Unsupported output format '{other}' (expected: table, json, ndjson, csv).")
+            format!(
+                "Unsupported output format '{other}' (expected: table, json, ndjson, csv, markdown)."
+            )
         }
     }
 }
@@ -1773,7 +2081,7 @@ pub fn format_repl_help(locale: Locale) -> String {
             CliMsg::ReplHelpSearch.get(locale)
         ),
         format!(
-            "  \\format [table|json|ndjson|csv]                      {}",
+            "  \\format [table|json|ndjson|csv|markdown]             {}",
             CliMsg::ReplHelpFormat.get(locale)
         ),
         format!(
@@ -1954,6 +2262,161 @@ pub fn format_repl_confirm_unscoped_notice(count: usize, locale: Locale) -> Stri
     }
 }
 
+// ── Diff, Snapshot & SQL Format formatters ───────────────────────────────────
+
+pub fn format_invalid_snapshot_id(raw: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("无效的快照 ID '{raw}'（需要正整数）。"),
+        Locale::ZhTw => format!("無效的快照 ID '{raw}'（需要正整數）。"),
+        Locale::En => format!("Invalid snapshot ID '{raw}' (expected positive integer)."),
+    }
+}
+
+pub fn format_invalid_dialect(raw: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!(
+            "不支持的 SQL 方言 '{raw}'（可选：postgresql、mysql、mariadb、sqlite、sqlserver、oracle、dm、oceanbase-mysql、oceanbase-oracle、clickhouse、h2）。"
+        ),
+        Locale::ZhTw => format!(
+            "不支援的 SQL 方言 '{raw}'（可選：postgresql、mysql、mariadb、sqlite、sqlserver、oracle、dm、oceanbase-mysql、oceanbase-oracle、clickhouse、h2）。"
+        ),
+        Locale::En => format!(
+            "Unsupported SQL dialect '{raw}' (expected: postgresql, mysql, mariadb, sqlite, sqlserver, oracle, dm, oceanbase-mysql, oceanbase-oracle, clickhouse, h2)."
+        ),
+    }
+}
+
+pub fn format_snapshot_not_found_for_conn(
+    conn: &str,
+    schema: Option<&str>,
+    locale: Locale,
+) -> String {
+    match (locale, schema) {
+        (Locale::ZhCn, Some(s)) => {
+            format!("未找到连接 '{conn}'（Schema: '{s}'）的基线快照，请先运行 `zql snapshot capture`。")
+        }
+        (Locale::ZhCn, None) => {
+            format!("未找到连接 '{conn}' 的基线快照，请先运行 `zql snapshot capture`。")
+        }
+        (Locale::ZhTw, Some(s)) => {
+            format!("找不到連線 '{conn}'（Schema: '{s}'）的基準快照，請先執行 `zql snapshot capture`。")
+        }
+        (Locale::ZhTw, None) => {
+            format!("找不到連線 '{conn}' 的基準快照，請先執行 `zql snapshot capture`。")
+        }
+        (Locale::En, Some(s)) => format!(
+            "No baseline snapshot found for connection '{conn}' (schema '{s}'). Run `zql snapshot capture` first."
+        ),
+        (Locale::En, None) => format!(
+            "No baseline snapshot found for connection '{conn}'. Run `zql snapshot capture` first."
+        ),
+    }
+}
+
+pub fn format_schema_diff_heading(src: &str, dst: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("结构对比：{src} -> {dst}"),
+        Locale::ZhTw => format!("結構比對：{src} -> {dst}"),
+        Locale::En => format!("Schema Diff: {src} -> {dst}"),
+    }
+}
+
+pub fn format_data_diff_heading(src: &str, dst: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("数据对比：{src} -> {dst}"),
+        Locale::ZhTw => format!("資料比對：{src} -> {dst}"),
+        Locale::En => format!("Data Diff: {src} -> {dst}"),
+    }
+}
+
+pub fn format_snapshot_drift_heading(
+    baseline_id: i64,
+    schema: &str,
+    target_desc: &str,
+    locale: Locale,
+) -> String {
+    let scope = if schema.is_empty() {
+        String::new()
+    } else {
+        format!(" ({schema})")
+    };
+    match locale {
+        Locale::ZhCn => format!("结构漂移：快照 #{baseline_id}{scope} -> {target_desc}"),
+        Locale::ZhTw => format!("結構漂移：快照 #{baseline_id}{scope} -> {target_desc}"),
+        Locale::En => format!("Schema Drift: Snapshot #{baseline_id}{scope} -> {target_desc}"),
+    }
+}
+
+pub fn format_diff_changes_count(count: usize, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("{count} 项差异"),
+        Locale::ZhTw => format!("{count} 項差異"),
+        Locale::En => format!("{count} {}", en_plural(count, "difference", "differences")),
+    }
+}
+
+pub fn format_schema_diff_drift_error(changes: usize, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("检测到 {changes} 处结构差异（已启用 --fail-on-drift）。"),
+        Locale::ZhTw => format!("偵測到 {changes} 處結構差異（已啟用 --fail-on-drift）。"),
+        Locale::En => format!(
+            "Schema drift detected: {changes} {} found (--fail-on-drift).",
+            en_plural(changes, "difference", "differences")
+        ),
+    }
+}
+
+pub fn format_data_diff_drift_error(changes: usize, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("检测到 {changes} 行数据差异（已启用 --fail-on-drift）。"),
+        Locale::ZhTw => format!("偵測到 {changes} 列資料差異（已啟用 --fail-on-drift）。"),
+        Locale::En => format!(
+            "Data drift detected: {changes} differing {} found (--fail-on-drift).",
+            en_plural(changes, "row", "rows")
+        ),
+    }
+}
+
+pub fn format_snapshot_drift_error(baseline_id: i64, changes: usize, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!(
+            "相对快照 #{baseline_id} 检测到 {changes} 处结构漂移（已启用 --fail-on-drift）。"
+        ),
+        Locale::ZhTw => format!(
+            "相對於快照 #{baseline_id} 偵測到 {changes} 處結構漂移（已啟用 --fail-on-drift）。"
+        ),
+        Locale::En => format!(
+            "Schema drift detected against snapshot #{baseline_id}: {changes} {} found (--fail-on-drift).",
+            en_plural(changes, "difference", "differences")
+        ),
+    }
+}
+
+pub fn format_sql_fmt_diff_error(source_label: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => {
+            format!("SQL 格式不符合规范（{source_label}），请运行 `zql sql fmt` 格式化。")
+        }
+        Locale::ZhTw => {
+            format!("SQL 格式不符合規範（{source_label}），請執行 `zql sql fmt` 格式化。")
+        }
+        Locale::En => format!(
+            "SQL formatting differs from canonical format ({source_label}); run `zql sql fmt` to format."
+        ),
+    }
+}
+
+pub fn format_audit_events_count(count: usize, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("关联审计事件：{count} 条"),
+        Locale::ZhTw => format!("關聯稽核事件：{count} 筆"),
+        Locale::En => format!(
+            "Related audit events: {count} {}",
+            en_plural(count, "event", "events")
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2085,6 +2548,23 @@ mod tests {
                     format_repl_confirm_prod_non_interactive("prod-pg", loc),
                     format_repl_confirm_unscoped_notice(1, loc),
                     format_repl_confirm_unscoped_notice(2, loc),
+                    format_invalid_snapshot_id("abc", loc),
+                    format_invalid_dialect("nosql", loc),
+                    format_snapshot_not_found_for_conn("prod-pg", Some("public"), loc),
+                    format_snapshot_not_found_for_conn("prod-pg", None, loc),
+                    format_schema_diff_heading("src", "dst", loc),
+                    format_data_diff_heading("src.users", "dst.users", loc),
+                    format_snapshot_drift_heading(10, "public", "Live Schema", loc),
+                    format_diff_changes_count(1, loc),
+                    format_diff_changes_count(3, loc),
+                    format_schema_diff_drift_error(1, loc),
+                    format_schema_diff_drift_error(4, loc),
+                    format_data_diff_drift_error(1, loc),
+                    format_data_diff_drift_error(5, loc),
+                    format_snapshot_drift_error(10, 2, loc),
+                    format_sql_fmt_diff_error("query.sql", loc),
+                    format_audit_events_count(1, loc),
+                    format_audit_events_count(3, loc),
                 ];
 
                 for sample in samples {

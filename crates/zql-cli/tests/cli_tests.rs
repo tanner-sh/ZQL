@@ -1899,8 +1899,20 @@ fn i18n_cli_lang_flag_and_localized_command() {
         let help = cmd.render_help().to_string();
         // Machine contract: subcommands and flags remain strictly English
         for token in [
-            "--lang", "repl", "status", "login", "logout", "profile", "conn", "sql", "meta",
-            "export", "api",
+            "--lang",
+            "repl",
+            "status",
+            "login",
+            "logout",
+            "profile",
+            "conn",
+            "sql",
+            "meta",
+            "export",
+            "diff",
+            "snapshot",
+            "completions",
+            "api",
         ] {
             assert!(
                 help.contains(token),

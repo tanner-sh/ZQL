@@ -65,6 +65,10 @@ impl CliError {
         Self::new(ExitCode::Interrupted, code, message)
     }
 
+    pub fn diff_detected(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(ExitCode::DiffDetected, code, message)
+    }
+
     pub fn with_details(mut self, details: Value) -> Self {
         self.details = Some(details);
         self

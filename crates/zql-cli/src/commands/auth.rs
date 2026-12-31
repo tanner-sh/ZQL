@@ -366,7 +366,8 @@ pub fn handle_profile_ls(format: OutputFormat, profiles_path: &Path) -> CliResul
         return Ok(());
     }
 
-    let headers = if format == OutputFormat::Table {
+    let is_human = format.is_human();
+    let headers = if is_human {
         vec![
             CliMsg::ColActive.text().to_string(),
             CliMsg::ColName.text().to_string(),
@@ -391,7 +392,7 @@ pub fn handle_profile_ls(format: OutputFormat, profiles_path: &Path) -> CliResul
             } else {
                 ""
             };
-            let auth = if format == OutputFormat::Table {
+            let auth = if is_human {
                 if p.auth_mode.as_deref() == Some("DISABLED") {
                     CliMsg::AuthDisabledLabel.text()
                 } else if p.token.is_some() {

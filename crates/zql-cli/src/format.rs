@@ -2,6 +2,7 @@ use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
 use crate::errors::CliError;
+use crate::i18n::CliMsg;
 use crate::types::OutputFormat;
 
 const MAX_COLUMN_WIDTH: usize = 80;
@@ -199,7 +200,47 @@ fn deduplicate_headers(headers: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Format tabular rows in any of the 4 output formats (`table`, `json`, `ndjson`, `csv`).
+/// Escape a cell string for safe rendering inside a GitHub Flavored Markdown table.
+pub fn escape_markdown_cell(text: &str) -> String {
+    sanitize_single_line(text).replace('|', "\\|")
+}
+
+/// Render a GitHub Flavored Markdown table suitable for PR comments and CI summaries.
+pub fn format_markdown_table(headers: &[String], rows: &[Vec<Value>]) -> String {
+    if headers.is_empty() {
+        return String::new();
+    }
+    let header_line = format!(
+        "| {} |",
+        headers
+            .iter()
+            .map(|h| escape_markdown_cell(h))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
+    let sep_line = format!(
+        "| {} |",
+        headers.iter().map(|_| "---").collect::<Vec<_>>().join(" | ")
+    );
+    let mut lines = Vec::with_capacity(rows.len() + 2);
+    lines.push(header_line);
+    lines.push(sep_line);
+    for row in rows {
+        let cells: Vec<String> = (0..headers.len())
+            .map(|i| {
+                let raw = row
+                    .get(i)
+                    .map(|v| format_cell_value(v, "NULL"))
+                    .unwrap_or_default();
+                escape_markdown_cell(&raw)
+            })
+            .collect();
+        lines.push(format!("| {} |", cells.join(" | ")));
+    }
+    lines.join("\n")
+}
+
+/// Format tabular rows in any of the 5 output formats (`table`, `json`, `ndjson`, `csv`, `markdown`).
 pub fn format_tabular(
     format: OutputFormat,
     headers: &[String],
@@ -239,10 +280,11 @@ pub fn format_tabular(
         }
         OutputFormat::Csv => format_csv(headers, rows),
         OutputFormat::Table => format_table(headers, rows),
+        OutputFormat::Markdown => format_markdown_table(headers, rows),
     }
 }
 
-/// Format key-value pairs in any of the 4 output formats.
+/// Format key-value pairs in any of the 5 output formats.
 pub fn format_key_value(
     format: OutputFormat,
     entries: &[(String, Value)],
@@ -277,6 +319,20 @@ pub fn format_key_value(
                 .collect();
             format_csv(&headers, &rows)
         }
+        OutputFormat::Markdown => {
+            let headers = vec![
+                CliMsg::ColField.text().to_string(),
+                CliMsg::ColValue.text().to_string(),
+            ];
+            let rows: Vec<Vec<Value>> = entries
+                .iter()
+                .map(|(k, v)| {
+                    let rendered = format_cell_value(v, "-");
+                    vec![Value::String(k.clone()), Value::String(rendered)]
+                })
+                .collect();
+            format_markdown_table(&headers, &rows)
+        }
         OutputFormat::Table => {
             let key_width = entries
                 .iter()
@@ -299,7 +355,7 @@ pub fn format_key_value(
     }
 }
 
-/// Format a structured CLI error (`[CODE] message` in text/table/csv or JSON envelope in json/ndjson).
+/// Format a structured CLI error (`[CODE] message` in text/table/csv/markdown or JSON envelope in json/ndjson).
 pub fn format_error_output(err: &CliError, format: OutputFormat) -> String {
     match format {
         OutputFormat::Json | OutputFormat::Ndjson => {
@@ -313,7 +369,7 @@ pub fn format_error_output(err: &CliError, format: OutputFormat) -> String {
             serde_json::to_string(&Value::Object(map))
                 .unwrap_or_else(|_| format!(r#"{{"ok":false,"code":"{}"}}"#, err.code))
         }
-        OutputFormat::Table | OutputFormat::Csv => {
+        OutputFormat::Table | OutputFormat::Csv | OutputFormat::Markdown => {
             format!("[{}] {}", err.code, err.message)
         }
     }

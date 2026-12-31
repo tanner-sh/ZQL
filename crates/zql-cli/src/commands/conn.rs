@@ -280,8 +280,8 @@ pub async fn handle_conn_ls(ctx: &CommandContext) -> CliResult<()> {
         .map(sanitize_connection_for_display)
         .collect();
 
-    let is_table = ctx.format == OutputFormat::Table;
-    let headers = if is_table {
+    let is_human = ctx.format.is_human();
+    let headers = if is_human {
         vec![
             CliMsg::ColId.get(locale).to_string(),
             CliMsg::ColName.get(locale).to_string(),
@@ -304,7 +304,7 @@ pub async fn handle_conn_ls(ctx: &CommandContext) -> CliResult<()> {
     let rows: Vec<Vec<Value>> = safe_connections
         .iter()
         .map(|c| {
-            let mode = if is_table {
+            let mode = if is_human {
                 if c.readonly {
                     CliMsg::ModeReadonly.get(locale)
                 } else {
@@ -347,9 +347,9 @@ pub async fn handle_conn_info(ctx: &CommandContext, conn_ref: &str) -> CliResult
         .await
         .ok();
 
-    let is_table = ctx.format == OutputFormat::Table;
+    let is_human = ctx.format.is_human();
     let key = |msg: CliMsg, machine: &str| -> String {
-        if is_table {
+        if is_human {
             msg.get(locale).to_string()
         } else {
             machine.to_string()
@@ -448,7 +448,7 @@ pub async fn handle_conn_test(ctx: &CommandContext, conn_ref: &str) -> CliResult
                 println!("{}", serde_json::to_string(&payload).unwrap_or_default());
             }
         }
-        OutputFormat::Table | OutputFormat::Csv => {
+        OutputFormat::Table | OutputFormat::Csv | OutputFormat::Markdown => {
             let icon = if result.ok { "OK" } else { "FAIL" };
             let msg = if result.message.is_empty() {
                 if result.ok {

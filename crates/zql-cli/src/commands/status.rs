@@ -5,7 +5,7 @@ use crate::commands::CommandContext;
 use crate::errors::{CliError, CliResult, ExitCode};
 use crate::format::format_key_value;
 use crate::i18n::CliMsg;
-use crate::types::{InstanceSource, OutputFormat, WhoAmIDto};
+use crate::types::{InstanceSource, WhoAmIDto};
 
 pub async fn handle_status(ctx: &CommandContext) -> CliResult<()> {
     let locale = ctx.locale();
@@ -34,9 +34,9 @@ pub async fn handle_status(ctx: &CommandContext) -> CliResult<()> {
         ));
     }
 
-    let is_table = ctx.format == OutputFormat::Table;
+    let is_human = ctx.format.is_human();
     let key = |msg: CliMsg, machine: &str| -> String {
-        if is_table {
+        if is_human {
             msg.get(locale).to_string()
         } else {
             machine.to_string()
@@ -84,7 +84,7 @@ pub async fn handle_status(ctx: &CommandContext) -> CliResult<()> {
             .trim()
             .to_string();
             entries.push((key(CliMsg::ColToken, "Token"), Value::String(token_desc)));
-            let none_label = if is_table {
+            let none_label = if is_human {
                 CliMsg::ScopeNone.get(locale)
             } else {
                 "none"
@@ -108,7 +108,7 @@ pub async fn handle_status(ctx: &CommandContext) -> CliResult<()> {
             entries.push((key(CliMsg::ColScope, "Scope"), Value::String(scope_desc)));
         }
     } else {
-        let unauthed = if is_table {
+        let unauthed = if is_human {
             CliMsg::NotAuthenticated.get(locale)
         } else {
             "not authenticated"

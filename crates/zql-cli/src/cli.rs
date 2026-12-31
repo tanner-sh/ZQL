@@ -19,7 +19,7 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "URL")]
     pub server: Option<String>,
 
-    /// Output format: table | json | ndjson | csv (or export format for `zql export`)
+    /// Output format: table | json | ndjson | csv | markdown (or export format for `zql export`)
     #[arg(long, global = true, value_name = "FORMAT")]
     pub format: Option<String>,
 
@@ -79,6 +79,29 @@ pub fn localized_command(locale: Locale) -> clap::Command {
                 .mut_subcommand("explain", |s| {
                     s.about(CliMsg::CmdSqlExplainAbout.get(locale))
                 })
+                .mut_subcommand("fmt", |s| {
+                    s.about(CliMsg::CmdSqlFmtAbout.get(locale))
+                        .mut_arg("inline_sql", |a| {
+                            a.help(CliMsg::ArgSqlFmtSqlPosHelp.get(locale))
+                        })
+                        .mut_arg("sql", |a| a.help(CliMsg::ArgSqlFmtSqlFlagHelp.get(locale)))
+                        .mut_arg("file", |a| a.help(CliMsg::ArgSqlFmtFileHelp.get(locale)))
+                        .mut_arg("dialect", |a| {
+                            a.help(CliMsg::ArgSqlFmtDialectHelp.get(locale))
+                        })
+                        .mut_arg("connection", |a| {
+                            a.help(CliMsg::ArgSqlFmtConnHelp.get(locale))
+                        })
+                        .mut_arg("style", |a| a.help(CliMsg::ArgSqlFmtStyleHelp.get(locale)))
+                        .mut_arg("indent", |a| {
+                            a.help(CliMsg::ArgSqlFmtIndentHelp.get(locale))
+                        })
+                        .mut_arg("keyword_case", |a| {
+                            a.help(CliMsg::ArgSqlFmtKeywordCaseHelp.get(locale))
+                        })
+                        .mut_arg("comma", |a| a.help(CliMsg::ArgSqlFmtCommaHelp.get(locale)))
+                        .mut_arg("check", |a| a.help(CliMsg::ArgSqlFmtCheckHelp.get(locale)))
+                })
                 .mut_subcommand("tx", |s| {
                     s.about(CliMsg::CmdSqlTxAbout.get(locale))
                         .mut_subcommand("begin", |t| {
@@ -125,6 +148,117 @@ pub fn localized_command(locale: Locale) -> clap::Command {
                 })
         })
         .mut_subcommand("export", |c| c.about(CliMsg::CmdExportAbout.get(locale)))
+        .mut_subcommand("diff", |c| {
+            c.about(CliMsg::CmdDiffAbout.get(locale))
+                .mut_subcommand("schema", |s| {
+                    s.about(CliMsg::CmdDiffSchemaAbout.get(locale))
+                        .mut_arg("source", |a| a.help(CliMsg::ArgDiffSourceHelp.get(locale)))
+                        .mut_arg("target", |a| a.help(CliMsg::ArgDiffTargetHelp.get(locale)))
+                        .mut_arg("source_schema", |a| {
+                            a.help(CliMsg::ArgDiffSourceSchemaHelp.get(locale))
+                        })
+                        .mut_arg("target_schema", |a| {
+                            a.help(CliMsg::ArgDiffTargetSchemaHelp.get(locale))
+                        })
+                        .mut_arg("tables", |a| a.help(CliMsg::ArgDiffTablesHelp.get(locale)))
+                        .mut_arg("include_drops", |a| {
+                            a.help(CliMsg::ArgDiffIncludeDropsHelp.get(locale))
+                        })
+                        .mut_arg("ddl", |a| a.help(CliMsg::ArgDiffDdlHelp.get(locale)))
+                        .mut_arg("show_identical", |a| {
+                            a.help(CliMsg::ArgDiffShowIdenticalHelp.get(locale))
+                        })
+                        .mut_arg("fail_on_drift", |a| {
+                            a.help(CliMsg::ArgDiffFailOnDriftHelp.get(locale))
+                        })
+                })
+                .mut_subcommand("data", |s| {
+                    s.about(CliMsg::CmdDiffDataAbout.get(locale))
+                        .mut_arg("source", |a| a.help(CliMsg::ArgDiffSourceHelp.get(locale)))
+                        .mut_arg("target", |a| a.help(CliMsg::ArgDiffTargetHelp.get(locale)))
+                        .mut_arg("table", |a| {
+                            a.help(CliMsg::ArgDiffDataTableHelp.get(locale))
+                        })
+                        .mut_arg("target_table", |a| {
+                            a.help(CliMsg::ArgDiffDataTargetTableHelp.get(locale))
+                        })
+                        .mut_arg("source_schema", |a| {
+                            a.help(CliMsg::ArgDiffSourceSchemaHelp.get(locale))
+                        })
+                        .mut_arg("target_schema", |a| {
+                            a.help(CliMsg::ArgDiffTargetSchemaHelp.get(locale))
+                        })
+                        .mut_arg("key_columns", |a| {
+                            a.help(CliMsg::ArgDiffDataKeyHelp.get(locale))
+                        })
+                        .mut_arg("include_deletes", |a| {
+                            a.help(CliMsg::ArgDiffDataIncludeDeletesHelp.get(locale))
+                        })
+                        .mut_arg("max_rows", |a| {
+                            a.help(CliMsg::ArgDiffDataMaxRowsHelp.get(locale))
+                        })
+                        .mut_arg("script", |a| {
+                            a.help(CliMsg::ArgDiffDataScriptHelp.get(locale))
+                        })
+                        .mut_arg("fail_on_drift", |a| {
+                            a.help(CliMsg::ArgDiffFailOnDriftHelp.get(locale))
+                        })
+                })
+        })
+        .mut_subcommand("snapshot", |c| {
+            c.about(CliMsg::CmdSnapshotAbout.get(locale))
+                .mut_subcommand("capture", |s| {
+                    s.about(CliMsg::CmdSnapshotCaptureAbout.get(locale))
+                        .mut_arg("conn", |a| {
+                            a.help(CliMsg::ArgSnapshotConnPosHelp.get(locale))
+                        })
+                        .mut_arg("connection", |a| {
+                            a.help(CliMsg::ArgSnapshotConnFlagHelp.get(locale))
+                        })
+                        .mut_arg("schema", |a| {
+                            a.help(CliMsg::ArgSnapshotSchemaHelp.get(locale))
+                        })
+                        .mut_arg("label", |a| a.help(CliMsg::ArgSnapshotLabelHelp.get(locale)))
+                })
+                .mut_subcommand("ls", |s| {
+                    s.about(CliMsg::CmdSnapshotLsAbout.get(locale))
+                        .mut_arg("conn", |a| {
+                            a.help(CliMsg::ArgSnapshotConnPosHelp.get(locale))
+                        })
+                        .mut_arg("connection", |a| {
+                            a.help(CliMsg::ArgSnapshotConnFlagHelp.get(locale))
+                        })
+                        .mut_arg("schema", |a| {
+                            a.help(CliMsg::ArgSnapshotSchemaHelp.get(locale))
+                        })
+                        .mut_arg("limit", |a| a.help(CliMsg::ArgSnapshotLimitHelp.get(locale)))
+                })
+                .mut_subcommand("drift", |s| {
+                    s.about(CliMsg::CmdSnapshotDriftAbout.get(locale))
+                        .mut_arg("id", |a| a.help(CliMsg::ArgSnapshotIdHelp.get(locale)))
+                        .mut_arg("connection", |a| {
+                            a.help(CliMsg::ArgSnapshotConnFlagHelp.get(locale))
+                        })
+                        .mut_arg("schema", |a| {
+                            a.help(CliMsg::ArgSnapshotSchemaHelp.get(locale))
+                        })
+                        .mut_arg("target_snapshot", |a| {
+                            a.help(CliMsg::ArgSnapshotTargetIdHelp.get(locale))
+                        })
+                        .mut_arg("show_identical", |a| {
+                            a.help(CliMsg::ArgDiffShowIdenticalHelp.get(locale))
+                        })
+                        .mut_arg("fail_on_drift", |a| {
+                            a.help(CliMsg::ArgDiffFailOnDriftHelp.get(locale))
+                        })
+                })
+        })
+        .mut_subcommand("completions", |c| {
+            c.about(CliMsg::CmdCompletionsAbout.get(locale))
+                .mut_arg("shell", |a| {
+                    a.help(CliMsg::ArgCompletionsShellHelp.get(locale))
+                })
+        })
         .mut_subcommand("api", |c| c.about(CliMsg::CmdApiAbout.get(locale)))
 }
 
@@ -168,6 +302,21 @@ pub enum Command {
 
     /// Export a table or query result (csv | json | sql | xml | markdown | xlsx)
     Export(ExportArgs),
+
+    /// Compare database schemas and table data with CI/CD drift gating
+    Diff {
+        #[command(subcommand)]
+        action: DiffCommand,
+    },
+
+    /// Capture, list, and detect schema drift against snapshots
+    Snapshot {
+        #[command(subcommand)]
+        action: SnapshotCommand,
+    },
+
+    /// Generate shell completion scripts for bash, zsh, fish, or powershell
+    Completions(CompletionsArgs),
 
     /// Raw authenticated REST API escape hatch (/api/* relative paths only)
     Api(ApiArgs),
@@ -294,6 +443,10 @@ pub enum SqlCommand {
 
     /// Show SQL execution plan (EXPLAIN)
     Explain(SqlExplainArgs),
+
+    /// Format SQL or verify formatting compliance (--check)
+    #[command(alias = "format")]
+    Fmt(SqlFmtArgs),
 
     /// Manage cross-command manual transactions
     Tx {
@@ -831,4 +984,327 @@ pub struct ApiArgs {
         value_name = "NAME"
     )]
     pub confirm_prod: Option<String>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum SqlFormatStyleArg {
+    Standard,
+    River,
+    Compact,
+}
+
+impl From<SqlFormatStyleArg> for zql_core::SqlFormatStyle {
+    fn from(value: SqlFormatStyleArg) -> Self {
+        match value {
+            SqlFormatStyleArg::Standard => Self::Standard,
+            SqlFormatStyleArg::River => Self::River,
+            SqlFormatStyleArg::Compact => Self::Compact,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum SqlIndentStyleArg {
+    #[value(alias = "2")]
+    Spaces2,
+    #[value(alias = "4")]
+    Spaces4,
+    Tab,
+}
+
+impl From<SqlIndentStyleArg> for zql_core::SqlIndentStyle {
+    fn from(value: SqlIndentStyleArg) -> Self {
+        match value {
+            SqlIndentStyleArg::Spaces2 => Self::Spaces2,
+            SqlIndentStyleArg::Spaces4 => Self::Spaces4,
+            SqlIndentStyleArg::Tab => Self::Tab,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum SqlKeywordCaseArg {
+    Upper,
+    Lower,
+    Preserve,
+}
+
+impl From<SqlKeywordCaseArg> for zql_core::SqlKeywordCase {
+    fn from(value: SqlKeywordCaseArg) -> Self {
+        match value {
+            SqlKeywordCaseArg::Upper => Self::Upper,
+            SqlKeywordCaseArg::Lower => Self::Lower,
+            SqlKeywordCaseArg::Preserve => Self::Preserve,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum SqlCommaPositionArg {
+    Trailing,
+    Leading,
+}
+
+impl From<SqlCommaPositionArg> for zql_core::SqlCommaPosition {
+    fn from(value: SqlCommaPositionArg) -> Self {
+        match value {
+            SqlCommaPositionArg::Trailing => Self::Trailing,
+            SqlCommaPositionArg::Leading => Self::Leading,
+        }
+    }
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct SqlFmtArgs {
+    /// Inline SQL text (alternative to -c/--sql, -f/--file, or stdin)
+    #[arg(value_name = "SQL")]
+    pub inline_sql: Option<String>,
+
+    /// Inline SQL statement
+    #[arg(short = 'c', long, value_name = "SQL")]
+    pub sql: Option<String>,
+
+    /// Path to SQL file to format or check
+    #[arg(short = 'f', long, value_name = "FILE")]
+    pub file: Option<String>,
+
+    /// SQL dialect (postgresql, mysql, mariadb, sqlite, sqlserver, oracle, dm, clickhouse, h2, ...)
+    #[arg(long, alias = "db-type", value_name = "DIALECT")]
+    pub dialect: Option<String>,
+
+    /// Infer SQL dialect from a saved connection
+    #[arg(long = "connection", alias = "conn", value_name = "CONN")]
+    pub connection: Option<String>,
+
+    /// Formatting style: standard | river | compact
+    #[arg(long, value_enum)]
+    pub style: Option<SqlFormatStyleArg>,
+
+    /// Indentation unit: spaces2 | spaces4 | tab
+    #[arg(long, value_enum)]
+    pub indent: Option<SqlIndentStyleArg>,
+
+    /// Keyword casing: upper | lower | preserve
+    #[arg(long = "keyword-case", value_enum)]
+    pub keyword_case: Option<SqlKeywordCaseArg>,
+
+    /// Comma position in multiline lists: trailing | leading
+    #[arg(long, alias = "comma-position", value_enum)]
+    pub comma: Option<SqlCommaPositionArg>,
+
+    /// Check formatting without modifying files; exit with code 4 if formatting differs
+    #[arg(long)]
+    pub check: bool,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum DiffCommand {
+    /// Compare schemas between two connections and optionally emit migration DDL
+    Schema(DiffSchemaArgs),
+
+    /// Compare table rows between two connections by key columns
+    Data(DiffDataArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct DiffSchemaArgs {
+    /// Source connection name or numeric ID
+    #[arg(
+        long,
+        alias = "source-connection",
+        alias = "from",
+        value_name = "CONN"
+    )]
+    pub source: String,
+
+    /// Target connection name or numeric ID
+    #[arg(long, alias = "target-connection", alias = "to", value_name = "CONN")]
+    pub target: String,
+
+    /// Source schema / database name
+    #[arg(long = "source-schema", value_name = "SCHEMA")]
+    pub source_schema: Option<String>,
+
+    /// Target schema / database name
+    #[arg(long = "target-schema", value_name = "SCHEMA")]
+    pub target_schema: Option<String>,
+
+    /// Limit comparison to specific table names (repeatable or comma-separated)
+    #[arg(long = "table", alias = "tables", value_name = "TABLE")]
+    pub tables: Vec<String>,
+
+    /// Emit DROP TABLE statements for tables only present in target (off by default)
+    #[arg(long = "include-drops")]
+    pub include_drops: bool,
+
+    /// Include generated migration DDL script in output
+    #[arg(long)]
+    pub ddl: bool,
+
+    /// Also list identical tables in table and markdown output
+    #[arg(long = "show-identical")]
+    pub show_identical: bool,
+
+    /// Exit with code 4 when differences or drift are detected (0 when clean)
+    #[arg(long = "fail-on-drift")]
+    pub fail_on_drift: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct DiffDataArgs {
+    /// Source connection name or numeric ID
+    #[arg(
+        long,
+        alias = "source-connection",
+        alias = "from",
+        value_name = "CONN"
+    )]
+    pub source: String,
+
+    /// Target connection name or numeric ID
+    #[arg(long, alias = "target-connection", alias = "to", value_name = "CONN")]
+    pub target: String,
+
+    /// Source table name (supports `schema.table` shorthand)
+    #[arg(long, alias = "source-table", value_name = "TABLE")]
+    pub table: String,
+
+    /// Target table name (defaults to source table; supports `schema.table`)
+    #[arg(long = "target-table", value_name = "TABLE")]
+    pub target_table: Option<String>,
+
+    /// Source schema / database name
+    #[arg(long = "source-schema", value_name = "SCHEMA")]
+    pub source_schema: Option<String>,
+
+    /// Target schema / database name
+    #[arg(long = "target-schema", value_name = "SCHEMA")]
+    pub target_schema: Option<String>,
+
+    /// Explicit key columns (repeatable or comma-separated; defaults to primary key)
+    #[arg(
+        long = "key",
+        alias = "key-column",
+        alias = "key-columns",
+        value_name = "COL"
+    )]
+    pub key_columns: Vec<String>,
+
+    /// Include DELETE statements for target-only rows in sync script (off by default)
+    #[arg(long = "include-deletes")]
+    pub include_deletes: bool,
+
+    /// Maximum rows to compare per side
+    #[arg(long = "max-rows", value_name = "N")]
+    pub max_rows: Option<usize>,
+
+    /// Include generated sync SQL script in output
+    #[arg(long, alias = "ddl")]
+    pub script: bool,
+
+    /// Exit with code 4 when differences or drift are detected (0 when clean)
+    #[arg(long = "fail-on-drift")]
+    pub fail_on_drift: bool,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum SnapshotCommand {
+    /// Capture a deduplicated schema snapshot
+    Capture(SnapshotCaptureArgs),
+
+    /// List saved schema snapshots for a connection
+    #[command(alias = "list")]
+    Ls(SnapshotLsArgs),
+
+    /// Check schema drift from a baseline snapshot to live schema or a target snapshot
+    Drift(SnapshotDriftArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct SnapshotCaptureArgs {
+    /// Connection name or numeric ID (optional if --connection is given)
+    pub conn: Option<String>,
+
+    /// Connection name or numeric ID
+    #[arg(long = "connection", alias = "conn", value_name = "CONN")]
+    pub connection: Option<String>,
+
+    /// Target schema / namespace (defaults to connection default)
+    #[arg(long, value_name = "SCHEMA")]
+    pub schema: Option<String>,
+
+    /// Optional snapshot label (e.g. release tag or Git SHA)
+    #[arg(long, value_name = "LABEL")]
+    pub label: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct SnapshotLsArgs {
+    /// Connection name or numeric ID (optional if --connection is given)
+    pub conn: Option<String>,
+
+    /// Connection name or numeric ID
+    #[arg(long = "connection", alias = "conn", value_name = "CONN")]
+    pub connection: Option<String>,
+
+    /// Target schema / namespace filter
+    #[arg(long, value_name = "SCHEMA")]
+    pub schema: Option<String>,
+
+    /// Maximum number of snapshots to list (max 200)
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct SnapshotDriftArgs {
+    /// Baseline snapshot ID (optional when --connection is used to check latest snapshot)
+    pub id: Option<String>,
+
+    /// Connection name or numeric ID (resolves latest snapshot as baseline)
+    #[arg(long = "connection", alias = "conn", value_name = "CONN")]
+    pub connection: Option<String>,
+
+    /// Optional schema filter when resolving latest snapshot by --connection
+    #[arg(long, value_name = "SCHEMA")]
+    pub schema: Option<String>,
+
+    /// Compare against a target snapshot ID instead of live schema
+    #[arg(long = "target-snapshot", alias = "target", value_name = "ID")]
+    pub target_snapshot: Option<String>,
+
+    /// Also list identical tables in table and markdown output
+    #[arg(long = "show-identical")]
+    pub show_identical: bool,
+
+    /// Exit with code 4 when differences or drift are detected (0 when clean)
+    #[arg(long = "fail-on-drift")]
+    pub fail_on_drift: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ShellArg {
+    Bash,
+    Zsh,
+    Fish,
+    #[value(alias = "pwsh")]
+    Powershell,
+}
+
+impl ShellArg {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bash => "bash",
+            Self::Zsh => "zsh",
+            Self::Fish => "fish",
+            Self::Powershell => "powershell",
+        }
+    }
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct CompletionsArgs {
+    /// Target shell: bash | zsh | fish | powershell
+    #[arg(value_enum)]
+    pub shell: ShellArg,
 }

@@ -14,6 +14,7 @@ pub enum OutputFormat {
     Json,
     Ndjson,
     Csv,
+    Markdown,
 }
 
 impl OutputFormat {
@@ -23,6 +24,7 @@ impl OutputFormat {
             "json" => Ok(Self::Json),
             "ndjson" => Ok(Self::Ndjson),
             "csv" => Ok(Self::Csv),
+            "markdown" | "md" => Ok(Self::Markdown),
             other => Err(CliError::usage(
                 "INVALID_FORMAT",
                 i18n::format_invalid_output_format(other),
@@ -36,7 +38,14 @@ impl OutputFormat {
             Self::Json => "json",
             Self::Ndjson => "ndjson",
             Self::Csv => "csv",
+            Self::Markdown => "markdown",
         }
+    }
+
+    /// Returns `true` for human-facing formats (`table`, `markdown`) whose headings and labels
+    /// follow the active CLI locale, as opposed to machine formats (`json`, `ndjson`, `csv`).
+    pub const fn is_human(self) -> bool {
+        matches!(self, Self::Table | Self::Markdown)
     }
 }
 
@@ -686,4 +695,222 @@ impl ObjectSearchResponseDto {
             .or(self.objects)
             .unwrap_or_default()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Schema Diff, Data Diff, Schema Snapshot & SQL Format DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffSummaryDto {
+    #[serde(default)]
+    pub only_in_source: usize,
+    #[serde(default)]
+    pub only_in_target: usize,
+    #[serde(default)]
+    pub different: usize,
+    #[serde(default)]
+    pub identical: usize,
+}
+
+impl DiffSummaryDto {
+    pub const fn total_changes(&self) -> usize {
+        self.only_in_source + self.only_in_target + self.different
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableDiffItemDto {
+    pub table_name: String,
+    /// `ADDED`, `REMOVED`, `MODIFIED`, or `IDENTICAL`
+    pub status: String,
+    #[serde(default)]
+    pub column_diffs: Vec<String>,
+    #[serde(default)]
+    pub index_diffs: Vec<String>,
+    #[serde(default)]
+    pub ddl_statements: Vec<String>,
+}
+
+impl TableDiffItemDto {
+    pub fn is_identical(&self) -> bool {
+        self.status.eq_ignore_ascii_case("IDENTICAL")
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaDiffResponseDto {
+    #[serde(default)]
+    pub added_tables: usize,
+    #[serde(default)]
+    pub removed_tables: usize,
+    #[serde(default)]
+    pub modified_tables: usize,
+    #[serde(default)]
+    pub identical_tables: usize,
+    #[serde(default)]
+    pub items: Vec<TableDiffItemDto>,
+    #[serde(default)]
+    pub migration_script: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+impl SchemaDiffResponseDto {
+    pub fn total_changes(&self) -> usize {
+        let count_sum = self.added_tables + self.removed_tables + self.modified_tables;
+        if count_sum > 0 {
+            count_sum
+        } else {
+            self.items.iter().filter(|i| !i.is_identical()).count()
+        }
+    }
+
+    pub fn has_drift(&self) -> bool {
+        self.total_changes() > 0
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataDiffEndpointDto {
+    #[serde(default)]
+    pub connection_id: Option<i64>,
+    #[serde(default)]
+    pub connection_name: Option<String>,
+    #[serde(default)]
+    pub db_type: Option<String>,
+    #[serde(default)]
+    pub schema_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataDiffRowDto {
+    #[serde(default)]
+    pub key: Vec<Value>,
+    #[serde(default)]
+    pub columns: Vec<String>,
+    /// `ONLY_IN_SOURCE`, `ONLY_IN_TARGET`, or `DIFFERENT`
+    #[serde(default)]
+    pub change: String,
+    #[serde(default)]
+    pub source_values: Vec<Value>,
+    #[serde(default)]
+    pub target_values: Vec<Value>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataDiffResponseDto {
+    #[serde(default)]
+    pub source: Option<DataDiffEndpointDto>,
+    #[serde(default)]
+    pub target: Option<DataDiffEndpointDto>,
+    #[serde(default)]
+    pub source_table: String,
+    #[serde(default)]
+    pub target_table: String,
+    #[serde(default)]
+    pub key_columns: Vec<String>,
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub summary: DiffSummaryDto,
+    #[serde(default)]
+    pub rows: Vec<DataDiffRowDto>,
+    #[serde(default)]
+    pub script: Vec<String>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+impl DataDiffResponseDto {
+    pub fn total_changes(&self) -> usize {
+        let count_sum = self.summary.total_changes();
+        if count_sum > 0 {
+            count_sum
+        } else {
+            self.rows.len()
+        }
+    }
+
+    pub fn has_drift(&self) -> bool {
+        self.total_changes() > 0
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaSnapshotSummaryDto {
+    pub id: i64,
+    pub connection_id: i64,
+    #[serde(default)]
+    pub schema_name: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub table_count: i64,
+    #[serde(default)]
+    pub checksum: String,
+    #[serde(default)]
+    pub captured_by: String,
+    #[serde(default)]
+    pub captured_at: String,
+    #[serde(default)]
+    pub last_seen_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaSnapshotCaptureResponseDto {
+    pub snapshot: SchemaSnapshotSummaryDto,
+    #[serde(default)]
+    pub changed: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaSnapshotDriftResponseDto {
+    pub baseline: SchemaSnapshotSummaryDto,
+    #[serde(default)]
+    pub target: Option<SchemaSnapshotSummaryDto>,
+    #[serde(default)]
+    pub target_label: String,
+    #[serde(default)]
+    pub summary: DiffSummaryDto,
+    #[serde(default)]
+    pub tables: Vec<TableDiffItemDto>,
+    #[serde(default)]
+    pub audit_events: Vec<Value>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+impl SchemaSnapshotDriftResponseDto {
+    pub fn total_changes(&self) -> usize {
+        let count_sum = self.summary.total_changes();
+        if count_sum > 0 {
+            count_sum
+        } else {
+            self.tables.iter().filter(|i| !i.is_identical()).count()
+        }
+    }
+
+    pub fn has_drift(&self) -> bool {
+        self.total_changes() > 0
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlFormatResponseDto {
+    pub sql: String,
 }

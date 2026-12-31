@@ -96,7 +96,7 @@ pub async fn handle_meta_namespaces(ctx: &CommandContext, conn_ref: &str) -> Cli
     let current = meta.current_schema.as_deref();
 
     let locale = ctx.locale();
-    let headers = if ctx.format == OutputFormat::Table {
+    let headers = if ctx.format.is_human() {
         vec![
             CliMsg::ColNamespace.get(locale).to_string(),
             CliMsg::ColCurrent.get(locale).to_string(),
@@ -201,7 +201,7 @@ pub async fn handle_meta_objects(
     }
 
     let locale = ctx.locale();
-    let headers = if ctx.format == OutputFormat::Table {
+    let headers = if ctx.format.is_human() {
         vec![
             CliMsg::ColSchema.get(locale).to_string(),
             CliMsg::ColName.get(locale).to_string(),
@@ -274,7 +274,7 @@ pub async fn handle_meta_describe(
     }
 
     let locale = ctx.locale();
-    let headers = if ctx.format == OutputFormat::Table {
+    let headers = if ctx.format.is_human() {
         vec![
             CliMsg::ColColumn.get(locale).to_string(),
             CliMsg::ColType.get(locale).to_string(),
@@ -362,6 +362,8 @@ pub async fn handle_meta_ddl(
             "{}",
             serde_json::to_string_pretty(&ddl).unwrap_or_else(|_| "{}".to_string())
         );
+    } else if ctx.format == OutputFormat::Markdown {
+        println!("```sql\n{}\n```", ddl.ddl.trim_end());
     } else {
         println!("{}", ddl.ddl.trim_end());
     }
@@ -393,7 +395,7 @@ pub async fn handle_meta_search(
     let items = resp.into_items();
 
     let locale = ctx.locale();
-    let headers = if ctx.format == OutputFormat::Table {
+    let headers = if ctx.format.is_human() {
         vec![
             CliMsg::ColSchema.get(locale).to_string(),
             CliMsg::ColObject.get(locale).to_string(),

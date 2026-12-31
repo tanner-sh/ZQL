@@ -23,10 +23,13 @@ use crate::commands::auth::{
     handle_login, handle_logout, handle_profile_ls, handle_profile_rm, handle_profile_set,
     handle_profile_use,
 };
+use crate::commands::completions::handle_completions;
 use crate::commands::conn::{handle_conn_info, handle_conn_ls, handle_conn_test};
+use crate::commands::diff::handle_diff_command;
 use crate::commands::export::handle_export;
 use crate::commands::meta::handle_meta_command;
-use crate::commands::sql::handle_sql_command;
+use crate::commands::snapshot::handle_snapshot_command;
+use crate::commands::sql::handle_sql_command_with_format;
 use crate::commands::status::handle_status;
 use crate::config::instance::{TargetOptions, resolve_instance};
 use crate::config::profiles::resolve_profiles_path_with;
@@ -133,6 +136,9 @@ async fn dispatch_cli(
                 ProfileCommand::Set(args) => handle_profile_set(args, &profiles_path, cli.quiet),
             };
         }
+        Some(Command::Completions(args)) => {
+            return handle_completions(args.shell, locale);
+        }
         None if !(is_stdin_tty && is_stdout_tty) => {
             let mut cmd = localized_command(locale);
             let _ = cmd.print_help();
@@ -143,11 +149,15 @@ async fn dispatch_cli(
     }
 
     let is_export = matches!(cli.command, Some(Command::Export(_)));
-    let format = if is_export {
-        resolve_output_format(None, is_stdout_tty)
+    let explicit_format = if is_export {
+        None
     } else {
-        resolve_cli_format(cli.format.as_deref(), is_stdout_tty)?
+        match cli.format.as_deref() {
+            Some(r) => Some(OutputFormat::parse(r)?),
+            None => None,
+        }
     };
+    let format = resolve_output_format(explicit_format, is_stdout_tty);
 
     let target_opts = TargetOptions {
         profile: cli.profile.clone(),
@@ -172,12 +182,21 @@ async fn dispatch_cli(
             ConnCommand::Info { conn } => handle_conn_info(&ctx, conn).await,
             ConnCommand::Test { conn } => handle_conn_test(&ctx, conn).await,
         },
-        Some(Command::Sql { action }) => handle_sql_command(&ctx, action).await,
+        Some(Command::Sql { action }) => {
+            handle_sql_command_with_format(&ctx, action, explicit_format).await
+        }
         Some(Command::Meta { action }) => handle_meta_command(&ctx, action).await,
         Some(Command::Export(args)) => handle_export(&ctx, args, cli.format.as_deref()).await,
+        Some(Command::Diff { action }) => handle_diff_command(&ctx, action).await,
+        Some(Command::Snapshot { action }) => handle_snapshot_command(&ctx, action).await,
         Some(Command::Api(args)) => handle_api(&ctx, args).await,
         // Handled above before target resolution; kept exhaustive without `unreachable!()`.
-        Some(Command::Login(_) | Command::Logout | Command::Profile { .. }) => Ok(()),
+        Some(
+            Command::Login(_)
+            | Command::Logout
+            | Command::Profile { .. }
+            | Command::Completions(_),
+        ) => Ok(()),
     }
 }
 
