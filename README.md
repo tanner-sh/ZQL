@@ -135,7 +135,7 @@ ZQL 面向需要高频查阅结构、编写 SQL、安全修改数据与执行库
 
 - **结构与数据对比**：保存结构快照追踪 Schema 漂移；按主键对比跨库数据差异并生成变更脚本。
 - **在线与离线迁移**：支持跨数据库类型在线直迁，也可打包为 `.zqlpkg` 离线传输包跨网络导入，提供行数或完整内容哈希等多级校验。
-- **备份与日常运维**：内置 SSH 隧道、连接池监控、活跃/阻塞会话排查与定时查询导出；备份支持本地目录、SFTP、FTP/FTPS、SMB 2/3 与 NFSv3。
+- **备份与日常运维**：内置 SSH 隧道、「运行诊断（Diagnostics）」工作区（整合活跃/阻塞会话、服务器信息与连接池实时监控，支持全局单池上限调整、过期空闲清理及带生产确认的安全回收）与定时查询导出；备份支持本地目录、SFTP、FTP/FTPS、SMB 2/3 与 NFSv3。
 
 ---
 
@@ -167,17 +167,27 @@ flowchart LR
 - **开箱即用，一键配置**：进入 **「系统设置 → MCP Server」**，自动检测本机已安装的 **Cursor、Claude Code、Claude Desktop、Codex CLI、Windsurf、VS Code / Copilot、Gemini CLI、Antigravity、DeepSeek Harness** 等客户端并一键安全写入配置（自动备份原有文件，不覆盖其他 MCP 服务）。
 - **最小权限隔离**：提供 20 个标准数据库工具（元数据检索、查询、执行计划、导出与受控写入），可按 Agent 精细限定可访问连接、只读/写权限、行数上限与并发配额，并全程写入审计日志。
 
-### 终端命令行 `zql`
+### 终端命令行 `zql` 与独立 Web 控制台 `zql-web`
 
-macOS 安装包已内置 `zql` 命令行工具，可在菜单栏点击 **「ZQL → 安装 zql CLI」** 一键链接到系统路径。桌面端运行时 `zql` 会自动发现本机实例，无需重复登录：
+macOS 安装包已内置 `zql` 命令行工具，可在菜单栏点击 **「ZQL → 安装 zql CLI」** 一键链接到系统路径。桌面端运行时 `zql` 会自动发现本机实例，无需重复登录；支持 `table` / `json` / `ndjson` / `csv` / `markdown`（适合直接贴入 CI/PR 评论）5 种输出格式，提供结构/数据漂移门禁与 SQL 格式化校验（检测到差异时返回退出码 `4`，一致返回 `0`）以及主流 Shell 自动补全：
 
 ```sh
 # 检查本机桌面服务与可用连接
 zql status
 zql conn ls
 
-# 在终端直接执行查询（支持 table / json / ndjson / csv 输出）
+# 在终端直接执行查询（支持 table / json / ndjson / csv / markdown 输出）
 zql --format table sql query demo -c "SELECT 'ZQL' AS app, sqlite_version() AS version;"
+
+# CI/CD 结构与数据漂移门禁、快照比对与 SQL 格式只读校验（有差异返回退出码 4）
+zql --format markdown diff schema --source dev --target prod --ddl --fail-on-drift
+zql --format markdown diff data --source dev --target staging --table users --fail-on-drift
+zql snapshot capture prod --label v1.0.0
+zql --format markdown snapshot drift --connection prod --fail-on-drift
+zql sql fmt -f migrations/001.sql --dialect postgresql --check
+
+# 生成并启用 Shell 自动补全（支持 bash / zsh / fish / powershell）
+eval "$(zql completions zsh)"
 
 # 进入交互式 SQL / 元数据终端
 zql repl
@@ -190,6 +200,8 @@ zql repl
 │ ZQL │ 3.49.1  │
 └─────┴─────────┘
 ```
+
+> 如需在无桌面环境下提供浏览器访问，可启动独立 `zql-web` 服务端，其内置三语 Web 控制台完整支持全部 **11 种数据库方言**（含 OceanBase MySQL / Oracle 模式与达梦 DM8），详见 [开发、打包与高级配置指南](docs/development.md)。
 
 ---
 

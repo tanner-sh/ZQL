@@ -6,7 +6,7 @@
 
 ## 架构契约与决策记录
 
-- [架构与跨 Crate 契约](architecture.md)：12-crate 精确依赖图、安全门禁与[多语言核心与并发作用域](architecture.md#25-多语言核心与并发作用域)、存储/审计哈希链与三语偏好协议、[驱动组件准备与导入](architecture.md#411-agent-组件准备与导入)、外置 Agent 语种透传、[存储实现矩阵与 SMB/NFS 配置](architecture.md#43-备份存储适配器矩阵)、MCP 20 工具、HTTP 请求级 Locale 中间件、嵌入式 Web 控制台与 UI 状态热切换边界。
+- [架构与跨 Crate 契约](architecture.md)：12-crate 精确依赖图、安全门禁与[多语言核心与并发作用域](architecture.md#25-多语言核心与并发作用域)、存储/审计哈希链与三语偏好协议、[驱动组件准备与导入](architecture.md#411-agent-组件准备与导入)、外置 Agent 语种透传、[存储实现矩阵与 SMB/NFS 配置](architecture.md#43-备份存储适配器矩阵)、MCP 20 工具、CLI 13 顶层子命令与漂移门禁、HTTP 请求级 Locale 中间件、11 方言嵌入式 Web 控制台及「运行诊断」连接池监控与 UI 状态热切换边界。
 - [ADR-0001：纯 Rust + GPUI 产品架构与零外部原生依赖约束](adr/0001-pure-rust-gpui-rewrite.md)：ZQL 的技术边界、工具链约定与内置能力范围。
 - [ADR-0002：桌面进程内直调与本地回环 HTTP / MCP 双入口](adr/0002-in-process-ui-and-loopback-mcp.md)：桌面 UI 直调 `AppServices`、回环 `127.0.0.1:15173` 服务 `zql` CLI 与 Streamable HTTP `/mcp` 的运行模型与鉴权边界。
 - [ADR-0003：统一安全门禁 `ExecutionGuard` 与 11 方言抽象边界](adr/0003-execution-guard-and-dialect-boundary.md)：全入口只读/生产/无 `WHERE` 拦截、行级乐观并发校验与 `DatabaseDialect` 隔离原则。

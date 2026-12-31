@@ -17,12 +17,12 @@
 | `zql-dialects` | `zql-core` | `DatabaseDialect`、`SchemaObjectSql`、`DialectRegistry`、11 种方言 + `DefaultDialect`、SQL 拆分/分类/格式化、`:param` 绑定、结果下推改写、跨方言类型映射 |
 | `zql-engine` | `zql-core`, `zql-store`, `zql-dialects` | `EngineHub`、数据库驱动工厂（`open_session`）、连接池、`russh` SSH 隧道、`moka` 元数据缓存，以及 SQL、事务、数据编辑、导入、表设计、可编程对象、会话服务（含外置 Agent `params.locale`/`ZQL_LANG` 与 SQLite 专用线程语种透传） |
 | `zql-ops` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine` | `AppServices`、`OpsHub`、`BackgroundCoordinator`（RAII 守卫）、`timezone`（基于 `jiff` 系统/平台时区库，取代静态 `chrono-tz`）、零 `unsafe` `ScopedLocaleFuture`/`with_locale_async`、备份存储适配器、备份/恢复、流式 SQL 文件执行、定时查询、结构/数据对比、快照、检索、传输、`.zqlpkg` 迁移引擎 |
-| `zql-server` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ops` | `ZqlServer`、`ZqlServerConfig`、请求级 `locale_middleware`、`/api/*` REST 路由、`/mcp` Streamable HTTP（20 工具）、独立 `zql-web` 入口、嵌入式三语 Web 控制台、会话/PAT/MCP 鉴权、`cli-endpoint.json` 生命周期管理 |
-| `zql-cli` | `zql-core` | 独立 `zql` 可执行程序：10 个顶层子命令、全局 `--lang` / `ZQL_LANG` 与 `X-Zql-Lang` 联动、交互式 REPL、Profile 配置与 HTTP 客户端 |
+| `zql-server` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ops` | `ZqlServer`、`ZqlServerConfig`、请求级 `locale_middleware`、`/api/*` REST 路由、`/mcp` Streamable HTTP（20 工具）、独立 `zql-web` 入口、嵌入式三语 Web 控制台（11 方言完整支持）、会话/PAT/MCP 鉴权、`cli-endpoint.json` 生命周期管理 |
+| `zql-cli` | `zql-core` | 独立 `zql` 可执行程序：13 个顶层子命令（含 `diff` / `snapshot` / `completions` 与 `sql fmt`）、全局 `--format`（含 `markdown`）、`ExitCode::DiffDetected (4)` 门禁、`--lang` / `ZQL_LANG` 与 `X-Zql-Lang` 联动、交互式 REPL、Profile 配置与 HTTP 客户端 |
 | `zql-ui-shell` | `zql-core`, `zql-store` | `ThemeTokens`、尺寸常量、纯 Rust 11 方言增量 SQL 高亮器（`ZqlSqlHighlighter` / `configure_sql_editor` / `SqlHighlightHandle`）、`AppState`（含 `locale()` / `set_language_preference()` 与 `sys-locale` 系统语种探测）、`WorkbenchEvent`（含 `LanguageChanged`）、`DockBadgeTone`、顶栏、资源管理器、文档标签栏、状态栏、命令面板、对象检索与通用弹窗 |
 | `zql-ui-sql` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ui-shell` | `SqlWorkspaceView`、`SqlEditorView`、`ResultGridView`、`ExplainInsightsView`、`CommandConsoleView` 及历史/片段/文件抽屉 |
 | `zql-ui-table` | `zql-core`, `zql-engine`, `zql-ui-shell` | `TableWorkspaceView`、`EditableTableView`、`TableQueryBuilderDrawer`、`ObjectDetailView`、`TableDefinitionEditorView`、`SchemaObjectView`、`RoutineInvokeModal` |
-| `zql-ui-mgmt` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ops`, `zql-ui-shell` | `ManagementDrawerView`（4 大分组、17 个管理分区定义、系统设置语言与 SQL 格式化实时预览）与 `AccessTokenModal` |
+| `zql-ui-mgmt` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ops`, `zql-ui-shell` | `ManagementDrawerView`、`WorkspaceToolView`（含「运行诊断」`Sessions` / `ServerInfo` / `Pool` 连接池实时监控面板 `PoolOverviewPanelView`）、系统设置（含语言与 SQL 格式化实时预览）与 `AccessTokenModal` |
 | `zql-app` | 除 `zql-cli`、`zql-dialects` 外全部内部 Crate（`zql-server` 关闭 `web-cli` 默认特性） | 桌面入口：安装 `rustls::crypto::ring` 提供者、单实例锁、启动嵌入式 `ZqlServer`、30 秒 Cron 调度、`RootWorkbenchView` 组合、原生菜单/托盘热刷新、`FontFallbacks` 与退出保护 |
 
 **依赖边界硬约束**：
@@ -203,16 +203,22 @@
   - **连接管理（4）**：`db_test_connection`、`db_create_connection`、`db_update_connection`、`db_delete_connection`（要求开启 `allowConnectionManagement`）
 
 - `db_export_query` 在结果及输出 Schema 中声明 `truncated` 与 `rowLimit`。行数限制按引擎实际值返回，缺失时显式返回 `null`。
+- `db_update_connection` 的输入 Schema 声明可选 `clearPassword`（boolean，显式清空已保存密码，修改 `jdbcUrl`/`username`/`dbType`/`ssh` 时同样满足凭据重填门禁）与 `ssh`（object，完整声明 `SshTunnelConfig` 全部 10 个子字段、6 个必填字段及 `authMode` 枚举 `["PASSWORD", "PRIVATE_KEY"]`；省略或传 `null` 保留既有 SSH 配置与凭据，`enabled = false` 关闭隧道并清空已存 SSH 凭据），保持 `required: ["connectionId"]` 与既有输出显式 `null` 契约不变。
+- `db_execute_script` 与后台脚本提交（`POST /api/sql-file-executions/scripts`、`BackgroundScriptSpec`）均支持可选 `schemaName`（自动裁剪空白，未传返回显式 `null`）；`run_script` 在专用会话 `open_dedicated` + `ensure_current` 之后、`begin_transaction` 之前以可取消方式调用 `session.activate_namespace`，切换失败立即终止任务（`FAILED`、`statementDone = 0`），同时保持 `SCRIPT`/`BATCH` 遇错必停与 `ExecutionGuard`（只读 / `prod` / 无 `WHERE`）全入口门禁。
 
 ### 5.4 `zql` CLI、`zql-web` 与 REST 契约
 - `sql query --page` 与单条 `sql exec --page` 使用只读分页入口。页码从 0 开始，由服务端先将页大小限定到 1–10000（默认 200），再计算偏移。显式 HTTP `offset` 仍优先。
 - `sql script submit --wait` 和 `sql script status --wait` 对 `PARTIAL_SUCCESS`、`FAILED` 和 `CANCELLED` 返回退出码 1，并保留任务明细。
 - 计划执行和重试请求分别传 `sourceProductionConfirmation` 和 `targetProductionConfirmation`。直迁请求的 `options` 使用 `sourceProductionConfirmation` 和原有的 `productionConfirmation`（目标）。
-- `zql-server` 提供 `/api/system/info`、`/api/system/drivers`、`/api/system/drivers/import`、`/api/system/drivers/jre/import`、`/api/auth/*`、`/api/tokens*`、`/api/connections*`、`/api/sql/*`、`/api/sql-file-executions/*`、`/api/metadata/*`、`/api/data/table/export` 等 REST 端点。
+- `zql-server` 提供 `/api/system/info`、`/api/system/drivers`、`/api/system/drivers/import`、`/api/system/drivers/jre/import`、`/api/auth/*`、`/api/tokens*`、`/api/connections*`、`/api/sql/*`（含 `/api/sql/format`）、`/api/sql-file-executions/*`（含 `/api/sql-file-executions/scripts` 可选 `schemaName`）、`/api/metadata/*`、`/api/schema-diff*`、`/api/schema-snapshots*`、`/api/data/table/export` 等 REST 端点。
 - `/api/system/info` 的 `driverRuntime` 只返回 JDBC 代理就绪状态、JDBC JAR 数和外部代理数。每个 `EngineHub` 对相同目录和配置复用摘要 5 秒，并发请求共用一次探测。进程内组件安装或导入成功后，下次请求立即重新探测。手动修改目录中的文件可能在下一次过期刷新后才反映到摘要。驱动详情接口和实际连接仍实时检查。
-- `zql` CLI（`crates/zql-cli/src/cli.rs`）提供 10 个顶层子命令：`repl`、`status`、`login`、`logout`、`profile`、`conn`、`sql`、`meta`、`export`、`api`。当显式传入 `--server` / `ZQL_SERVER` 时，仅可搭配 `ZQL_TOKEN`，**绝不继承命名 Profile 的保存凭据**。
+- `zql` CLI（`crates/zql-cli/src/cli.rs`）提供 **13 个顶层子命令**：`repl`、`status`、`login`、`logout`、`profile`、`conn`、`sql`、`meta`、`export`、`diff`、`snapshot`、`completions`、`api`。当显式传入 `--server` / `ZQL_SERVER` 时，仅可搭配 `ZQL_TOKEN`，**绝不继承命名 Profile 的保存凭据**。
+- **CI/CD 漂移门禁、格式化校验、Markdown 输出与 Shell 补全**：
+  - `diff schema`（`POST /api/schema-diff`）、`diff data`（`POST /api/schema-diff/data`）与 `snapshot capture|ls|drift`（`/api/schema-snapshots*`）支持 `--fail-on-drift` 门禁；`sql fmt`（别名 `format`，`POST /api/sql/format`）支持 `--check` 规范化只读校验（输出行级 diff 且不改写源文件）。检测到结构/数据漂移或格式不一致时返回 `ExitCode::DiffDetected`（退出码 **`4`**），一致返回 `0`（其余稳定退出码：`1` 执行失败、`2` 用法错误、`3` 鉴权错误、`5` 不可达、`6` 版本不兼容、`130` 中断）。
+  - 全局 `--format` 支持 `table | json | ndjson | csv | markdown`（含 `md` 别名），`markdown` 面向 CI/PR 评论输出 GFM 摘要表与可选 SQL / diff 代码块。
+  - `completions <bash|zsh|fish|powershell>`（含 `pwsh` 别名）离线基于 `clap` 元数据生成补全脚本，无需连接服务端。
 - **`zql` CLI 多语言与请求头联动**：支持全局 `--lang <LANG>` 与环境变量 `ZQL_LANG`（解析优先级：`--lang` → `ZQL_LANG` → `sys-locale` 探测，非中/英文兜底 `en`；无效显式值返回 `[INVALID_LOCALE]` 与退出码 `2`）。`--help`、交互式表格表头、REPL 帮助与二次确认引导随语种切换，子命令、flag、退出码、`[ERROR_CODE]` 与 JSON/NDJSON/CSV 键名保持英文机器契约不变；`ApiClient`（`crates/zql-cli/src/client.rs`）在全部探测、业务与取消请求中自动附带 `X-Zql-Lang` 与 `Accept-Language` 请求头。
-- **独立 Web 服务端 `zql-web`**：位于 `crates/zql-server/src/bin/zql-web.rs`，支持全局 `--lang <LANG>` 与 `ZQL_LANG`（兜底 `en`），动态三语化 `--help` 与启动报错，并通过 `ZqlServerOptions.default_locale` 注入 Web 模式默认语种。
+- **独立 Web 服务端 `zql-web`**：位于 `crates/zql-server/src/bin/zql-web.rs`，支持全局 `--lang <LANG>` 与 `ZQL_LANG`（兜底 `en`），动态三语化 `--help` 与启动报错，并通过 `ZqlServerOptions.default_locale` 注入 Web 模式默认语种；嵌入式 Web 控制台完整支持全部 11 种数据库方言。
 
 ### 5.5 HTTP 请求级 Locale 中间件与嵌入式 Web 工作台
 - **请求级 Locale 中间件（`crates/zql-server/src/i18n/mod.rs`）**：`locale_middleware` 复用零 `unsafe` 的 `zql_ops::i18n::with_locale_async` / `ScopedLocaleFuture`，挂载于全部 `/api/*`、`/mcp` 与静态回退路由（CORS `allow_headers` 放行 `X-Zql-Lang` 与 `Accept-Language`）。单次请求按严格优先级解析语种：
@@ -220,7 +226,7 @@
   2. `Accept-Language` 请求头（经 `Locale::from_accept_language` 解析 `q=` 权重；含显式非中/英文标签且无匹配时兜底 `en`，通配 `*` 走模式默认）；
   3. 模式默认：`ServerMode::Desktop` 取 `default_override` 或进程默认 `zql_core::i18n::default_locale()`；`ServerMode::Web` 取 `ZqlServerOptions.default_locale` → `ZQL_LANG` → 兜底 `en`。
   路由内派生的 `tokio::spawn`、`spawn_blocking` 与 SSE 超时回调均显式捕获并透传当前请求 `Locale`，确保并发请求跨 `.await` 零串扰。
-- **嵌入式 Web 控制台（`crates/zql-server/src/web_ui/index.html`）**：采用零构建原生 HTML/CSS/Vanilla JS 内置三语词典（`zh-CN` / `zh-TW` / `en`），在顶栏（`#langSelect`）与登录页（`#loginLangSelect`）同步提供「跟随系统 / 简体中文 / 繁體中文 / English」下拉选择，持久化至 `localStorage`（默认匹配 `navigator.languages`，非中/英文兜底 `en`）；切换后即时刷新 `<html lang>`、页面标题、登录与全部管理标签页，并在 `api()` 封装中自动附带 `X-Zql-Lang` 请求头。配色、圆角、无边框 `10px` 软卡、中性灰静态导航、次要按钮与控件高度全面对齐桌面端 `ThemeTokens`；主题（`#themeSelect`：跟随系统 / 浅色 / 深色）持久化至 `localStorage` 的 `zql_theme`，默认跟随系统；生产确认输入框仅在选中 `PROD` 连接时显示，切换连接即清空，最终校验始终由服务端 `ExecutionGuard` 完成。
+- **嵌入式 Web 控制台（`crates/zql-server/src/web_ui/index.html`）**：采用零构建原生 HTML/CSS/Vanilla JS 内置三语词典（`zh-CN` / `zh-TW` / `en`），在顶栏（`#langSelect`）与登录页（`#loginLangSelect`）同步提供「跟随系统 / 简体中文 / 繁體中文 / English」下拉选择，持久化至 `localStorage`（默认匹配 `navigator.languages`，非中/英文兜底 `en`）；切换后即时刷新 `<html lang>`、页面标题、登录与全部管理标签页，并在 `api()` 封装中自动附带 `X-Zql-Lang` 请求头。连接类型选择（`#cType`）与连接列表/SQL 下拉完整覆盖全部 **11 种 `DbType` 方言**（含 `oceanbase-mysql`、`oceanbase-oracle` 与 `dm`，值与后端 `DbType` 序列化完全一致并三语联动展示标签）。配色、圆角、无边框 `10px` 软卡、中性灰静态导航、次要按钮与控件高度全面对齐桌面端 `ThemeTokens`；主题（`#themeSelect`：跟随系统 / 浅色 / 深色）持久化至 `localStorage` 的 `zql_theme`，默认跟随系统；生产确认输入框仅在选中 `PROD` 连接时显示，切换连接即清空，最终校验始终由服务端 `ExecutionGuard` 完成。
 
 ---
 
@@ -235,7 +241,7 @@
   - `AppState` 提供 `locale()`、`language_preference()`、`system_locale()` 与 `set_language_preference()`；切换语种时同步更新 `zql_core::i18n::set_default_locale` 与上游内置组件语种 `gpui_kit::component::set_locale(locale.code())`，更新非连接类标签标题并持久化 `preferences.json`，同时广播 `WorkbenchEvent::LanguageChanged(Locale)` 实现全局无重启热刷新（驱动所有输入占位符、下拉选项、编辑器诊断/补全、表格委托与资源树缓存失效）。
   - 宽屏停靠徽标通过 `DockBadgeTone`（`Default`/`Running`/`Warning`/`Danger`）与 `set_header_dock_with_tone` 表达语义色，彻底消除依赖中文子串推导状态的耦合。
   - 系统设置「通用 → 界面语言」（`crates/zql-ui-mgmt/src/settings_panels.rs`）采用 `gpui_kit::component::select::Select` + `styled_plain_select` 无边框下拉控件（提供「跟随系统（括号标出 OS 命中语种）/ 简体中文 / 繁體中文 / English」4 项），切换即时生效。
-- **7 类文档标签**：`Sql`、`CommandWindow`、`TableData`、`ObjectDetail`、`SchemaObject`、`Tool(WorkspaceToolKind)`（独立运维与数据工具工作区标签，如连接管理/备份/诊断/对比/导出迁移/数据检索/审计，不绑定单一数据库连接）、`Management`（原生系统设置标签，不绑定单一数据库连接），其中 `Sql` 标签各自维护独立的连接（`connection_id`）与 `execution_schema`，新建时继承侧栏连接与 Schema 并支持在标签内修改，与侧栏浏览上下文完全解耦。
+- **7 类文档标签**：`Sql`、`CommandWindow`、`TableData`、`ObjectDetail`、`SchemaObject`、`Tool(WorkspaceToolKind)`（独立运维与数据工具工作区标签，如连接管理/备份/运行诊断/对比/导出迁移/数据检索/审计，不绑定单一数据库连接；其中「运行诊断」`WorkspaceToolKind::Diagnostics` 包含 `Sessions`、`ServerInfo` 与 `Pool` 三个分段子页，`Pool` 挂载 `PoolOverviewPanelView` 连接池实时监控，不依赖活动连接即可通过命令面板 `mgmt.pool`、`ZQL_OPEN_MGMT=pool` 或 `ZQL_VISUAL_SCRIPT="mgmt:pool"` 直达，支持全局上限调整、过期空闲清理与带生产确认/事务门禁的安全回收，宽屏 `>=1200px` 将筛选与刷新停靠至 `HeaderDockView` 并隐藏行内工具栏）、`Management`（原生系统设置标签，不绑定单一数据库连接），其中 `Sql` 标签各自维护独立的连接（`connection_id`）与 `execution_schema`，新建时继承侧栏连接与 Schema 并支持在标签内修改，与侧栏浏览上下文完全解耦。
 - SQL 补全通过 `zql-dialects::SqlSplitter::completion_context` 读取光标所在语句和相对字节偏移，屏蔽注释与字符串，允许引用光标后的表别名。`SqlEditorView` 按查询标签的执行 Schema 选择元数据。当侧栏目录被分页或过滤时，编辑器从引擎获取完整目录。切换 Schema 或元数据失效后，先前发出的目录和字段请求不能覆盖新结果。
 - `AppState::apply_set_catalog` 按连接递增目录版本。对象有替换时需通过该方法发布，即使对象总数未变。编辑器在共享状态通知时只比较本连接的方言、目录版本和完整性。输入、激活标签、分隔符变化和元数据失效仍有各自的更新入口。
 - 表数据右键菜单通过页版本和行标识读取当前暂存值。换页、提交确认或冲突重定位后旧目标失效。单格编辑的撤销记录保留该列先前的暂存状态，结构和批量操作仍按快照撤销，提交确认使用独立快照。
