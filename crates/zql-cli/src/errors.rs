@@ -1,6 +1,5 @@
 use serde_json::Value;
 use std::fmt;
-use zql_core::ZqlError;
 
 /// Standardized CLI process exit codes matching ZQL CLI contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,20 +81,5 @@ impl fmt::Display for CliError {
 }
 
 impl std::error::Error for CliError {}
-
-impl From<ZqlError> for CliError {
-    fn from(err: ZqlError) -> Self {
-        let exit_code = match err.status {
-            401 | 403 => ExitCode::AuthError,
-            400 => ExitCode::UsageError,
-            _ => ExitCode::ExecutionFailed,
-        };
-        let mut cli_err = CliError::new(exit_code, err.code.as_str(), err.message);
-        if let Some(details) = err.details {
-            cli_err.details = Some(details);
-        }
-        cli_err
-    }
-}
 
 pub type CliResult<T> = Result<T, CliError>;

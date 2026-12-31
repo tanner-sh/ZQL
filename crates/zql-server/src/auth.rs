@@ -16,7 +16,6 @@ use zql_store::{AppAccessTokenRecord, AppUserRecord, McpSettings, NewAuditEvent,
 
 use crate::i18n::auth::{
     AuthMsg, format_connection_access_denied, format_connection_admin_denied,
-    format_connection_missing_any_permission, format_connection_missing_permission,
     format_connection_operation_denied, format_pat_connection_denied,
 };
 use crate::security::{
@@ -156,21 +155,15 @@ impl SessionStore {
         }
     }
 
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.sessions.read().map(|g| g.len()).unwrap_or(0)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct McpSession {
     pub id: String,
-    pub agent_id: String,
-    pub created_at: DateTime<Utc>,
-    pub last_used_at: DateTime<Utc>,
 }
 
 struct McpSessionEntry {
@@ -211,22 +204,12 @@ impl McpSessionStore {
         sessions.retain(|_, session| agent.is_some_and(|id| id != session.agent_id));
     }
 
-    pub fn create(&self, agent_id: &str) -> McpSession {
-        self.create_with_ttl(agent_id, DEFAULT_MCP_SESSION_TTL_MINUTES)
-    }
-
     pub fn create_with_ttl(&self, agent_id: &str, ttl_minutes: i32) -> McpSession {
-        let now = Utc::now();
-        let now_ms = now.timestamp_millis();
+        let now_ms = Utc::now().timestamp_millis();
         let ttl_ms = i64::from(ttl_minutes.max(1)).saturating_mul(60_000);
         let id = Uuid::new_v4().to_string();
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let sess = McpSession {
-            id: id.clone(),
-            agent_id: agent_id.to_string(),
-            created_at: now,
-            last_used_at: now,
-        };
+        let sess = McpSession { id: id.clone() };
         if let Ok(mut guard) = self.sessions.write() {
             guard.retain(|_, s| {
                 now_ms.saturating_sub(s.last_used_ms.load(Ordering::Acquire)) <= ttl_ms
@@ -296,12 +279,9 @@ impl McpSessionStore {
         }
     }
 
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.sessions.read().map(|g| g.len()).unwrap_or(0)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     pub fn touch(&self, session_id: &str, agent_id: &str, ttl_minutes: i32) -> ZqlResult<()> {
@@ -913,52 +893,6 @@ impl AuthContext {
         Ok(())
     }
 
-    /// Require a specific `ConnectionPermission` on `connection_id` (plus PAT scope when applicable).
-    pub fn check_connection_permission(
-        &self,
-        store: &Store,
-        connection_id: i64,
-        required: ConnectionPermission,
-    ) -> ZqlResult<()> {
-        if let Some(perms) = self.evaluate_connection_permissions(store, connection_id)?
-            && !perms.contains(&required)
-        {
-            self.audit_conn_denied(
-                Some(store),
-                connection_id,
-                &format!("reason=missing_permission, required={required:?}"),
-            );
-            return Err(ZqlError::forbidden(
-                ErrorCode::ConnectionAccessDenied,
-                format_connection_missing_permission(connection_id, required),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Require at least one of the listed `ConnectionPermission`s on `connection_id`.
-    pub fn check_connection_permissions_any(
-        &self,
-        store: &Store,
-        connection_id: i64,
-        required: &[ConnectionPermission],
-    ) -> ZqlResult<()> {
-        if let Some(perms) = self.evaluate_connection_permissions(store, connection_id)?
-            && !required.iter().any(|p| perms.contains(p))
-        {
-            self.audit_conn_denied(
-                Some(store),
-                connection_id,
-                &format!("reason=missing_any_permission, required={required:?}"),
-            );
-            return Err(ZqlError::forbidden(
-                ErrorCode::ConnectionAccessDenied,
-                format_connection_missing_any_permission(connection_id),
-            ));
-        }
-        Ok(())
-    }
-
     /// Silent check: whether the caller has at least one effective RBAC permission on `connection_id`
     /// while also honoring PAT scope (does NOT emit audit logs).
     pub fn allows_connection_with_store(&self, store: &Store, connection_id: i64) -> bool {
@@ -975,17 +909,6 @@ impl AuthContext {
             .evaluate_connection_permissions(user.id, connection_id)
             .map(|perms| !perms.is_empty())
             .unwrap_or(false)
-    }
-
-    /// Silent check: whether the caller holds a specific `ConnectionPermission` on `connection_id`
-    /// while also honoring PAT scope (does NOT emit audit logs).
-    pub fn has_connection_permission(
-        &self,
-        store: &Store,
-        connection_id: i64,
-        required: ConnectionPermission,
-    ) -> bool {
-        self.has_permissions(store, connection_id, &[required])
     }
 }
 
@@ -1281,7 +1204,7 @@ mod cancellation_scope_tests {
     #[test]
     fn mcp_session_store_read_lock_touch_enforces_owner_and_ttl() {
         let store = McpSessionStore::default();
-        let sess = store.create("agent-1");
+        let sess = store.create_with_ttl("agent-1", DEFAULT_MCP_SESSION_TTL_MINUTES);
         assert!(store.touch(&sess.id, "agent-1", 5).is_ok());
 
         let wrong_owner = store.touch(&sess.id, "agent-2", 5).unwrap_err();

@@ -35,10 +35,6 @@ pub struct Cli {
     #[arg(short = 'q', long, global = true)]
     pub quiet: bool,
 
-    /// Disable ANSI color output
-    #[arg(long = "no-color", global = true)]
-    pub no_color: bool,
-
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -54,7 +50,6 @@ pub fn localized_command(locale: Locale) -> clap::Command {
         .mut_arg("lang", |a| a.help(CliMsg::ArgLangHelp.get(locale)))
         .mut_arg("timeout", |a| a.help(CliMsg::ArgTimeoutHelp.get(locale)))
         .mut_arg("quiet", |a| a.help(CliMsg::ArgQuietHelp.get(locale)))
-        .mut_arg("no_color", |a| a.help(CliMsg::ArgNoColorHelp.get(locale)))
         .mut_subcommand("repl", |c| c.about(CliMsg::CmdReplAbout.get(locale)))
         .mut_subcommand("status", |c| c.about(CliMsg::CmdStatusAbout.get(locale)))
         .mut_subcommand("login", |c| c.about(CliMsg::CmdLoginAbout.get(locale)))
@@ -505,10 +500,6 @@ pub struct SqlQueryArgs {
         value_name = "NAME"
     )]
     pub confirm_prod: Option<String>,
-
-    /// Explicitly confirm unscoped UPDATE/DELETE without WHERE
-    #[arg(long = "confirm-unscoped", alias = "allow-unbounded-write")]
-    pub confirm_unscoped: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -531,10 +522,6 @@ pub struct SqlExecArgs {
     /// Custom statement delimiter when executing a SQL script file
     #[arg(long, value_name = "DELIM")]
     pub delimiter: Option<String>,
-
-    /// Confirm synchronous execution of a large SQL script file
-    #[arg(long = "allow-large-script")]
-    pub allow_large_script: bool,
 
     /// Target schema / database
     #[arg(long, value_name = "SCHEMA")]
@@ -1289,17 +1276,6 @@ pub enum ShellArg {
     Fish,
     #[value(alias = "pwsh")]
     Powershell,
-}
-
-impl ShellArg {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Bash => "bash",
-            Self::Zsh => "zsh",
-            Self::Fish => "fish",
-            Self::Powershell => "powershell",
-        }
-    }
 }
 
 #[derive(Args, Debug, Clone)]

@@ -93,10 +93,6 @@ where
     }
 }
 
-pub async fn handle_sql_command(ctx: &CommandContext, action: &SqlCommand) -> CliResult<()> {
-    handle_sql_command_with_format(ctx, action, None).await
-}
-
 pub async fn handle_sql_command_with_format(
     ctx: &CommandContext,
     action: &SqlCommand,
@@ -500,7 +496,7 @@ async fn execute_sql_query_with_params(
 
 pub async fn handle_sql_exec(ctx: &CommandContext, args: &SqlExecArgs) -> CliResult<()> {
     let locale = ctx.locale();
-    if args.file.is_none() && (args.delimiter.is_some() || args.allow_large_script) {
+    if args.file.is_none() && args.delimiter.is_some() {
         return Err(CliError::usage(
             "SQL_FILE_REQUIRED",
             CliMsg::SqlFileRequiredForFlags.get(locale),
@@ -546,13 +542,8 @@ pub async fn handle_sql_exec(ctx: &CommandContext, args: &SqlExecArgs) -> CliRes
         let bound_sql = bind_sql_params_for_db(&raw_sql, &params, Some(&connection.db_type));
         body.insert("sql".into(), json!(bound_sql));
         if let Some(delim) = &args.delimiter {
-            body.insert("delimiterMode".into(), json!("CUSTOM"));
             body.insert("delimiter".into(), json!(delim));
         }
-        body.insert(
-            "largeScriptConfirmed".into(),
-            json!(args.allow_large_script),
-        );
         opts.json_body = Some(Value::Object(body));
         let script: SqlScriptResultDto =
             request_json_cancellable(&ctx.client, "/api/sql/execute-script", &opts, &execution_id)
@@ -948,7 +939,6 @@ async fn handle_script_submit(ctx: &CommandContext, args: &ScriptSubmitArgs) -> 
         json!(args.confirm_unscoped),
     );
     if let Some(delim) = &args.delimiter {
-        body.insert("delimiterMode".into(), json!("CUSTOM"));
         body.insert("delimiter".into(), json!(delim));
     }
     if let Some(mode) = args.tx_mode {

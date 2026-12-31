@@ -341,13 +341,6 @@ async fn main() {
             .and_then(|v| v.trim().parse::<u16>().ok())
             .unwrap_or(8080)
     };
-    let env_static_dir = || {
-        std::env::var("ZQL_WEB_STATIC_DIR")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
 
     let result = match cli.command {
         Some(Commands::CryptoKey {
@@ -364,7 +357,9 @@ async fn main() {
                 args.host.or(cli.host).unwrap_or_else(env_host),
                 args.port.or(cli.port).unwrap_or_else(env_port),
                 args.home.or(cli.home),
-                args.static_dir.or(cli.static_dir).or_else(env_static_dir),
+                args.static_dir
+                    .or(cli.static_dir)
+                    .or_else(zql_server::web_static::static_dir_from_env),
                 args.write_cli_endpoint || cli.write_cli_endpoint,
                 locale,
             )
@@ -375,7 +370,8 @@ async fn main() {
                 cli.host.unwrap_or_else(env_host),
                 cli.port.unwrap_or_else(env_port),
                 cli.home,
-                cli.static_dir.or_else(env_static_dir),
+                cli.static_dir
+                    .or_else(zql_server::web_static::static_dir_from_env),
                 cli.write_cli_endpoint,
                 locale,
             )

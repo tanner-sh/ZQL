@@ -21,10 +21,6 @@ pub use security::{
     LoginRateLimiter, RequestAuditContext, TrustedProxies, append_audit_with_context,
     build_cors_layer, current_audit_context,
 };
-pub use zql_core;
-pub use zql_engine;
-pub use zql_ops;
-pub use zql_store;
 
 use axum::{Router, middleware};
 use std::net::SocketAddr;
@@ -93,50 +89,6 @@ impl From<ZqlServerConfig> for ZqlServerOptions {
 impl Default for ZqlServerOptions {
     fn default() -> Self {
         Self::from(ZqlServerConfig::default())
-    }
-}
-
-/// Build the unified Axum router combining `/api/*`, `/mcp`, security middleware, and optional Web UI.
-pub fn build_router(state: ServerState) -> Router {
-    let cors_origins = security::cors_origins_from_env();
-    match build_router_with_cors(state.clone(), &cors_origins) {
-        Ok(router) => router,
-        Err(err) => {
-            tracing::error!(
-                target: "zql_server",
-                error = %err,
-                "Invalid CORS configuration; falling back to same-origin default policy"
-            );
-            build_router_with_cors(state.clone(), &[]).unwrap_or_else(|_| {
-                let mut fallback = Router::new()
-                    .merge(api::api_router())
-                    .merge(mcp::mcp_router());
-                if state.mode == ServerMode::Web {
-                    fallback = fallback.fallback(web_static::web_static_fallback);
-                }
-                let guard_cfg = security::HostOriginGuardConfig {
-                    mode: state.mode,
-                    loopback_only: state.loopback_only,
-                    allowed_origins: Arc::new(Vec::new()),
-                    trusted_proxies: state.trusted_proxies.clone(),
-                };
-                fallback
-                    .layer(middleware::from_fn_with_state(
-                        guard_cfg,
-                        security::host_and_origin_guard_middleware,
-                    ))
-                    .layer(middleware::from_fn_with_state(
-                        state.clone(),
-                        i18n::locale_middleware,
-                    ))
-                    .layer(middleware::from_fn_with_state(
-                        state.clone(),
-                        security::audit_context_middleware,
-                    ))
-                    .layer(TraceLayer::new_for_http())
-                    .with_state(state)
-            })
-        }
     }
 }
 
@@ -250,9 +202,6 @@ impl Drop for ServerHandle {
 
 /// Embedded & standalone Axum HTTP + MCP server entrypoint.
 pub struct ZqlServer;
-
-/// Architecture alias matching `docs/architecture.md` §5.
-pub type LocalHttpServer = ZqlServer;
 
 impl ZqlServer {
     /// Start the embedded Desktop HTTP + MCP server bound to `bind_addr` (e.g. `127.0.0.1:15173` or `127.0.0.1:0`),

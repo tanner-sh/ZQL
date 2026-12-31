@@ -1561,7 +1561,6 @@ async fn bug20_sql_query_and_exec_forward_structured_params_to_server() {
             max_rows: None,
             page: Some(1),
             size: None,
-            confirm_unscoped: false,
             confirm_prod: None,
         },
     )
@@ -1582,7 +1581,6 @@ async fn bug20_sql_query_and_exec_forward_structured_params_to_server() {
             page: None,
             size: None,
             confirm_unscoped: false,
-            allow_large_script: false,
             confirm_prod: None,
         },
     )
@@ -2328,38 +2326,7 @@ fn i18n_map_error_response_all_hints_strictly_same_language() {
             assert_eq!(prod.exit_code, ExitCode::ExecutionFailed);
             assert!(prod.message.contains("--confirm-prod prod-db"));
 
-            // 3. SCRIPT_DELIMITER_DETECTED
-            let delim_msg = match loc {
-                Locale::ZhCn => "检测到脚本分隔符。",
-                Locale::ZhTw => "偵測到指令碼分隔符號。",
-                Locale::En => "Detected script delimiter.",
-            };
-            let delim = map_error_response(
-                StatusCode::BAD_REQUEST,
-                json!({ "code": "SCRIPT_DELIMITER_DETECTED", "message": delim_msg })
-                    .to_string()
-                    .as_bytes(),
-            );
-            assert_eq!(delim.exit_code, ExitCode::UsageError);
-            assert!(delim.message.contains("--delimiter"));
-
-            // 4. LARGE_SCRIPT_CONFIRMATION_REQUIRED
-            let large_msg = match loc {
-                Locale::ZhCn => "脚本较大，需要确认。",
-                Locale::ZhTw => "指令碼較大，需要確認。",
-                Locale::En => "Large script requires confirmation.",
-            };
-            let large = map_error_response(
-                StatusCode::CONFLICT,
-                json!({ "code": "LARGE_SCRIPT_CONFIRMATION_REQUIRED", "message": large_msg })
-                    .to_string()
-                    .as_bytes(),
-            );
-            assert_eq!(large.exit_code, ExitCode::UsageError);
-            assert!(large.message.contains("--allow-large-script"));
-            assert!(large.message.contains("zql sql script submit"));
-
-            // 5. SQL_EXPORT_TARGET_REQUIRED
+            // 3. SQL_EXPORT_TARGET_REQUIRED
             let export_msg = match loc {
                 Locale::ZhCn => "导出为 SQL 时必须指定目标表名。",
                 Locale::ZhTw => "匯出為 SQL 時必須指定目標資料表名稱。",
@@ -2374,11 +2341,11 @@ fn i18n_map_error_response_all_hints_strictly_same_language() {
             assert_eq!(export_err.exit_code, ExitCode::UsageError);
             assert!(export_err.message.contains("--target-table <table>"));
 
-            // 6. Empty body HTTP 500 fallback
+            // 4. Empty body HTTP 500 fallback
             let empty_err = map_error_response(StatusCode::INTERNAL_SERVER_ERROR, b"");
             assert_eq!(empty_err.code, "HTTP_500");
 
-            for err in [&unscoped, &prod, &delim, &large, &export_err, &empty_err] {
+            for err in [&unscoped, &prod, &export_err, &empty_err] {
                 match loc {
                     Locale::ZhCn => {
                         assert!(!err.message.contains("Re-run with"), "{}", err.message);
@@ -2402,7 +2369,7 @@ fn i18n_map_error_response_all_hints_strictly_same_language() {
 
             // Spot-check zh-TW Taiwan technical vocabulary
             if loc == Locale::ZhTw {
-                assert!(delim.message.contains("指令碼"), "{}", delim.message);
+                assert!(unscoped.message.contains("參數"), "{}", unscoped.message);
                 assert!(
                     export_err.message.contains("資料表"),
                     "{}",

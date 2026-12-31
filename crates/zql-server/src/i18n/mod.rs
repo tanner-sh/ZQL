@@ -150,8 +150,8 @@ pub async fn locale_middleware(
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+    use zql_core::McpAccessLevel;
     use zql_core::i18n::{assert_messages_valid, contains_cjk, current_locale, with_locale};
-    use zql_core::{ConnectionPermission, McpAccessLevel};
 
     fn assert_trilingual_formatter(name: &str, f: impl Fn() -> String) {
         let zh_cn = with_locale(Locale::ZhCn, &f);
@@ -192,12 +192,6 @@ mod tests {
         });
         assert_trilingual_formatter("auth_conn_access", || {
             auth::format_connection_access_denied(7)
-        });
-        assert_trilingual_formatter("auth_conn_perm", || {
-            auth::format_connection_missing_permission(7, ConnectionPermission::Query)
-        });
-        assert_trilingual_formatter("auth_conn_any", || {
-            auth::format_connection_missing_any_permission(7)
         });
         assert_trilingual_formatter("cors_invalid", || {
             auth::format_cors_invalid_origin("bad://x")

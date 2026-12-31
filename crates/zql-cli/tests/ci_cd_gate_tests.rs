@@ -1616,11 +1616,11 @@ fn completions_generate_valid_scripts_for_all_four_shells() {
     ];
     let flag_names = ["fail-on-drift", "include-drops", "check"];
 
-    for shell in [
-        ShellArg::Bash,
-        ShellArg::Zsh,
-        ShellArg::Fish,
-        ShellArg::Powershell,
+    for (shell, shell_name) in [
+        (ShellArg::Bash, "bash"),
+        (ShellArg::Zsh, "zsh"),
+        (ShellArg::Fish, "fish"),
+        (ShellArg::Powershell, "powershell"),
     ] {
         let expected_flags: Vec<String> = flag_names
             .iter()
@@ -1663,7 +1663,7 @@ fn completions_generate_valid_scripts_for_all_four_shells() {
 
         // Test subprocess execution with NO running server & isolated empty config
         let out = run_zql_subprocess(
-            &["--lang", "en", "completions", shell.as_str()],
+            &["--lang", "en", "completions", shell_name],
             None,
             &[("ZQL_HOME", "/nonexistent-zql-home-for-completions-test")],
         );
@@ -1671,7 +1671,7 @@ fn completions_generate_valid_scripts_for_all_four_shells() {
             out.status.code(),
             Some(0),
             "completions {} failed: {}",
-            shell.as_str(),
+            shell_name,
             String::from_utf8_lossy(&out.stderr)
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1679,37 +1679,35 @@ fn completions_generate_valid_scripts_for_all_four_shells() {
             assert!(
                 stdout.contains(tok),
                 "subprocess completions {} missing {tok:?}",
-                shell.as_str()
+                shell_name
             );
         }
         for flag in &expected_flags {
             assert!(
                 stdout.contains(flag),
                 "subprocess completions {} missing flag {flag:?}",
-                shell.as_str()
+                shell_name
             );
         }
         assert!(!contains_cjk(&stdout));
 
         // Verify shell syntax directly when bash/zsh is available on host
         #[cfg(unix)]
-        if matches!(shell, ShellArg::Bash | ShellArg::Zsh) {
-            let shell_bin = shell.as_str();
-            if let Ok(mut child) = ProcessCommand::new(shell_bin)
+        if matches!(shell, ShellArg::Bash | ShellArg::Zsh)
+            && let Ok(mut child) = ProcessCommand::new(shell_name)
                 .arg("-n")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
-            {
-                child.stdin.take().unwrap().write_all(&out.stdout).unwrap();
-                let check = child.wait_with_output().unwrap();
-                assert!(
-                    check.status.success(),
-                    "{shell_bin} -n syntax check failed: {}",
-                    String::from_utf8_lossy(&check.stderr)
-                );
-            }
+        {
+            child.stdin.take().unwrap().write_all(&out.stdout).unwrap();
+            let check = child.wait_with_output().unwrap();
+            assert!(
+                check.status.success(),
+                "{shell_name} -n syntax check failed: {}",
+                String::from_utf8_lossy(&check.stderr)
+            );
         }
     }
 }

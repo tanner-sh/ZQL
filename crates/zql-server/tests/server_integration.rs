@@ -1937,8 +1937,6 @@ async fn metadata_overview_and_script_task_have_no_duplicate_aliased_json_fields
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct CliMetadataObjectItem {
-        #[allow(dead_code)]
-        schema_name: Option<String>,
         name: String,
         #[serde(default, alias = "objectType")]
         r#type: String,

@@ -46,11 +46,6 @@ zql_core::define_messages! {
             "安靜模式，隱藏輔助狀態與提示訊息",
             "Suppress auxiliary status/hint messages"
         ),
-        ArgNoColorHelp => (
-            "禁用 ANSI 彩色输出",
-            "停用 ANSI 彩色輸出",
-            "Disable ANSI color output"
-        ),
         CmdReplAbout => (
             "启动交互式 SQL 与元数据 REPL",
             "啟動互動式 SQL 與中繼資料 REPL",
@@ -520,16 +515,6 @@ zql_core::define_messages! {
             "如需繼續執行，請加上 --confirm-unscoped 參數後重試。",
             "Re-run with --confirm-unscoped to proceed."
         ),
-        HintScriptDelimiter => (
-            "请使用 --delimiter 指定脚本分隔符。",
-            "請使用 --delimiter 指定指令碼分隔符號。",
-            "Specify the script delimiter with --delimiter."
-        ),
-        HintLargeScript => (
-            "请改用 `zql sql script submit` 后台执行，或添加 --allow-large-script 同步执行。",
-            "請改用 `zql sql script submit` 背景執行，或加上 --allow-large-script 同步執行。",
-            "Use `zql sql script submit` or pass --allow-large-script for synchronous execution."
-        ),
         HintSqlExportTarget => (
             "导出 SQL 查询时请通过 --target-table <table> 指定目标表名。",
             "匯出 SQL 查詢時請透過 --target-table <table> 指定目標資料表名稱。",
@@ -696,9 +681,9 @@ zql_core::define_messages! {
             "Operation interrupted by Ctrl-C; cancel request sent to server."
         ),
         SqlFileRequiredForFlags => (
-            "--delimiter 与 --allow-large-script 必须配合 -f/--file 使用。",
-            "--delimiter 與 --allow-large-script 必須搭配 -f/--file 使用。",
-            "--delimiter and --allow-large-script require -f/--file."
+            "--delimiter 必须配合 -f/--file 使用。",
+            "--delimiter 必須搭配 -f/--file 使用。",
+            "--delimiter requires -f/--file."
         ),
         TxManualHintCli => (
             "手动事务请使用 `zql sql tx begin`、`zql sql tx exec` 和 `zql sql tx commit|rollback`。",
@@ -873,10 +858,7 @@ zql_core::define_messages! {
         ColChecksum => ("校验和", "雜湊碼", "Checksum"),
         ColCapturedAt => ("采集时间", "擷取時間", "Captured At"),
         ColCapturedBy => ("采集者", "擷取者", "Captured By"),
-        ColLastSeenAt => ("最近出现", "最近出現", "Last Seen At"),
         ColChanged => ("是否变更", "是否變更", "Changed"),
-        ColSource => ("来源", "來源", "Source"),
-        ColFormatted => ("已格式化", "已格式化", "Formatted"),
 
         // ── Diff / Snapshot / SQL Format domain labels & errors ────────────
         LabelAdded => ("新增", "新增", "Added"),
@@ -893,8 +875,6 @@ zql_core::define_messages! {
         LabelWarnings => ("警告", "警告", "Warnings"),
         LabelAuditEvents => ("相关审计事件", "相關稽核事件", "Related Audit Events"),
         LabelLiveSchema => ("当前实时结构", "目前即時結構", "Live Schema"),
-        LabelYes => ("是", "是", "yes"),
-        LabelNo => ("否", "否", "no"),
         LabelUnchanged => ("未变化（已去重）", "未變更（已去重）", "unchanged (deduplicated)"),
         LabelNewSnapshot => ("新快照", "新快照", "new snapshot"),
         LabelSqlFmtCheckPassed => (
@@ -957,22 +937,7 @@ zql_core::define_messages! {
 
 // ── Locale resolution (`--lang` -> `ZQL_LANG` -> `sys_locale::get_locales()`) ─
 
-/// Detect the OS system locale via `sys-locale`, falling back to [`Locale::En`]
-/// when neither Chinese nor English is present.
-pub fn detect_system_locale() -> Locale {
-    Locale::resolve_system_tags(sys_locale::get_locales())
-}
-
-/// Resolve the active CLI [`Locale`] using the real host OS locale list:
-/// `--lang` -> `ZQL_LANG` -> `sys_locale::get_locales()` (default `Locale::En`).
-pub fn resolve_cli_locale(
-    lang_flag: Option<&str>,
-    env: &HashMap<String, String>,
-) -> CliResult<Locale> {
-    resolve_cli_locale_with(lang_flag, env, sys_locale::get_locales())
-}
-
-/// Testable core of [`resolve_cli_locale`] accepting injected OS locale tags.
+/// Resolve the active CLI [`Locale`] accepting injected OS locale tags.
 ///
 /// Priority:
 /// 1. Explicit `--lang <LANG>` flag (`zh-CN` / `zh-TW` / `en` / `system` / BCP-47 aliases).

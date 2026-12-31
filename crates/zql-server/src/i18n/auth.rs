@@ -1,6 +1,5 @@
 //! Trilingual messages and formatters for authentication, RBAC, and CORS/security validation.
 
-use zql_core::ConnectionPermission;
 use zql_core::i18n::{Locale, current_locale};
 
 zql_core::define_messages! {
@@ -103,31 +102,6 @@ pub fn format_connection_access_denied(connection_id: i64) -> String {
         Locale::ZhCn => format!("当前用户无权访问连接 #{connection_id}。"),
         Locale::ZhTw => format!("目前使用者無權存取連線 #{connection_id}。"),
         Locale::En => format!("Current user does not have access to connection #{connection_id}."),
-    }
-}
-
-pub fn format_connection_missing_permission(
-    connection_id: i64,
-    required: ConnectionPermission,
-) -> String {
-    match current_locale() {
-        Locale::ZhCn => format!("当前用户对连接 #{connection_id} 缺少所需权限 {required:?}。"),
-        Locale::ZhTw => format!("目前使用者對連線 #{connection_id} 缺少所需權限 {required:?}。"),
-        Locale::En => format!(
-            "Current user lacks required permission {required:?} on connection #{connection_id}."
-        ),
-    }
-}
-
-pub fn format_connection_missing_any_permission(connection_id: i64) -> String {
-    match current_locale() {
-        Locale::ZhCn => format!("当前用户对连接 #{connection_id} 缺少所需访问权限。"),
-        Locale::ZhTw => format!("目前使用者對連線 #{connection_id} 缺少所需存取權限。"),
-        Locale::En => {
-            format!(
-                "Current user lacks the required access permissions for connection #{connection_id}."
-            )
-        }
     }
 }
 

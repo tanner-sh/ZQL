@@ -241,12 +241,6 @@ impl ApiClient {
         })
     }
 
-    /// Return a cloned client configured with a different negotiated language.
-    pub fn with_locale(mut self, locale: Locale) -> Self {
-        self.locale = locale;
-        self
-    }
-
     /// Pre-populate cached `/api/system/info` metadata (e.g. reused after an explicit probe).
     pub fn seed_system_info(&self, info: SystemInfoDto) {
         if let Ok(mut guard) = self.system_info.write() {
@@ -743,16 +737,6 @@ pub fn map_error_response_for(status: StatusCode, body: &[u8], locale: Locale) -
         "UNSCOPED_MUTATION_CONFIRMATION_REQUIRED" => CliError::usage(
             code,
             i18n::append_hint(&message, CliMsg::HintConfirmUnscoped.get(locale), locale),
-        )
-        .with_details(payload),
-        "SCRIPT_DELIMITER_DETECTED" => CliError::usage(
-            code,
-            i18n::append_hint(&message, CliMsg::HintScriptDelimiter.get(locale), locale),
-        )
-        .with_details(payload),
-        "LARGE_SCRIPT_CONFIRMATION_REQUIRED" => CliError::usage(
-            code,
-            i18n::append_hint(&message, CliMsg::HintLargeScript.get(locale), locale),
         )
         .with_details(payload),
         "SQL_EXPORT_TARGET_REQUIRED" => CliError::usage(

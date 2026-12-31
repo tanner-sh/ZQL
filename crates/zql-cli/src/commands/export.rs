@@ -76,7 +76,6 @@ pub async fn handle_export(
             query.insert("schemaName".into(), json!(s));
         }
         query.insert("tableName".into(), json!(table_name));
-        query.insert("pageSize".into(), json!(100));
 
         let mut payload = Map::new();
         payload.insert("query".into(), Value::Object(query));
