@@ -70,7 +70,7 @@ pub struct UserPreferences {
     /// SQL/code editor monospace font size in px (`12.0..=20.0`, default `14.0`).
     #[serde(default = "default_editor_font_size")]
     pub editor_font_size: f32,
-    /// Reserved auto-update check preference.
+    /// Whether to automatically check for desktop application updates on startup.
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
     /// Default SQL query page size / max rows per page (`1..=10_000`, default `500`).
@@ -216,12 +216,6 @@ impl UserPreferences {
         self.recent_commands.retain(|existing| existing != &id);
         self.recent_commands.insert(0, id);
         self.recent_commands.truncate(MAX_RECENT_COMMANDS);
-    }
-
-    pub fn push_closed_tab(&mut self, tab: SqlSessionTab) {
-        self.recently_closed_tabs.retain(|t| t.id != tab.id);
-        self.recently_closed_tabs.insert(0, tab);
-        self.recently_closed_tabs.truncate(MAX_RECENTLY_CLOSED_TABS);
     }
 }
 

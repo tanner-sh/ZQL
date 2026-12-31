@@ -18,7 +18,7 @@ use zql_core::{AuditLogEntry, ZqlError, ZqlResult};
 
 const AUDIT_VERIFY_BATCH_SIZE: usize = 500;
 
-/// Tamper-evident SHA-256 audit hash chain with exact byte parity to `AuditChain.java`.
+/// Tamper-evident SHA-256 audit hash chain using the fixed 11-field length-prefixed binary encoding.
 pub struct AuditChain;
 
 impl AuditChain {
@@ -794,9 +794,6 @@ pub struct AuditWebhookService {
     enabled: bool,
 }
 
-/// Alias matching `docs/ARCHITECTURE.md` naming.
-pub type AuditAlertDispatcher = AuditWebhookService;
-
 const MAX_COOLDOWN_KEYS_BEFORE_PRUNE: usize = 128;
 
 fn allow_private_webhook_from_env() -> bool {
@@ -1037,12 +1034,6 @@ impl AuditWebhookService {
     /// Enforces SSRF validation and disables HTTP redirects so `X-ZQL-Signature` is never leaked cross-origin.
     pub fn start(config: AuditWebhookConfig) -> Self {
         Self::start_with_private_policy(config, allow_private_webhook_from_env())
-    }
-
-    /// Start a background webhook worker allowing private/loopback endpoints (e.g., for controlled local tests).
-    /// Non-HTTP(S) schemes and cloud metadata endpoints remain blocked, and redirects remain disabled.
-    pub fn start_allow_private(config: AuditWebhookConfig) -> Self {
-        Self::start_with_private_policy(config, true)
     }
 
     fn start_with_private_policy(config: AuditWebhookConfig, allow_private: bool) -> Self {
@@ -1324,20 +1315,6 @@ impl Store {
             enabled,
             config,
             None,
-            allow_private_webhook_from_env(),
-        );
-    }
-
-    pub fn configure_alerts_with_actions(
-        &self,
-        enabled: bool,
-        config: AuditWebhookConfig,
-        actions: Option<Vec<String>>,
-    ) {
-        self.configure_alerts_with_private_policy(
-            enabled,
-            config,
-            actions,
             allow_private_webhook_from_env(),
         );
     }

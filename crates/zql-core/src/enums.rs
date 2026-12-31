@@ -95,7 +95,7 @@ impl DbType {
         }
     }
 
-    /// Canonical dialect family matching `DatabaseFamily.of(dbType)`.
+    /// Canonical dialect family identifier for this database type.
     pub fn family(&self) -> &'static str {
         match self {
             Self::PostgreSql => "postgresql",
@@ -568,54 +568,6 @@ impl FromStr for RoutineParameterMode {
     }
 }
 
-/// 加密配置归档导入冲突策略。
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum ArchiveConflictMode {
-    #[default]
-    #[serde(alias = "SKIP", alias = "Skip")]
-    Skip,
-    #[serde(alias = "RENAME", alias = "Rename")]
-    Rename,
-    #[serde(alias = "OVERWRITE", alias = "Overwrite")]
-    Overwrite,
-}
-
-impl ArchiveConflictMode {
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Skip => "skip",
-            Self::Rename => "rename",
-            Self::Overwrite => "overwrite",
-        }
-    }
-
-    pub const fn label_for(&self, locale: Locale) -> &'static str {
-        match self {
-            Self::Skip => CoreMsg::ArchiveConflictSkip.get(locale),
-            Self::Rename => CoreMsg::ArchiveConflictRename.get(locale),
-            Self::Overwrite => CoreMsg::ArchiveConflictOverwrite.get(locale),
-        }
-    }
-
-    pub fn label(&self) -> &'static str {
-        self.label_for(current_locale())
-    }
-}
-
-impl FromStr for ArchiveConflictMode {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "" | "skip" => Ok(Self::Skip),
-            "rename" => Ok(Self::Rename),
-            "overwrite" | "replace" => Ok(Self::Overwrite),
-            other => Err(messages::format_unsupported_archive_conflict_mode(other)),
-        }
-    }
-}
-
 /// 原生/SQL 恢复冲突策略。
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -763,16 +715,6 @@ pub enum SshAuthMode {
     #[default]
     Password,
     PrivateKey,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum StorageType {
-    Local,
-    Smb,
-    Nfs,
-    Ftp,
-    Sftp,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1074,7 +1016,6 @@ pub enum AuditCategory {
     Backup,
     Restore,
     Mcp,
-    Ai,
     Storage,
     File,
     Security,
@@ -1685,20 +1626,6 @@ mod tests {
 
     #[test]
     fn conflict_modes_and_routine_param_mode_roundtrip() {
-        assert_eq!(ArchiveConflictMode::default(), ArchiveConflictMode::Skip);
-        assert_eq!(
-            "rename".parse::<ArchiveConflictMode>().unwrap(),
-            ArchiveConflictMode::Rename
-        );
-        assert_eq!(
-            serde_json::from_str::<ArchiveConflictMode>("\"OVERWRITE\"").unwrap(),
-            ArchiveConflictMode::Overwrite
-        );
-        assert_eq!(
-            serde_json::to_string(&ArchiveConflictMode::Rename).unwrap(),
-            "\"rename\""
-        );
-
         assert_eq!(RestoreConflictMode::default(), RestoreConflictMode::Safe);
         assert_eq!(
             "append".parse::<RestoreConflictMode>().unwrap(),

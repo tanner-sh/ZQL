@@ -191,18 +191,6 @@ impl BackgroundTaskCoordinator {
         self.events.subscribe()
     }
 
-    pub fn backup_semaphore(&self) -> Arc<Semaphore> {
-        self.backup_sem.clone()
-    }
-
-    pub fn sql_file_semaphore(&self) -> Arc<Semaphore> {
-        self.sql_file_sem.clone()
-    }
-
-    pub fn migration_semaphore(&self) -> Arc<Semaphore> {
-        self.migration_sem.clone()
-    }
-
     /// Number of currently available global concurrency permits for `kind`.
     pub fn available_permits(&self, kind: OperationKind) -> usize {
         self.semaphore_for(kind).available_permits()
@@ -523,22 +511,6 @@ impl BackgroundTaskCoordinator {
             .collect();
         items.sort_by(|a, b| a.started_at.cmp(&b.started_at));
         items
-    }
-
-    /// Cancel all active operations whose ID starts with `prefix`, returning the number cancelled.
-    pub(crate) async fn cancel_by_prefix(&self, prefix: &str) -> usize {
-        let guard = self
-            .active
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut count = 0usize;
-        for (id, op) in guard.iter() {
-            if id.starts_with(prefix) {
-                op.cancel.cancel();
-                count += 1;
-            }
-        }
-        count
     }
 }
 

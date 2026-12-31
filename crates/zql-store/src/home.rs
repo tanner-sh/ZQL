@@ -7,9 +7,6 @@ pub struct AppHome {
     root: PathBuf,
 }
 
-/// Alias matching `docs/ARCHITECTURE.md` naming.
-pub type DesktopPaths = AppHome;
-
 impl AppHome {
     pub const ENV_VAR: &'static str = "ZQL_HOME";
 

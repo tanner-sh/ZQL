@@ -11889,7 +11889,6 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
- "flate2",
  "hmac 0.12.1",
  "quick-xml 0.37.5",
  "serde",

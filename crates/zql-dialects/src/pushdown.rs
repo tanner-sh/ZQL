@@ -79,11 +79,6 @@ impl SqlResultPushdown {
         dialect.cast_to_text(quoted_col)
     }
 
-    /// Build a `LIKE` pattern escaping `%`, `_`, and `\`.
-    pub fn escape_like_value(raw: &str) -> String {
-        Self::escape_like_value_with(raw, '\\', false)
-    }
-
     /// Return `(escape_char, sql_escape_clause)` appropriate for `db_type`:
     /// - MySQL / MariaDB / OceanBaseMySql: `('!', " ESCAPE '!'")` (safe under any `NO_BACKSLASH_ESCAPES` mode)
     /// - ClickHouse: `('\\', "")` (ClickHouse `LIKE` uses `\` natively and rejects `ESCAPE` clause)

@@ -3702,10 +3702,6 @@ impl RowDigestAccumulator {
         Self::default()
     }
 
-    pub fn add_row(&mut self, row: &[CellValue]) {
-        self.add_row_with_binary_mask(row, &[]);
-    }
-
     pub fn add_row_with_binary_mask(&mut self, row: &[CellValue], binary_cols: &[bool]) {
         self.add_row_with_binary_predicate(row, |idx| {
             binary_cols.get(idx).copied().unwrap_or(false)

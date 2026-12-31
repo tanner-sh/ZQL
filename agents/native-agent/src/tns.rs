@@ -72,15 +72,10 @@ pub enum TnsHandshakeOutcome {
     },
 }
 
-/// Encode a TNS CONNECT packet carrying an Oracle connect descriptor.
+/// Encode a TNS CONNECT packet carrying an Oracle connect descriptor with localized error messages.
 ///
 /// Rejects oversized descriptors whose total frame exceeds `u16::MAX` instead of silently
 /// clamping the TNS packet header length and producing a corrupted frame.
-pub fn encode_connect_packet(connect_data: &str) -> Result<Vec<u8>, String> {
-    encode_connect_packet_for(connect_data, i18n::current_locale())
-}
-
-/// Encode a TNS CONNECT packet with localized error messages.
 pub fn encode_connect_packet_for(connect_data: &str, locale: Locale) -> Result<Vec<u8>, String> {
     let data_bytes = connect_data.as_bytes();
     if data_bytes.len() > MAX_TNS_CONNECT_DATA_LEN {
@@ -197,16 +192,6 @@ pub fn parse_handshake_response(packet: &TnsPacket) -> TnsHandshakeOutcome {
     }
 }
 
-/// Perform a live pure-Rust TCP + Oracle TNS CONNECT handshake against `host:port`.
-pub async fn probe_tns_endpoint(
-    host: &str,
-    port: u16,
-    connect_descriptor: &str,
-    timeout: Duration,
-) -> Result<TnsHandshakeOutcome, String> {
-    probe_tns_endpoint_for(host, port, connect_descriptor, timeout, i18n::current_locale()).await
-}
-
 /// Perform a live pure-Rust TCP + Oracle TNS CONNECT handshake against `host:port` with explicit locale.
 pub async fn probe_tns_endpoint_for(
     host: &str,
@@ -261,7 +246,7 @@ mod tests {
     #[test]
     fn encodes_connect_packet_with_exact_header_offsets() {
         let desc = "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=localhost)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=ORCL)))";
-        let pkt = encode_connect_packet(desc).unwrap();
+        let pkt = encode_connect_packet_for(desc, Locale::En).unwrap();
         assert_eq!(pkt.len(), TNS_CONNECT_HEADER_LEN + desc.len());
         assert_eq!(u16::from_be_bytes([pkt[0], pkt[1]]) as usize, pkt.len());
         assert_eq!(pkt[4], TnsPacketType::Connect as u8);
@@ -301,11 +286,12 @@ mod tests {
                 .unwrap();
         });
 
-        let outcome = probe_tns_endpoint(
+        let outcome = probe_tns_endpoint_for(
             "127.0.0.1",
             port,
             "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=ORCL)))",
             Duration::from_secs(3),
+            Locale::En,
         )
         .await
         .unwrap();
@@ -333,11 +319,12 @@ mod tests {
                 .unwrap();
         });
 
-        let outcome2 = probe_tns_endpoint(
+        let outcome2 = probe_tns_endpoint_for(
             "127.0.0.1",
             port2,
             "(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=BAD)))",
             Duration::from_secs(3),
+            Locale::En,
         )
         .await
         .unwrap();

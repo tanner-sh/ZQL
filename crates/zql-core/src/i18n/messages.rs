@@ -69,11 +69,6 @@ crate::define_messages! {
         ObjProcedure => ("存储过程", "預存程序", "Procedure"),
         ObjFunction => ("函数", "函式", "Function"),
 
-        // ArchiveConflictMode labels
-        ArchiveConflictSkip => ("跳过同名项", "略過同名項目", "Skip Existing"),
-        ArchiveConflictRename => ("重命名保留两者", "重新命名並保留兩者", "Rename & Keep Both"),
-        ArchiveConflictOverwrite => ("覆盖已有项", "覆寫現有項目", "Overwrite Existing"),
-
         // RestoreConflictMode labels
         RestoreConflictSafe => ("安全模式", "安全模式", "Safe Mode"),
         RestoreConflictAppend => ("追加模式", "附加模式", "Append Mode"),
@@ -466,14 +461,6 @@ pub(crate) fn format_unsupported_routine_param_mode(other: &str) -> String {
         Locale::ZhCn => format!("不支持的例程参数模式：{other}"),
         Locale::ZhTw => format!("不支援的常式參數模式：{other}"),
         Locale::En => format!("Unsupported routine parameter mode: {other}"),
-    }
-}
-
-pub(crate) fn format_unsupported_archive_conflict_mode(other: &str) -> String {
-    match current_locale() {
-        Locale::ZhCn => format!("不支持的归档冲突策略：{other}"),
-        Locale::ZhTw => format!("不支援的封存衝突策略：{other}"),
-        Locale::En => format!("Unsupported archive conflict policy: {other}"),
     }
 }
 

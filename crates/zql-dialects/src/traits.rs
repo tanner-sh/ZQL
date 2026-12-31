@@ -23,8 +23,6 @@ pub struct DialectCapabilities {
     pub schema_objects: Vec<SchemaObjectCapability>,
 }
 
-pub type DatabaseCapabilities = DialectCapabilities;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportConflictStyle {
     pub insert_keyword: String,
@@ -66,16 +64,10 @@ impl ImportConflictStyle {
 pub trait SchemaObjectSql: Send + Sync {
     fn list_sql(&self, kind: SchemaObjectKind) -> Option<&'static str>;
     fn detail_sql(&self, kind: SchemaObjectKind) -> Option<&'static str>;
-    fn source_sql(&self, kind: SchemaObjectKind) -> Option<&'static str> {
-        self.detail_sql(kind)
-    }
     fn dependencies_sql(&self, _kind: SchemaObjectKind) -> Option<&'static str> {
         None
     }
     fn template_ddl(&self, kind: SchemaObjectKind, ns: Option<&str>, name: &str) -> Option<String>;
-    fn create_or_replace_sql(&self, _kind: SchemaObjectKind, ddl: &str) -> String {
-        ddl.to_string()
-    }
     fn drop_sql(&self, kind: SchemaObjectKind, ns: Option<&str>, name: &str) -> Option<String>;
     /// 按目标表名生成对象删除语句（PostgreSQL 触发器 `DROP TRIGGER ... ON <table>` 必需）。
     fn drop_sql_for_table(
@@ -389,7 +381,7 @@ pub trait DatabaseDialect: Send + Sync {
     }
 }
 
-/// Preset `SchemaObjectCapability` matrices matching `SchemaObjectCapabilities.java`.
+/// Preset `SchemaObjectCapability` matrices per database dialect.
 pub struct SchemaObjectCapabilities;
 
 impl SchemaObjectCapabilities {

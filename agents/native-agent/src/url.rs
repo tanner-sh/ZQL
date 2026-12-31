@@ -75,11 +75,6 @@ impl OracleConnectTarget {
     }
 }
 
-/// Parse Oracle Thin, TNS descriptor, or OceanBase-Oracle JDBC URLs.
-pub fn parse_oracle_url(raw_url: &str) -> Result<OracleConnectTarget, String> {
-    parse_oracle_url_for(raw_url, i18n::current_locale())
-}
-
 /// Parse Oracle Thin, TNS descriptor, or OceanBase-Oracle JDBC URLs with explicit locale.
 pub fn parse_oracle_url_for(raw_url: &str, locale: Locale) -> Result<OracleConnectTarget, String> {
     let url = raw_url.trim();
@@ -200,12 +195,7 @@ pub struct DmEndpoint {
     pub params: HashMap<String, String>,
 }
 
-/// Parse Dameng DM8 URL: `jdbc:dm://host:port[/schema][?k=v&...]` or `dm://host:port`.
-pub fn parse_dm_url(raw_url: &str) -> Result<DmEndpoint, String> {
-    parse_dm_url_for(raw_url, i18n::current_locale())
-}
-
-/// Parse Dameng DM8 URL with explicit locale.
+/// Parse Dameng DM8 URL (`jdbc:dm://host:port[/schema][?k=v&...]` or `dm://host:port`) with explicit locale.
 pub fn parse_dm_url_for(raw_url: &str, locale: Locale) -> Result<DmEndpoint, String> {
     let url = raw_url.trim();
     if url.is_empty() {
@@ -258,11 +248,6 @@ pub enum H2Endpoint {
         mode: String,
         target: String,
     },
-}
-
-/// Parse H2 URL into PostgreSQL wire, TCP server, or embedded mode.
-pub fn parse_h2_url(raw_url: &str) -> Result<H2Endpoint, String> {
-    parse_h2_url_for(raw_url, i18n::current_locale())
 }
 
 /// Parse H2 URL into PostgreSQL wire, TCP server, or embedded mode with explicit locale.
@@ -515,7 +500,7 @@ mod tests {
 
     #[test]
     fn parses_oracle_and_oceanbase_urls() {
-        let svc = parse_oracle_url("jdbc:oracle:thin:@//db.example:1521/ORCLPDB1").unwrap();
+        let svc = parse_oracle_url_for("jdbc:oracle:thin:@//db.example:1521/ORCLPDB1", Locale::En).unwrap();
         assert_eq!(
             svc,
             OracleConnectTarget::ServiceName {
@@ -525,7 +510,7 @@ mod tests {
             }
         );
 
-        let sid = parse_oracle_url("jdbc:oracle:thin:@10.0.0.5:1522:XE").unwrap();
+        let sid = parse_oracle_url_for("jdbc:oracle:thin:@10.0.0.5:1522:XE", Locale::En).unwrap();
         assert_eq!(
             sid,
             OracleConnectTarget::Sid {
@@ -535,11 +520,12 @@ mod tests {
             }
         );
 
-        let ob = parse_oracle_url("jdbc:oceanbase://127.0.0.1:2881/DEMO").unwrap();
+        let ob = parse_oracle_url_for("jdbc:oceanbase://127.0.0.1:2881/DEMO", Locale::En).unwrap();
         assert_eq!(ob.host_port(), Some(("127.0.0.1", 2881)));
 
-        let tns = parse_oracle_url(
+        let tns = parse_oracle_url_for(
             "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=ora.local)(PORT=1526))(CONNECT_DATA=(SERVICE_NAME=PROD)))",
+            Locale::En,
         )
         .unwrap();
         assert_eq!(tns.host_port(), Some(("ora.local", 1526)));
@@ -547,36 +533,36 @@ mod tests {
 
     #[test]
     fn parses_dm_and_h2_urls() {
-        let dm = parse_dm_url("jdbc:dm://127.0.0.1:5236/SYSDBA?charset=utf8").unwrap();
+        let dm = parse_dm_url_for("jdbc:dm://127.0.0.1:5236/SYSDBA?charset=utf8", Locale::En).unwrap();
         assert_eq!(dm.host, "127.0.0.1");
         assert_eq!(dm.port, 5236);
         assert_eq!(dm.schema.as_deref(), Some("SYSDBA"));
 
-        let h2_pg = parse_h2_url("jdbc:postgresql://localhost:5435/mem:test").unwrap();
+        let h2_pg = parse_h2_url_for("jdbc:postgresql://localhost:5435/mem:test", Locale::En).unwrap();
         assert!(matches!(h2_pg, H2Endpoint::PgWire { port: 5435, .. }));
 
-        let h2_custom_pg = parse_h2_url("jdbc:h2:pg://127.0.0.1:5435/demo").unwrap();
+        let h2_custom_pg = parse_h2_url_for("jdbc:h2:pg://127.0.0.1:5435/demo", Locale::En).unwrap();
         assert!(matches!(h2_custom_pg, H2Endpoint::PgWire { port: 5435, .. }));
 
-        let h2_tcp = parse_h2_url("jdbc:h2:tcp://127.0.0.1:9092/~/test").unwrap();
+        let h2_tcp = parse_h2_url_for("jdbc:h2:tcp://127.0.0.1:9092/~/test", Locale::En).unwrap();
         assert!(matches!(h2_tcp, H2Endpoint::TcpServer { port: 9092, .. }));
 
-        let h2_mem = parse_h2_url("jdbc:h2:mem:testdb;DB_CLOSE_DELAY=-1").unwrap();
+        let h2_mem = parse_h2_url_for("jdbc:h2:mem:testdb;DB_CLOSE_DELAY=-1", Locale::En).unwrap();
         assert!(matches!(h2_mem, H2Endpoint::Embedded { ref mode, .. } if mode == "mem"));
     }
 
     #[test]
     fn parses_bare_and_bracketed_ipv6_and_at_sign_in_database_path() {
-        let dm_v6 = parse_dm_url("jdbc:dm://[::1]/SYSDBA").unwrap();
+        let dm_v6 = parse_dm_url_for("jdbc:dm://[::1]/SYSDBA", Locale::En).unwrap();
         assert_eq!(dm_v6.host, "::1");
         assert_eq!(dm_v6.port, 5236);
         assert_eq!(dm_v6.schema.as_deref(), Some("SYSDBA"));
 
-        let dm_v6_port = parse_dm_url("jdbc:dm://[2001:db8::1]:5237/HR").unwrap();
+        let dm_v6_port = parse_dm_url_for("jdbc:dm://[2001:db8::1]:5237/HR", Locale::En).unwrap();
         assert_eq!(dm_v6_port.host, "2001:db8::1");
         assert_eq!(dm_v6_port.port, 5237);
 
-        let ora_v6 = parse_oracle_url("jdbc:oracle:thin:@//[::1]/ORCLPDB1").unwrap();
+        let ora_v6 = parse_oracle_url_for("jdbc:oracle:thin:@//[::1]/ORCLPDB1", Locale::En).unwrap();
         assert_eq!(
             ora_v6,
             OracleConnectTarget::ServiceName {
@@ -588,7 +574,8 @@ mod tests {
         assert_eq!(ora_v6.to_oci_connect_string(), "//[::1]:1521/ORCLPDB1");
 
         // '@' inside database path must NOT swallow the host
-        let pg_at_path = parse_h2_url("jdbc:postgresql://user:pw@db.local:5435/app@v2").unwrap();
+        let pg_at_path =
+            parse_h2_url_for("jdbc:postgresql://user:pw@db.local:5435/app@v2", Locale::En).unwrap();
         assert_eq!(
             pg_at_path,
             H2Endpoint::PgWire {
@@ -602,14 +589,20 @@ mod tests {
 
     #[test]
     fn error_messages_redact_passwords_and_userinfo() {
-        let err1 = parse_oracle_url("unknown://admin:SuperSecret99@db.local:1521/orcl?password=LeakMe&ssl=true")
-            .unwrap_err();
+        let err1 = parse_oracle_url_for(
+            "unknown://admin:SuperSecret99@db.local:1521/orcl?password=LeakMe&ssl=true",
+            Locale::En,
+        )
+        .unwrap_err();
         assert!(!err1.contains("SuperSecret99"), "err={err1}");
         assert!(!err1.contains("LeakMe"), "err={err1}");
         assert!(err1.contains("db.local:1521/orcl"), "err={err1}");
 
-        let err2 = parse_dm_url("jdbc:sqlserver://host:1433;user=sa;password=SemicolonSecret;encrypt=true")
-            .unwrap_err();
+        let err2 = parse_dm_url_for(
+            "jdbc:sqlserver://host:1433;user=sa;password=SemicolonSecret;encrypt=true",
+            Locale::En,
+        )
+        .unwrap_err();
         assert!(!err2.contains("SemicolonSecret"), "err={err2}");
 
         let sanitized_ora = sanitize_url_for_error("jdbc:oracle:thin:scott/tiger123@//ora.local:1521/ORCL");

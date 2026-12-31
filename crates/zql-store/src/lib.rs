@@ -15,9 +15,8 @@ pub mod rbac_repo;
 pub mod sql_dev;
 
 pub use audit::{
-    AlertStatus, AuditAlertDispatcher, AuditChain, AuditChainStatus, AuditChainVerification,
-    AuditCsvExport, AuditLogQuery, AuditWebhookConfig, AuditWebhookService, NewAuditEvent,
-    parse_alert_actions,
+    AlertStatus, AuditChain, AuditChainStatus, AuditChainVerification, AuditCsvExport,
+    AuditLogQuery, AuditWebhookConfig, AuditWebhookService, NewAuditEvent, parse_alert_actions,
 };
 pub use connections::{
     ConfigArchiveConflictStrategy, ConfigArchiveExportOptions, ConfigArchiveImportOptions,
@@ -30,7 +29,7 @@ pub use crypto::{
     MasterKeyAdoptReport, adopt_master_key, adopt_master_key_with_options,
 };
 pub use db::Store;
-pub use home::{AppHome, DesktopPaths};
+pub use home::AppHome;
 pub use mcp_repo::{
     McpAgentConnectionGrant, McpAgentCreated, McpAgentRecord, McpSettings, validate_mcp_settings,
 };

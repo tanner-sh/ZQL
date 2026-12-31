@@ -498,10 +498,6 @@ impl<W: Write> ZqlbPartWriter<W> {
         self.decoded_bytes
     }
 
-    pub fn should_rollover(&self, max_rows: u64, max_bytes: u64) -> bool {
-        self.should_rollover_with_decompressed(max_rows, max_bytes, MAX_PART_DECOMPRESSED_BYTES)
-    }
-
     pub fn should_rollover_with_decompressed(
         &self,
         max_rows: u64,

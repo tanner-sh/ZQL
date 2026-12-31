@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use zql_core::{
-    CellValue, DbType, ErrorCode, ForeignKeyInfo, ObjectDetail, OracleTableStorageInfo,
-    SchemaObjectKind, ZqlError, ZqlResult,
+    CellValue, DbType, ErrorCode, ForeignKeyInfo, ObjectDetail, SchemaObjectKind, ZqlError,
+    ZqlResult,
 };
 use zql_dialects::DialectRegistry;
 use zql_store::Store;
@@ -152,27 +152,6 @@ pub struct OracleTableStorage {
     pub partition_count: Option<i64>,
     #[serde(default)]
     pub partitions: Vec<OracleTablePartition>,
-}
-
-impl From<OracleTableStorage> for OracleTableStorageInfo {
-    fn from(s: OracleTableStorage) -> Self {
-        Self {
-            owner: s.owner,
-            table_name: s.table_name,
-            tablespace_name: s.tablespace_name,
-            partitioned: s.partitioned,
-            temporary: s.temporary,
-            compression: s.compression,
-            pct_free: s.pct_free,
-            initial_extent: s.initial_extent,
-            next_extent: s.next_extent,
-            num_rows: s.num_rows,
-            blocks: s.blocks,
-            partitioning_type: s.partitioning_type,
-            subpartitioning_type: s.subpartitioning_type,
-            partition_count: s.partition_count,
-        }
-    }
 }
 
 pub(crate) const OBJECTS_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -423,34 +402,6 @@ impl MetadataCacheService {
                 .invalidate_entries_if(move |(cid, sc, _), _| {
                     *cid == connection_id && (sc == &norm_for_detail || sc.is_empty())
                 });
-        }
-        self.objects_cache.run_pending_tasks().await;
-        self.schema_objects_cache.run_pending_tasks().await;
-        self.detail_cache.run_pending_tasks().await;
-    }
-
-    pub async fn invalidate_object(&self, connection_id: i64, schema: Option<&str>, name: &str) {
-        let s = normalize_schema_key(schema);
-        let obj_lower = name.trim().to_lowercase();
-        self.detail_cache
-            .invalidate(&(connection_id, s.clone(), obj_lower.clone()))
-            .await;
-        self.objects_cache
-            .invalidate(&(connection_id, s.clone()))
-            .await;
-        self.schema_objects_cache
-            .invalidate(&(connection_id, s.clone()))
-            .await;
-        if !s.is_empty() {
-            self.detail_cache
-                .invalidate(&(connection_id, String::new(), obj_lower))
-                .await;
-            self.objects_cache
-                .invalidate(&(connection_id, String::new()))
-                .await;
-            self.schema_objects_cache
-                .invalidate(&(connection_id, String::new()))
-                .await;
         }
         self.objects_cache.run_pending_tasks().await;
         self.schema_objects_cache.run_pending_tasks().await;
@@ -808,19 +759,6 @@ impl MetadataCacheService {
         })
     }
 
-    pub async fn search_objects(
-        &self,
-        connection_id: i64,
-        schema: Option<&str>,
-        keyword: &str,
-        limit: usize,
-    ) -> ZqlResult<Vec<ObjectSearchHit>> {
-        Ok(self
-            .search_objects_with_truncation(connection_id, schema, keyword, limit)
-            .await?
-            .items)
-    }
-
     pub async fn completion_catalog(
         &self,
         connection_id: i64,
@@ -834,22 +772,6 @@ impl MetadataCacheService {
             has_more: false,
             loaded_keyword: String::new(),
         })
-    }
-
-    /// Cache-only lookup that never borrows a remote pool session (safe to invoke while holding a pool permit).
-    pub async fn try_cached_object_detail(
-        &self,
-        connection_id: i64,
-        schema: Option<&str>,
-        object_name: &str,
-    ) -> Option<Arc<ObjectDetail>> {
-        let req_schema = clean_schema_param(schema);
-        let key = (
-            connection_id,
-            normalize_schema_key(req_schema),
-            object_name.trim().to_lowercase(),
-        );
-        self.detail_cache.get(&key).await
     }
 
     pub async fn object_detail_shared(
@@ -1262,19 +1184,6 @@ impl MetadataCacheService {
 
         Ok(storage)
     }
-
-    /// Return `zql_core::OracleTableStorageInfo` summary directly for Oracle / OceanBase-Oracle / Dameng tables.
-    pub async fn inspect_oracle_table_storage_info(
-        &self,
-        connection_id: i64,
-        schema: Option<&str>,
-        table: &str,
-    ) -> ZqlResult<OracleTableStorageInfo> {
-        Ok(self
-            .inspect_oracle_table_storage(connection_id, schema, table)
-            .await?
-            .into())
-    }
 }
 
 fn cell_str_opt(cell: Option<&CellValue>) -> Option<String> {
@@ -1339,17 +1248,6 @@ pub(crate) fn parse_oracle_partition_row(row: &[CellValue]) -> Option<OracleTabl
     })
 }
 
-pub fn collect_incoming_fks(
-    table: &str,
-    all_fks: &[(String, ForeignKeyInfo)],
-) -> Vec<ForeignKeyInfo> {
-    all_fks
-        .iter()
-        .filter(|(_, fk)| fk.referenced_table.eq_ignore_ascii_case(table))
-        .map(|(_, fk)| fk.clone())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1395,11 +1293,8 @@ mod tests {
         assert_eq!(part.partition_position, Some(1));
         assert_eq!(part.num_rows, Some(50000));
         storage.partitions.push(part);
-
-        let info: OracleTableStorageInfo = storage.into();
-        assert_eq!(info.table_name, "ORDERS");
-        assert!(info.partitioned);
-        assert_eq!(info.partition_count, Some(4));
+        assert_eq!(storage.table_name, "ORDERS");
+        assert_eq!(storage.partitions.len(), 1);
     }
 
     #[test]

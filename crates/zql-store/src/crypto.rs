@@ -234,14 +234,6 @@ impl CryptoService {
         })
     }
 
-    /// Encrypt an optional plaintext value (`None` or empty returns `Ok(None)`).
-    pub fn encrypt_opt(&self, plaintext: Option<&str>) -> ZqlResult<Option<String>> {
-        match plaintext {
-            Some(s) if !s.is_empty() => Ok(Some(self.encrypt(s)?)),
-            _ => Ok(None),
-        }
-    }
-
     /// Decrypt an optional ciphertext value.
     pub fn decrypt_opt(&self, encoded: Option<&str>) -> ZqlResult<Option<String>> {
         match encoded {
@@ -280,16 +272,6 @@ impl CryptoService {
         let mut hasher = Sha256::new();
         hasher.update(data);
         hex_encode(&hasher.finalize())
-    }
-
-    /// 离线接管或迁移主密钥（校验合法性、可选验证已有 SQLite 密文、0600 原子落盘并尽力同步 OS Keychain）。
-    pub fn adopt_master_key(
-        home: &AppHome,
-        key_material: &str,
-        target_file: Option<&Path>,
-        verify_db: bool,
-    ) -> ZqlResult<MasterKeyAdoptReport> {
-        adopt_master_key(home, key_material, target_file, verify_db)
     }
 
     /// 与 [`adopt_master_key`] 相同，允许调用方显式控制是否同步写入 OS Keychain（便于隔离测试）。

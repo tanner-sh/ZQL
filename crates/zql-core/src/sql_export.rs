@@ -839,15 +839,6 @@ fn dialect_sql_literal(db_type: DbType, val: &CellValue) -> String {
     }
 }
 
-/// Format a SQL literal using optional `db_type` rules (MySQL `NO_BACKSLASH_ESCAPES`-safe hex for
-/// strings containing `\`, SQL Server `N'...'` for non-ASCII, PostgreSQL `TRUE`/`FALSE`).
-pub fn format_sql_literal_for_db(db_type: Option<DbType>, val: &CellValue) -> String {
-    match db_type {
-        Some(db) => dialect_sql_literal(db, val),
-        None => default_sql_literal(val),
-    }
-}
-
 fn is_oracle_temporal_type_name(type_name: Option<&str>) -> bool {
     let Some(t) = type_name else {
         return false;

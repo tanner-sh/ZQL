@@ -284,12 +284,6 @@ impl Store {
         Ok(())
     }
 
-    /// Verify all encrypted secrets in `db_connection` and `storage_profile` decrypt cleanly.
-    pub fn verify_secrets(&self) -> ZqlResult<()> {
-        let guard = self.lock_read_conn()?;
-        verify_stored_secrets(&guard, &self.crypto)
-    }
-
     /// List all user table names present in SQLite (excluding internal `sqlite_*` tables).
     pub fn list_table_names(&self) -> ZqlResult<Vec<String>> {
         let conn = self.lock_read_conn()?;

@@ -10,11 +10,7 @@ use zql_dialects::{DialectRegistry, SqlResultPushdown};
 use zql_engine::{EngineHub, uses_postgres_wire_protocol};
 use zql_store::{NewAuditEvent, Store};
 
-pub const DEFAULT_SEARCH_MAX_TABLES: usize = 100;
-pub const DEFAULT_SEARCH_ROWS_PER_TABLE: usize = 20;
-pub const DEFAULT_SEARCH_TIME_BUDGET_SECS: u64 = 30;
 pub const MAX_SEARCH_KEYWORD_CHARS: usize = 256;
-pub const DEFAULT_SEARCH_MAX_HIT_TABLES: usize = 50;
 pub const MAX_SEARCH_SAMPLE_VALUE_CHARS: usize = 200;
 /// Hard upper bounds enforced even when callers pass `None` or `Some(0)` to prevent OOM (P1-8).
 pub const HARD_MAX_SEARCH_TABLES: usize = 500;

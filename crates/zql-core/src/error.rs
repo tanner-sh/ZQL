@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// All ~90 domain error codes matching ZQL's `ApiProblemException` taxonomy.
+/// Stable domain error codes for ZQL HTTP, MCP, CLI, and desktop boundaries.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {

@@ -806,7 +806,6 @@ mod tests {
                     messages::format_unsupported_db_type("weird"),
                     messages::format_unsupported_export_format("weird"),
                     messages::format_unsupported_routine_param_mode("weird"),
-                    messages::format_unsupported_archive_conflict_mode("weird"),
                     messages::format_unsupported_restore_conflict_mode("weird"),
                     messages::format_unsupported_migration_conflict_mode("weird"),
                     messages::format_guard_readonly("prod-ro"),

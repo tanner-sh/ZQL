@@ -30,7 +30,7 @@ pub use pushdown::{PushdownDecision, PushdownSql, SqlResultPushdown};
 pub use splitter::{SqlSplitter, SqlStatementSpan};
 pub use sqlparser::ast::Statement as SqlAstStatement;
 pub use traits::{
-    DatabaseCapabilities, DatabaseDialect, DialectCapabilities, ImportConflictStyle,
-    SchemaObjectCapabilities, SchemaObjectCapability, SchemaObjectSql,
+    DatabaseDialect, DialectCapabilities, ImportConflictStyle, SchemaObjectCapabilities,
+    SchemaObjectCapability, SchemaObjectSql,
 };
 pub use type_mapping::{CanonicalType, CanonicalTypeKind, map_type_to_dialect, normalize_type};

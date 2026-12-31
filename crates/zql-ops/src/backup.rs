@@ -304,17 +304,6 @@ impl BackupService {
         cancelled
     }
 
-    /// Persist `cancel_requested = 1` on active backup history rows for `task_id` and signal all
-    /// in-flight coordinator handles for that task (P-08).
-    pub async fn cancel_task_runs(&self, task_id: i64) -> ZqlResult<usize> {
-        let persisted = self.store.request_backup_task_cancel(task_id)?;
-        let cancelled = self
-            .coordinator
-            .cancel_by_prefix(&format!("backup:{task_id}:"))
-            .await;
-        Ok(persisted.max(cancelled))
-    }
-
     async fn prepare_run(&self, task_id: i64) -> ZqlResult<BackupRun> {
         let task = self.store.get_backup_task(task_id)?;
         let profile = self.store.get_connection(task.connection_id)?;

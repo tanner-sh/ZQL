@@ -1,9 +1,8 @@
-use crate::i18n::{CoreMsg, Locale, current_locale, messages};
+use crate::i18n::{CoreMsg, Locale, messages};
 use crate::models::{DatabaseSession, DatabaseSessionPage, SessionBlock};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-pub const SESSION_POLL_INTERVAL_MS: u64 = 5_000;
 pub const LONG_RUNNING_SECONDS: i64 = 60;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -27,10 +26,6 @@ pub struct BlockingAnalysis {
     pub cycle_session_ids: Vec<String>,
     /// Total distinct blocked sessions.
     pub blocked_sessions: usize,
-}
-
-pub fn format_session_duration(seconds: Option<i64>) -> String {
-    format_session_duration_for(seconds, current_locale())
 }
 
 pub fn format_session_duration_for(seconds: Option<i64>, locale: Locale) -> String {
@@ -60,10 +55,6 @@ pub fn is_long_running(session: &DatabaseSession) -> bool {
     !is_idle(session) && session.duration_seconds.unwrap_or(0) >= LONG_RUNNING_SECONDS
 }
 
-pub fn session_duration_label(session: &DatabaseSession) -> String {
-    session_duration_label_for(session, current_locale())
-}
-
 pub fn session_duration_label_for(session: &DatabaseSession, locale: Locale) -> String {
     let duration = format_session_duration_for(session.duration_seconds, locale);
     if duration == "—" {
@@ -91,10 +82,6 @@ pub fn order_sessions(sessions: &[DatabaseSession]) -> Vec<DatabaseSession> {
             .then_with(|| li.cmp(ri))
     });
     indexed.into_iter().map(|(_, s)| s.clone()).collect()
-}
-
-pub fn session_summary(page: &DatabaseSessionPage) -> String {
-    session_summary_for(page, current_locale())
 }
 
 pub fn session_summary_for(page: &DatabaseSessionPage, locale: Locale) -> String {

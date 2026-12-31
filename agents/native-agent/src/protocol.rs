@@ -18,7 +18,6 @@ where
 }
 
 pub const PROTOCOL_VERSION: &str = "2.0";
-pub const MAX_EXTRA_RESULT_SETS: usize = 20;
 
 /// Typed cell value that distinguishes `NULL` from empty string `""`.
 /// Wire-identical to `zql_core::CellValue`.
@@ -291,10 +290,6 @@ impl RpcError {
             message: message.into(),
             details: None,
         }
-    }
-
-    pub fn method_not_found(method: &str) -> Self {
-        Self::method_not_found_for(i18n::current_locale(), method)
     }
 
     pub fn method_not_found_for(locale: Locale, method: &str) -> Self {

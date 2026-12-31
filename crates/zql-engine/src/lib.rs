@@ -254,19 +254,6 @@ impl EngineHub {
         self.update_connection(id, req, actor).await
     }
 
-    /// Delete a connection, rejecting when `!force` and an active manual transaction exists (R-11).
-    pub async fn delete_connection_checked(
-        &self,
-        id: i64,
-        force: bool,
-        actor: &str,
-    ) -> ZqlResult<()> {
-        if !force {
-            self.ensure_no_active_transaction(id).await?;
-        }
-        self.delete_connection(id, force, actor).await
-    }
-
     pub async fn update_connection(
         &self,
         id: i64,
@@ -2450,16 +2437,10 @@ for raw in sys.stdin:
         assert_eq!(storage.tablespace_name.as_deref(), Some("USERS"));
         assert!(storage.partitioned);
         assert_eq!(storage.num_rows, Some(50000));
+        assert_eq!(storage.partitioning_type.as_deref(), Some("RANGE"));
+        assert_eq!(storage.partition_count, Some(2));
         assert_eq!(storage.partitions.len(), 2);
         assert_eq!(storage.partitions[0].partition_name, "P_2025");
-
-        let info = hub
-            .metadata
-            .inspect_oracle_table_storage_info(ora.id, Some("HR"), "ORDERS")
-            .await
-            .unwrap();
-        assert_eq!(info.partitioning_type.as_deref(), Some("RANGE"));
-        assert_eq!(info.partition_count, Some(2));
 
         // 4. SchemaObjectService::detail introspects routine parameters & full operations
         let proc_detail = hub

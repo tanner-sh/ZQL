@@ -1,6 +1,5 @@
 use crate::enums::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fmt;
 
 pub const PASSWORD_MASK: &str = "******";
@@ -378,49 +377,6 @@ impl CellRows {
         }
     }
 
-    /// Wrap an already-flat cell vector with uniform row width `col_count` (zero-copy).
-    pub fn from_flat(cells: Vec<CellValue>, col_count: usize) -> Self {
-        if cells.is_empty() {
-            return Self {
-                cells,
-                col_count,
-                row_count: 0,
-                row_offsets: Vec::new(),
-            };
-        }
-        if col_count == 0 {
-            let len = cells.len();
-            return Self {
-                cells,
-                col_count: len,
-                row_count: 1,
-                row_offsets: Vec::new(),
-            };
-        }
-        let full_rows = cells.len() / col_count;
-        let rem = cells.len() % col_count;
-        if rem == 0 {
-            Self {
-                cells,
-                col_count,
-                row_count: full_rows,
-                row_offsets: Vec::new(),
-            }
-        } else {
-            let mut offsets = Vec::with_capacity(full_rows + 2);
-            for i in 0..=full_rows {
-                offsets.push(i * col_count);
-            }
-            offsets.push(cells.len());
-            Self {
-                cells,
-                col_count: 0,
-                row_count: full_rows + 1,
-                row_offsets: offsets,
-            }
-        }
-    }
-
     /// Build a contiguous `CellRows` from `Vec<Vec<CellValue>>` with a single cell allocation.
     pub fn from_rows(rows: Vec<Vec<CellValue>>) -> Self {
         let total: usize = rows.iter().map(Vec::len).sum();
@@ -550,15 +506,6 @@ impl CellRows {
     }
 
     #[inline]
-    pub fn reserve_rows(&mut self, additional_rows: usize, col_count: usize) {
-        self.cells
-            .reserve(additional_rows.saturating_mul(col_count));
-        if !self.row_offsets.is_empty() {
-            self.row_offsets.reserve(additional_rows);
-        }
-    }
-
-    #[inline]
     fn finish_pushed_row(&mut self, width: usize) {
         if self.row_offsets.is_empty() {
             if self.row_count == 0 {
@@ -585,15 +532,6 @@ impl CellRows {
     pub fn push_row<I: IntoIterator<Item = CellValue>>(&mut self, row: I) {
         let start = self.cells.len();
         self.cells.extend(row);
-        let width = self.cells.len() - start;
-        self.finish_pushed_row(width);
-    }
-
-    /// Append a cloned slice row directly into the flat buffer.
-    #[inline]
-    pub fn push_row_slice(&mut self, row: &[CellValue]) {
-        let start = self.cells.len();
-        self.cells.extend_from_slice(row);
         let width = self.cells.len() - start;
         self.finish_pushed_row(width);
     }
@@ -723,31 +661,6 @@ impl CellRows {
         }
     }
 
-    /// Remove the trailing column from every row in place.
-    pub fn drop_last_column(&mut self) {
-        if self.row_count == 0 {
-            return;
-        }
-        if self.row_offsets.is_empty() {
-            if let Some(last) = self.col_count.checked_sub(1) {
-                self.remove_column(last);
-            }
-        } else {
-            let mut new_cells = Vec::with_capacity(self.cells.len().saturating_sub(self.row_count));
-            let mut new_offsets = Vec::with_capacity(self.row_count + 1);
-            new_offsets.push(0);
-            for i in 0..self.row_count {
-                let start = self.row_offsets[i];
-                let end = self.row_offsets[i + 1];
-                let keep_end = end.saturating_sub(1).max(start);
-                new_cells.extend_from_slice(&self.cells[start..keep_end]);
-                new_offsets.push(new_cells.len());
-            }
-            self.cells = new_cells;
-            self.row_offsets = new_offsets;
-        }
-    }
-
     /// Reverse row order in place (O(1) extra memory for uniform result matrices).
     pub fn reverse(&mut self) {
         if self.row_count <= 1 {
@@ -781,28 +694,6 @@ impl CellRows {
                 reversed.row_count += 1;
             }
             *self = reversed;
-        }
-    }
-
-    /// Append all rows from `other` into `self`.
-    pub fn extend_rows(&mut self, other: CellRows) {
-        if other.is_empty() {
-            return;
-        }
-        if self.is_empty() {
-            *self = other;
-            return;
-        }
-        if self.row_offsets.is_empty()
-            && other.row_offsets.is_empty()
-            && self.col_count == other.col_count
-        {
-            self.cells.extend(other.cells);
-            self.row_count += other.row_count;
-            return;
-        }
-        for row in other {
-            self.push_row(row);
         }
     }
 
@@ -1278,39 +1169,6 @@ impl From<SqlResult> for MultiSqlResult {
     }
 }
 
-/// Oracle / OceanBase-Oracle / 达梦表存储与分区参数摘要。
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct OracleTableStorageInfo {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<String>,
-    pub table_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tablespace_name: Option<String>,
-    #[serde(default)]
-    pub partitioned: bool,
-    #[serde(default)]
-    pub temporary: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compression: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pct_free: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_extent: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_extent: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub num_rows: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blocks: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub partitioning_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subpartitioning_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub partition_count: Option<i64>,
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TableFilterRule {
@@ -1697,72 +1555,6 @@ pub struct BackupTask {
     pub last_file_size: Option<i64>,
     pub last_run_at: Option<String>,
     pub created_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct MigrationOptions {
-    pub identifier_case_policy: String,
-    pub conflict_mode: String,
-    pub include_data: bool,
-    pub include_indexes: bool,
-    pub include_foreign_keys: bool,
-    pub include_check_constraints: bool,
-    pub include_comments: bool,
-    pub include_sequences: bool,
-    pub include_program_objects: bool,
-    pub create_target_schema_if_missing: bool,
-    pub case_sensitive_collation: bool,
-    pub timezone_policy: String,
-    pub empty_string_to_oracle_policy: String,
-    pub pg_nul_byte_policy: String,
-    pub unbounded_number_precision: i32,
-    pub unbounded_number_scale: i32,
-    pub use_oracle_scn_snapshot: bool,
-    pub verify_after_migration: bool,
-    pub verify_level: String,
-    pub concurrency: usize,
-    pub selected_tables: Vec<String>,
-    pub selected_program_objects: Vec<String>,
-    pub column_type_overrides: HashMap<String, String>,
-    pub program_object_overrides: HashMap<String, String>,
-    pub table_name_mapping: HashMap<String, String>,
-    pub storage_profile_id: Option<i64>,
-    pub artifact_name: Option<String>,
-}
-
-impl Default for MigrationOptions {
-    fn default() -> Self {
-        Self {
-            identifier_case_policy: "PRESERVE".into(),
-            conflict_mode: "FAIL".into(),
-            include_data: true,
-            include_indexes: true,
-            include_foreign_keys: true,
-            include_check_constraints: true,
-            include_comments: true,
-            include_sequences: true,
-            include_program_objects: false,
-            create_target_schema_if_missing: true,
-            case_sensitive_collation: true,
-            timezone_policy: "UTC".into(),
-            empty_string_to_oracle_policy: "FAIL".into(),
-            pg_nul_byte_policy: "FAIL".into(),
-            unbounded_number_precision: 38,
-            unbounded_number_scale: 10,
-            use_oracle_scn_snapshot: true,
-            verify_after_migration: true,
-            verify_level: "L3_FULL_HASH".into(),
-            concurrency: 4,
-            selected_tables: Vec::new(),
-            selected_program_objects: Vec::new(),
-            column_type_overrides: HashMap::new(),
-            program_object_overrides: HashMap::new(),
-            table_name_mapping: HashMap::new(),
-            storage_profile_id: None,
-            artifact_name: None,
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

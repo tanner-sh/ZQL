@@ -487,15 +487,6 @@ impl Store {
         })
     }
 
-    pub fn delete_sql_history_by_connection(&self, connection_id: i64) -> ZqlResult<usize> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "DELETE FROM sql_history WHERE connection_id = ?1",
-            params![connection_id],
-        )
-        .map_err(sqlite_err)
-    }
-
     // ── SQL Snippets ─────────────────────────────────────────────────────────────
 
     pub fn list_sql_snippets(

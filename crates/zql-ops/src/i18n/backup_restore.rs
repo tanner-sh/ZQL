@@ -171,11 +171,6 @@ zql_core::define_messages! {
             "原生 MySQL 工具無法確保略過結構變更，不支援 APPEND，請使用 SQL 串流還原。",
             "The native MySQL CLI cannot guarantee skipping schema DDL and does not support APPEND; use streaming SQL restore instead."
         ),
-        RestoreCommitUnknownHint => (
-            "提交结果未知，请先人工核对目标数据库状态，切勿盲目重试。",
-            "提交結果未知，請先人工核對目標資料庫狀態，切勿盲目重試。",
-            "Commit outcome is unknown; inspect target database state manually before retrying and do not blindly retry."
-        ),
         RestoreRollbackUnknownFallback => (
             "恢复执行失败",
             "還原執行失敗",

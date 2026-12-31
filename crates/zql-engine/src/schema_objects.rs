@@ -474,7 +474,7 @@ impl SchemaObjectService {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| ZqlError::bad_request(OpsMsg::ObjectDdlEmpty.text()))?;
-                objs.create_or_replace_sql(req.kind, ddl)
+                ddl.to_string()
             }
             SchemaObjectOperation::Drop => objs
                 .drop_sql_for_table(

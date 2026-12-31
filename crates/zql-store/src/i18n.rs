@@ -116,11 +116,6 @@ zql_core::define_messages! {
             "使用者名稱不能為空。",
             "Username cannot be empty."
         ),
-        RbacPasswordTooShort => (
-            "密码长度至少为 8 个字符。",
-            "密碼長度至少為 8 個字元。",
-            "Password must be at least 8 characters."
-        ),
         RbacInvalidCredentials => (
             "用户名或密码错误。",
             "使用者名稱或密碼錯誤。",

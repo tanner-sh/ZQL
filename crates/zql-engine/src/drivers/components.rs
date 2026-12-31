@@ -46,7 +46,6 @@ use zql_core::{
     DbType, DriverComponentKind, DriverComponentSpec, DriverComponentState, DriverComponentStatus,
     ErrorCode, ZqlError, ZqlResult,
 };
-use zql_store::AppHome;
 
 /// Maximum compressed JRE/JDK archive size accepted for offline import (300 MiB).
 pub const MAX_JRE_ARCHIVE_BYTES: u64 = 300 * 1024 * 1024;
@@ -241,18 +240,6 @@ pub fn default_maven_artifacts(db_type: DbType) -> Vec<MavenArtifact> {
         out.extend(companion_maven_artifacts(db_type));
     }
     out
-}
-
-/// Prepare a JDBC driver when the current managed directory has no matching
-/// artifact. Existing drivers are reused.
-pub async fn prepare_jdbc_driver(
-    client: &reqwest::Client,
-    db_type: DbType,
-    drivers_root: &Path,
-) -> ZqlResult<DriverComponentState> {
-    let mut states =
-        prepare_jdbc_components_with_progress(client, db_type, drivers_root, None, false).await?;
-    Ok(states.remove(0))
 }
 
 pub(super) async fn prepare_jdbc_components_with_progress(
@@ -1165,16 +1152,6 @@ pub(super) fn import_jre_directory_with_progress(
     )
 }
 
-/// Download and install the latest Java 17 JRE selected by Adoptium's API.
-/// The archive checksum comes from the same API response and the executable
-/// remains private to ZQL's managed drivers directory.
-pub async fn ensure_managed_jre(
-    client: &reqwest::Client,
-    drivers_root: &Path,
-) -> ZqlResult<PathBuf> {
-    ensure_jre_with_progress(client, drivers_root, None).await
-}
-
 pub(super) async fn ensure_jre_with_progress(
     client: &reqwest::Client,
     drivers_root: &Path,
@@ -1815,11 +1792,6 @@ async fn download_to_file_verified(
         let _ = fs::remove_file(temp_path);
     }
     stream_res
-}
-
-/// Resolve the application-managed drivers root.
-pub fn resolved_component_root() -> ZqlResult<PathBuf> {
-    Ok(AppHome::resolve()?.drivers_dir())
 }
 
 #[cfg(test)]

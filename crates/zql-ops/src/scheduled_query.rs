@@ -61,11 +61,6 @@ impl ScheduledQueryService {
         }
     }
 
-    pub fn with_keep_files(mut self, keep: usize) -> Self {
-        self.keep_files = keep.max(1);
-        self
-    }
-
     /// Create a scheduled export task: validates single read-only SELECT, cron/tz, and prod confirmation at creation time!
     pub fn create(&self, req: &ScheduledQueryCreateRequest) -> ZqlResult<ScheduledQueryRecord> {
         self.save(None, req)
