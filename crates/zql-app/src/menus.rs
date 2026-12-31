@@ -6,7 +6,7 @@ use gpui_kit::{
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use zql_core::ManagementSection;
-use zql_core::i18n::{Locale, current_locale};
+use zql_core::i18n::Locale;
 use zql_ui_shell::shortcuts::{
     CloseActiveTab, DeleteLine, DuplicateLine, FindInEditor, FindReplace, JoinLines, MoveLineDown,
     MoveLineUp, NewSqlTab, OpenCommandPalette, OpenManagementCenter, OpenObjectSearch,
@@ -254,11 +254,6 @@ pub fn open_directory_in_os_for(path: &Path, locale: Locale) -> Result<(), Strin
     Ok(())
 }
 
-#[allow(dead_code)]
-pub fn open_directory_in_os(path: &Path) -> Result<(), String> {
-    open_directory_in_os_for(path, current_locale())
-}
-
 /// Locate the sibling `zql` CLI binary and symlink it into `~/.local/bin/zql` (or `/usr/local/bin/zql`).
 pub fn install_zql_cli_for(locale: Locale) -> Result<String, String> {
     let exe =
@@ -303,11 +298,6 @@ pub fn install_zql_cli_for(locale: Locale) -> Result<String, String> {
             locale,
         ))
     }
-}
-
-#[allow(dead_code)]
-pub fn install_zql_cli() -> Result<String, String> {
-    install_zql_cli_for(current_locale())
 }
 
 /// Parse `ZQL_OPEN_MGMT=<section>` into a `ManagementSection`.

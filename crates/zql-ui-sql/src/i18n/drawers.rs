@@ -112,7 +112,6 @@ zql_core::define_messages! {
             "Reading and executing SQL file..."
         ),
         FileScriptFailed => ("脚本执行失败", "指令碼執行失敗", "Script execution failed"),
-        FileCancelRequested => ("已请求取消执行", "已請求取消執行", "Cancellation requested"),
         FileCancelling => (
             "正在向后端发送取消信号...",
             "正在向後端發送取消訊號...",
@@ -127,11 +126,6 @@ zql_core::define_messages! {
             "已取消安全确认，未执行文件",
             "已取消安全確認，未執行檔案",
             "Safety confirmation cancelled; file was not executed"
-        ),
-        FileScriptRolledBack => (
-            "执行完成并已回滚 (ROLLBACK)",
-            "執行完成並已回滾 (ROLLBACK)",
-            "Completed and rolled back (ROLLBACK)"
         ),
         FileConnDefaultSchema => ("连接默认", "連線預設", "Connection default"),
         FileConnUnavailable => ("连接不可用", "連線不可用", "Connection unavailable"),

@@ -1481,11 +1481,6 @@ impl StagedEditStore {
             .collect()
     }
 
-    /// Return the first conflicting row candidate (index + locator) for conflict fetching.
-    pub fn first_mutated_existing_row(&self) -> Option<(usize, String)> {
-        self.mutated_existing_rows().into_iter().next()
-    }
-
     /// Apply conflict resolution for `row_idx`:
     /// - `keep_mine == true` & `latest == Some(...)`: updates baseline `rows[row_idx]` to `latest`
     ///   so subsequent optimistic concurrency checks pass while keeping user's staged `updates` or `deletes`.
@@ -2098,25 +2093,6 @@ pub fn format_row_insert_sql_for_db(
     format_sql_inserts_quoted(db_type, &qualified_quoted, &result_cols, &row_slice)
         .trim_end_matches('\n')
         .to_string()
-}
-
-/// Format a row as a standalone `INSERT INTO ... VALUES (...)` SQL statement (ANSI quoting fallback).
-pub fn format_row_insert_sql(
-    schema: Option<&str>,
-    table: &str,
-    columns: &[ColumnInfo],
-    values: &[CellValue],
-) -> String {
-    format_row_insert_sql_for_db(None, schema, table, columns, values)
-}
-
-/// Look up outbound FK metadata matching a column name (case-insensitive).
-pub fn find_foreign_key_for_column<'a>(
-    fks: &'a [ForeignKeyInfo],
-    col_name: &str,
-) -> Option<&'a ForeignKeyInfo> {
-    fks.iter()
-        .find(|fk| fk.column.eq_ignore_ascii_case(col_name))
 }
 
 /// Build a `TableQuery` filtering a referenced FK target table to the clicked cell value.
@@ -4565,30 +4541,6 @@ impl Render for EditableTableView {
 
 /// Callback invoked when cancelling or dismissing a modal overlay.
 pub type ModalCancelCallback = OverlayCloseCallback;
-
-/// Render the side-by-side optimistic concurrency Conflict Resolution Modal via `zql-ui-shell`'s
-/// unified `render_conflict_modal_for` foundation using [`current_locale`].
-#[allow(clippy::too_many_arguments)]
-pub fn render_conflict_resolution_modal(
-    conflict: &ConflictModalState,
-    focus_handle: &FocusHandle,
-    window: &Window,
-    tokens: &ThemeTokens,
-    on_keep_mine: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-    on_take_latest: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-    on_cancel: ModalCancelCallback,
-) -> impl IntoElement {
-    render_conflict_resolution_modal_for(
-        conflict,
-        focus_handle,
-        window,
-        tokens,
-        current_locale(),
-        on_keep_mine,
-        on_take_latest,
-        on_cancel,
-    )
-}
 
 /// Render the side-by-side optimistic concurrency Conflict Resolution Modal in an explicit [`Locale`]
 /// via `zql-ui-shell`'s unified `render_conflict_modal_for` foundation.

@@ -768,7 +768,7 @@ impl DrawerShell {
 // Shared Business Modal Foundation #1: Data / Query Export Modal
 // ============================================================================
 
-/// Callback invoked when the CSV UTF-8 BOM [`Switch`] toggles inside [`render_export_modal`].
+/// Callback invoked when the CSV UTF-8 BOM [`Switch`] toggles inside [`render_export_modal_for`].
 pub type ExportBoolToggleCallback = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
 /// Callback invoked when the primary export action button is clicked.
@@ -913,15 +913,6 @@ pub fn render_export_modal_for(
         shell = shell.focus_handle(fh);
     }
     shell.render(window, tokens)
-}
-
-/// Render the canonical Export Modal on top of [`ModalShell`] using [`current_locale`].
-pub fn render_export_modal(
-    spec: ExportModalSpec,
-    window: &Window,
-    tokens: &ThemeTokens,
-) -> Deferred {
-    render_export_modal_for(spec, current_locale(), window, tokens)
 }
 
 // ============================================================================
@@ -1333,14 +1324,4 @@ pub fn render_conflict_modal_for(
         .footer(Some(footer_left), Some(footer_right))
         .on_close(spec.on_cancel)
         .render(window, tokens)
-}
-
-/// Render the canonical 3-way Optimistic Concurrency Conflict Modal on top of [`ModalShell`]
-/// using [`current_locale`].
-pub fn render_conflict_modal(
-    spec: ConflictModalSpec,
-    window: &Window,
-    tokens: &ThemeTokens,
-) -> Deferred {
-    render_conflict_modal_for(spec, current_locale(), window, tokens)
 }

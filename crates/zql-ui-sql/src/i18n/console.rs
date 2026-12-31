@@ -7,8 +7,6 @@ zql_core::define_messages! {
         TabTitle => ("命令窗口", "命令視窗", "Command Console"),
         OnErrorStop => ("遇错停止", "遇錯停止", "Stop on Error"),
         OnErrorContinue => ("继续执行", "繼續執行", "Continue on Error"),
-        OnErrorStopShort => ("遇错停止", "遇錯停止", "Stop"),
-        OnErrorContinueShort => ("继续执行", "繼續執行", "Continue"),
         ClearLog => ("清空日志", "清除日誌", "Clear Log"),
         DockStop => ("停止", "停止", "Stop"),
         DockRun => ("执行脚本", "執行指令碼", "Run"),
@@ -27,7 +25,6 @@ zql_core::define_messages! {
             "輸入多筆 SQL 陳述式並按 ⌘↵ 或點擊右上角「執行指令碼」（支援僅執行選取陳述式）",
             "Enter SQL statements and press ⌘↵ or click Run (runs selection when highlighted)"
         ),
-        CancelledSummary => ("已取消执行", "已取消執行", "Execution cancelled"),
         ConsoleCancelledStatus => (
             "命令窗口执行已取消",
             "命令視窗執行已取消",

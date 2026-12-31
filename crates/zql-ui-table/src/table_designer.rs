@@ -31,7 +31,7 @@ use std::sync::Arc;
 use zql_core::{
     ColumnDesign, DbType, ErrorCode, ForeignKeyInfo, IndexDesign, ObjectDetail, StatusKind,
     TableDesignRequest, WorkspaceStatus,
-    i18n::{Locale, current_locale},
+    i18n::Locale,
 };
 use zql_engine::EngineHub;
 use zql_ui_shell::{
@@ -322,10 +322,6 @@ impl TableDesignDraft {
 
     /// Compute structured `-` / `+` change lines comparing `initial_*` against the current draft
     /// so the DDL Diff sub-view renders high-contrast `diff_del_bg` / `diff_add_bg` rows.
-    pub fn compute_structural_diff(&self) -> Vec<(DiffLineKind, String)> {
-        self.compute_structural_diff_for(current_locale())
-    }
-
     pub fn compute_structural_diff_for(&self, locale: Locale) -> Vec<(DiffLineKind, String)> {
         fn fmt_col(c: &DraftColumnSpec) -> String {
             let mut parts = vec![c.name.trim().to_string(), c.type_name.trim().to_string()];
@@ -531,8 +527,6 @@ fn is_designer_op_current(
 ) -> bool {
     current_op_rev == req_op_rev && current_draft_rev == req_draft_rev
 }
-
-pub type TableDefinitionEditorView = TableDefinitionEditor;
 
 impl EventEmitter<TableDesignerEvent> for TableDefinitionEditor {}
 
@@ -2153,7 +2147,7 @@ mod tests {
 
         let idx_id = draft.add_index();
         assert_eq!(draft.indexes.len(), 1);
-        let diff = draft.compute_structural_diff();
+        let diff = draft.compute_structural_diff_for(Locale::ZhCn);
         assert!(
             diff.iter()
                 .any(|(k, s)| *k == DiffLineKind::Add && s.contains("CREATE"))
@@ -2162,7 +2156,7 @@ mod tests {
         // Modifying existing column marks it modified and emits -/+ diff pair
         draft.columns[0].type_name = "VARCHAR(255)".into();
         assert!(draft.is_column_modified(&draft.columns[0]));
-        let diff_mod = draft.compute_structural_diff();
+        let diff_mod = draft.compute_structural_diff_for(Locale::ZhCn);
         assert!(
             diff_mod
                 .iter()

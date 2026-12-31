@@ -545,11 +545,6 @@ impl WorkspaceToolKind {
     }
 }
 
-/// Returns true when a section belongs to System Settings rather than a standalone workbench tool.
-pub fn is_settings_section(section: ManagementSection) -> bool {
-    matches!(section, ManagementSection::Mcp)
-}
-
 /// Unique identifier for a flat multi-connection workbench document tab.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DocumentTabId {
@@ -607,11 +602,6 @@ pub fn management_tab_title_for(section: ManagementSection, locale: Locale) -> S
         ManagementSection::Access => ShellMsg::MgmtAccess.get(locale),
     };
     label.to_string()
-}
-
-/// Tab title for a `ManagementSection` using the active [`current_locale`].
-pub fn management_tab_title(section: ManagementSection) -> String {
-    management_tab_title_for(section, current_locale())
 }
 
 #[derive(Clone, Debug)]
@@ -823,23 +813,6 @@ impl SchemaCatalog {
             Some(SchemaObjectKind::Function) => &mut self.functions,
         };
         target.push(item);
-    }
-
-    pub fn push_item_dedup(&mut self, item: CatalogObjectItem) {
-        let target = match item.kind {
-            None => &mut self.tables,
-            Some(SchemaObjectKind::View) => &mut self.views,
-            Some(SchemaObjectKind::MaterializedView) => &mut self.materialized_views,
-            Some(SchemaObjectKind::Sequence) => &mut self.sequences,
-            Some(SchemaObjectKind::Trigger) => &mut self.triggers,
-            Some(SchemaObjectKind::Procedure) => &mut self.procedures,
-            Some(SchemaObjectKind::Function) => &mut self.functions,
-        };
-        if !target.iter().any(|existing| {
-            existing.name.eq_ignore_ascii_case(&item.name) && existing.schema == item.schema
-        }) {
-            target.push(item);
-        }
     }
 
     /// Batch O(N) deduplicated append backed by a local [`HashSet`] instead of repeated O(N²) scans.
@@ -1172,23 +1145,13 @@ pub enum WorkbenchEvent {
         sql: String,
     },
     OpenManagement(ManagementSection),
-    CloseManagement,
-    OpenCommandPalette,
-    OpenObjectSearch,
     ToggleExplorer,
     ExplorerShowCommentsChanged(bool),
-    ToggleTheme,
-    RequestConfirmation {
-        prompt: ConfirmationPrompt,
-        reply: oneshot::Sender<Option<ConfirmationResult>>,
-    },
-    NotifyStatus(WorkspaceStatus),
     MetadataInvalidated {
         connection_id: i64,
         schema: Option<String>,
     },
     ConnectionsChanged,
-    BackgroundTasksUpdated(ActiveOperations),
     HeaderDockActionClicked(String),
     ExecuteCommand(String),
     OpenCreateTable {
@@ -1205,11 +1168,6 @@ pub enum WorkbenchEvent {
         schema: Option<String>,
         object_name: String,
         object_type: String,
-    },
-    OpenTableLifecycle {
-        connection_id: i64,
-        schema: Option<String>,
-        table: String,
     },
     OpenRenameTable {
         connection_id: i64,
@@ -1307,14 +1265,6 @@ pub enum AppUpdateState {
 }
 
 impl AppUpdateState {
-    /// Returns the tag name when an update is available or downloaded and ready to install.
-    pub fn actionable_tag(&self) -> Option<&str> {
-        match self {
-            Self::Available(r) | Self::ReadyToInstall { release: r, .. } => Some(&r.tag_name),
-            _ => None,
-        }
-    }
-
     pub fn release(&self) -> Option<&UpdateReleaseInfo> {
         match self {
             Self::Available(r)
@@ -1432,7 +1382,6 @@ pub struct AppState {
     pub last_export_dir: Option<PathBuf>,
 
     pub management_open: bool,
-    pub management_section: ManagementSection,
     pub settings_section: SettingsSection,
     pub language: String,
     locale: Locale,
@@ -1612,7 +1561,6 @@ impl AppState {
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
             management_open: false,
-            management_section: ManagementSection::Mcp,
             settings_section: SettingsSection::General,
             language: lang_pref.as_str().to_string(),
             locale,
@@ -2237,64 +2185,6 @@ impl AppState {
         })
     }
 
-    /// Pure migration of open SQL & CommandWindow tabs from `from_connection_id` to
-    /// `to_connection_id` (useful before deleting a connection to keep active drafts open).
-    pub fn apply_rebind_connection_sql_drafts(
-        &mut self,
-        from_connection_id: i64,
-        to_connection_id: i64,
-    ) -> Vec<WorkbenchEvent> {
-        if from_connection_id == to_connection_id
-            || self.connection_by_id(to_connection_id).is_none()
-        {
-            return Vec::new();
-        }
-        let target_schema = self.connection_by_id(to_connection_id).and_then(|c| {
-            let schemas = self.connection_schema_names(to_connection_id);
-            resolve_effective_default_schema(c, schemas)
-        });
-        let mut events = Vec::new();
-        for tab in &mut self.tabs {
-            if tab.connection_id == from_connection_id
-                && matches!(
-                    tab.id,
-                    DocumentTabId::Sql(_) | DocumentTabId::CommandWindow(_)
-                )
-            {
-                tab.connection_id = to_connection_id;
-                tab.execution_schema = target_schema.clone();
-                events.push(WorkbenchEvent::SelectTabConnection {
-                    tab_id: tab.id.clone(),
-                    connection_id: to_connection_id,
-                    schema: target_schema.clone(),
-                });
-            }
-        }
-        if !events.is_empty() {
-            self.persist_preferences();
-        }
-        events
-    }
-
-    /// Rebind open SQL & CommandWindow drafts from `from_connection_id` to `to_connection_id`,
-    /// emitting `SelectTabConnection` events and returning the number of rebound tabs.
-    pub fn rebind_connection_sql_drafts(
-        &mut self,
-        from_connection_id: i64,
-        to_connection_id: i64,
-        cx: &mut Context<Self>,
-    ) -> usize {
-        let events = self.apply_rebind_connection_sql_drafts(from_connection_id, to_connection_id);
-        let count = events.len();
-        if count > 0 {
-            for ev in events {
-                cx.emit(ev);
-            }
-            cx.notify();
-        }
-        count
-    }
-
     /// Pure connection-list reconciliation: updates active connection, schema,
     /// cleans up deleted-connection caches/tabs (preserving non-empty SQL/CommandWindow drafts
     /// into `closed_tabs` when a fallback connection remains), and returns events to emit.
@@ -2688,7 +2578,6 @@ impl AppState {
         self.theme_mode = self.theme_mode.toggle();
         self.apply_gpui_theme(cx);
         self.persist_preferences();
-        cx.emit(WorkbenchEvent::ToggleTheme);
         cx.notify();
     }
 
@@ -2698,7 +2587,6 @@ impl AppState {
             self.theme_mode = mode;
             self.apply_gpui_theme(cx);
             self.persist_preferences();
-            cx.emit(WorkbenchEvent::ToggleTheme);
             cx.notify();
         }
     }
@@ -2720,7 +2608,6 @@ impl AppState {
         }
         self.apply_gpui_theme(cx);
         self.persist_preferences();
-        cx.emit(WorkbenchEvent::ToggleTheme);
         cx.notify();
     }
 
@@ -2736,7 +2623,6 @@ impl AppState {
         }
         self.theme_mode = mode;
         self.apply_gpui_theme(cx);
-        cx.emit(WorkbenchEvent::ToggleTheme);
         cx.notify();
     }
 
@@ -2805,11 +2691,6 @@ impl AppState {
         if changed {
             cx.notify();
         }
-    }
-
-    pub fn set_language(&mut self, lang: impl Into<String>, cx: &mut Context<Self>) {
-        let raw = lang.into();
-        self.set_language_preference(LanguagePreference::parse(&raw), cx);
     }
 
     pub fn set_editor_font_family(&mut self, family: Option<String>, cx: &mut Context<Self>) {
@@ -3255,12 +3136,6 @@ impl AppState {
         cx.notify();
     }
 
-    /// Re-sync derived shell state after the active tab changed outside the regular tab APIs.
-    pub fn notify_active_tab_changed(&mut self, cx: &mut Context<Self>) {
-        self.after_active_tab_changed(cx);
-        cx.notify();
-    }
-
     pub fn request_close_tab(&mut self, id: DocumentTabId, cx: &mut Context<Self>) {
         cx.emit(WorkbenchEvent::RequestCloseTab(id));
     }
@@ -3678,14 +3553,6 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn is_favorite_object(&self, connection_id: i64, schema: Option<&str>, name: &str) -> bool {
-        self.favorite_objects.iter().any(|o| {
-            o.connection_id == connection_id
-                && o.schema_name.as_deref() == schema
-                && o.object_name.eq_ignore_ascii_case(name)
-        })
-    }
-
     pub fn record_recent_command(&mut self, command_id: impl Into<String>, cx: &mut Context<Self>) {
         let id = command_id.into();
         self.recent_commands.retain(|c| c != &id);
@@ -3698,8 +3565,7 @@ impl AppState {
     /// 更新底部状态栏的瞬态操作提示，不自动写入右下角通知中心或累加未读角标。
     /// 后台长任务、导出文件回执与错误统一经 `push_notification` / `push_error` 显式投递。
     pub fn set_status(&mut self, status: WorkspaceStatus, cx: &mut Context<Self>) {
-        self.status = status.clone();
-        cx.emit(WorkbenchEvent::NotifyStatus(status));
+        self.status = status;
         cx.notify();
     }
 
@@ -3731,8 +3597,7 @@ impl AppState {
         status: WorkspaceStatus,
         cx: &mut Context<Self>,
     ) {
-        if self.apply_set_tab_status(tab_id, status.clone()) {
-            cx.emit(WorkbenchEvent::NotifyStatus(status));
+        if self.apply_set_tab_status(tab_id, status) {
             cx.notify();
         }
     }
@@ -3754,8 +3619,7 @@ impl AppState {
     pub fn reset_status_to_ready(&mut self, cx: &mut Context<Self>) {
         let ready = self.default_ready_status();
         if self.status != ready {
-            self.status = ready.clone();
-            cx.emit(WorkbenchEvent::NotifyStatus(ready));
+            self.status = ready;
             cx.notify();
         }
     }
@@ -3892,13 +3756,6 @@ impl AppState {
             text: msg,
             detail: None,
         };
-        cx.notify();
-    }
-
-    pub fn clear_errors(&mut self, cx: &mut Context<Self>) {
-        self.error_logs.clear();
-        self.notifications
-            .retain(|n| n.kind != NotificationKind::Error);
         cx.notify();
     }
 
@@ -4159,28 +4016,6 @@ impl AppState {
         self.notify_header_dock_updated(cx);
     }
 
-    /// Attach or update dropdown menu items for a single [`HeaderDockAction`] id.
-    /// Passing an empty `items` vec removes the dropdown override for that action.
-    pub fn set_header_dock_action_menu(
-        &mut self,
-        action_id: impl Into<String>,
-        items: Vec<HeaderDockMenuItem>,
-        cx: &mut Context<Self>,
-    ) {
-        let id = action_id.into();
-        let changed = if items.is_empty() {
-            self.header_dock_menus.remove(&id).is_some()
-        } else if self.header_dock_menus.get(&id) == Some(&items) {
-            false
-        } else {
-            self.header_dock_menus.insert(id, items);
-            true
-        };
-        if changed {
-            self.notify_header_dock_updated(cx);
-        }
-    }
-
     /// Atomically set [`HeaderDockState`], [`DockBadgeTone`], and per-action dropdown menus.
     pub fn set_header_dock_with_menus(
         &mut self,
@@ -4210,8 +4045,7 @@ impl AppState {
     }
 
     pub fn set_active_operations(&mut self, ops: ActiveOperations, cx: &mut Context<Self>) {
-        self.active_operations = ops.clone();
-        cx.emit(WorkbenchEvent::BackgroundTasksUpdated(ops));
+        self.active_operations = ops;
         cx.notify();
     }
 
@@ -4274,9 +4108,6 @@ impl AppState {
         let target = section.unwrap_or(self.settings_section);
         self.management_open = true;
         self.settings_section = target;
-        if target == SettingsSection::Mcp {
-            self.management_section = ManagementSection::Mcp;
-        }
         self.clear_header_dock();
         let tab = DocumentTab {
             id: DocumentTabId::Management,
@@ -4314,14 +4145,12 @@ impl AppState {
     pub fn close_management(&mut self, cx: &mut Context<Self>) {
         self.management_open = false;
         self.close_tab(&DocumentTabId::Management, cx);
-        cx.emit(WorkbenchEvent::CloseManagement);
         cx.notify();
     }
 
     pub fn open_command_palette(&mut self, cx: &mut Context<Self>) {
         self.object_search_open = false;
         self.command_palette_open = true;
-        cx.emit(WorkbenchEvent::OpenCommandPalette);
         cx.notify();
     }
 
@@ -4338,7 +4167,6 @@ impl AppState {
     pub fn open_object_search(&mut self, cx: &mut Context<Self>) {
         self.command_palette_open = false;
         self.object_search_open = true;
-        cx.emit(WorkbenchEvent::OpenObjectSearch);
         cx.notify();
     }
 

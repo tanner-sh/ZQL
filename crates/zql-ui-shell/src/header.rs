@@ -787,17 +787,6 @@ pub fn connection_menu_item_for(
     .checked(selected)
 }
 
-/// Build a connection picker `PopupMenuItem` rendered with the database product vector icon avatar,
-/// connection name, dialect product label, and semantic `PROD` / `STAGING` / `TEST` / `RO` badges
-/// (without `[MY]` / `[OR]` text prefixes).
-pub fn connection_menu_item(
-    conn: &zql_core::ConnectionProfile,
-    is_favorite: bool,
-    selected: bool,
-) -> PopupMenuItem {
-    connection_menu_item_for(conn, is_favorite, selected, current_locale())
-}
-
 /// Populate a grouped (Favorites / PROD / TEST / DEV) connection selection `PopupMenu` in `locale`.
 pub fn populate_connection_menu_for(
     mut menu: PopupMenu,
@@ -909,26 +898,6 @@ pub fn populate_connection_menu_for(
         );
     }
     menu
-}
-
-/// Populate a grouped (Favorites / PROD / TEST / DEV) connection selection `PopupMenu`.
-pub fn populate_connection_menu(
-    menu: PopupMenu,
-    sorted_conns: &[zql_core::ConnectionProfile],
-    fav_conns: &std::collections::HashSet<i64>,
-    selected_conn_id: Option<i64>,
-    on_select: ConnectionSelectCallback,
-    manage_state: Option<Entity<AppState>>,
-) -> PopupMenu {
-    populate_connection_menu_for(
-        menu,
-        sorted_conns,
-        fav_conns,
-        selected_conn_id,
-        on_select,
-        manage_state,
-        current_locale(),
-    )
 }
 
 /// Sidebar connection switcher: dialect product vector icon avatar + connection name + caret, opening

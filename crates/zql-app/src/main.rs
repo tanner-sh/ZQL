@@ -196,7 +196,11 @@ mod tests {
         let rt = DesktopRuntime::boot().expect("desktop runtime boot");
         let ep_path = rt.home.cli_endpoint_path();
         assert!(ep_path.exists(), "cli-endpoint.json must exist after boot");
-        assert!(rt.server_port > 0);
+        assert!(
+            rt.server_base_url.starts_with("http://127.0.0.1:"),
+            "unexpected server base url: {}",
+            rt.server_base_url
+        );
         assert!(rt.home.db_path().exists(), "sqlite db must be initialized");
 
         rt.shutdown();

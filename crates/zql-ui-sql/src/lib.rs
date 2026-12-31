@@ -21,11 +21,10 @@ pub use drawers::{
     SqlSnippetDrawer,
 };
 pub use editor::{
-    CompletionItem, FormatSqlTarget, ReferencedTable, SqlEditorView, apply_completion_to_text,
-    byte_offset_to_lsp_position, compute_sql_completions, compute_sql_completions_rich,
-    dialect_sql_functions, extract_referenced_table_refs, extract_referenced_tables,
-    format_sql_for_selection, format_sql_for_selection_or_cursor, identifier_at_cursor,
-    statement_at_cursor, trailing_identifier,
+    CompletionItem, FormatSqlTarget, ReferencedTable, SqlEditorView, byte_offset_to_lsp_position,
+    compute_sql_completions_rich, dialect_sql_functions, extract_referenced_table_refs,
+    format_sql_for_selection_or_cursor_with_options, format_sql_for_selection_with_options,
+    identifier_at_cursor, statement_at_cursor, trailing_identifier,
 };
 pub use explain::ExplainInsightsView;
 pub use export_modal::{
@@ -103,10 +102,14 @@ mod tests {
             ),
         ];
 
-        let join_items = compute_sql_completions(
+        let empty_pks = std::collections::HashMap::new();
+        let join_items = compute_sql_completions_rich(
             "SELECT * FROM users JOIN orders ON",
             Some(&catalog),
             &cols,
+            &empty_pks,
+            &[],
+            zql_core::DbType::PostgreSql,
             "",
         );
         assert!(
@@ -116,7 +119,15 @@ mod tests {
             "expected smart JOIN suggestion, got {join_items:?}"
         );
 
-        let kw_items = compute_sql_completions("SEL", Some(&catalog), &cols, "SEL");
+        let kw_items = compute_sql_completions_rich(
+            "SEL",
+            Some(&catalog),
+            &cols,
+            &empty_pks,
+            &[],
+            zql_core::DbType::PostgreSql,
+            "SEL",
+        );
         assert!(kw_items.iter().any(|c| c.label == "SELECT"));
         assert_eq!(trailing_identifier("SELECT * FROM users"), "users");
     }
@@ -189,11 +200,11 @@ mod tests {
             kind: "KW",
             detail: None,
         };
-        let (next, cur) = apply_completion_to_text("SEL", 3, &kw);
+        let (next, cur) = editor::apply_completion_to_text("SEL", 3, &kw);
         assert_eq!(next, "SELECT");
         assert_eq!(cur, 6);
 
-        let (mid, mid_cur) = apply_completion_to_text(
+        let (mid, mid_cur) = editor::apply_completion_to_text(
             "SELECT us FROM users",
             9,
             &CompletionItem {
@@ -213,15 +224,18 @@ mod tests {
             detail: None,
         };
         let (joined, _) =
-            apply_completion_to_text("SELECT * FROM users JOIN orders ON", 34, &join_item);
+            editor::apply_completion_to_text("SELECT * FROM users JOIN orders ON", 34, &join_item);
         assert_eq!(
             joined,
             "SELECT * FROM users JOIN orders ON orders.user_id = users.id"
         );
 
-        let tbls = extract_referenced_tables(
+        let tbls: Vec<String> = extract_referenced_table_refs(
             "SELECT * FROM public.\"users\" u LEFT JOIN `orders` o ON o.user_id = u.id",
-        );
+        )
+        .into_iter()
+        .map(|r| r.table)
+        .collect();
         assert_eq!(tbls, vec!["users".to_string(), "orders".to_string()]);
     }
 
@@ -394,8 +408,14 @@ mod tests {
     fn format_sql_for_selection_formats_only_selected_fragment_and_falls_back_to_whole() {
         let doc = "select 1;\n\nselect id, name from users where active = 1;";
         let second_start = doc.find("select id").unwrap();
-        let target =
-            format_sql_for_selection(doc, second_start, doc.len(), zql_core::DbType::MySql);
+        let default_opts = zql_core::SqlFormatOptions::default();
+        let target = format_sql_for_selection_with_options(
+            doc,
+            second_start,
+            doc.len(),
+            zql_core::DbType::MySql,
+            &default_opts,
+        );
         match target {
             FormatSqlTarget::Selection {
                 start,
@@ -416,11 +436,23 @@ mod tests {
 
         // Empty or whitespace-only selection falls back to formatting the whole document
         assert!(matches!(
-            format_sql_for_selection(doc, 0, 0, zql_core::DbType::MySql),
+            format_sql_for_selection_with_options(
+                doc,
+                0,
+                0,
+                zql_core::DbType::MySql,
+                &default_opts
+            ),
             FormatSqlTarget::Whole(_)
         ));
         assert!(matches!(
-            format_sql_for_selection(doc, 9, 11, zql_core::DbType::MySql),
+            format_sql_for_selection_with_options(
+                doc,
+                9,
+                11,
+                zql_core::DbType::MySql,
+                &default_opts
+            ),
             FormatSqlTarget::Whole(_)
         ));
     }
@@ -445,7 +477,16 @@ mod tests {
             kind: Some(SchemaObjectKind::Sequence),
             comment: None,
         });
-        let items = compute_sql_completions("SELECT ", Some(&catalog), &[], "");
+        let empty_pks = std::collections::HashMap::new();
+        let items = compute_sql_completions_rich(
+            "SELECT ",
+            Some(&catalog),
+            &[],
+            &empty_pks,
+            &[],
+            zql_core::DbType::PostgreSql,
+            "",
+        );
         assert!(
             items
                 .iter()

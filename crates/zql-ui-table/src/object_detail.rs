@@ -104,22 +104,6 @@ impl ObjectDetailTab {
             other => other.label_for(designer_dirty, locale),
         }
     }
-
-    pub fn label_with_counts(
-        self,
-        col_count: Option<usize>,
-        idx_count: Option<usize>,
-        rel_count: Option<usize>,
-        designer_dirty: bool,
-    ) -> String {
-        self.label_with_counts_for(
-            col_count,
-            idx_count,
-            rel_count,
-            designer_dirty,
-            current_locale(),
-        )
-    }
 }
 
 /// Compute visible tabs for a given dialect.
@@ -244,8 +228,6 @@ pub struct ObjectDetailWorkspaceView {
 
     _subs: Vec<Subscription>,
 }
-
-pub type ObjectDetailView = ObjectDetailWorkspaceView;
 
 impl ObjectDetailWorkspaceView {
     pub fn new(

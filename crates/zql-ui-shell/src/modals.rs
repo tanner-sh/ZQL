@@ -1284,11 +1284,6 @@ pub fn evaluate_confirmation_input(
     }
 }
 
-/// Check whether `raw` satisfies `prompt`'s required confirmation string.
-pub fn confirmation_input_matches(prompt: &ConfirmationPrompt, raw: &str) -> bool {
-    evaluate_confirmation_input(prompt, raw) == TypedConfirmInputState::Matched
-}
-
 #[cfg(test)]
 impl TypedConfirmationModal {
     pub(crate) fn confirm_input_value_for_test(&self, cx: &gpui_kit::App) -> String {
@@ -1320,7 +1315,10 @@ mod tests {
             detail: None,
         };
         let typed = "  prod-orders \n";
-        assert!(confirmation_input_matches(&prompt, typed));
+        assert_eq!(
+            evaluate_confirmation_input(&prompt, typed),
+            TypedConfirmInputState::Matched
+        );
         assert_eq!(normalize_confirmation_input(typed), "prod-orders");
     }
 
@@ -1333,7 +1331,10 @@ mod tests {
             danger: false,
         };
         assert!(TypedConfirmationModal::required_text(&prompt).is_none());
-        assert!(confirmation_input_matches(&prompt, ""));
+        assert_eq!(
+            evaluate_confirmation_input(&prompt, ""),
+            TypedConfirmInputState::Matched
+        );
     }
 
     #[test]

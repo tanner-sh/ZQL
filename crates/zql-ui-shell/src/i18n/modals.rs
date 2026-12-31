@@ -54,7 +54,6 @@ zql_core::define_messages! {
         CellWrapDisableTooltip => ("点击关闭自动换行", "點擊關閉自動換行", "Disable word wrap"),
         CellWrapEnableTooltip => ("点击开启自动换行", "點擊開啟自動換行", "Enable word wrap"),
         CellFormatJsonButton => ("格式化 JSON", "格式化 JSON", "Format JSON"),
-        CellCloseTooltip => ("关闭 (Esc)", "關閉 (Esc)", "Close (Esc)"),
         CellCopyRawButton => ("复制原值", "複製原始值", "Copy Raw"),
         CellCopyFormattedButton => ("复制当前文本", "複製目前文字", "Copy Displayed"),
     }

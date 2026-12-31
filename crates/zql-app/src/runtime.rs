@@ -269,8 +269,6 @@ pub struct DesktopRuntime {
     pub tokio_rt: Arc<Runtime>,
     pub services: Arc<AppServices>,
     pub server_base_url: String,
-    #[allow(dead_code)]
-    pub server_port: u16,
     server_handle: Arc<Mutex<Option<ServerHandle>>>,
     cron_cancel: CancellationToken,
     instance_lock: Arc<Mutex<Option<InstanceLock>>>,
@@ -361,7 +359,6 @@ impl DesktopRuntime {
             }
         })?;
 
-        let server_port = server_handle.port();
         let server_base_url = server_handle.base_url().to_string();
         tracing::info!(
             target: "zql_app",
@@ -386,7 +383,6 @@ impl DesktopRuntime {
             tokio_rt,
             services,
             server_base_url,
-            server_port,
             server_handle: Arc::new(Mutex::new(Some(server_handle))),
             cron_cancel,
             instance_lock: Arc::new(Mutex::new(Some(instance_lock))),

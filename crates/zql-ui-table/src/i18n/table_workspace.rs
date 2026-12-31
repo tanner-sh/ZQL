@@ -105,11 +105,8 @@ zql_core::define_messages! {
         // Export modal
         ExportMaxRowsPlaceholder => ("最大行数 (默认 10000)", "最大列數（預設 10000）", "Max rows (default 10000)"),
         ExportNotifTitle => ("导出表数据", "匯出資料表資料", "Export Table Data"),
-        ExportBomOn => ("UTF-8 + BOM（Excel 兼容）", "UTF-8 + BOM（Excel 相容）", "UTF-8 with BOM (Excel compatible)"),
-        ExportBomOff => ("纯 UTF-8（无 BOM）", "純 UTF-8（無 BOM）", "Plain UTF-8 (no BOM)"),
         ExportLabelFormat => ("导出格式", "匯出格式", "Export Format"),
         ExportLabelMaxRows => ("最大导出行数", "最大匯出列數", "Max Rows"),
-        ExportLabelEncoding => ("字符编码", "字元編碼", "Encoding"),
         ExportFooterHint => (
             "按当前筛选与排序条件重新查询导出",
             "依目前篩選與排序條件重新查詢匯出",

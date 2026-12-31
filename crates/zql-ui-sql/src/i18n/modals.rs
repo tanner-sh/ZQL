@@ -65,17 +65,9 @@ zql_core::define_messages! {
             "重新執行完整查詢（最多 10 萬列）",
             "Re-run full query (up to 100,000 rows)"
         ),
-        EncodingUtf8Bom => (
-            "UTF-8 + BOM（Excel 兼容）",
-            "UTF-8 + BOM（相容 Excel）",
-            "UTF-8 with BOM (Excel compatible)"
-        ),
-        EncodingUtf8Plain => ("纯 UTF-8（无 BOM）", "純 UTF-8（無 BOM）", "UTF-8 (no BOM)"),
         LabelFormat => ("导出格式", "匯出格式", "Export Format"),
         LabelScope => ("导出范围", "匯出範圍", "Export Scope"),
-        LabelEncoding => ("字符编码", "字元編碼", "Character Encoding"),
         LabelTargetTable => ("目标表名", "目標資料表名稱", "Target Table"),
-        Cancel => ("取消", "取消", "Cancel"),
         ChoosePathAndExport => (
             "选择路径并导出…",
             "選擇路徑並匯出…",

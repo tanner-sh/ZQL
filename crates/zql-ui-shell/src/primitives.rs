@@ -23,7 +23,7 @@ use gpui_kit::{
     px,
 };
 use std::{cell::Cell, rc::Rc, time::Duration};
-use zql_core::i18n::{Locale, current_locale};
+use zql_core::i18n::Locale;
 use zql_core::{DbType, Environment, SchemaObjectKind};
 
 /// 顶层延迟渲染层级：工作区子视图抽屉与弹窗（高于编辑器补全浮层 `0`，低于全局面板与安全确认）。
@@ -196,12 +196,6 @@ pub fn task_kind_badge_for(kind: &str, locale: Locale, tokens: &ThemeTokens) -> 
     tinted_badge(msg.get(locale), hex, tokens)
 }
 
-/// Semantic `BADGE_HEIGHT` (18px) category badge for `BackgroundCoordinator` operation kinds
-/// using [`current_locale`].
-pub fn task_kind_badge(kind: &str, tokens: &ThemeTokens) -> Div {
-    task_kind_badge_for(kind, current_locale(), tokens)
-}
-
 /// Returns `true` when connection tags indicate a `STAGING` / pre-production environment
 /// (UI-derived visual badge without altering `zql_core::Environment`'s 3-variant storage contract).
 pub fn is_staging_tags(tags: &[String]) -> bool {
@@ -288,11 +282,6 @@ pub fn readonly_badge_for(locale: Locale, tokens: &ThemeTokens) -> Div {
         .child(ShellMsg::BadgeReadonly.get(locale))
 }
 
-/// Indigo-violet read-only lock badge using [`current_locale`] (zero color collision with `TEST` / `STAGING`).
-pub fn readonly_badge(tokens: &ThemeTokens) -> Div {
-    readonly_badge_for(current_locale(), tokens)
-}
-
 /// Compact `RO` lock badge for status bars and dense headers.
 pub fn readonly_short_badge(tokens: &ThemeTokens) -> Div {
     let (fg, bg, border) = tokens.badge_tint(tokens.readonly_accent);
@@ -319,12 +308,6 @@ pub fn db_type_badge_for(db_type: DbType, locale: Locale, tokens: &ThemeTokens) 
         .font_weight(gpui_kit::FontWeight::MEDIUM)
         .child(db_type_icon(db_type, 12.0, fg))
         .child(db_type.label_for(locale))
-}
-
-/// Dialect-tinted database type tag (`PostgreSQL`, `MySQL`, `SQLite`, etc. across all 11 dialects)
-/// paired with its product vector icon using [`current_locale`].
-pub fn db_type_badge(db_type: DbType, tokens: &ThemeTokens) -> Div {
-    db_type_badge_for(db_type, current_locale(), tokens)
 }
 
 /// 6-color semantic database object type badge (`TABLE`, `VIEW`, `MATVIEW`, `FUNCTION`, `TRIGGER`, `SEQUENCE`).
@@ -673,16 +656,6 @@ pub fn hairline_v(height_px: f32, tokens: &ThemeTokens) -> Separator {
         .flex_shrink_0()
 }
 
-/// 1px hairline horizontal divider built on `gpui-kit` [`Separator`] (`tokens.border`).
-pub fn hairline_h(tokens: &ThemeTokens) -> Separator {
-    Separator::horizontal()
-        .relative()
-        .w_full()
-        .h(px(1.0))
-        .color(ThemeTokens::color(tokens.border))
-        .flex_shrink_0()
-}
-
 /// Subtle 1px hairline horizontal divider built on `gpui-kit` [`Separator`] (`tokens.border_subtle`).
 pub fn hairline_h_subtle(tokens: &ThemeTokens) -> Separator {
     Separator::horizontal()
@@ -831,15 +804,6 @@ pub fn is_connection_closed_error(message: &str) -> bool {
 pub struct ErrorBanner;
 
 impl ErrorBanner {
-    pub fn render(
-        id: impl Into<ElementId>,
-        message: impl Into<SharedString>,
-        on_retry: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
-        tokens: &ThemeTokens,
-    ) -> Div {
-        Self::render_for(id, message, on_retry, current_locale(), tokens)
-    }
-
     pub fn render_for(
         id: impl Into<ElementId>,
         message: impl Into<SharedString>,
@@ -854,16 +818,6 @@ impl ErrorBanner {
             ShellMsg::ErrorMetadataLoadFailed.get(locale)
         };
         Self::render_with_title_for(id, headline, raw_message, on_retry, locale, tokens)
-    }
-
-    pub fn render_with_title(
-        id: impl Into<ElementId>,
-        title: impl Into<SharedString>,
-        message: impl Into<SharedString>,
-        on_retry: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
-        tokens: &ThemeTokens,
-    ) -> Div {
-        Self::render_with_title_for(id, title, message, on_retry, current_locale(), tokens)
     }
 
     pub fn render_with_title_for(
@@ -959,48 +913,6 @@ impl ErrorBanner {
             );
         }
         bar
-    }
-}
-
-/// Compact section header with title, optional subtitle, and right-aligned trailing slot.
-pub struct SectionHeader;
-
-impl SectionHeader {
-    pub fn render(
-        title: impl Into<SharedString>,
-        subtitle: Option<SharedString>,
-        trailing: Option<AnyElement>,
-        tokens: &ThemeTokens,
-    ) -> Div {
-        let mut left = div().flex().items_center().gap(px(SPACE_MD)).child(
-            div()
-                .text_size(px(FONT_MD))
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(ThemeTokens::color(tokens.text))
-                .child(title.into()),
-        );
-        if let Some(sub) = subtitle {
-            left = left.child(
-                div()
-                    .text_size(px(FONT_SM))
-                    .text_color(ThemeTokens::color(tokens.text_muted))
-                    .child(sub),
-            );
-        }
-        let mut row = div()
-            .w_full()
-            .px(px(SPACE_LG))
-            .py(px(SPACE_MD))
-            .border_b_1()
-            .border_color(ThemeTokens::color(tokens.border))
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(left);
-        if let Some(el) = trailing {
-            row = row.child(el);
-        }
-        row
     }
 }
 

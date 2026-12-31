@@ -224,17 +224,18 @@ fn tray_menu_labels(locale: Locale) -> [(&'static str, &'static str); 6] {
 #[allow(dead_code)]
 fn build_menu(address: &str, locale: Locale) -> Result<Menu, Box<dyn std::error::Error>> {
     let item = |id: &str, label: &str| MenuItem::with_id(id, label, true, None);
+    let [show, home, logs, cli, check, quit] = tray_menu_labels(locale);
     let status = i18n::format_tray_mcp_status(address, locale);
     let menu = Menu::with_items(&[
-        &item("show", AppMsg::TrayShowZql.get(locale)),
+        &item(show.0, show.1),
         &MenuItem::new(&status, false, None),
         &PredefinedMenuItem::separator(),
-        &item("home", AppMsg::MenuOpenDataDir.get(locale)),
-        &item("logs", AppMsg::MenuOpenLogsDir.get(locale)),
-        &item("cli", AppMsg::MenuInstallZqlCli.get(locale)),
-        &item("check", AppMsg::MenuCheckUpdates.get(locale)),
+        &item(home.0, home.1),
+        &item(logs.0, logs.1),
+        &item(cli.0, cli.1),
+        &item(check.0, check.1),
         &PredefinedMenuItem::separator(),
-        &item("quit", AppMsg::MenuQuitZql.get(locale)),
+        &item(quit.0, quit.1),
     ])?;
     Ok(menu)
 }

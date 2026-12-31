@@ -92,11 +92,6 @@ zql_core::define_messages! {
         TableUndo => ("撤销上一步暂存修改", "復原上一步暫存修改", "Undo last staged edit"),
         TableRedo => ("重做暂存修改", "重做暫存修改", "Redo staged edit"),
         ViewCommandPalette => ("打开命令面板", "開啟命令面板", "Open Command Palette"),
-        ViewCommandPaletteGuide => (
-            "打开命令面板 / 快捷键说明",
-            "開啟命令面板 / 快捷鍵說明",
-            "Open Command Palette / Shortcuts Guide"
-        ),
         ViewObjectSearch => ("快速跳转数据库对象", "快速跳轉資料庫物件", "Jump to database object"),
         ViewToggleExplorer => (
             "展开 / 收起左侧资源浏览器",
@@ -117,7 +112,6 @@ zql_core::define_messages! {
         ViewTab7 => ("切换至第 7 个标签页", "切換至第 7 個分頁", "Switch to tab 7"),
         ViewTab8 => ("切换至第 8 个标签页", "切換至第 8 個分頁", "Switch to tab 8"),
         ViewTab9 => ("切换至第 9 个标签页", "切換至第 9 個分頁", "Switch to tab 9"),
-        ViewTabRangeGuide => ("切换至第 1~9 个标签页", "切換至第 1~9 個分頁", "Switch to tabs 1–9"),
         ViewCloseModal => (
             "关闭顶层弹窗或补全浮层",
             "關閉頂層彈窗或補全浮層",

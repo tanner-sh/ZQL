@@ -26,7 +26,7 @@ use uuid::Uuid;
 use zql_core::{
     ColumnInfo, FilterLogic, FilterOperator, SortDirection, TableFilterRule, TableQuery,
     TableSortRule,
-    i18n::{Locale, current_locale},
+    i18n::Locale,
 };
 use zql_ui_shell::{
     AppState, DRAWER_FORM_WIDTH, DrawerShell, DropdownOption, DropdownSelect, DropdownTone,
@@ -201,11 +201,6 @@ pub fn format_filter_rule_sql_with_type(rule: &TableFilterRule, col_type: Option
     }
 }
 
-/// Format a single `TableFilterRule` into a readable SQL predicate preview fragment.
-pub fn format_filter_rule_sql(rule: &TableFilterRule) -> String {
-    format_filter_rule_sql_with_type(rule, None)
-}
-
 /// Build a live SQL `WHERE ... ORDER BY ...` clause preview string using optional column types.
 pub fn format_query_sql_preview_with_types(
     query: &TableQuery,
@@ -249,11 +244,6 @@ pub fn format_query_sql_preview_with_types(
     lines.join("\n")
 }
 
-/// Build a live SQL `WHERE ... ORDER BY ...` clause preview string from `TableQuery`.
-pub fn format_query_sql_preview(query: &TableQuery) -> String {
-    format_query_sql_preview_with_types(query, &HashMap::new())
-}
-
 /// All 14 `FilterOperator` variants in ZQL UI display order.
 pub const ALL_FILTER_OPERATORS: &[FilterOperator] = &[
     FilterOperator::Eq,
@@ -290,11 +280,6 @@ pub fn filter_operator_label_for(op: FilterOperator, locale: Locale) -> &'static
         FilterOperator::IsNull => QueryBuilderMsg::OpIsNull.get(locale),
         FilterOperator::IsNotNull => QueryBuilderMsg::OpIsNotNull.get(locale),
     }
-}
-
-/// Localized label for each of the 14 filter operators using [`current_locale`].
-pub fn filter_operator_label(op: FilterOperator) -> &'static str {
-    filter_operator_label_for(op, current_locale())
 }
 
 /// Number of value inputs required for a given operator.
@@ -353,11 +338,6 @@ impl FilterOpSelectItem {
             .copied()
             .map(|operator| Self { operator, locale })
             .collect()
-    }
-
-    #[cfg(test)]
-    fn all() -> Vec<Self> {
-        Self::all_for(current_locale())
     }
 
     fn index_of(operator: FilterOperator) -> usize {
@@ -1448,7 +1428,6 @@ mod tests {
             FilterValueArity::Single
         );
         for &op in ALL_FILTER_OPERATORS {
-            assert!(!filter_operator_label(op).is_empty());
             for &loc in Locale::ALL {
                 let lbl = filter_operator_label_for(op, loc);
                 assert!(!lbl.is_empty());
@@ -1457,17 +1436,12 @@ mod tests {
                 }
             }
         }
-        let op_items = FilterOpSelectItem::all();
-        assert_eq!(op_items.len(), ALL_FILTER_OPERATORS.len());
-        for (i, &op) in ALL_FILTER_OPERATORS.iter().enumerate() {
-            assert_eq!(FilterOpSelectItem::index_of(op), i);
-            assert_eq!(op_items[i].value(), &op);
-            assert_eq!(op_items[i].title().as_ref(), filter_operator_label(op));
-        }
         for &loc in Locale::ALL {
             let localized = FilterOpSelectItem::all_for(loc);
             assert_eq!(localized.len(), ALL_FILTER_OPERATORS.len());
             for (i, &op) in ALL_FILTER_OPERATORS.iter().enumerate() {
+                assert_eq!(FilterOpSelectItem::index_of(op), i);
+                assert_eq!(localized[i].value(), &op);
                 assert_eq!(
                     localized[i].title().as_ref(),
                     filter_operator_label_for(op, loc)
@@ -1532,7 +1506,7 @@ mod tests {
                 direction: SortDirection::Desc,
             }],
         };
-        let sql = format_query_sql_preview(&q);
+        let sql = format_query_sql_preview_with_types(&q, &HashMap::new());
         assert_eq!(
             sql,
             "WHERE status = 'active' OR amount >= 100\nORDER BY created_at DESC"

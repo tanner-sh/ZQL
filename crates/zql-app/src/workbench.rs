@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::runtime::Runtime;
-use zql_core::i18n::{Locale, current_locale};
+use zql_core::i18n::Locale;
 use zql_core::{Environment, ManagementSection, SchemaObjectKind, StatusKind, WorkspaceStatus};
 use zql_engine::CompleteSchemaCatalog;
 use zql_ops::{ActiveOperationItem, AppServices, BackendEvent, OperationKind};
@@ -41,7 +41,8 @@ use zql_ui_shell::{
     connection_avatar, connection_env_badge, focused_code_editor,
     i18n::explorer::format_table_structure_tab_title,
     i18n::shell::format_sql_tab_title,
-    is_staging_tags, is_system_schema, kbd_chip, normalize_schema_key, open_editor_search,
+    is_staging_tags, is_system_schema, kbd_chip, management_section_for_command,
+    normalize_schema_key, open_editor_search,
     open_search_on_focused_input, readonly_badge_for, resolve_effective_default_schema,
     shortcuts::{
         ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
@@ -161,28 +162,6 @@ pub(crate) fn should_fetch_connection_namespaces(state: &AppState, connection_id
         None => true,
         Some(ns) => !ns.loading && ns.error.is_some(),
     }
-}
-
-/// 仅当侧栏「显示对象注释」开关打开、对应共享目录已加载对象、尚未回填注释且无在途请求时返回 `true`。
-#[allow(dead_code)]
-pub(crate) fn should_load_explorer_object_remarks(
-    state: &AppState,
-    remarks_loading_keys: &HashSet<(i64, String)>,
-    connection_id: i64,
-    schema: Option<&str>,
-) -> bool {
-    if !state.explorer_show_comments {
-        return false;
-    }
-    let key = (connection_id, normalize_schema_key(schema));
-    if remarks_loading_keys.contains(&key) {
-        return false;
-    }
-    state
-        .schema_catalog_ref(connection_id, schema)
-        .is_some_and(|cat| {
-            cat.objects_loaded && !cat.remarks_loaded && !cat.loading && cat.error.is_none()
-        })
 }
 
 /// 查找可零查库直接复用的完整共享目录快照：
@@ -922,11 +901,6 @@ struct CloseGuard {
 }
 
 impl CloseGuard {
-    #[allow(dead_code)]
-    fn reasons(&self) -> Vec<String> {
-        self.reasons_for(current_locale())
-    }
-
     fn reasons_for(&self, locale: Locale) -> Vec<String> {
         let mut reasons = Vec::new();
         if self.dirty > 0 {
@@ -3446,12 +3420,7 @@ impl WorkbenchRootView {
                     cx,
                 );
             }
-            WorkbenchEvent::OpenTableLifecycle {
-                connection_id,
-                schema,
-                table,
-            }
-            | WorkbenchEvent::OpenRenameTable {
+            WorkbenchEvent::OpenRenameTable {
                 connection_id,
                 schema,
                 table,
@@ -3712,49 +3681,12 @@ impl WorkbenchRootView {
                 "view.reopen_closed_tab" => self.app_state.update(cx, |s, cx| {
                     s.reopen_closed_tab(0, cx);
                 }),
-                "mgmt.connections" => self.app_state.update(cx, |s, cx| {
-                    s.open_management(ManagementSection::Connections, cx)
-                }),
-                "mgmt.backups" => self.app_state.update(cx, |s, cx| {
-                    s.open_management(ManagementSection::Backups, cx)
-                }),
-                "mgmt.sessions" => self.app_state.update(cx, |s, cx| {
-                    s.open_management(ManagementSection::Sessions, cx)
-                }),
-                "mgmt.server_info" => self.app_state.update(cx, |s, cx| {
-                    s.open_management(ManagementSection::ServerInfo, cx)
-                }),
-                "mgmt.schema_diff" => self.app_state.update(cx, |s, cx| {
-                    s.open_management(ManagementSection::SchemaDiff, cx)
-                }),
-                "mgmt.schema_snapshots" => self.app_state.update(cx, |s, cx| {
-                    s.open_management(ManagementSection::SchemaSnapshots, cx)
-                }),
-                "mgmt.data_diff" => self.app_state.update(cx, |s, cx| {
-                    s.open_management(ManagementSection::DataDiff, cx)
-                }),
-                "mgmt.schema_export" => self.app_state.update(cx, |s, cx| {
-                    s.open_management(ManagementSection::SchemaExport, cx)
-                }),
-                "mgmt.scheduled_exports" => self.app_state.update(cx, |s, cx| {
-                    s.open_management(ManagementSection::ScheduledExports, cx)
-                }),
-                "mgmt.data_transfer" => self.app_state.update(cx, |s, cx| {
-                    s.open_management(ManagementSection::DataTransfer, cx)
-                }),
-                "mgmt.migration" => self.app_state.update(cx, |s, cx| {
-                    s.open_management(ManagementSection::DatabaseMigration, cx)
-                }),
-                "mgmt.data_search" => self.app_state.update(cx, |s, cx| {
-                    s.open_management(ManagementSection::DataSearch, cx)
-                }),
-                "mgmt.mcp" => self
-                    .app_state
-                    .update(cx, |s, cx| s.open_management(ManagementSection::Mcp, cx)),
-                "mgmt.audit" => self
-                    .app_state
-                    .update(cx, |s, cx| s.open_management(ManagementSection::Audit, cx)),
-                _ => {}
+                other => {
+                    if let Some(section) = management_section_for_command(other) {
+                        self.app_state
+                            .update(cx, |s, cx| s.open_management(section, cx));
+                    }
+                }
             },
             _ => {}
         }
@@ -4908,7 +4840,7 @@ fn map_active_op_to_summary(item: &ActiveOperationItem, state: &AppState) -> Bac
 #[cfg(test)]
 mod close_guard_tests {
     use super::*;
-    use zql_core::i18n::{contains_cjk, with_locale};
+    use zql_core::i18n::contains_cjk;
 
     #[test]
     fn closing_a_batch_accounts_for_all_unfinished_work_together() {
@@ -4968,16 +4900,6 @@ mod close_guard_tests {
         assert!(en_singular_reasons[1].contains("1 SQL query is"));
         assert!(en_singular_reasons[2].contains("1 open manual SQL transaction;"));
         assert!(en_singular_reasons[3].contains("1 tab is"));
-
-        // `reasons()` delegates to `current_locale()`
-        with_locale(Locale::En, || {
-            let delegated = en_singular_guard.reasons();
-            assert_eq!(delegated, en_singular_reasons);
-        });
-        with_locale(Locale::ZhTw, || {
-            let delegated = guard.reasons();
-            assert_eq!(delegated, tw);
-        });
     }
 
     #[test]
@@ -5227,67 +5149,6 @@ mod close_guard_tests {
         // 真实返回 0 个命名空间也不应死循环重复拉取
         let _ = state.apply_set_connection_namespaces(99, Vec::new());
         assert!(!should_fetch_connection_namespaces(&state, 99));
-    }
-
-    #[test]
-    fn explorer_object_remarks_load_only_when_enabled_and_unloaded() {
-        let mut state = AppState::new(None);
-        let mut cat = SchemaCatalog {
-            active_schema: Some("public".into()),
-            schemas: vec!["public".into()],
-            objects_loaded: true,
-            remarks_loaded: false,
-            ..Default::default()
-        };
-        cat.push_items_dedup(vec![CatalogObjectItem {
-            connection_id: 1,
-            schema: Some("public".into()),
-            name: "users".into(),
-            object_type: "TABLE".into(),
-            kind: None,
-            comment: None,
-        }]);
-        state.apply_set_schema_catalog(1, Some("public".into()), Arc::new(cat));
-
-        let mut in_flight = HashSet::new();
-        // 默认关闭注释开关：绝不触发慢注释查库
-        assert!(!state.explorer_show_comments);
-        assert!(!should_load_explorer_object_remarks(
-            &state,
-            &in_flight,
-            1,
-            Some("public")
-        ));
-
-        // 开启开关后：允许按需拉取
-        state.explorer_show_comments = true;
-        assert!(should_load_explorer_object_remarks(
-            &state,
-            &in_flight,
-            1,
-            Some("public")
-        ));
-
-        // 在途去重：同一 (cid, schema) 不重复触发
-        in_flight.insert((1, "public".to_string()));
-        assert!(!should_load_explorer_object_remarks(
-            &state,
-            &in_flight,
-            1,
-            Some("PUBLIC")
-        ));
-        in_flight.clear();
-
-        // 回填完成（remarks_loaded = true）后不再重复查询
-        let mut remarks = HashMap::new();
-        remarks.insert("users".to_string(), "用户表".to_string());
-        assert!(state.apply_schema_object_remarks(1, Some("public"), &remarks));
-        assert!(!should_load_explorer_object_remarks(
-            &state,
-            &in_flight,
-            1,
-            Some("public")
-        ));
     }
 
     #[test]
@@ -6085,5 +5946,40 @@ mod close_guard_tests {
 
         // P2-9: app.rs startup update check respects auto_check_updates
         assert!(app_prod.contains("auto_check_updates"));
+
+        // ExecuteCommand routes all desktop `mgmt.*` commands (including `mgmt.pool`) via
+        // shared `management_section_for_command`, matching CommandPaletteModal and visual script.
+        assert!(wb_prod.contains("management_section_for_command("));
+    }
+
+    #[test]
+    fn execute_command_routes_all_palette_mgmt_commands_including_pool() {
+        let steps = crate::visual_script::parse_visual_script("cmd:mgmt.pool");
+        assert_eq!(
+            steps,
+            vec![crate::visual_script::VisualStep::Command(
+                "mgmt.pool".into()
+            )]
+        );
+        assert_eq!(
+            management_section_for_command("mgmt.pool"),
+            Some(ManagementSection::Pool)
+        );
+
+        let palette_cmds = zql_ui_shell::default_workbench_commands_for(true, Locale::En);
+        let mgmt_ids: Vec<&str> = palette_cmds
+            .iter()
+            .filter(|c| c.id.starts_with("mgmt."))
+            .map(|c| c.id.as_str())
+            .collect();
+        assert!(mgmt_ids.contains(&"mgmt.pool"));
+        for id in mgmt_ids {
+            let section = management_section_for_command(id)
+                .unwrap_or_else(|| panic!("ExecuteCommand must handle palette command `{id}`"));
+            assert!(!matches!(
+                section,
+                ManagementSection::Users | ManagementSection::Access
+            ));
+        }
     }
 }

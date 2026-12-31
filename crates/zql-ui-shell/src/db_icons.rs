@@ -18,23 +18,6 @@ const SVG_OCEANBASE_MYSQL: &[u8] = include_bytes!("../../../assets/icons/db/ocea
 const SVG_OCEANBASE_ORACLE: &[u8] = include_bytes!("../../../assets/icons/db/oceanbase_oracle.svg");
 const SVG_H2: &[u8] = include_bytes!("../../../assets/icons/db/h2.svg");
 
-/// 返回指定数据库类型对应的内嵌 SVG 原始字节。
-pub const fn db_type_svg_bytes(db_type: DbType) -> &'static [u8] {
-    match db_type {
-        DbType::PostgreSql => SVG_POSTGRESQL,
-        DbType::MySql => SVG_MYSQL,
-        DbType::MariaDb => SVG_MARIADB,
-        DbType::Sqlite => SVG_SQLITE,
-        DbType::ClickHouse => SVG_CLICKHOUSE,
-        DbType::SqlServer => SVG_SQLSERVER,
-        DbType::Oracle => SVG_ORACLE,
-        DbType::Dameng => SVG_DAMENG,
-        DbType::OceanBaseMySql => SVG_OCEANBASE_MYSQL,
-        DbType::OceanBaseOracle => SVG_OCEANBASE_ORACLE,
-        DbType::H2 => SVG_H2,
-    }
-}
-
 /// 返回指定数据库类型对应的静态资产路径（由桌面端 `ZqlAssets` 提供零拷贝只读字节）。
 pub const fn db_type_icon_path(db_type: DbType) -> &'static str {
     match db_type {
@@ -93,7 +76,8 @@ mod tests {
     fn all_11_db_type_svgs_are_valid_and_distinct() {
         let mut seen = std::collections::HashSet::new();
         for &db in DbType::ALL {
-            let bytes = db_type_svg_bytes(db);
+            let bytes = load_db_type_svg(db_type_icon_path(db))
+                .unwrap_or_else(|| panic!("missing svg asset for {db:?}"));
             let text = std::str::from_utf8(bytes)
                 .unwrap_or_else(|e| panic!("invalid utf-8 svg for {db:?}: {e}"));
             assert!(text.contains("<svg"), "{db:?} missing <svg");

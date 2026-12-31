@@ -144,11 +144,6 @@ zql_core::define_messages! {
             "檢查更新失敗。",
             "Failed to check for updates."
         ),
-        UpdateNoneAvailable => (
-            "没有可用的稳定版更新。",
-            "沒有可用的穩定版更新。",
-            "No stable updates available."
-        ),
         UpdateNoReleasePublished => (
             "暂无已发布的稳定版本。",
             "暫無已發佈的穩定版本。",
@@ -219,9 +214,6 @@ zql_core::define_messages! {
             "捨棄並重啟升級",
             "Discard & Upgrade"
         ),
-        UpdateButtonAck => ("知道了", "知道了", "OK"),
-        UpdateButtonLater => ("稍后再说", "稍後再說", "Later"),
-        UpdateButtonOpenDownload => ("打开下载页", "開啟下載頁面", "Open Download Page"),
 
         // ── Workbench chrome, tabs, confirmations & welcome view ──
         TabCommandWindow => ("命令窗口", "命令視窗", "Command Console"),

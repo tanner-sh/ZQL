@@ -6,7 +6,7 @@ use gpui_kit::{
     component::{ActiveTheme as _, Icon, scroll::ScrollableElement as _},
     div, px,
 };
-use zql_core::i18n::{Locale, current_locale};
+use zql_core::i18n::Locale;
 use zql_core::{CellValue, ResultColumn};
 use zql_engine::ExplainResponse;
 use zql_ui_shell::{
@@ -104,14 +104,6 @@ pub fn classify_explain_operator_for(
     } else {
         None
     }
-}
-
-/// Classify a plan row into a concise scan/operator badge and semantic risk tier using [`current_locale`].
-pub fn classify_explain_operator(
-    columns: &[ResultColumn],
-    row: &[CellValue],
-) -> Option<(&'static str, ExplainOpRisk)> {
-    classify_explain_operator_for(columns, row, current_locale())
 }
 
 fn parse_trailing_range_number(haystack: &str, key: &str) -> Option<f64> {
@@ -658,7 +650,7 @@ mod tests {
             "  ->  Seq Scan on orders  (cost=0.00..1850.50 rows=50000 width=64)".into(),
         )];
         assert_eq!(
-            classify_explain_operator(&pg_cols, &seq_row),
+            classify_explain_operator_for(&pg_cols, &seq_row, Locale::ZhCn),
             Some(("SEQ SCAN", ExplainOpRisk::High))
         );
         assert_eq!(
@@ -671,7 +663,7 @@ mod tests {
                 .into(),
         )];
         assert_eq!(
-            classify_explain_operator(&pg_cols, &idx_row),
+            classify_explain_operator_for(&pg_cols, &idx_row, Locale::ZhCn),
             Some(("INDEX ONLY", ExplainOpRisk::Efficient))
         );
         assert_eq!(extract_explain_row_metric(&pg_cols, &idx_row), Some(8.31));

@@ -66,7 +66,6 @@ pub const KBD_HEIGHT: f32 = 20.0;
 /// Drawer / panel width tiers (px).
 pub const DRAWER_FORM_WIDTH: f32 = 460.0;
 pub const DRAWER_BROWSE_WIDTH: f32 = 680.0;
-pub const DRAWER_WORKSPACE_WIDTH: f32 = 1100.0;
 
 /// Modal width tiers (px).
 pub const MODAL_FORM_WIDTH: f32 = 600.0;

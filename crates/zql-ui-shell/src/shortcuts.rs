@@ -2,7 +2,7 @@ use crate::i18n::{ShortcutCategory, ShortcutMsg};
 use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke};
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use zql_core::i18n::{Locale, current_locale};
+use zql_core::i18n::Locale;
 
 gpui_kit::actions!(
     zql_shell,
@@ -51,8 +51,6 @@ gpui_kit::actions!(
 pub struct ShortcutDescriptor {
     pub id: &'static str,
     pub category_kind: ShortcutCategory,
-    pub category: &'static str,
-    pub label: &'static str,
     pub label_msg: ShortcutMsg,
     pub default_macos: &'static str,
     pub default_other: &'static str,
@@ -76,16 +74,8 @@ impl ShortcutDescriptor {
         self.category_kind.label_for(locale)
     }
 
-    pub fn localized_category(&self) -> &'static str {
-        self.category_for(current_locale())
-    }
-
     pub const fn label_for(&self, locale: Locale) -> &'static str {
         self.label_msg.get(locale)
-    }
-
-    pub fn localized_label(&self) -> &'static str {
-        self.label_for(current_locale())
     }
 }
 
@@ -101,8 +91,6 @@ const fn shortcut_desc(
     ShortcutDescriptor {
         id,
         category_kind,
-        category: category_kind.label_for(Locale::ZhCn),
-        label: label_msg.get(Locale::ZhCn),
         label_msg,
         default_macos,
         default_other,
@@ -595,11 +583,6 @@ pub fn keystroke_to_binding_str_for(
     }
     parts.push(&key);
     Ok(parts.join("-"))
-}
-
-/// Convert a captured GPUI `Keystroke` into a canonical binding string using [`current_locale`].
-pub fn keystroke_to_binding_str(ks: &Keystroke) -> Result<String, &'static str> {
-    keystroke_to_binding_str_for(ks, current_locale())
 }
 
 /// Format a canonical GPUI binding string for crisp human-readable display in keycaps & tooltips.

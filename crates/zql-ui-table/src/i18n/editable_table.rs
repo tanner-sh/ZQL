@@ -82,16 +82,6 @@ zql_core::define_messages! {
             "資料並行衝突解決（Optimistic Concurrency）",
             "Resolve Data Conflict (Optimistic Concurrency)"
         ),
-        ConflictDeletedRemotely => (
-            "（已被其他会话删除）",
-            "（已被其他工作階段刪除）",
-            "(Deleted by another session)"
-        ),
-        ConflictBadge => ("冲突", "衝突", "Conflict"),
-        ConflictColHeader => ("列名", "欄位名稱", "Column"),
-        ConflictBaseLabel => ("原始值", "原始值", "Original"),
-        ConflictMineLabel => ("我的修改", "我的修改", "Mine"),
-        ConflictLatestLabel => ("数据库最新值", "資料庫最新值", "Latest in DB"),
         ConflictTakeLatest => ("采用最新值", "採用最新值", "Take Latest"),
         ConflictKeepMineReinsert => (
             "保留我的修改（将转为新增行）",

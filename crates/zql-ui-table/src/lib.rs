@@ -19,34 +19,28 @@ pub mod table_workspace;
 pub use editable_table::{
     CellEditorModalState, ConflictModalState, EditableTableDelegate, EditableTableEvent,
     EditableTableView, MAX_BATCH_EDIT_CELLS, PendingInsertRow, RowKey,
-    SMALL_IMPORT_STAGE_LIMIT_BYTES, StagedEditStore, build_fk_navigation_query,
-    find_foreign_key_for_column, format_cell_copy, format_row_insert_sql,
+    SMALL_IMPORT_STAGE_LIMIT_BYTES, StagedEditStore, build_fk_navigation_query, format_cell_copy,
     format_row_insert_sql_for_db, format_row_text, is_oracle_empty_string_dialect,
     is_valid_decimal_literal, parse_and_validate_inline_edit, parse_inline_edit_value,
     parse_small_csv_for_staging, parse_small_json_for_staging, parse_typed_cell_input,
-    render_conflict_resolution_modal, render_conflict_resolution_modal_for,
-    supports_empty_string_value, validate_cell_value,
+    render_conflict_resolution_modal_for, supports_empty_string_value, validate_cell_value,
 };
-pub use lifecycle::{
-    TableLifecycleEvent, TableLifecycleMode, TableLifecyclePanel, TableLifecycleView,
-};
-pub use object_detail::{
-    ObjectDetailTab, ObjectDetailView, ObjectDetailWorkspaceView, visible_detail_tabs,
-};
+pub use lifecycle::{TableLifecycleEvent, TableLifecycleMode, TableLifecyclePanel};
+pub use object_detail::{ObjectDetailTab, ObjectDetailWorkspaceView, visible_detail_tabs};
 pub use query_builder::{
     ALL_FILTER_OPERATORS, FilterValueArity, OnApplyQuery, OnCloseDrawer, TableQueryBuilderDrawer,
-    filter_operator_arity, filter_operator_label, filter_operator_label_for, parse_in_values,
+    filter_operator_arity, filter_operator_label_for, parse_in_values,
 };
 pub use routine_invoke::{
     ParsedRoutineParam, RoutineInvokeModal, build_background_call_sql, extract_routine_params,
 };
 pub use schema_objects::{
-    ALL_SCHEMA_OBJECT_KINDS, ObjectStatusFilter, SchemaObjectManagerView, SchemaObjectView,
+    ALL_SCHEMA_OBJECT_KINDS, ObjectStatusFilter, SchemaObjectManagerView,
     supported_schema_object_kinds, supports_schema_object_op,
 };
 pub use table_designer::{
-    DraftColumnSpec, DraftIndexSpec, TableDefinitionEditor, TableDefinitionEditorView,
-    TableDesignDraft, TableDesignerEvent, supports_column_comments,
+    DraftColumnSpec, DraftIndexSpec, TableDefinitionEditor, TableDesignDraft, TableDesignerEvent,
+    supports_column_comments,
 };
 pub use table_workspace::{
     ALL_EXPORT_FORMATS, ALL_IMPORT_FORMATS, PAGE_SIZE_OPTIONS, TableWorkspaceView,

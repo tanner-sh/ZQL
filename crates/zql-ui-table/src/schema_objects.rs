@@ -229,8 +229,6 @@ pub struct SchemaObjectManagerView {
     _subs: Vec<Subscription>,
 }
 
-pub type SchemaObjectView = SchemaObjectManagerView;
-
 impl SchemaObjectManagerView {
     pub fn source_editor(&self) -> Entity<EditorState> {
         self.source_editor.clone()

@@ -371,25 +371,6 @@ pub fn dialect_sql_functions(db_type: DbType) -> &'static [&'static str] {
     }
 }
 
-/// Compute metadata-driven SQL completions (backwards-compatible wrapper).
-pub fn compute_sql_completions(
-    sql: &str,
-    catalog: Option<&SchemaCatalog>,
-    table_columns: &[(String, Vec<JoinColumn>)],
-    prefix: &str,
-) -> Vec<CompletionItem> {
-    let empty_pks = HashMap::new();
-    compute_sql_completions_rich(
-        sql,
-        catalog,
-        table_columns,
-        &empty_pks,
-        &[],
-        DbType::PostgreSql,
-        prefix,
-    )
-}
-
 /// Rich metadata-driven SQL completions:
 /// - 3-tier smart JOIN suggestions backed by real `primary_keys` + physical foreign keys
 /// - Dot-qualified `alias.` / `table.` column lookup
@@ -1169,21 +1150,6 @@ pub fn extract_referenced_table_refs(sql: &str) -> Vec<ReferencedTable> {
     out
 }
 
-/// Extract referenced table names (after `FROM`, `JOIN`, `UPDATE`, `INTO`) in order of appearance,
-/// deduplicated case-insensitively while preserving the final occurrence order so the newly joined
-/// table sits last for `infer_join_conditions`.
-pub fn extract_referenced_tables(sql: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for item in extract_referenced_table_refs(sql) {
-        let low = item.table.to_ascii_lowercase();
-        if let Some(pos) = out.iter().position(|t| t.to_ascii_lowercase() == low) {
-            out.remove(pos);
-        }
-        out.push(item.table);
-    }
-    out
-}
-
 /// 纯文本预览和实际编辑共用同一段替换范围，防止在标识符中间补全时重复后缀。
 fn completion_edit<'a>(
     text: &str,
@@ -1222,23 +1188,6 @@ pub enum FormatSqlTarget {
     Whole(String),
 }
 
-/// Format only the selected SQL fragment when the selection contains non-whitespace characters,
-/// preserving leading/trailing whitespace around the selection; otherwise format the whole tab.
-pub fn format_sql_for_selection(
-    full_text: &str,
-    sel_start: usize,
-    sel_end: usize,
-    db_type: DbType,
-) -> FormatSqlTarget {
-    format_sql_for_selection_with_options(
-        full_text,
-        sel_start,
-        sel_end,
-        db_type,
-        &zql_core::SqlFormatOptions::default(),
-    )
-}
-
 /// Format the selected SQL fragment (or whole text) using explicit [`zql_core::SqlFormatOptions`].
 pub fn format_sql_for_selection_with_options(
     full_text: &str,
@@ -1266,27 +1215,6 @@ pub fn format_sql_for_selection_with_options(
         }
     }
     FormatSqlTarget::Whole(SqlFormatter::format_with_options(full_text, db_type, options))
-}
-
-/// Format the selected SQL fragment when non-empty; otherwise locate and format only the single
-/// SQL statement under `cursor` via `SqlSplitter::split`, leaving sibling statements untouched (`P-08`).
-pub fn format_sql_for_selection_or_cursor(
-    full_text: &str,
-    sel_start: usize,
-    sel_end: usize,
-    cursor: usize,
-    db_type: DbType,
-    delimiter: Option<&str>,
-) -> FormatSqlTarget {
-    format_sql_for_selection_or_cursor_with_options(
-        full_text,
-        sel_start,
-        sel_end,
-        cursor,
-        db_type,
-        delimiter,
-        &zql_core::SqlFormatOptions::default(),
-    )
 }
 
 /// Format the selected SQL fragment or statement under cursor using explicit [`zql_core::SqlFormatOptions`].
@@ -1331,7 +1259,8 @@ pub fn format_sql_for_selection_or_cursor_with_options(
     FormatSqlTarget::Whole(SqlFormatter::format_with_options(full_text, db_type, options))
 }
 
-pub fn apply_completion_to_text(
+#[cfg(test)]
+pub(crate) fn apply_completion_to_text(
     text: &str,
     cursor: usize,
     item: &CompletionItem,
@@ -1866,11 +1795,6 @@ impl SqlEditorView {
 
     /// Bind this editor to its owning [`DocumentTabId`] so connection/schema breadcrumb dropdowns
     /// target this tab directly instead of relying on `AppState::active_tab_id`.
-    pub fn set_tab_id(&mut self, tab_id: DocumentTabId) {
-        self.tab_id = Some(tab_id);
-    }
-
-    /// Builder companion to [`Self::set_tab_id`] keeping [`Self::new`] backwards-compatible.
     pub fn with_tab_id(mut self, tab_id: DocumentTabId) -> Self {
         self.tab_id = Some(tab_id);
         self
@@ -4206,14 +4130,31 @@ mod tests {
             "main",
             &names.iter().map(String::as_str).collect::<Vec<_>>(),
         );
+        let empty_pks = HashMap::new();
         for input in ["SELECT * FROM dem", "SELECT * FROM main.dem"] {
-            let items = compute_sql_completions(input, Some(&cat), &[], "dem");
+            let items = compute_sql_completions_rich(
+                input,
+                Some(&cat),
+                &[],
+                &empty_pks,
+                &[],
+                DbType::PostgreSql,
+                "dem",
+            );
             assert_eq!(items[0].label, "demo_final");
             assert!(items.iter().all(|i| i.kind == "TABLE"));
         }
         assert!(
-            compute_sql_completions("SELECT * FROM analytics.dem", Some(&cat), &[], "dem")
-                .is_empty()
+            compute_sql_completions_rich(
+                "SELECT * FROM analytics.dem",
+                Some(&cat),
+                &[],
+                &empty_pks,
+                &[],
+                DbType::PostgreSql,
+                "dem",
+            )
+            .is_empty()
         );
         assert!(!completion_context_trigger("SELECT color "));
         assert!(!completion_context_trigger("SELECT section "));
@@ -4468,10 +4409,6 @@ mod tests {
                     table: "users".into(),
                 },
             ]
-        );
-        assert_eq!(
-            extract_referenced_tables(sql),
-            vec!["orders", "invoices", "users"]
         );
 
         let aliases = extract_table_aliases(sql);
@@ -4837,13 +4774,15 @@ mod tests {
         let second_start = doc.find("select a,b").unwrap();
         let cursor_inside_second = second_start + 12;
 
-        let target = format_sql_for_selection_or_cursor(
+        let default_opts = zql_core::SqlFormatOptions::default();
+        let target = format_sql_for_selection_or_cursor_with_options(
             doc,
             cursor_inside_second,
             cursor_inside_second,
             cursor_inside_second,
             DbType::PostgreSql,
             None,
+            &default_opts,
         );
         match target {
             FormatSqlTarget::Selection {
@@ -4868,13 +4807,14 @@ mod tests {
         // Explicit non-empty selection still formats only the selected range
         let sel_start = second_start;
         let sel_end = second_start + "select a,b from users".len();
-        match format_sql_for_selection_or_cursor(
+        match format_sql_for_selection_or_cursor_with_options(
             doc,
             sel_start,
             sel_end,
             sel_end,
             DbType::PostgreSql,
             None,
+            &default_opts,
         ) {
             FormatSqlTarget::Selection { start, end, .. } => {
                 assert_eq!(start..end, sel_start..sel_end);

@@ -114,7 +114,6 @@ zql_core::define_messages! {
         ),
         EditCurrentRowTooltip => ("编辑当前行", "編輯目前列", "Edit current row"),
         ExportResultsTooltip => ("导出查询结果", "匯出查詢結果", "Export query results"),
-        PageSizeLabel => ("每页行数:", "每頁列數:", "Rows/page:"),
         PageSizeIdleTooltip => (
             "设置查询每页返回的最大行数（1 ~ 10000）",
             "設定查詢每頁傳回的最大列數（1 ~ 10000）",
@@ -162,17 +161,11 @@ zql_core::define_messages! {
         ),
 
         // Conflict modal
-        ConflictRowDeleted => ("(行已删除)", "(列已刪除)", "(Row deleted)"),
         ConflictModalTitle => (
             "行内编辑并发冲突",
             "列內編輯並行衝突",
             "Concurrent Edit Conflict"
         ),
-        ConflictColHeader => ("列", "欄位", "Column"),
-        ConflictOriginalHeader => ("原始值", "原始值", "Original"),
-        ConflictMineHeader => ("我的修改", "我的修改", "My Changes"),
-        ConflictLiveHeader => ("线上最新", "線上最新", "Latest in DB"),
-        ConflictDismiss => ("稍后处理", "稍後處理", "Later"),
         ConflictDiscardAndRefresh => (
             "放弃修改并刷新最新行",
             "捨棄修改並重新整理最新列",
@@ -180,9 +173,6 @@ zql_core::define_messages! {
         ),
 
         // Column filter builder
-        FilterSelectColumn => ("选择列", "選擇欄位", "Select column"),
-        FilterLogicAnd => ("逻辑: AND", "邏輯: AND", "Logic: AND"),
-        FilterLogicOr => ("逻辑: OR", "邏輯: OR", "Logic: OR"),
         FilterAddRule => ("添加条件", "新增條件", "Add Filter"),
         FilterClearAll => ("清空全部", "清除全部", "Clear All"),
 
@@ -370,39 +360,6 @@ pub fn format_copied_matrix_status(
             "Copied {row_cnt} {} × {col_cnt} {} as {fmt_short}",
             en_plural(row_cnt, "row", "rows"),
             en_plural(col_cnt, "col", "cols"),
-        ),
-    }
-}
-
-pub fn format_copied_rows_tsv_status(count: usize, locale: Locale) -> String {
-    match locale {
-        Locale::ZhCn => format!("已复制已选 {count} 行 (TSV)"),
-        Locale::ZhTw => format!("已複製已選 {count} 列 (TSV)"),
-        Locale::En => format!(
-            "Copied {count} selected {} (TSV)",
-            en_plural(count, "row", "rows")
-        ),
-    }
-}
-
-pub fn format_copied_rows_pipe_status(count: usize, locale: Locale) -> String {
-    match locale {
-        Locale::ZhCn => format!("已复制已选 {count} 行 (管道分隔 |)"),
-        Locale::ZhTw => format!("已複製已選 {count} 列 (管線分隔 |)"),
-        Locale::En => format!(
-            "Copied {count} selected {} (Pipe |)",
-            en_plural(count, "row", "rows"),
-        ),
-    }
-}
-
-pub fn format_copied_rows_insert_status(count: usize, locale: Locale) -> String {
-    match locale {
-        Locale::ZhCn => format!("已复制已选 {count} 行 INSERT 语句"),
-        Locale::ZhTw => format!("已複製已選 {count} 列 INSERT 陳述式"),
-        Locale::En => format!(
-            "Copied INSERT statements for {count} selected {}",
-            en_plural(count, "row", "rows"),
         ),
     }
 }

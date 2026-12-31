@@ -139,10 +139,6 @@ impl ResultCopyFormat {
         }
     }
 
-    pub fn short_label(self) -> &'static str {
-        self.short_label_for(current_locale())
-    }
-
     pub const fn menu_label_for(self, locale: Locale) -> &'static str {
         match self {
             Self::Tsv => ResultGridMsg::CopyMenuTsv.get(locale),
@@ -152,10 +148,6 @@ impl ResultCopyFormat {
             Self::Csv => ResultGridMsg::CopyMenuCsv.get(locale),
             Self::Json => ResultGridMsg::CopyMenuJson.get(locale),
         }
-    }
-
-    pub fn menu_label(self) -> &'static str {
-        self.menu_label_for(current_locale())
     }
 }
 
@@ -244,11 +236,6 @@ impl CellRangeSelection {
     pub fn dimensions(&self) -> (usize, usize) {
         let ((r0, r1), (c0, c1)) = self.normalized();
         (r1 - r0 + 1, c1 - c0 + 1)
-    }
-
-    pub fn cell_count(&self) -> usize {
-        let (r, c) = self.dimensions();
-        r * c
     }
 }
 
@@ -342,10 +329,6 @@ pub fn format_result_column_tooltip_for(
     }
 }
 
-pub fn format_result_column_tooltip(col: &ResultColumn, result_editable: bool) -> String {
-    format_result_column_tooltip_for(col, result_editable, current_locale())
-}
-
 /// Format one or more result rows using a column delimiter (`"\t"` for TSV, `"|"` for pipe-delimited).
 pub fn format_rows_delimited(rows: &[Vec<CellValue>], sep: &str) -> String {
     rows.iter()
@@ -398,60 +381,8 @@ pub fn filter_operator_label_for(op: FilterOperator, locale: Locale) -> &'static
         .unwrap_or_else(|| ResultGridMsg::OpContains.get(locale))
 }
 
-pub fn filter_operator_label(op: FilterOperator) -> &'static str {
-    filter_operator_label_for(op, current_locale())
-}
-
 pub fn filter_operator_takes_value(op: FilterOperator) -> bool {
     !matches!(op, FilterOperator::IsNull | FilterOperator::IsNotNull)
-}
-
-/// Abbreviate verbose SQL type names (`CHARACTER VARYING(255)` -> `varchar`,
-/// `TIMESTAMP WITH TIME ZONE` -> `timestamptz`) for compact diagnostics/tests.
-#[allow(dead_code)]
-fn compact_column_type_tag(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let up = trimmed.to_ascii_uppercase();
-    if up.starts_with("CHARACTER VARYING")
-        || up.starts_with("NVARCHAR")
-        || up.starts_with("VARCHAR")
-    {
-        return "varchar".to_string();
-    }
-    if up.starts_with("TIMESTAMP WITH TIME ZONE") || up == "TIMESTAMPTZ" {
-        return "timestamptz".to_string();
-    }
-    if up.starts_with("TIMESTAMP") || up.starts_with("DATETIME") {
-        return "timestamp".to_string();
-    }
-    if up == "DOUBLE PRECISION" {
-        return "float8".to_string();
-    }
-    if up == "BIGINT" || up == "INT8" {
-        return "int8".to_string();
-    }
-    if up == "INTEGER" || up == "INT" || up == "INT4" {
-        return "int4".to_string();
-    }
-    if up == "SMALLINT" || up == "INT2" {
-        return "int2".to_string();
-    }
-    if up == "BOOLEAN" || up == "BOOL" {
-        return "bool".to_string();
-    }
-    let base = trimmed
-        .split(['(', ' '])
-        .next()
-        .unwrap_or(trimmed)
-        .to_ascii_lowercase();
-    if base.chars().count() > 10 {
-        base.chars().take(10).collect()
-    } else {
-        base
-    }
 }
 
 fn looks_like_uuid_str(s: &str) -> bool {
@@ -1250,16 +1181,6 @@ impl SqlResultTableDelegate {
         } else if self.selection_anchor == Some(clicked_raw) {
             self.selection_anchor = self.ordered_selected_raw_rows().first().copied();
         }
-    }
-
-    pub fn select_single_visible_row(&mut self, visible_row_ix: usize) {
-        let Some(&raw) = self.visible_indices.get(visible_row_ix) else {
-            return;
-        };
-        self.cell_range = None;
-        self.selected_raw_rows.clear();
-        self.selected_raw_rows.insert(raw);
-        self.selection_anchor = Some(raw);
     }
 
     pub fn select_all_visible(&mut self) {
@@ -3015,10 +2936,6 @@ impl ResultGridView {
         self
     }
 
-    pub fn set_tab_id(&mut self, tab_id: DocumentTabId) {
-        self.tab_id = Some(tab_id);
-    }
-
     pub fn has_open_modal(&self) -> bool {
         self.conflict_modal.is_some() || self.preview_modal.is_some()
     }
@@ -3766,74 +3683,6 @@ impl ResultGridView {
         }
     }
 
-    pub fn copy_selected_rows_tsv(&mut self, cx: &mut Context<Self>) {
-        let rows = self.selected_row_values(cx);
-        if rows.is_empty() {
-            return;
-        }
-        let count = rows.len();
-        let tsv = format_rows_delimited(&rows, "\t");
-        cx.write_to_clipboard(ClipboardItem::new_string(tsv));
-        self.app_state.update(cx, |s, cx| {
-            let locale = s.locale();
-            s.set_status(
-                WorkspaceStatus {
-                    kind: StatusKind::Info,
-                    text: i18n_grid::format_copied_rows_tsv_status(count, locale),
-                    detail: None,
-                },
-                cx,
-            );
-        });
-    }
-
-    pub fn copy_selected_rows_pipe(&mut self, cx: &mut Context<Self>) {
-        let rows = self.selected_row_values(cx);
-        if rows.is_empty() {
-            return;
-        }
-        let count = rows.len();
-        let piped = format_rows_delimited(&rows, "|");
-        cx.write_to_clipboard(ClipboardItem::new_string(piped));
-        self.app_state.update(cx, |s, cx| {
-            let locale = s.locale();
-            s.set_status(
-                WorkspaceStatus {
-                    kind: StatusKind::Info,
-                    text: i18n_grid::format_copied_rows_pipe_status(count, locale),
-                    detail: None,
-                },
-                cx,
-            );
-        });
-    }
-
-    pub fn copy_selected_rows_sql(&mut self, cx: &mut Context<Self>) {
-        let rows = self.selected_row_values(cx);
-        if rows.is_empty() {
-            return;
-        }
-        let count = rows.len();
-        let db_type = self.connection_db_type(cx);
-        let sql = {
-            let del = self.table_state.read(cx).delegate();
-            let target_table = resolve_copy_insert_table(del.edit_table.as_deref(), &del.columns);
-            format_sql_inserts_quoted(db_type, &target_table, &del.columns, &rows)
-        };
-        cx.write_to_clipboard(ClipboardItem::new_string(sql));
-        self.app_state.update(cx, |s, cx| {
-            let locale = s.locale();
-            s.set_status(
-                WorkspaceStatus {
-                    kind: StatusKind::Info,
-                    text: i18n_grid::format_copied_rows_insert_status(count, locale),
-                    detail: None,
-                },
-                cx,
-            );
-        });
-    }
-
     /// True once any query result, script log, EXPLAIN output, error, or active loading exists.
     pub fn has_output(&self, cx: &App) -> bool {
         self.loading
@@ -3985,16 +3834,6 @@ impl ResultGridView {
                 cx,
             );
         });
-    }
-
-    pub fn begin_cell_edit(
-        &mut self,
-        raw_row: usize,
-        data_col: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.begin_row_edit(raw_row, data_col, window, cx);
     }
 
     /// Enter inline row-editing mode for `raw_row`: every editable column in the row turns into
@@ -6863,15 +6702,8 @@ mod multi_result_tests {
     }
 
     #[test]
-    fn cell_semantic_classifier_distinguishes_json_temporal_uuid_and_type_headers() {
+    fn cell_semantic_classifier_distinguishes_json_temporal_uuid_and_plain_strings() {
         let tokens = ThemeTokens::light();
-        assert_eq!(compact_column_type_tag("CHARACTER VARYING(255)"), "varchar");
-        assert_eq!(
-            compact_column_type_tag("TIMESTAMP WITH TIME ZONE"),
-            "timestamptz"
-        );
-        assert_eq!(compact_column_type_tag("BIGINT"), "int8");
-
         assert_eq!(
             classify_string_cell_accent("{\"id\":1}", None, &tokens),
             tokens.data_json

@@ -1,6 +1,6 @@
 use crate::{
     i18n::{
-        PaletteMsg, ShortcutCategory, ShortcutMsg,
+        PaletteMsg, ShortcutCategory,
         explorer::format_table_structure_tab_title,
         palettes::{
             format_object_count, format_switch_conn_keywords, format_switch_conn_title,
@@ -58,7 +58,7 @@ pub(crate) fn grouped_display_commands(
     }
     (groups, visual_flat)
 }
-use zql_core::i18n::{Locale, current_locale};
+use zql_core::i18n::Locale;
 use zql_core::{ManagementSection, SchemaObjectKind};
 use zql_store::ObjectRef;
 
@@ -123,317 +123,6 @@ fn palette_command_accent(id: &str, tokens: &ThemeTokens) -> u32 {
     } else {
         tokens.text_secondary
     }
-}
-
-/// Shortcut reference item rendered in the Command Palette's Shortcuts Guide view.
-#[derive(Clone, Copy, Debug)]
-pub struct ShortcutGuideEntry {
-    pub category: &'static str,
-    pub label: &'static str,
-    pub keys: &'static str,
-}
-
-const fn guide_entry(
-    category: ShortcutCategory,
-    label: ShortcutMsg,
-    keys: &'static str,
-    locale: Locale,
-) -> ShortcutGuideEntry {
-    ShortcutGuideEntry {
-        category: category.label_for(locale),
-        label: label.get(locale),
-        keys,
-    }
-}
-
-const SHORTCUT_GUIDE_SPEC: &[(ShortcutCategory, ShortcutMsg, &str)] = &[
-    (
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlExecute,
-        "⌘↵ / Ctrl+↵",
-    ),
-    (
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlExecuteScript,
-        "⌘⇧↵ / Ctrl+Shift+↵",
-    ),
-    (
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlFormat,
-        "⌘⇧F / Ctrl+Shift+F",
-    ),
-    (
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlToggleComment,
-        "⌘/ / Ctrl+/",
-    ),
-    (
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlToggleBlockComment,
-        "⌥⇧A / Alt+Shift+A",
-    ),
-    (
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlFind,
-        "⌘F / Ctrl+F",
-    ),
-    (
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlFindReplace,
-        "⌥⌘F / Ctrl+H",
-    ),
-    (
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlDuplicateLine,
-        "⇧⌘D / Ctrl+Shift+D",
-    ),
-    (
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlDeleteLine,
-        "⇧⌘K / Ctrl+Shift+K",
-    ),
-    (
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlMoveLineUp,
-        "⌥↑ / Alt+Up",
-    ),
-    (
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlMoveLineDown,
-        "⌥↓ / Alt+Down",
-    ),
-    (
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlJoinLines,
-        "⌃⇧J / Ctrl+Shift+J",
-    ),
-    (
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlToggleCase,
-        "⇧⌘U / Ctrl+Shift+U",
-    ),
-    (
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlCompletion,
-        "Ctrl+Space",
-    ),
-    (ShortcutCategory::SqlEditor, ShortcutMsg::SqlGotoDef, "F12"),
-    (
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlSave,
-        "⌘S / Ctrl+S",
-    ),
-    (
-        ShortcutCategory::TableEditing,
-        ShortcutMsg::TableUndo,
-        "⌘Z / Ctrl+Z",
-    ),
-    (
-        ShortcutCategory::TableEditing,
-        ShortcutMsg::TableRedo,
-        "⌘⇧Z / Ctrl+Shift+Z",
-    ),
-    (
-        ShortcutCategory::WorkbenchNav,
-        ShortcutMsg::ViewCommandPaletteGuide,
-        "⌘K / Ctrl+K",
-    ),
-    (
-        ShortcutCategory::WorkbenchNav,
-        ShortcutMsg::ViewObjectSearch,
-        "⌘P / Ctrl+P",
-    ),
-    (
-        ShortcutCategory::WorkbenchNav,
-        ShortcutMsg::ViewToggleExplorer,
-        "⌘B / Ctrl+B",
-    ),
-    (
-        ShortcutCategory::WorkbenchNav,
-        ShortcutMsg::ViewNewSqlTab,
-        "Alt+N",
-    ),
-    (
-        ShortcutCategory::WorkbenchNav,
-        ShortcutMsg::ViewTabRangeGuide,
-        "Alt+1 ~ Alt+9",
-    ),
-    (
-        ShortcutCategory::WorkbenchNav,
-        ShortcutMsg::ViewCloseTab,
-        "⌘W / Ctrl+W",
-    ),
-    (
-        ShortcutCategory::WorkbenchNav,
-        ShortcutMsg::ViewCloseModal,
-        "Esc",
-    ),
-];
-
-pub const SHORTCUT_GUIDE_ENTRIES: &[ShortcutGuideEntry] = &[
-    guide_entry(
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlExecute,
-        "⌘↵ / Ctrl+↵",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlExecuteScript,
-        "⌘⇧↵ / Ctrl+Shift+↵",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlFormat,
-        "⌘⇧F / Ctrl+Shift+F",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlToggleComment,
-        "⌘/ / Ctrl+/",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlToggleBlockComment,
-        "⌥⇧A / Alt+Shift+A",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlFind,
-        "⌘F / Ctrl+F",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlFindReplace,
-        "⌥⌘F / Ctrl+H",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlDuplicateLine,
-        "⇧⌘D / Ctrl+Shift+D",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlDeleteLine,
-        "⇧⌘K / Ctrl+Shift+K",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlMoveLineUp,
-        "⌥↑ / Alt+Up",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlMoveLineDown,
-        "⌥↓ / Alt+Down",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlJoinLines,
-        "⌃⇧J / Ctrl+Shift+J",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlToggleCase,
-        "⇧⌘U / Ctrl+Shift+U",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlCompletion,
-        "Ctrl+Space",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlGotoDef,
-        "F12",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::SqlEditor,
-        ShortcutMsg::SqlSave,
-        "⌘S / Ctrl+S",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::TableEditing,
-        ShortcutMsg::TableUndo,
-        "⌘Z / Ctrl+Z",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::TableEditing,
-        ShortcutMsg::TableRedo,
-        "⌘⇧Z / Ctrl+Shift+Z",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::WorkbenchNav,
-        ShortcutMsg::ViewCommandPaletteGuide,
-        "⌘K / Ctrl+K",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::WorkbenchNav,
-        ShortcutMsg::ViewObjectSearch,
-        "⌘P / Ctrl+P",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::WorkbenchNav,
-        ShortcutMsg::ViewToggleExplorer,
-        "⌘B / Ctrl+B",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::WorkbenchNav,
-        ShortcutMsg::ViewNewSqlTab,
-        "Alt+N",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::WorkbenchNav,
-        ShortcutMsg::ViewTabRangeGuide,
-        "Alt+1 ~ Alt+9",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::WorkbenchNav,
-        ShortcutMsg::ViewCloseTab,
-        "⌘W / Ctrl+W",
-        Locale::ZhCn,
-    ),
-    guide_entry(
-        ShortcutCategory::WorkbenchNav,
-        ShortcutMsg::ViewCloseModal,
-        "Esc",
-        Locale::ZhCn,
-    ),
-];
-
-/// Return localized shortcut guide entries for `locale`.
-pub fn shortcut_guide_entries_for(locale: Locale) -> Vec<ShortcutGuideEntry> {
-    SHORTCUT_GUIDE_SPEC
-        .iter()
-        .map(|&(cat, msg, keys)| guide_entry(cat, msg, keys, locale))
-        .collect()
-}
-
-/// Return localized shortcut guide entries for [`current_locale`].
-pub fn shortcut_guide_entries() -> Vec<ShortcutGuideEntry> {
-    shortcut_guide_entries_for(current_locale())
 }
 
 /// Build the full desktop workbench command catalog for `CommandPaletteModal` in `locale`.
@@ -780,9 +469,28 @@ pub fn default_workbench_commands_for(has_connection: bool, locale: Locale) -> V
     ]
 }
 
-/// Build the full desktop workbench command catalog using [`current_locale`].
-pub fn default_workbench_commands(has_connection: bool) -> Vec<PaletteCommand> {
-    default_workbench_commands_for(has_connection, current_locale())
+/// Resolve any desktop `mgmt.*` command palette / visual-script command ID to its target
+/// [`ManagementSection`] (single source of truth shared by `CommandPaletteModal` and
+/// `WorkbenchRootView::ExecuteCommand`).
+pub fn management_section_for_command(cmd_id: &str) -> Option<ManagementSection> {
+    match cmd_id {
+        "mgmt.connections" => Some(ManagementSection::Connections),
+        "mgmt.backups" => Some(ManagementSection::Backups),
+        "mgmt.sessions" => Some(ManagementSection::Sessions),
+        "mgmt.server_info" => Some(ManagementSection::ServerInfo),
+        "mgmt.pool" => Some(ManagementSection::Pool),
+        "mgmt.schema_diff" => Some(ManagementSection::SchemaDiff),
+        "mgmt.schema_snapshots" => Some(ManagementSection::SchemaSnapshots),
+        "mgmt.data_diff" => Some(ManagementSection::DataDiff),
+        "mgmt.schema_export" => Some(ManagementSection::SchemaExport),
+        "mgmt.scheduled_exports" => Some(ManagementSection::ScheduledExports),
+        "mgmt.data_transfer" => Some(ManagementSection::DataTransfer),
+        "mgmt.migration" => Some(ManagementSection::DatabaseMigration),
+        "mgmt.data_search" => Some(ManagementSection::DataSearch),
+        "mgmt.mcp" => Some(ManagementSection::Mcp),
+        "mgmt.audit" => Some(ManagementSection::Audit),
+        _ => None,
+    }
 }
 
 fn icon_for_palette_command(id: &str) -> IconName {
@@ -997,68 +705,12 @@ impl CommandPaletteModal {
                     s.reopen_closed_tab(0, cx);
                     cx.emit(WorkbenchEvent::RestoreFocus);
                 }
-                "mgmt.connections" => {
-                    s.open_management(ManagementSection::Connections, cx);
-                    cx.emit(WorkbenchEvent::RestoreFocus);
-                }
-                "mgmt.backups" => {
-                    s.open_management(ManagementSection::Backups, cx);
-                    cx.emit(WorkbenchEvent::RestoreFocus);
-                }
-                "mgmt.sessions" => {
-                    s.open_management(ManagementSection::Sessions, cx);
-                    cx.emit(WorkbenchEvent::RestoreFocus);
-                }
-                "mgmt.server_info" => {
-                    s.open_management(ManagementSection::ServerInfo, cx);
-                    cx.emit(WorkbenchEvent::RestoreFocus);
-                }
-                "mgmt.pool" => {
-                    s.open_management(ManagementSection::Pool, cx);
-                    cx.emit(WorkbenchEvent::RestoreFocus);
-                }
-                "mgmt.schema_diff" => {
-                    s.open_management(ManagementSection::SchemaDiff, cx);
-                    cx.emit(WorkbenchEvent::RestoreFocus);
-                }
-                "mgmt.schema_snapshots" => {
-                    s.open_management(ManagementSection::SchemaSnapshots, cx);
-                    cx.emit(WorkbenchEvent::RestoreFocus);
-                }
-                "mgmt.data_diff" => {
-                    s.open_management(ManagementSection::DataDiff, cx);
-                    cx.emit(WorkbenchEvent::RestoreFocus);
-                }
-                "mgmt.schema_export" => {
-                    s.open_management(ManagementSection::SchemaExport, cx);
-                    cx.emit(WorkbenchEvent::RestoreFocus);
-                }
-                "mgmt.scheduled_exports" => {
-                    s.open_management(ManagementSection::ScheduledExports, cx);
-                    cx.emit(WorkbenchEvent::RestoreFocus);
-                }
-                "mgmt.data_transfer" => {
-                    s.open_management(ManagementSection::DataTransfer, cx);
-                    cx.emit(WorkbenchEvent::RestoreFocus);
-                }
-                "mgmt.migration" => {
-                    s.open_management(ManagementSection::DatabaseMigration, cx);
-                    cx.emit(WorkbenchEvent::RestoreFocus);
-                }
-                "mgmt.data_search" => {
-                    s.open_management(ManagementSection::DataSearch, cx);
-                    cx.emit(WorkbenchEvent::RestoreFocus);
-                }
-                "mgmt.mcp" => {
-                    s.open_management(ManagementSection::Mcp, cx);
-                    cx.emit(WorkbenchEvent::RestoreFocus);
-                }
-                "mgmt.audit" => {
-                    s.open_management(ManagementSection::Audit, cx);
-                    cx.emit(WorkbenchEvent::RestoreFocus);
-                }
-                _ => {
-                    cx.emit(WorkbenchEvent::ExecuteCommand(id));
+                other => {
+                    if let Some(section) = management_section_for_command(other) {
+                        s.open_management(section, cx);
+                    } else {
+                        cx.emit(WorkbenchEvent::ExecuteCommand(id));
+                    }
                     cx.emit(WorkbenchEvent::RestoreFocus);
                 }
             }

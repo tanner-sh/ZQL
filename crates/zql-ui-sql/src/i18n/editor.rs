@@ -49,7 +49,6 @@ zql_core::define_messages! {
             "檢視執行計畫 (EXPLAIN)",
             "Execution Plan (EXPLAIN)"
         ),
-        CtxCopySelection => ("复制选中 SQL", "複製選取 SQL", "Copy Selected SQL"),
         CtxCopyCurrent => ("复制当前语句", "複製目前陳述式", "Copy Current Statement"),
         PopupTitle => ("智能补全", "智慧補全", "Autocomplete"),
         PopupKeySelect => ("选择", "選擇", "Select"),

@@ -3,7 +3,7 @@
 
 use crate::primitives::selection_rail;
 use crate::theme::{
-    CONTROL_MD, FONT_LG, FONT_MD, FONT_SM, ICON_MD, ICON_SM, PAGE_HEADER_HEIGHT, ROW_GRID,
+    CONTROL_MD, FONT_MD, FONT_SM, ICON_SM, PAGE_HEADER_HEIGHT, ROW_GRID,
     ROW_LIST, ROW_SETTING, ROW_SETTING_TWO_LINE, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
     SPACE_SM, SPACE_XL, SPACE_XS, TOOLBAR_HEIGHT, ThemeTokens, active_mono_font,
 };
@@ -31,17 +31,6 @@ pub fn centered_content() -> Div {
         .flex()
         .flex_col()
         .gap(px(SPACE_2XL))
-        .pb(px(SPACE_2XL))
-}
-
-/// Full-width column container for table/list/master-detail management content.
-pub fn full_width_content() -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_XL))
         .pb(px(SPACE_2XL))
 }
 
@@ -267,7 +256,7 @@ pub fn section_card(tokens: &ThemeTokens) -> Div {
         .gap(px(SPACE_MD))
 }
 
-/// Control well fill matching `Input`/`Select` inside `settings_card` / `form_section`
+/// Control well fill matching `Input`/`Select` inside `settings_card`
 /// (`surface_raised` pure white in Light mode, `surface_inset` recessed dark neutral well in Dark mode).
 pub fn control_well_bg(tokens: &ThemeTokens) -> Hsla {
     ThemeTokens::color(if tokens.mode.is_dark() {
@@ -275,37 +264,6 @@ pub fn control_well_bg(tokens: &ThemeTokens) -> Hsla {
     } else {
         tokens.surface_raised
     })
-}
-
-/// Semantic form sub-category card: borderless rounded `surface_subtle` surface with a quiet
-/// header (prefer [`section_group`] + [`settings_card`] when placing captions outside the card).
-pub fn form_section(
-    title: impl Into<SharedString>,
-    description: Option<SharedString>,
-    tokens: &ThemeTokens,
-) -> Div {
-    let mut head = div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_2XS))
-        .child(
-            div()
-                .text_size(px(FONT_MD))
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(ThemeTokens::color(tokens.text))
-                .child(title.into()),
-        );
-    if let Some(desc) = description {
-        head = head.child(
-            div()
-                .text_size(px(FONT_SM))
-                .text_color(ThemeTokens::color(tokens.text_muted))
-                .child(desc),
-        );
-    }
-    settings_card(tokens).child(head)
 }
 
 /// Quiet inline section header (no heavy horizontal rule; hierarchy comes from tone and spacing).
@@ -350,52 +308,6 @@ pub fn group_header(
         row = row.child(div().flex_shrink_0().child(el));
     }
     row
-}
-
-/// Single-row `PAGE_HEADER_HEIGHT` (`52px`) header for modals, slide-over drawers, and sub-pages.
-pub fn modal_header(
-    icon: IconName,
-    title: impl Into<SharedString>,
-    trailing: AnyElement,
-    tokens: &ThemeTokens,
-) -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .h(px(PAGE_HEADER_HEIGHT))
-        .flex_shrink_0()
-        .px(px(SPACE_XL))
-        .border_b_1()
-        .border_color(ThemeTokens::color(tokens.border))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(SPACE_MD))
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .gap(px(SPACE_MD))
-                .child(
-                    Icon::new(icon)
-                        .size(px(ICON_MD))
-                        .flex_shrink_0()
-                        .text_color(ThemeTokens::color(tokens.primary)),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(FONT_LG))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(ThemeTokens::color(tokens.text))
-                        .child(title.into()),
-                ),
-        )
-        .child(div().flex_shrink_0().child(trailing))
 }
 
 /// Sticky bottom form/modal/drawer action bar (`PAGE_HEADER_HEIGHT = 52px`, `surface` fill,

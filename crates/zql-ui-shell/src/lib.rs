@@ -29,7 +29,7 @@ pub use brand::{
     zql_brand_glyph, zql_brand_icon,
 };
 pub use db_icons::{
-    ALL_DB_TYPE_SVG_ASSETS, db_type_icon, db_type_icon_path, db_type_svg_bytes, load_db_type_svg,
+    ALL_DB_TYPE_SVG_ASSETS, db_type_icon, db_type_icon_path, load_db_type_svg,
 };
 pub use explorer::{ExplorerObjectKind, ResourceExplorerView, build_explorer_preview_select};
 pub use gpui_kit;
@@ -41,19 +41,18 @@ pub use grid_display::{
 pub use header::{
     BackgroundTaskTarget, ConnectionClearCallback, ConnectionSelectCallback,
     ConnectionSelectOptions, DockBadgeTone, HeaderDockView, background_task_target,
-    connection_menu_item, connection_menu_item_for, connection_select_trigger, connection_switcher,
-    favorite_connections_button, management_section_for_task_kind, populate_connection_menu,
-    populate_connection_menu_for, resolve_dock_badge_accent,
+    connection_menu_item_for, connection_select_trigger, connection_switcher,
+    favorite_connections_button, management_section_for_task_kind, populate_connection_menu_for,
+    resolve_dock_badge_accent,
 };
 pub use i18n::ShortcutCategory;
 pub use layout::{
     DiffLineKind, MGMT_CONTENT_MAX_W, action_bar, callout_box, callout_row, centered_content,
-    control_well_bg, diff_line_row, field_label, flat_row, form_cell, form_row, form_section,
-    format_byte_size, full_width_content, group_header, inline_field, labeled_field,
-    labeled_field_with_action, list_row, metadata_row, modal_header, panel_toolbar, progress_bar,
-    readonly_field_box, section_card, section_group, segmented_meter, setting_row,
-    setting_row_with_action, settings_card, settings_group, settings_list, sub_toolbar,
-    subtle_card, table_head_strip, workspace_toolbar,
+    control_well_bg, diff_line_row, field_label, flat_row, form_cell, form_row, format_byte_size,
+    group_header, inline_field, labeled_field, labeled_field_with_action, list_row, metadata_row,
+    panel_toolbar, progress_bar, readonly_field_box, section_card, section_group, segmented_meter,
+    setting_row, setting_row_with_action, settings_card, settings_group, settings_list,
+    sub_toolbar, subtle_card, table_head_strip, workspace_toolbar,
 };
 pub use modals::{
     CellViewerModal, TypedConfirmInputState, TypedConfirmationModal,
@@ -63,26 +62,25 @@ pub use overlays::{
     ConflictCellDisplay, ConflictColumnKind, ConflictColumnRow, ConflictModalSpec, DrawerShell,
     ExportBoolToggleCallback, ExportConfirmCallback, ExportModalSpec, ModalShell,
     OverlayCloseCallback, OverlayKeyDownCallback, clamp_drawer_width, clamp_modal_height,
-    clamp_modal_width, classify_conflict_column, guard_overlay_backdrop, render_conflict_modal,
-    render_conflict_modal_for, render_export_modal, render_export_modal_for,
+    clamp_modal_width, classify_conflict_column, guard_overlay_backdrop, render_conflict_modal_for,
+    render_export_modal_for,
 };
 pub use palettes::{
-    CommandPaletteModal, ObjectSearchModal, SHORTCUT_GUIDE_ENTRIES, ShortcutGuideEntry,
-    default_workbench_commands, default_workbench_commands_for, shortcut_guide_entries,
-    shortcut_guide_entries_for,
+    CommandPaletteModal, ObjectSearchModal, default_workbench_commands_for,
+    management_section_for_command,
 };
 pub use primitives::{
     ErrorBanner, OVERLAY_CONFIRM_PRIORITY, OVERLAY_ROOT_PRIORITY, OVERLAY_WORKSPACE_PRIORITY,
-    PaneResizer, PanelEmpty, PanelLoading, SLOW_QUERY_MS, SectionHeader, SegmentedClickCallback,
-    SegmentedControl, SegmentedOption, SegmentedSize, SegmentedTone, animate_drawer_panel,
-    animate_modal_card, animate_popover_card, connection_avatar, connection_avatar_with_dot,
-    connection_env_badge, db_type_badge, db_type_badge_for, db_type_monogram, elapsed_accent,
-    env_badge, hairline_h, hairline_h_subtle, hairline_v, inline_feedback_banner, inline_kbd_chip,
-    inline_spinner, is_connection_closed_error, is_staging_tags, kbd_chip, key_badge, matched_text,
-    mono_code_badge, neutral_badge, null_pill, object_type_badge, pill_badge, readonly_badge,
-    readonly_badge_for, readonly_short_badge, selection_rail, staging_badge, stale_content_overlay,
-    status_beacon, status_dot, task_kind_badge, task_kind_badge_for, tinted_badge, type_chip,
-    window_drag_area, window_overlay, workspace_footer_bar, zql_icon_button, zql_tool_button,
+    PaneResizer, PanelEmpty, PanelLoading, SLOW_QUERY_MS, SegmentedClickCallback, SegmentedControl,
+    SegmentedOption, SegmentedSize, SegmentedTone, animate_drawer_panel, animate_modal_card,
+    animate_popover_card, connection_avatar, connection_avatar_with_dot, connection_env_badge,
+    db_type_badge_for, db_type_monogram, elapsed_accent, env_badge, hairline_h_subtle, hairline_v,
+    inline_feedback_banner, inline_kbd_chip, inline_spinner, is_connection_closed_error,
+    is_staging_tags, kbd_chip, key_badge, matched_text, mono_code_badge, neutral_badge, null_pill,
+    object_type_badge, pill_badge, readonly_badge_for, readonly_short_badge, selection_rail,
+    staging_badge, stale_content_overlay, status_beacon, status_dot, task_kind_badge_for,
+    tinted_badge, type_chip, window_drag_area, window_overlay, workspace_footer_bar,
+    zql_icon_button, zql_tool_button,
 };
 pub use select::{
     DropdownOption, DropdownSelect, DropdownSelectCallback, DropdownSize, DropdownTone,
@@ -91,9 +89,8 @@ pub use select::{
 };
 pub use shortcuts::{
     ALL_SHORTCUT_DESCRIPTORS, ShortcutDescriptor, effective_shortcut_raw, find_shortcut_conflict,
-    format_keystroke_for_display, keystroke_to_binding_str, keystroke_to_binding_str_for,
-    normalize_binding_str, register_keybindings, register_keybindings_with_overrides,
-    shortcut_descriptor,
+    format_keystroke_for_display, keystroke_to_binding_str_for, normalize_binding_str,
+    register_keybindings, register_keybindings_with_overrides, shortcut_descriptor,
 };
 pub use sql_editor_ops::{
     CaseTransform, EditorTextEdit, MoveLineDirection, apply_editor_text_edit,
@@ -113,16 +110,15 @@ pub use state::{
     HeaderDockMenuItem, HeaderDockModel, HeaderDockState, NamespaceListState, NotificationEntry,
     NotificationKind, NotificationTab, PendingConfirmation, SchemaCatalog, SettingsSection,
     TableColumnCacheKey, TableColumnsEntry, UpdateAssetInfo, UpdateReleaseInfo, WorkbenchEvent,
-    WorkspaceToolKind, default_sql_delimiter_label, is_settings_section, is_system_schema,
-    management_tab_title, management_tab_title_for, normalize_schema_key,
-    resolve_configured_default_schema, resolve_effective_default_schema, resolve_startup_locale,
+    WorkspaceToolKind, default_sql_delimiter_label, is_system_schema, management_tab_title_for,
+    normalize_schema_key, resolve_configured_default_schema, resolve_effective_default_schema,
+    resolve_startup_locale,
 };
 pub use status_bar::{BackgroundTasksPopoverView, WorkspaceStatusBarView};
 pub use tab_strip::{DocumentTabStripView, can_close_tab};
 pub use theme::{
     BADGE_HEIGHT, BREADCRUMB_HEIGHT, CONTROL_MD, CONTROL_SM, DRAWER_BROWSE_WIDTH, DRAWER_FORM_WIDTH,
-    DRAWER_WORKSPACE_WIDTH, FONT_GRID, FONT_LG, FONT_MD, FONT_MONO, FONT_SM, FONT_XL, FONT_XS,
-    FOOTER_BAR_HEIGHT, ICON_LG, ICON_MD, ICON_SM, ICON_XS, KBD_HEIGHT, MODAL_FORM_WIDTH,
+    FONT_GRID, FONT_LG, FONT_MD, FONT_MONO, FONT_SM, FONT_XL, FONT_XS, FOOTER_BAR_HEIGHT, ICON_LG, ICON_MD, ICON_SM, ICON_XS, KBD_HEIGHT, MODAL_FORM_WIDTH,
     MODAL_WIDE_WIDTH, PAGE_HEADER_HEIGHT, REM_BASE, ROW_GRID, ROW_LIST, ROW_LIST_TWO_LINE, ROW_MENU,
     ROW_SETTING, ROW_SETTING_TWO_LINE, ROW_TREE, SHELL_INSET, SHELL_VERTICAL_CHROME,
     SIDEBAR_CONN_ROW_HEIGHT, SIDEBAR_HEAD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
@@ -349,7 +345,7 @@ mod tests {
 
     #[test]
     fn default_commands_disable_connection_commands_when_none_active() {
-        let cmds_no_conn = default_workbench_commands(false);
+        let cmds_no_conn = default_workbench_commands_for(false, zql_core::i18n::Locale::ZhCn);
         assert!(
             cmds_no_conn
                 .iter()
@@ -361,7 +357,7 @@ mod tests {
                 .any(|c| c.id == "view.toggle_theme" && c.disabled_reason.is_none())
         );
 
-        let cmds_with_conn = default_workbench_commands(true);
+        let cmds_with_conn = default_workbench_commands_for(true, zql_core::i18n::Locale::ZhCn);
         assert!(cmds_with_conn.iter().all(|c| c.disabled_reason.is_none()));
     }
 
@@ -751,7 +747,10 @@ mod tests {
         });
         state.tabs.push(DocumentTab {
             id: DocumentTabId::Management,
-            title: management_tab_title(zql_core::ManagementSection::Connections),
+            title: management_tab_title_for(
+                zql_core::ManagementSection::Connections,
+                zql_core::i18n::Locale::ZhCn,
+            ),
             connection_id: 0,
             execution_schema: None,
             dirty: false,
@@ -801,12 +800,6 @@ mod tests {
             ),
             "Connections"
         );
-        zql_core::i18n::with_locale(zql_core::i18n::Locale::En, || {
-            assert_eq!(
-                management_tab_title(zql_core::ManagementSection::Connections),
-                "Connections"
-            );
-        });
         state.tabs.push(DocumentTab {
             id: DocumentTabId::Sql("s1".into()),
             title: "SQL 1".into(),
@@ -817,7 +810,10 @@ mod tests {
         });
         state.tabs.push(DocumentTab {
             id: DocumentTabId::Management,
-            title: management_tab_title(zql_core::ManagementSection::Connections),
+            title: management_tab_title_for(
+                zql_core::ManagementSection::Connections,
+                zql_core::i18n::Locale::ZhCn,
+            ),
             connection_id: 0,
             execution_schema: None,
             dirty: false,
@@ -934,7 +930,7 @@ mod tests {
 
     #[test]
     fn desktop_commands_cover_all_desktop_sections_and_exclude_users_access() {
-        let cmds = default_workbench_commands(true);
+        let cmds = default_workbench_commands_for(true, zql_core::i18n::Locale::ZhCn);
         let ids: std::collections::HashSet<&str> = cmds.iter().map(|c| c.id.as_str()).collect();
         for required in [
             "sql.new_tab",
@@ -972,7 +968,20 @@ mod tests {
         }
         assert!(!ids.contains("mgmt.users"));
         assert!(!ids.contains("mgmt.access"));
-        assert!(!SHORTCUT_GUIDE_ENTRIES.is_empty());
+        assert_eq!(
+            management_section_for_command("mgmt.pool"),
+            Some(zql_core::ManagementSection::Pool)
+        );
+        for cmd in cmds.iter().filter(|c| c.id.starts_with("mgmt.")) {
+            assert!(
+                management_section_for_command(&cmd.id).is_some(),
+                "mgmt command `{}` must map to a ManagementSection",
+                cmd.id
+            );
+        }
+        assert_eq!(management_section_for_command("mgmt.users"), None);
+        assert_eq!(management_section_for_command("mgmt.access"), None);
+        assert!(!ALL_SHORTCUT_DESCRIPTORS.is_empty());
     }
 
     #[test]
@@ -1297,14 +1306,13 @@ mod tests {
             WorkspaceToolKind::from_section(ManagementSection::Audit),
             Some(WorkspaceToolKind::Audit)
         );
-        assert!(!is_settings_section(ManagementSection::Connections));
-        assert!(!is_settings_section(ManagementSection::DataSearch));
-        assert!(!is_settings_section(ManagementSection::SchemaDiff));
-        assert!(!is_settings_section(ManagementSection::Backups));
-        assert!(!is_settings_section(ManagementSection::Sessions));
-        assert!(!is_settings_section(ManagementSection::Pool));
-        assert!(!is_settings_section(ManagementSection::Audit));
-        assert!(is_settings_section(ManagementSection::Mcp));
+        assert!(WorkspaceToolKind::from_section(ManagementSection::Connections).is_some());
+        assert!(WorkspaceToolKind::from_section(ManagementSection::DataSearch).is_some());
+        assert!(WorkspaceToolKind::from_section(ManagementSection::SchemaDiff).is_some());
+        assert!(WorkspaceToolKind::from_section(ManagementSection::Backups).is_some());
+        assert!(WorkspaceToolKind::from_section(ManagementSection::Sessions).is_some());
+        assert!(WorkspaceToolKind::from_section(ManagementSection::Pool).is_some());
+        assert!(WorkspaceToolKind::from_section(ManagementSection::Mcp).is_none());
         assert_eq!(SettingsSection::ALL.len(), 7);
         assert!(SettingsSection::ALL.contains(&SettingsSection::SqlFormat));
         assert!(SettingsSection::ALL.contains(&SettingsSection::ConfigArchive));
@@ -1494,8 +1502,8 @@ mod tests {
             "header.rs connection menus must render product vector icons instead of monogram codes"
         );
         assert!(
-            header_src.contains("connection_menu_item"),
-            "header.rs connection menus must use icon-based connection_menu_item"
+            header_src.contains("connection_menu_item_for"),
+            "header.rs connection menus must use icon-based connection_menu_item_for"
         );
     }
 
@@ -2053,12 +2061,9 @@ mod tests {
                 .any(|c| c.command.id == "sql.format")
         );
 
-        // Localized shortcut descriptors & guide entries work across all 3 locales
+        // Localized shortcut descriptors (used dynamically by Shortcuts Guide & Settings) work across all 3 locales
         for &loc in Locale::ALL {
-            assert_eq!(
-                shortcut_guide_entries_for(loc).len(),
-                SHORTCUT_GUIDE_ENTRIES.len()
-            );
+            assert!(!ALL_SHORTCUT_DESCRIPTORS.is_empty());
             for desc in ALL_SHORTCUT_DESCRIPTORS {
                 assert!(!desc.category_for(loc).is_empty());
                 assert!(!desc.label_for(loc).is_empty());
@@ -2360,17 +2365,10 @@ mod tests {
             clamp_drawer_width(DRAWER_BROWSE_WIDTH, 1280.0),
             DRAWER_BROWSE_WIDTH
         );
-        assert_eq!(
-            clamp_drawer_width(DRAWER_WORKSPACE_WIDTH, 1280.0),
-            DRAWER_WORKSPACE_WIDTH
-        );
 
         // Narrow viewports clamp cleanly within viewport bounds
         assert_eq!(clamp_modal_width(MODAL_WIDE_WIDTH, 720.0), 720.0 - 48.0);
-        assert_eq!(
-            clamp_drawer_width(DRAWER_WORKSPACE_WIDTH, 720.0),
-            720.0 - 32.0
-        );
+        assert_eq!(clamp_drawer_width(DRAWER_BROWSE_WIDTH, 600.0), 600.0 - 32.0);
         assert_eq!(clamp_modal_height(620.0, 500.0), 500.0 - 48.0);
 
         // Ultra-narrow viewport never overflows or produces negative sizes

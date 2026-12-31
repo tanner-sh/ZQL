@@ -114,8 +114,6 @@ fn is_lifecycle_preview_current(
     current_rev == req_rev && current_mode == req_mode
 }
 
-pub type TableLifecycleView = TableLifecyclePanel;
-
 impl EventEmitter<TableLifecycleEvent> for TableLifecyclePanel {}
 
 impl TableLifecyclePanel {

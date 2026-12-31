@@ -23,7 +23,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
-use zql_core::i18n::{Locale, current_locale};
+use zql_core::i18n::Locale;
 use zql_core::{
     DbType, ErrorCode, ExecutionGuard, ScriptEofAction, ScriptTransactionMode, StatementKind,
     ZqlResult,
@@ -2000,10 +2000,6 @@ impl SqlFileExecutionDrawer {
         self
     }
 
-    pub fn set_cancel_file_callback(&mut self, callback: SqlFileCancelHook) {
-        self.on_cancel_file = Some(callback);
-    }
-
     pub fn open(
         &mut self,
         connection_id: i64,
@@ -3605,25 +3601,20 @@ pub fn suggest_snippet_name_for(sql: &str, locale: Locale) -> String {
     }
 }
 
-/// Suggest a short, readable snippet name from the first meaningful line of SQL using [`current_locale`].
-pub fn suggest_snippet_name(sql: &str) -> String {
-    suggest_snippet_name_for(sql, current_locale())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{FileStatusNotice, suggest_snippet_name, suggest_snippet_name_for};
+    use super::{FileStatusNotice, suggest_snippet_name_for};
     use crate::i18n::DrawerMsg;
     use zql_core::i18n::{Locale, contains_cjk};
 
     #[test]
     fn suggest_snippet_name_skips_leading_comments_and_truncates() {
         assert_eq!(
-            suggest_snippet_name("-- daily check\n  SELECT   *  FROM orders;  "),
+            suggest_snippet_name_for("-- daily check\n  SELECT   *  FROM orders;  ", Locale::ZhCn),
             "SELECT * FROM orders"
         );
         let long = format!("SELECT {} FROM t", "col_a, ".repeat(10));
-        let suggested = suggest_snippet_name(&long);
+        let suggested = suggest_snippet_name_for(&long, Locale::ZhCn);
         assert!(suggested.ends_with('…'));
         assert!(suggested.chars().count() <= 36);
         for &locale in Locale::ALL {

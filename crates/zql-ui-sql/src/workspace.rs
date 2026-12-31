@@ -910,19 +910,6 @@ impl SqlWorkspaceView {
         }
     }
 
-    pub fn set_file_cancel_callback(
-        &mut self,
-        callback: SqlFileCancelHook,
-        cx: &mut Context<Self>,
-    ) {
-        self.on_cancel_file = Some(callback.clone());
-        if let Some(ref drawer) = self.file_drawer {
-            drawer.update(cx, |d, _| {
-                d.set_cancel_file_callback(callback);
-            });
-        }
-    }
-
     fn ensure_param_modal(&mut self, cx: &mut Context<Self>) -> Entity<SqlParameterModal> {
         if let Some(ref m) = self.param_modal {
             return m.clone();

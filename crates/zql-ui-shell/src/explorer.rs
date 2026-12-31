@@ -41,7 +41,7 @@ use gpui_kit::{
     px, uniform_list,
 };
 use std::{cell::Cell, collections::HashSet, ops::Range, rc::Rc, sync::Arc, time::Duration};
-use zql_core::i18n::{Locale, current_locale};
+use zql_core::i18n::Locale;
 use zql_core::sql_export::quote_sql_identifier_for_db;
 use zql_core::{DbType, ManagementSection, SchemaObjectKind};
 use zql_store::ObjectRef;
@@ -129,22 +129,6 @@ impl ExplorerObjectKind {
             Self::Triggers => ExplorerMsg::KindTriggers.get(locale),
             Self::Procedures => ExplorerMsg::KindProcedures.get(locale),
             Self::Functions => ExplorerMsg::KindFunctions.get(locale),
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        self.label_for(current_locale())
-    }
-
-    pub fn group_heading(self) -> &'static str {
-        match self {
-            Self::Tables => "TABLES",
-            Self::Views => "VIEWS",
-            Self::MaterializedViews => "MAT VIEWS",
-            Self::Sequences => "SEQUENCES",
-            Self::Triggers => "TRIGGERS",
-            Self::Procedures => "PROCEDURES",
-            Self::Functions => "FUNCTIONS",
         }
     }
 
