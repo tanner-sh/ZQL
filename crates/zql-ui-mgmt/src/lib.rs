@@ -1,5 +1,6 @@
-//! GPUI Unified Management Drawer (4 groups, 1100px workspace tier) and all
-//! administration, operational, data/schema, MCP, and governance panels + `AccessTokenModal`.
+//! GPUI System Settings workspace (`ManagementDrawerView`), standalone full-width
+//! management & diagnostic tool tabs (`WorkspaceToolView`), and all administration,
+//! operational, data/schema, MCP, and audit panels.
 
 #![allow(clippy::result_large_err)]
 
@@ -20,26 +21,20 @@ mod select_item;
 pub mod settings_panels;
 
 pub use backup_panel::{BackupPanelView, BackupSubTab};
-pub use config_archive_panel::{
-    ConfigArchivePanelView, format_archive_import_summary, format_archive_import_summary_for,
-};
+pub use config_archive_panel::{ConfigArchivePanelView, format_archive_import_summary_for};
 pub use connections_panel::{ConnectionsPanelView, build_structured_jdbc_url, filter_connections};
 pub use data_panels::{
     DataDiffPanelView, DataSearchPanelView, DataTransferPanelView, ScheduledExportsPanelView,
     SchemaDiffPanelView, SchemaExportPanelView, SchemaSnapshotsPanelView,
 };
 pub use drawer::{
-    MANAGEMENT_NAV_GROUPS, ManagementDrawerView, NavEntrySpec, NavGroupSpec, WorkspaceToolView,
-    nav_entry_for_section, section_label, section_label_for, section_requires_active_connection,
-    section_subtitle_for,
+    ManagementDrawerView, WorkspaceToolView, section_label_for,
+    section_requires_active_connection, section_subtitle_for,
 };
-pub use governance_panels::{
-    ALL_CONNECTION_PERMISSIONS, AccessManagementPanelView, AccessTokenModal, AuditLogPanelView,
-    UserManagementPanelView, permission_template_grants,
-};
+pub use governance_panels::AuditLogPanelView;
 pub use mcp_clients::{
-    DetectedMcpClient, McpClientConfigStatus, McpInstallReport, detect_installed_clients,
-    install_mcp_client_config, uninstall_mcp_client_config,
+    DetectedMcpClient, McpClientConfigStatus, McpInstallReport, detect_installed_clients_for,
+    install_mcp_client_config_for, uninstall_mcp_client_config_for,
 };
 pub use mcp_panel::{McpClientGuideKind, McpPanelView, build_mcp_client_guide_json};
 pub use migration_panel::{MigrationPanelView, MigrationWizardMode, parse_column_type_overrides};
@@ -172,10 +167,9 @@ mod tests {
             );
         }
 
-        // Verify ModalShell, Collapsible, and Textarea adoption.
-        let gov_src =
-            std::fs::read_to_string(src_dir.join("governance_panels.rs")).expect("governance");
-        assert!(gov_src.contains("ModalShell::new("));
+        // Verify DrawerShell, Collapsible, and Textarea adoption.
+        let mcp_src = std::fs::read_to_string(src_dir.join("mcp_panel.rs")).expect("mcp_panel");
+        assert!(mcp_src.contains("DrawerShell::new("));
         let conn_src =
             std::fs::read_to_string(src_dir.join("connections_panel.rs")).expect("connections");
         assert!(conn_src.contains("Collapsible::new()"));

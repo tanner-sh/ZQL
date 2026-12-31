@@ -28,7 +28,7 @@ use gpui_kit::{
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use zql_core::i18n::{Locale, current_locale};
+use zql_core::i18n::Locale;
 use zql_core::{StatusKind, WorkspaceStatus};
 use zql_ops::{
     AppServices, ConfigArchiveConflictStrategy, ConfigArchiveExportOptions,
@@ -73,11 +73,6 @@ pub fn format_archive_import_summary_for(
     locale: Locale,
 ) -> String {
     format_archive_import_summary_text(summary, locale)
-}
-
-/// 格式化配置归档导入结果摘要（使用当前语种，保持既有公开签名兼容）。
-pub fn format_archive_import_summary(summary: &ConfigArchiveImportSummary) -> String {
-    format_archive_import_summary_for(summary, current_locale())
 }
 
 /// 系统设置「配置与归档」视图（`SettingsSection::ConfigArchive`）。

@@ -29,7 +29,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use zql_core::i18n::{Locale, current_locale};
+use zql_core::i18n::Locale;
 use zql_core::{BackupTask, DbType, ErrorCode, RestoreConflictMode, ZqlError, ZqlResult};
 use zql_ops::{
     AppServices, BackupStorageRegistry, BackupVerificationResponse, NativeToolsResponse,
@@ -457,15 +457,6 @@ pub fn storage_protocol_badge_spec_for(
     }
 }
 
-/// Map a remote storage protocol (+ FTP TLS mode) to a semantic label and accent color using `current_locale()`.
-pub fn storage_protocol_badge_spec(
-    storage_type: &str,
-    ftp_tls_mode: Option<&str>,
-    tokens: &ThemeTokens,
-) -> (String, u32) {
-    storage_protocol_badge_spec_for(storage_type, ftp_tls_mode, current_locale(), tokens)
-}
-
 /// Detect whether an SMB/NFS storage profile is operating in mount-point mode (unconfigured direct share/export -> `501`).
 pub fn is_mount_only_storage_501(
     storage_type: &str,
@@ -507,14 +498,6 @@ pub fn storage_readiness_badge_spec_for(
     }
 }
 
-/// Evaluate readiness or HTTP `501` mount-point boundary status for a `StorageProfileRecord` using `current_locale()`.
-pub fn storage_readiness_badge_spec(
-    sp: &StorageProfileRecord,
-    tokens: &ThemeTokens,
-) -> (&'static str, Option<u32>) {
-    storage_readiness_badge_spec_for(sp, current_locale(), tokens)
-}
-
 /// Map a database dialect to the exact native CLI backup method accepted by `BackupService`.
 pub fn native_backup_method_for_db(db_type: DbType) -> Option<&'static str> {
     match db_type {
@@ -537,11 +520,6 @@ pub fn parse_retention_days_for(raw: &str, locale: Locale) -> Result<Option<u32>
         .filter(|&d| d > 0)
         .map(Some)
         .ok_or_else(|| BackupMsg::ErrRetentionDaysPositive.get(locale).into())
-}
-
-/// Parse optional positive integer `retention_days` from form text using `current_locale()`.
-pub fn parse_retention_days(raw: &str) -> Result<Option<u32>, String> {
-    parse_retention_days_for(raw, current_locale())
 }
 
 /// Detect effective restore file format (`.sql` -> `SQL`, `.dump` -> `PG_DUMP`, `.dmp` -> `ORACLE_DMP`).
@@ -578,10 +556,6 @@ impl BackupSubTab {
             Self::Storage => BackupMsg::TabStorage.get(locale),
             Self::NativeTools => BackupMsg::TabNativeTools.get(locale),
         }
-    }
-
-    pub fn label(self) -> &'static str {
-        self.label_for(current_locale())
     }
 }
 
@@ -4725,10 +4699,12 @@ mod tests {
             resolve_restore_file_format("/backups/daily.sql", Some("PG_DUMP")),
             "PG_DUMP"
         );
-        assert_eq!(parse_retention_days("").unwrap(), None);
-        assert_eq!(parse_retention_days("30").unwrap(), Some(30));
-        assert!(parse_retention_days("0").is_err());
-        assert!(parse_retention_days("-5").is_err());
+        for &loc in Locale::ALL {
+            assert_eq!(parse_retention_days_for("", loc).unwrap(), None);
+            assert_eq!(parse_retention_days_for("30", loc).unwrap(), Some(30));
+            assert!(parse_retention_days_for("0", loc).is_err());
+            assert!(parse_retention_days_for("-5", loc).is_err());
+        }
         assert_eq!(
             parse_retention_days_for("0", Locale::ZhCn).unwrap_err(),
             "保留天数需为正整数。"
@@ -4758,12 +4734,6 @@ mod tests {
             storage_protocol_badge_spec_for("FTP", Some("NONE"), Locale::En, &light),
             ("FTP · Plain".to_string(), light.warning)
         );
-        zql_core::i18n::with_locale(Locale::En, || {
-            assert_eq!(
-                storage_protocol_badge_spec("FTP", Some("NONE"), &light),
-                ("FTP · Plain".to_string(), light.warning)
-            );
-        });
         for &loc in Locale::ALL {
             assert_eq!(
                 storage_protocol_badge_spec_for("FTP", Some("EXPLICIT"), loc, &light),

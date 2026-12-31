@@ -11,8 +11,6 @@ zql_core::define_messages! {
         StatusRunning => ("执行中", "執行中", "Running"),
         StatusEnabled => ("已启用", "已啟用", "Enabled"),
         StatusDisabled => ("已停用", "已停用", "Disabled"),
-        SelectConnectionPlaceholder => ("请选择数据库连接", "請選擇資料庫連線", "Select database connection"),
-        NoConnectionsAvailable => ("暂无可用连接", "暫無可用連線", "No connections available"),
         ErrSelectSourceAndTargetConn => (
             "请选择源连接和目标连接。",
             "請選擇來源連線與目標連線。",

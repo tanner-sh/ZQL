@@ -32,7 +32,7 @@ use gpui_kit::{
     px,
 };
 use std::sync::Arc;
-use zql_core::i18n::{Locale, current_locale};
+use zql_core::i18n::Locale;
 use zql_core::{Environment, ManagementSection};
 use zql_ops::AppServices;
 use zql_ui_shell::{
@@ -47,34 +47,6 @@ pub const MGMT_NAV_WIDTH: f32 = 184.0;
 
 /// Width cap of the active-connection name shown in connection-scoped page headers.
 const MGMT_HEADER_CONN_MAX_W: f32 = 200.0;
-
-#[derive(Clone, Copy, Debug)]
-pub struct NavEntrySpec {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub icon: IconName,
-    pub sections: &'static [ManagementSection],
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct NavGroupSpec {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub entries: &'static [NavEntrySpec],
-}
-
-/// Legacy compatibility table mapping the single `ManagementSection` hosted inside System Settings
-/// (`Mcp`); operational & audit tools live in standalone `WorkspaceToolView` tabs.
-pub const MANAGEMENT_NAV_GROUPS: &[NavGroupSpec] = &[NavGroupSpec {
-    id: "integrations",
-    label: SettingsMsg::NavGroupIntegrations.get(Locale::ZhCn),
-    entries: &[NavEntrySpec {
-        id: "mcp",
-        label: "MCP Server",
-        icon: IconName::Plug,
-        sections: &[ManagementSection::Mcp],
-    }],
-}];
 
 fn settings_section_icon(section: SettingsSection) -> IconName {
     match section {
@@ -108,10 +80,6 @@ pub const fn section_label_for(section: ManagementSection, locale: Locale) -> &'
         ManagementSection::Users => SettingsMsg::SecUsers.get(locale),
         ManagementSection::Access => SettingsMsg::SecAccess.get(locale),
     }
-}
-
-pub fn section_label(section: ManagementSection) -> &'static str {
-    section_label_for(section, current_locale())
 }
 
 pub const fn section_subtitle_for(section: ManagementSection, locale: Locale) -> &'static str {
@@ -156,18 +124,6 @@ fn section_manages_own_padding(section: ManagementSection) -> bool {
         section,
         ManagementSection::Connections | ManagementSection::Backups
     )
-}
-
-/// Look up the parent navigation entry for any `ManagementSection` hosted in System Settings.
-pub fn nav_entry_for_section(section: ManagementSection) -> Option<&'static NavEntrySpec> {
-    for g in MANAGEMENT_NAV_GROUPS {
-        for e in g.entries {
-            if e.sections.contains(&section) {
-                return Some(e);
-            }
-        }
-    }
-    None
 }
 
 /// System Settings workspace hosting the 7 settings categories:
@@ -819,28 +775,11 @@ mod tests {
         assert_eq!(SettingsSection::ALL.len(), 7);
         assert!(SettingsSection::ALL.contains(&SettingsSection::SqlFormat));
         assert!(SettingsSection::ALL.contains(&SettingsSection::ConfigArchive));
-        assert_eq!(MANAGEMENT_NAV_GROUPS.len(), 1);
-        let mut settings_secs = HashSet::new();
-        for g in MANAGEMENT_NAV_GROUPS {
-            for e in g.entries {
-                for &sec in e.sections {
-                    assert!(
-                        settings_secs.insert(sec),
-                        "duplicate settings section {sec:?}"
-                    );
-                    assert!(nav_entry_for_section(sec).is_some());
-                    assert!(
-                        WorkspaceToolKind::from_section(sec).is_none(),
-                        "settings section {sec:?} must not be classified as a standalone tool"
-                    );
-                }
-            }
-        }
-        assert_eq!(settings_secs.len(), 1);
-        assert!(settings_secs.contains(&ManagementSection::Mcp));
-        assert!(!settings_secs.contains(&ManagementSection::Connections));
-        assert!(!settings_secs.contains(&ManagementSection::Pool));
-        assert!(!settings_secs.contains(&ManagementSection::Audit));
+        assert!(SettingsSection::ALL.contains(&SettingsSection::Mcp));
+        assert!(
+            WorkspaceToolKind::from_section(ManagementSection::Mcp).is_none(),
+            "settings section Mcp must not be classified as a standalone tool"
+        );
 
         let all_tools = [
             WorkspaceToolKind::Connections,
@@ -851,12 +790,12 @@ mod tests {
             WorkspaceToolKind::DataSearch,
             WorkspaceToolKind::Audit,
         ];
-        let mut combined = settings_secs;
+        let mut combined = HashSet::from([ManagementSection::Mcp]);
         for kind in all_tools {
             for &sec in kind.sections() {
                 assert!(combined.insert(sec), "duplicate section {sec:?}");
                 assert_eq!(WorkspaceToolKind::from_section(sec), Some(kind));
-                assert!(!section_label(sec).is_empty());
+                assert!(!section_label_for(sec, Locale::ZhCn).is_empty());
             }
         }
         assert_eq!(combined.len(), 15);

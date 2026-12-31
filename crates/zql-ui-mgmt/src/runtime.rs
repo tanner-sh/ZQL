@@ -5,13 +5,11 @@ use std::future::Future;
 use std::sync::OnceLock;
 use tokio::runtime::{Handle, Runtime};
 use zql_core::{
-    AuditLogEntry, ConnectionPermission, ConnectionProfile, Environment, ZqlError, ZqlResult,
-    i18n::current_locale,
+    AuditLogEntry, ConnectionProfile, Environment, ZqlError, ZqlResult, i18n::current_locale,
 };
 use zql_store::{
-    AppAccessTokenRecord, ConnectionAccessGrantRecord, ConnectionAccessPolicyRecord, NewAuditEvent,
-    RestoreJobRecord, ScheduledQueryRecord, ScheduledQueryRunRecord, SchemaSnapshotTargetRecord,
-    Store,
+    NewAuditEvent, RestoreJobRecord, ScheduledQueryRecord, ScheduledQueryRunRecord,
+    SchemaSnapshotTargetRecord, Store,
 };
 use zql_ui_shell::{AppState, ConfirmationPrompt, ConfirmationResult};
 
@@ -312,46 +310,6 @@ pub fn delete_scheduled_query(store: &Store, id: i64) -> ZqlResult<()> {
     })
 }
 
-pub fn list_scheduled_query_runs(
-    store: &Store,
-    task_id: Option<i64>,
-    limit: usize,
-) -> ZqlResult<Vec<ScheduledQueryRunRecord>> {
-    store.with_conn(|conn| {
-        let mut out = Vec::new();
-        if let Some(tid) = task_id {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, task_id, connection_id, task_name, status, message, started_at,
-                            finished_at, file_name, file_path, file_size
-                     FROM scheduled_query_run WHERE task_id = ?1 ORDER BY id DESC LIMIT ?2",
-                )
-                .map_err(|e| ZqlError::internal(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![tid, limit as i64], map_scheduled_run)
-                .map_err(|e| ZqlError::internal(e.to_string()))?;
-            for r in rows {
-                out.push(r.map_err(|e| ZqlError::internal(e.to_string()))?);
-            }
-        } else {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, task_id, connection_id, task_name, status, message, started_at,
-                            finished_at, file_name, file_path, file_size
-                     FROM scheduled_query_run ORDER BY id DESC LIMIT ?1",
-                )
-                .map_err(|e| ZqlError::internal(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![limit as i64], map_scheduled_run)
-                .map_err(|e| ZqlError::internal(e.to_string()))?;
-            for r in rows {
-                out.push(r.map_err(|e| ZqlError::internal(e.to_string()))?);
-            }
-        }
-        Ok(out)
-    })
-}
-
 fn map_scheduled_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledQueryRunRecord> {
     Ok(ScheduledQueryRunRecord {
         id: r.get(0)?,
@@ -460,104 +418,6 @@ pub fn get_audit_log_by_id(store: &Store, id: i64) -> ZqlResult<Option<AuditLogE
     })
 }
 
-pub fn update_user_role_and_enabled(
-    store: &Store,
-    user_id: i64,
-    role: &str,
-    enabled: bool,
-) -> ZqlResult<()> {
-    store
-        .update_user_role_and_enabled(user_id, role, enabled, None, Some("desktop"))
-        .map(|_| ())
-}
-
-pub fn reset_local_user_password(store: &Store, user_id: i64, new_password: &str) -> ZqlResult<()> {
-    store
-        .reset_local_user_password(user_id, new_password, Some("desktop"))
-        .map(|_| ())
-}
-
-pub fn delete_user_group(store: &Store, group_id: i64) -> ZqlResult<()> {
-    store.delete_user_group_audited(group_id, Some("desktop"))
-}
-
-pub fn get_connection_access_policy(
-    store: &Store,
-    connection_id: i64,
-) -> ZqlResult<Option<ConnectionAccessPolicyRecord>> {
-    store.with_conn(|conn| {
-        conn.query_row(
-            "SELECT connection_id, access_mode, owner_user_id, created_at, updated_at
-             FROM connection_access_policy WHERE connection_id = ?1",
-            params![connection_id],
-            |r| {
-                Ok(ConnectionAccessPolicyRecord {
-                    connection_id: r.get(0)?,
-                    access_mode: r.get(1)?,
-                    owner_user_id: r.get(2)?,
-                    created_at: r.get(3)?,
-                    updated_at: r.get(4)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(|e| ZqlError::internal(e.to_string()))
-    })
-}
-
-pub fn list_connection_access_grants(
-    store: &Store,
-    connection_id: i64,
-) -> ZqlResult<Vec<ConnectionAccessGrantRecord>> {
-    store.with_conn(|conn| {
-        let mut stmt = conn
-            .prepare(
-                "SELECT connection_id, grantee_type, grantee_id, permission, created_at
-                 FROM connection_access_grant WHERE connection_id = ?1
-                 ORDER BY grantee_type, grantee_id, permission",
-            )
-            .map_err(|e| ZqlError::internal(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![connection_id], |r| {
-                let perm_str: String = r.get(3)?;
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    perm_str,
-                    r.get::<_, String>(4)?,
-                ))
-            })
-            .map_err(|e| ZqlError::internal(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (cid, gtype, gid, perm_str, created_at) =
-                row.map_err(|e| ZqlError::internal(e.to_string()))?;
-            if let Ok(permission) =
-                serde_json::from_str::<ConnectionPermission>(&format!("\"{perm_str}\""))
-            {
-                out.push(ConnectionAccessGrantRecord {
-                    connection_id: cid,
-                    grantee_type: gtype,
-                    grantee_id: gid,
-                    permission,
-                    created_at,
-                });
-            }
-        }
-        Ok(out)
-    })
-}
-
-pub fn list_all_access_tokens(store: &Store) -> ZqlResult<Vec<AppAccessTokenRecord>> {
-    let users = store.list_users()?;
-    let mut out = Vec::new();
-    for u in users {
-        out.extend(store.list_user_access_tokens(u.id)?);
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,38 +462,9 @@ mod tests {
     }
 
     #[test]
-    fn rbac_runtime_helpers_delegate_to_safe_audited_store_apis() {
+    fn connection_has_saved_password_checks_stored_secret_without_decrypting() {
         let (store, dir) = test_store();
-        let admin = store
-            .create_local_user("admin1", "Admin One", "Str0ngPass!123", "ADMIN")
-            .expect("create admin");
-        let admin2 = store
-            .create_local_user("admin2", "Admin Two", "Str0ngPass!456", "ADMIN")
-            .expect("create second admin");
-
-        // Demoting one of two admins works and increments auth_version so old sessions/PATs invalidate.
-        update_user_role_and_enabled(&store, admin2.id, "VIEWER", true).expect("demote admin2");
-        let after = store
-            .list_users()
-            .expect("list")
-            .into_iter()
-            .find(|u| u.id == admin2.id)
-            .expect("admin2 present");
-        assert_eq!(after.role, "VIEWER");
-        assert!(after.auth_version > admin2.auth_version);
-
-        // Demoting or disabling the last active ADMIN must be blocked by Store's keep_admin guard.
-        assert!(update_user_role_and_enabled(&store, admin.id, "VIEWER", true).is_err());
-        assert!(update_user_role_and_enabled(&store, admin.id, "ADMIN", false).is_err());
-
-        // Password reset enforces 12-character policy (rejecting short passwords including multibyte < 12 chars).
-        assert!(reset_local_user_password(&store, admin2.id, "short123").is_err());
-        assert!(reset_local_user_password(&store, admin2.id, "密码太短啦").is_err());
-        reset_local_user_password(&store, admin2.id, "ValidResetPass!2026")
-            .expect("reset valid password");
-
-        // Deleting a group cascades connection_access_grant and logs audit.
-        let conn = store
+        let without_pw = store
             .create_connection(&ConnectionRequest {
                 name: "demo-sqlite".into(),
                 db_type: DbType::Sqlite,
@@ -650,27 +481,28 @@ mod tests {
                 description: None,
                 ssh: None,
             })
-            .expect("create conn");
-        assert!(!connection_has_saved_password(&store, conn.id));
+            .expect("create conn without password");
+        assert!(!connection_has_saved_password(&store, without_pw.id));
 
-        let grp = store
-            .create_user_group("ops-team", None)
-            .expect("create group");
-        store
-            .grant_connection_permission(conn.id, "GROUP", grp.id, ConnectionPermission::Query)
-            .expect("grant");
-        assert_eq!(
-            list_connection_access_grants(&store, conn.id)
-                .expect("grants")
-                .len(),
-            1
-        );
-        delete_user_group(&store, grp.id).expect("delete group audited");
-        assert!(
-            list_connection_access_grants(&store, conn.id)
-                .expect("grants after delete")
-                .is_empty()
-        );
+        let with_pw = store
+            .create_connection(&ConnectionRequest {
+                name: "demo-pg".into(),
+                db_type: DbType::PostgreSql,
+                jdbc_url: "jdbc:postgresql://127.0.0.1:5432/demo".into(),
+                username: "demo".into(),
+                password: Some("test-only-placeholder-pw".into()),
+                environment: Environment::Dev,
+                readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .expect("create conn with password");
+        assert!(connection_has_saved_password(&store, with_pw.id));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

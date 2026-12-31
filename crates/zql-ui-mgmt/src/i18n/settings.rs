@@ -18,11 +18,6 @@ zql_core::define_messages! {
             "背景任務執行異常終止，請查看日誌並重試。",
             "Background task terminated unexpectedly; check logs and retry."
         ),
-        RuntimePasswordMinLen => (
-            "新密码长度至少需要 12 位字符。",
-            "新密碼長度至少需要 12 個字元。",
-            "New password must be at least 12 characters."
-        ),
         ArchiveOverwriteConfirmTitle => (
             "确认覆盖导入配置归档",
             "確認覆寫匯入設定封存",
@@ -38,14 +33,8 @@ zql_core::define_messages! {
             "確認覆寫匯入",
             "Overwrite & Import"
         ),
-        TaskKindBackupSnapshot => ("备份快照", "備份快照", "Backup & Snapshot"),
-        TaskKindRestoreMigrate => ("恢复迁移", "還原遷移", "Restore & Migrate"),
-        TaskKindDriver => ("驱动组件", "驅動元件", "Driver"),
-        TaskKindDataTransfer => ("数据传输", "資料傳輸", "Data Transfer"),
-        TaskKindBackground => ("后台任务", "背景任務", "Background Task"),
 
         // Drawer / Management sections
-        NavGroupIntegrations => ("外部集成", "外部整合", "Integrations"),
         SecConnections => ("连接管理", "連線管理", "Connections"),
         SecBackups => ("备份与恢复", "備份與還原", "Backup & Restore"),
         SecSessions => ("活动会话与锁链", "活動工作階段與鎖鏈", "Sessions & Locks"),

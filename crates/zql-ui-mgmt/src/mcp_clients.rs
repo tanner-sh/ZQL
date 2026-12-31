@@ -14,7 +14,7 @@ use crate::i18n::mcp::{
 };
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
-use zql_core::i18n::{Locale, current_locale};
+use zql_core::i18n::Locale;
 
 const DSH_BEGIN_MARKER: &str = "# BEGIN ZQL MCP";
 const DSH_END_MARKER: &str = "# END ZQL MCP";
@@ -64,10 +64,6 @@ impl McpClientGuideKind {
         Self::VsCode,
         Self::GeminiCli,
     ];
-
-    pub fn label(self) -> &'static str {
-        self.label_for(current_locale())
-    }
 
     pub fn label_for(self, locale: Locale) -> &'static str {
         match self {
@@ -512,15 +508,6 @@ pub fn build_mcp_client_guide_json(
     }
 }
 
-/// 解析配置文件中已有的 `zql` MCP 端点状态。
-pub fn inspect_client_config_status(
-    kind: McpClientGuideKind,
-    config_path: &Path,
-    expected_endpoint_url: &str,
-) -> McpClientConfigStatus {
-    inspect_client_config_status_for(kind, config_path, expected_endpoint_url, current_locale())
-}
-
 /// 按指定语种解析配置文件中已有的 `zql` MCP 端点状态。
 pub fn inspect_client_config_status_for(
     kind: McpClientGuideKind,
@@ -659,19 +646,10 @@ fn inspect_dsh_yaml_status(raw: &str, expected: &str) -> McpClientConfigStatus {
     compare_url(found_url.as_deref(), expected)
 }
 
-/// 探测本机全部可自动配置的 MCP Agent 客户端。
-pub fn detect_installed_clients(endpoint_url: &str) -> Vec<DetectedMcpClient> {
-    detect_installed_clients_for(endpoint_url, current_locale())
-}
-
 /// 按指定语种探测本机全部可自动配置的 MCP Agent 客户端。
 pub fn detect_installed_clients_for(endpoint_url: &str, locale: Locale) -> Vec<DetectedMcpClient> {
     let home = user_home_dir();
     detect_installed_clients_in_home_for(&home, endpoint_url, locale)
-}
-
-pub fn detect_installed_clients_in_home(home: &Path, endpoint_url: &str) -> Vec<DetectedMcpClient> {
-    detect_installed_clients_in_home_for(home, endpoint_url, current_locale())
 }
 
 pub fn detect_installed_clients_in_home_for(
@@ -708,15 +686,6 @@ pub fn detect_installed_clients_in_home_for(
     list
 }
 
-/// 安全合并 JSON 配置文件（仅写入/更新 `<root_key>.zql`，保留所有其他字段）。
-pub fn merge_json_mcp_config(
-    existing: &str,
-    root_key: &str,
-    entry: Value,
-) -> Result<String, String> {
-    merge_json_mcp_config_for(existing, root_key, entry, current_locale())
-}
-
 /// 按指定语种安全合并 JSON 配置文件（仅写入/更新 `<root_key>.zql`，保留所有其他字段）。
 pub fn merge_json_mcp_config_for(
     existing: &str,
@@ -743,11 +712,6 @@ pub fn merge_json_mcp_config_for(
     let mut out = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
     out.push('\n');
     Ok(out)
-}
-
-/// 安全移除 JSON 配置文件中的 `<root_key>.zql`（保留其他全部配置）。
-pub fn remove_json_mcp_config(existing: &str, root_key: &str) -> Result<String, String> {
-    remove_json_mcp_config_for(existing, root_key, current_locale())
 }
 
 /// 按指定语种安全移除 JSON 配置文件中的 `<root_key>.zql`（保留其他全部配置）。
@@ -851,14 +815,6 @@ pub fn remove_dsh_yaml_mcp_config(existing: &str) -> String {
     joined
 }
 
-/// 带自动备份（`<file>.zql.bak`）的原子写盘（同目录临时文件 + rename）。
-pub fn write_config_atomically_with_backup(
-    path: &Path,
-    content: &str,
-) -> Result<Option<PathBuf>, String> {
-    write_config_atomically_with_backup_for(path, content, current_locale())
-}
-
 fn write_private_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -940,16 +896,6 @@ pub fn write_config_atomically_with_backup_for(
     Ok(backup_path)
 }
 
-/// 一键安装/更新指定客户端的 ZQL MCP 配置。
-pub fn install_mcp_client_config(
-    kind: McpClientGuideKind,
-    config_path: &Path,
-    endpoint_url: &str,
-    api_key: &str,
-) -> Result<McpInstallReport, String> {
-    install_mcp_client_config_for(kind, config_path, endpoint_url, api_key, current_locale())
-}
-
 /// 按指定语种一键安装/更新指定客户端的 ZQL MCP 配置。
 pub fn install_mcp_client_config_for(
     kind: McpClientGuideKind,
@@ -992,14 +938,6 @@ pub fn install_mcp_client_config_for(
         config_path: config_path.to_path_buf(),
         backup_path,
     })
-}
-
-/// 一键从指定客户端配置文件安全移除 ZQL MCP 配置。
-pub fn uninstall_mcp_client_config(
-    kind: McpClientGuideKind,
-    config_path: &Path,
-) -> Result<Option<PathBuf>, String> {
-    uninstall_mcp_client_config_for(kind, config_path, current_locale())
 }
 
 /// 按指定语种一键从指定客户端配置文件安全移除 ZQL MCP 配置。
@@ -1069,7 +1007,7 @@ mod tests {
     "other": { "command": "npx", "args": ["foo"] }
   }
 }"#;
-        let merged = merge_json_mcp_config(
+        let merged = merge_json_mcp_config_for(
             existing,
             "mcpServers",
             build_json_zql_entry(
@@ -1077,6 +1015,7 @@ mod tests {
                 "http://127.0.0.1:15173/mcp",
                 "zql_mcp_abc",
             ),
+            Locale::En,
         )
         .expect("merge json");
         let parsed: Value = serde_json::from_str(&merged).unwrap();
@@ -1087,7 +1026,8 @@ mod tests {
             "http://127.0.0.1:15173/mcp"
         );
 
-        let removed = remove_json_mcp_config(&merged, "mcpServers").expect("remove json");
+        let removed =
+            remove_json_mcp_config_for(&merged, "mcpServers", Locale::En).expect("remove json");
         let parsed2: Value = serde_json::from_str(&removed).unwrap();
         assert_eq!(parsed2["theme"], "dark");
         assert_eq!(parsed2["mcpServers"]["other"]["command"], "npx");
@@ -1169,38 +1109,42 @@ model = "o4-mini"
         let cfg = dir.join("mcp_config.json");
         std::fs::write(&cfg, r#"{"mcpServers":{"keep":{"url":"https://a.test"}}}"#).unwrap();
 
-        let report = install_mcp_client_config(
+        let report = install_mcp_client_config_for(
             McpClientGuideKind::AntigravityDesktop,
             &cfg,
             "http://127.0.0.1:15173/mcp",
             "zql_mcp_k1",
+            Locale::En,
         )
         .expect("install");
         assert!(report.backup_path.as_ref().is_some_and(|p| p.is_file()));
         assert_eq!(
-            inspect_client_config_status(
+            inspect_client_config_status_for(
                 McpClientGuideKind::AntigravityDesktop,
                 &cfg,
-                "http://127.0.0.1:15173/mcp"
+                "http://127.0.0.1:15173/mcp",
+                Locale::En,
             ),
             McpClientConfigStatus::ConfiguredCurrent
         );
         assert_eq!(
-            inspect_client_config_status(
+            inspect_client_config_status_for(
                 McpClientGuideKind::AntigravityDesktop,
                 &cfg,
-                "http://127.0.0.1:19999/mcp"
+                "http://127.0.0.1:19999/mcp",
+                Locale::En,
             ),
             McpClientConfigStatus::ConfiguredStale("http://127.0.0.1:15173/mcp".into())
         );
 
-        uninstall_mcp_client_config(McpClientGuideKind::AntigravityDesktop, &cfg)
+        uninstall_mcp_client_config_for(McpClientGuideKind::AntigravityDesktop, &cfg, Locale::En)
             .expect("uninstall");
         assert_eq!(
-            inspect_client_config_status(
+            inspect_client_config_status_for(
                 McpClientGuideKind::AntigravityDesktop,
                 &cfg,
-                "http://127.0.0.1:15173/mcp"
+                "http://127.0.0.1:15173/mcp",
+                Locale::En,
             ),
             McpClientConfigStatus::NotConfigured
         );
