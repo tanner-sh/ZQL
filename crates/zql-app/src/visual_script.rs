@@ -241,4 +241,20 @@ mod tests {
         );
         assert_eq!(parse_settings_section("unknown"), None);
     }
+
+    #[test]
+    fn visual_script_parses_and_resolves_mgmt_pool() {
+        let steps = parse_visual_script("mgmt:pool;wait:300");
+        assert_eq!(
+            steps,
+            vec![
+                VisualStep::Management("pool".into()),
+                VisualStep::Wait(300),
+            ]
+        );
+        assert_eq!(
+            parse_management_section("pool"),
+            Some(zql_core::ManagementSection::Pool)
+        );
+    }
 }

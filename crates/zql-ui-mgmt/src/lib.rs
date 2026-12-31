@@ -14,6 +14,7 @@ pub mod mcp_clients;
 pub mod mcp_panel;
 pub mod migration_panel;
 pub mod ops_panels;
+pub mod pool_panel;
 pub mod runtime;
 mod select_item;
 pub mod settings_panels;
@@ -43,6 +44,7 @@ pub use mcp_clients::{
 pub use mcp_panel::{McpClientGuideKind, McpPanelView, build_mcp_client_guide_json};
 pub use migration_panel::{MigrationPanelView, MigrationWizardMode, parse_column_type_overrides};
 pub use ops_panels::{ServerInfoPanelView, SessionsPanelView};
+pub use pool_panel::PoolOverviewPanelView;
 pub use settings_panels::{
     AboutSettingsPanelView, AppearanceSettingsPanelView, GeneralSettingsPanelView,
     LanguageSelectItem, ShortcutsSettingsPanelView, SqlFormatSettingsPanelView,

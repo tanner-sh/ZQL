@@ -137,6 +137,8 @@ fn icon_for_dock_action(id: &str) -> Option<IconName> {
         Some(IconName::Undo2)
     } else if low.ends_with(".redo") {
         Some(IconName::Redo2)
+    } else if low == "pool.filter" {
+        Some(IconName::ListFilter)
     } else if low.contains("filter") || low.contains("query") {
         Some(IconName::Search)
     } else if low.contains("export") {

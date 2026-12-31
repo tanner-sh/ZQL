@@ -503,7 +503,11 @@ impl WorkspaceToolKind {
         match self {
             Self::Connections => &[ManagementSection::Connections],
             Self::Backups => &[ManagementSection::Backups],
-            Self::Diagnostics => &[ManagementSection::Sessions, ManagementSection::ServerInfo],
+            Self::Diagnostics => &[
+                ManagementSection::Sessions,
+                ManagementSection::ServerInfo,
+                ManagementSection::Pool,
+            ],
             Self::Compare => &[
                 ManagementSection::SchemaDiff,
                 ManagementSection::SchemaSnapshots,
@@ -524,7 +528,9 @@ impl WorkspaceToolKind {
         match section {
             ManagementSection::Connections => Some(Self::Connections),
             ManagementSection::Backups => Some(Self::Backups),
-            ManagementSection::Sessions | ManagementSection::ServerInfo => Some(Self::Diagnostics),
+            ManagementSection::Sessions
+            | ManagementSection::ServerInfo
+            | ManagementSection::Pool => Some(Self::Diagnostics),
             ManagementSection::SchemaDiff
             | ManagementSection::SchemaSnapshots
             | ManagementSection::DataDiff => Some(Self::Compare),
@@ -534,10 +540,7 @@ impl WorkspaceToolKind {
             | ManagementSection::DatabaseMigration => Some(Self::ExportTransfer),
             ManagementSection::DataSearch => Some(Self::DataSearch),
             ManagementSection::Audit => Some(Self::Audit),
-            ManagementSection::Pool
-            | ManagementSection::Mcp
-            | ManagementSection::Users
-            | ManagementSection::Access => None,
+            ManagementSection::Mcp | ManagementSection::Users | ManagementSection::Access => None,
         }
     }
 }
@@ -4227,7 +4230,14 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         if kind.sections().contains(&section) {
+            let prev = self.active_tool_section(kind);
             self.tool_sections.insert(kind, section);
+            if prev != section {
+                if self.active_tab_id == Some(DocumentTabId::Tool(kind)) {
+                    self.set_header_dock(HeaderDockState::default(), cx);
+                }
+                cx.emit(WorkbenchEvent::OpenManagement(section));
+            }
             cx.notify();
         }
     }

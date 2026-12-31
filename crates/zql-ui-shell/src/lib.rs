@@ -956,6 +956,7 @@ mod tests {
             "mgmt.backups",
             "mgmt.sessions",
             "mgmt.server_info",
+            "mgmt.pool",
             "mgmt.schema_diff",
             "mgmt.schema_snapshots",
             "mgmt.data_diff",
@@ -969,7 +970,6 @@ mod tests {
         ] {
             assert!(ids.contains(required), "missing command {required}");
         }
-        assert!(!ids.contains("mgmt.pool"));
         assert!(!ids.contains("mgmt.users"));
         assert!(!ids.contains("mgmt.access"));
         assert!(!SHORTCUT_GUIDE_ENTRIES.is_empty());
@@ -1283,7 +1283,15 @@ mod tests {
         );
         assert_eq!(
             WorkspaceToolKind::from_section(ManagementSection::Pool),
-            None
+            Some(WorkspaceToolKind::Diagnostics)
+        );
+        assert_eq!(
+            WorkspaceToolKind::Diagnostics.sections(),
+            &[
+                ManagementSection::Sessions,
+                ManagementSection::ServerInfo,
+                ManagementSection::Pool,
+            ]
         );
         assert_eq!(
             WorkspaceToolKind::from_section(ManagementSection::Audit),

@@ -317,6 +317,7 @@ pub fn parse_management_section(raw: &str) -> Option<ManagementSection> {
         "backups" | "backup" => Some(ManagementSection::Backups),
         "sessions" => Some(ManagementSection::Sessions),
         "server-info" | "server_info" | "serverinfo" => Some(ManagementSection::ServerInfo),
+        "pool" | "pools" | "connection-pool" | "connection_pool" => Some(ManagementSection::Pool),
         "schema-diff" | "schema_diff" | "schemadiff" => Some(ManagementSection::SchemaDiff),
         "schema-snapshots" | "schema_snapshots" | "snapshots" => {
             Some(ManagementSection::SchemaSnapshots)

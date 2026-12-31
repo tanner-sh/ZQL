@@ -701,6 +701,13 @@ pub fn default_workbench_commands_for(has_connection: bool, locale: Locale) -> V
             true,
         ),
         mk(
+            "mgmt.pool",
+            PaletteMsg::CmdMgmtPool,
+            PaletteMsg::SecManagement,
+            None,
+            false,
+        ),
+        mk(
             "mgmt.schema_diff",
             PaletteMsg::CmdMgmtSchemaDiff,
             PaletteMsg::SecManagement,
@@ -813,7 +820,7 @@ fn icon_for_palette_command(id: &str) -> IconName {
         IconName::HardDrive
     } else if id.starts_with("mgmt.mcp") || id.starts_with("mgmt.audit") {
         IconName::ShieldCheck
-    } else if id.starts_with("mgmt.sessions") {
+    } else if id.starts_with("mgmt.sessions") || id.starts_with("mgmt.pool") {
         IconName::Activity
     } else if id.starts_with("mgmt.") {
         IconName::SlidersHorizontal
@@ -1004,6 +1011,10 @@ impl CommandPaletteModal {
                 }
                 "mgmt.server_info" => {
                     s.open_management(ManagementSection::ServerInfo, cx);
+                    cx.emit(WorkbenchEvent::RestoreFocus);
+                }
+                "mgmt.pool" => {
+                    s.open_management(ManagementSection::Pool, cx);
                     cx.emit(WorkbenchEvent::RestoreFocus);
                 }
                 "mgmt.schema_diff" => {

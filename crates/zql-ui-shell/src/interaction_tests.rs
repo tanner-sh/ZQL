@@ -1705,3 +1705,96 @@ fn command_palette_arrow_keys_follow_grouped_visual_order(cx: &mut TestAppContex
     let sel_back = cx.update(|cx| palette.update(cx, |p, cx| p.selected_command_id_for_test(cx)));
     assert_eq!(sel_back.as_deref(), Some(visual_ids[1].as_str()));
 }
+
+#[gpui_kit::test]
+fn diagnostics_pool_section_navigation_clears_header_dock_and_emits_open_management(
+    cx: &mut TestAppContext,
+) {
+    use crate::WorkspaceToolKind;
+    use zql_core::ManagementSection;
+
+    cx.update(gpui_kit::init);
+    let state = cx.new(|_| AppState::new(None));
+    let _dock_model = cx.update(|cx| state.update(cx, |s, cx| s.ensure_header_dock_entity(cx)));
+
+    let opened_sections = std::rc::Rc::new(std::cell::RefCell::new(Vec::<ManagementSection>::new()));
+    let opened_cb = opened_sections.clone();
+    let _sub = cx.update(|cx| {
+        cx.subscribe(&state, move |_, ev: &WorkbenchEvent, _| {
+            if let WorkbenchEvent::OpenManagement(sec) = ev {
+                opened_cb.borrow_mut().push(*sec);
+            }
+        })
+    });
+
+    // Opening ManagementSection::Pool routes to WorkspaceToolKind::Diagnostics on Pool sub-tab
+    cx.update(|cx| {
+        state.update(cx, |s, cx| {
+            s.open_management(ManagementSection::Pool, cx);
+            assert_eq!(
+                s.active_tab_id,
+                Some(DocumentTabId::Tool(WorkspaceToolKind::Diagnostics))
+            );
+            assert_eq!(
+                s.active_tool_section(WorkspaceToolKind::Diagnostics),
+                ManagementSection::Pool
+            );
+        });
+    });
+
+    // Simulate PoolOverviewPanelView docking its wide-screen Refresh action
+    cx.update(|cx| {
+        state.update(cx, |s, cx| {
+            s.set_header_dock(
+                HeaderDockState {
+                    actions: vec![HeaderDockAction {
+                        id: "pool.refresh".into(),
+                        label: "Refresh".into(),
+                        shortcut: None,
+                        primary: true,
+                        danger: false,
+                        disabled: false,
+                    }],
+                    badge_text: None,
+                },
+                cx,
+            );
+            assert_eq!(s.header_dock.actions.len(), 1);
+        });
+    });
+
+    // Switching Diagnostics segmented sub-tab to Sessions clears the Pool HeaderDock action
+    cx.update(|cx| {
+        state.update(cx, |s, cx| {
+            s.set_tool_section(
+                WorkspaceToolKind::Diagnostics,
+                ManagementSection::Sessions,
+                cx,
+            );
+            assert!(
+                s.header_dock.actions.is_empty(),
+                "switching away from Pool sub-tab must clear stale HeaderDock actions"
+            );
+            assert_eq!(
+                s.active_tool_section(WorkspaceToolKind::Diagnostics),
+                ManagementSection::Sessions
+            );
+        });
+    });
+
+    // Switching back to Pool emits OpenManagement(Pool) so cached PoolOverviewPanelView re-docks
+    cx.update(|cx| {
+        state.update(cx, |s, cx| {
+            s.set_tool_section(WorkspaceToolKind::Diagnostics, ManagementSection::Pool, cx);
+        });
+    });
+
+    assert_eq!(
+        *opened_sections.borrow(),
+        vec![
+            ManagementSection::Pool,
+            ManagementSection::Sessions,
+            ManagementSection::Pool,
+        ]
+    );
+}

@@ -171,7 +171,14 @@ mod tests {
             menus::parse_management_section("mcp"),
             Some(ManagementSection::Mcp)
         );
-        assert_eq!(menus::parse_management_section("pool"), None);
+        assert_eq!(
+            menus::parse_management_section("pool"),
+            Some(ManagementSection::Pool)
+        );
+        assert_eq!(
+            menus::parse_management_section("connection-pool"),
+            Some(ManagementSection::Pool)
+        );
         assert_eq!(menus::parse_management_section("unknown"), None);
     }
 
