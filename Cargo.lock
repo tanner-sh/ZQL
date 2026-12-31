@@ -11836,7 +11836,7 @@ dependencies = [
 
 [[package]]
 name = "zql-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -11865,7 +11865,7 @@ dependencies = [
 
 [[package]]
 name = "zql-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -11885,7 +11885,7 @@ dependencies = [
 
 [[package]]
 name = "zql-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -11899,7 +11899,7 @@ dependencies = [
 
 [[package]]
 name = "zql-dialects"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "sqlparser",
@@ -11908,7 +11908,7 @@ dependencies = [
 
 [[package]]
 name = "zql-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -11944,7 +11944,7 @@ dependencies = [
 
 [[package]]
 name = "zql-ops"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -11978,7 +11978,7 @@ dependencies = [
 
 [[package]]
 name = "zql-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -12005,7 +12005,7 @@ dependencies = [
 
 [[package]]
 name = "zql-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -12028,7 +12028,7 @@ dependencies = [
 
 [[package]]
 name = "zql-ui-mgmt"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -12047,7 +12047,7 @@ dependencies = [
 
 [[package]]
 name = "zql-ui-shell"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -12062,7 +12062,7 @@ dependencies = [
 
 [[package]]
 name = "zql-ui-sql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -12078,7 +12078,7 @@ dependencies = [
 
 [[package]]
 name = "zql-ui-table"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "csv",
