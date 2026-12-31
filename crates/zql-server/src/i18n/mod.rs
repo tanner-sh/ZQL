@@ -525,5 +525,24 @@ mod tests {
             !contains_cjk(en_section),
             "web_ui/index.html English I18N dictionary contains CJK characters"
         );
+
+        // All 11 DbType codes (including oceanbase-mysql and oceanbase-oracle) must be present
+        for db_type in zql_core::DbType::ALL {
+            let opt = format!(r#"value="{}""#, db_type.code());
+            assert!(
+                html.contains(&opt),
+                "web_ui/index.html missing connection type option {opt}"
+            );
+        }
+        for key in [
+            "dbTypeOceanBaseMySql",
+            "dbTypeOceanBaseOracle",
+            "dbTypeDameng",
+        ] {
+            assert!(
+                dict_block.matches(&format!("{key}:")).count() == 3,
+                "web_ui/index.html must define {key} in all 3 locales"
+            );
+        }
     }
 }

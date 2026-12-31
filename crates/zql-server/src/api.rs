@@ -2734,7 +2734,12 @@ async fn post_sql_execute_script(
         .execute_script(&SqlScriptRequest {
             connection_id: req.connection_id,
             script: req.sql,
-            schema_name: req.schema_name,
+            schema_name: req
+                .schema_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
             delimiter: req.delimiter,
             transaction_mode: req.transaction_mode.unwrap_or_default(),
             end_of_file_action: req.end_of_file_action.unwrap_or_default(),
@@ -3119,6 +3124,8 @@ struct ScriptSubmitBody {
     connection_id: i64,
     #[serde(alias = "script")]
     sql: String,
+    #[serde(default)]
+    schema_name: Option<String>,
     delimiter: Option<String>,
     transaction_mode: Option<String>,
     end_of_file_action: Option<String>,
@@ -3186,6 +3193,7 @@ impl From<&SqlFileExecutionRecord> for ScriptTaskResponse {
 pub(crate) struct BackgroundScriptSpec {
     pub connection_id: i64,
     pub sql: String,
+    pub schema_name: Option<String>,
     pub delimiter: Option<String>,
     pub tx_mode: ScriptTransactionMode,
     pub eof_action: ScriptEofAction,
@@ -3211,6 +3219,7 @@ async fn run_script(
     let BackgroundScriptSpec {
         connection_id,
         sql,
+        schema_name,
         delimiter,
         tx_mode,
         eof_action,
@@ -3220,6 +3229,11 @@ async fn run_script(
         actor,
         owner_agent_id,
     } = spec;
+    let schema_name = schema_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let profile = state.services.store.get_connection(connection_id)?;
     let spans = SqlSplitter::split(&sql, profile.db_type, delimiter.as_deref());
     if spans.is_empty() {
@@ -3378,6 +3392,30 @@ async fn run_script(
         let exec_res: Result<(), ZqlError> = async {
             let (session, _tunnel) = services.engine.pools.open_dedicated(profile.id).await?;
             services.engine.pools.ensure_current(&profile)?;
+            if let Some(ns) = schema_name.as_deref() {
+                if cancel.is_cancelled() {
+                    bg_rec.cancel_requested = true;
+                    bg_rec.status = "CANCELLED".into();
+                    bg_rec.phase = Some("CANCELLED".into());
+                    bg_rec.message = Some(ApiMsg::ScriptCancelled.text().into());
+                    bg_rec.finished_at = Some(Utc::now().to_rfc3339());
+                    let _ = services.store.update_sql_file_execution(&bg_rec);
+                    return Ok(());
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        bg_rec.cancel_requested = true;
+                        bg_rec.status = "CANCELLED".into();
+                        bg_rec.phase = Some("CANCELLED".into());
+                        bg_rec.message = Some(ApiMsg::ScriptCancelled.text().into());
+                        bg_rec.finished_at = Some(Utc::now().to_rfc3339());
+                        let _ = services.store.update_sql_file_execution(&bg_rec);
+                        return Ok(());
+                    }
+                    res = session.activate_namespace(ns) => res?,
+                }
+            }
             if use_tx {
                 session.begin_transaction().await?;
             }
@@ -3831,11 +3869,19 @@ async fn post_script_submit(
     }
     let on_error = req.on_error.unwrap_or_else(|| "STOP".into());
 
+    let effective_schema = req
+        .schema_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned);
+
     let rec = spawn_background_script(
         &state,
         BackgroundScriptSpec {
             connection_id: req.connection_id,
             sql: req.sql,
+            schema_name: effective_schema.clone(),
             delimiter: req.delimiter,
             tx_mode,
             eof_action,
@@ -3848,10 +3894,11 @@ async fn post_script_submit(
     )
     .await?;
 
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(file_view_with_store(&state.services.store, &rec)),
-    ))
+    let mut view = file_view_with_store(&state.services.store, &rec);
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert("schemaName".into(), json!(effective_schema));
+    }
+    Ok((StatusCode::ACCEPTED, Json(view)))
 }
 
 async fn get_script_status(

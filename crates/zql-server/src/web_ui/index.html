@@ -257,15 +257,17 @@ systemDark.addEventListener('change', applyTheme);
             <input id="cName" /></label>
           <label class="field"><span data-i18n="thType">Type</span>
           <select id="cType">
-            <option value="sqlite">sqlite</option>
-            <option value="postgresql">postgresql</option>
-            <option value="mysql">mysql</option>
-            <option value="mariadb">mariadb</option>
-            <option value="sqlserver">sqlserver</option>
-            <option value="clickhouse">clickhouse</option>
-            <option value="oracle">oracle</option>
-            <option value="dm">dm</option>
-            <option value="h2">h2</option>
+            <option value="sqlite">SQLite</option>
+            <option value="postgresql">PostgreSQL</option>
+            <option value="mysql">MySQL</option>
+            <option value="mariadb">MariaDB</option>
+            <option value="oceanbase-mysql" data-i18n="dbTypeOceanBaseMySql">OceanBase (MySQL Mode)</option>
+            <option value="sqlserver">SQL Server</option>
+            <option value="clickhouse">ClickHouse</option>
+            <option value="oracle">Oracle</option>
+            <option value="oceanbase-oracle" data-i18n="dbTypeOceanBaseOracle">OceanBase (Oracle Mode)</option>
+            <option value="dm" data-i18n="dbTypeDameng">Dameng</option>
+            <option value="h2">H2</option>
           </select></label>
           <label class="field"><span data-i18n="thEnv">Environment</span>
           <select id="cEnv">
@@ -425,6 +427,9 @@ const I18N = {
     connTitle: '连接管理',
     connNewTitle: '新建连接',
     connNamePlaceholder: '连接名',
+    dbTypeOceanBaseMySql: 'OceanBase（MySQL 模式）',
+    dbTypeOceanBaseOracle: 'OceanBase（Oracle 模式）',
+    dbTypeDameng: '达梦',
     labelReadOnly: '只读',
     btnConnTestDraft: '测试草稿',
     btnConnCreate: '创建连接',
@@ -539,6 +544,9 @@ const I18N = {
     connTitle: '連線管理',
     connNewTitle: '新增連線',
     connNamePlaceholder: '連線名稱',
+    dbTypeOceanBaseMySql: 'OceanBase（MySQL 模式）',
+    dbTypeOceanBaseOracle: 'OceanBase（Oracle 模式）',
+    dbTypeDameng: '達夢',
     labelReadOnly: '唯讀',
     btnConnTestDraft: '測試草稿',
     btnConnCreate: '建立連線',
@@ -653,6 +661,9 @@ const I18N = {
     connTitle: 'Connections',
     connNewTitle: 'New Connection',
     connNamePlaceholder: 'Connection name',
+    dbTypeOceanBaseMySql: 'OceanBase (MySQL Mode)',
+    dbTypeOceanBaseOracle: 'OceanBase (Oracle Mode)',
+    dbTypeDameng: 'Dameng',
     labelReadOnly: 'Read-Only',
     btnConnTestDraft: 'Test Draft',
     btnConnCreate: 'Create Connection',
@@ -837,18 +848,38 @@ function syncProdField() {
   if (!isProd) document.getElementById('sqlProdConfirm').value = '';
 }
 
+const DB_TYPE_LABELS = {
+  'sqlite': 'SQLite',
+  'postgresql': 'PostgreSQL',
+  'mysql': 'MySQL',
+  'mariadb': 'MariaDB',
+  'oceanbase-mysql': () => t('dbTypeOceanBaseMySql'),
+  'sqlserver': 'SQL Server',
+  'clickhouse': 'ClickHouse',
+  'oracle': 'Oracle',
+  'oceanbase-oracle': () => t('dbTypeOceanBaseOracle'),
+  'dm': () => t('dbTypeDameng'),
+  'h2': 'H2'
+};
+
+function dbTypeLabel(dbType) {
+  const entry = DB_TYPE_LABELS[dbType];
+  if (typeof entry === 'function') return entry();
+  return entry || dbType || '';
+}
+
 function renderConnectionsTable() {
   if (!lastConns) return;
   const sel = document.getElementById('sqlConn');
   const prev = sel.value;
-  sel.innerHTML = lastConns.map(c => `<option value="${c.id}">#${c.id} ${esc(c.name)} (${esc(c.dbType)}/${esc(c.environment)}${c.readonly ? '/RO' : ''})</option>`).join('');
+  sel.innerHTML = lastConns.map(c => `<option value="${c.id}">#${c.id} ${esc(c.name)} (${esc(dbTypeLabel(c.dbType))}/${esc(c.environment)}${c.readonly ? '/RO' : ''})</option>`).join('');
   if (prev) sel.value = prev;
   syncProdField();
   if (lastSqlConnId !== null && Number(sel.value) !== lastSqlConnId) {
     resetSqlResultState();
   }
   document.getElementById('connList').innerHTML = `<div class="table-wrap"><table><thead><tr><th>${esc(t('thId'))}</th><th>${esc(t('thName'))}</th><th>${esc(t('thType'))}</th><th>${esc(t('thEnv'))}</th><th>${esc(t('thReadOnly'))}</th><th>${esc(t('thActions'))}</th></tr></thead><tbody>` +
-    lastConns.map(c => `<tr><td>${c.id}</td><td>${esc(c.name)}</td><td>${esc(c.dbType)}</td><td>${envBadge(c.environment)}</td><td>${c.readonly ? `<span class="badge ro">${esc(t('labelReadOnly'))}</span>` : esc(t('no'))}</td><td>` +
+    lastConns.map(c => `<tr><td>${c.id}</td><td>${esc(c.name)}</td><td>${esc(dbTypeLabel(c.dbType))}</td><td>${envBadge(c.environment)}</td><td>${c.readonly ? `<span class="badge ro">${esc(t('labelReadOnly'))}</span>` : esc(t('no'))}</td><td>` +
       `<button class="btn" onclick="testConn(${c.id})">${esc(t('btnTest'))}</button> ` +
       `<button class="btn danger" onclick="delConn(${c.id})">${esc(t('btnDelete'))}</button></td></tr>`).join('') + `</tbody></table></div>`;
 }

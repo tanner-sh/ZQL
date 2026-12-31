@@ -1918,6 +1918,7 @@ async fn dispatch_mcp_tool(
                 BackgroundScriptSpec {
                     connection_id: conn_id,
                     sql: script.to_string(),
+                    schema_name: opt_str(args, "schemaName").map(ToOwned::to_owned),
                     delimiter: None,
                     tx_mode,
                     eof_action,
@@ -2988,6 +2989,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             json!({
                 "connectionId": { "type": "integer" },
                 "script": { "type": "string" },
+                "schemaName": { "type": "string" },
                 "transactionMode": { "type": "string", "enum": ["AUTOCOMMIT", "BATCH", "SCRIPT"] },
                 "endOfFileAction": { "type": "string", "enum": ["COMMIT", "ROLLBACK"] },
                 "productionConfirmation": { "type": "string" },
@@ -3115,12 +3117,33 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "jdbcUrl": { "type": "string" },
                 "username": { "type": "string" },
                 "password": { "type": "string" },
+                "clearPassword": {
+                    "type": "boolean",
+                    "description": "Explicitly clear the stored database password (also satisfies the password re-entry guard when changing jdbcUrl, username, dbType, or ssh)."
+                },
                 "environment": { "type": "string" },
                 "readonly": { "type": "boolean" },
                 "groupName": { "type": "string" },
                 "tags": { "type": "string" },
                 "defaultSchema": { "type": "string" },
                 "description": { "type": "string" },
+                "ssh": {
+                    "type": "object",
+                    "description": "Optional SSH tunnel configuration. Omit or pass null to preserve existing SSH settings and secrets; set enabled=false to disable the tunnel and clear stored SSH secrets. Changing SSH target settings requires re-entering SSH credentials and either password or clearPassword=true.",
+                    "required": ["enabled", "host", "port", "username", "authMode", "skipHostKeyCheck"],
+                    "properties": {
+                        "enabled": { "type": "boolean" },
+                        "host": { "type": "string" },
+                        "port": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                        "username": { "type": "string" },
+                        "authMode": { "type": "string", "enum": ["PASSWORD", "PRIVATE_KEY"] },
+                        "password": { "type": "string" },
+                        "privateKey": { "type": "string" },
+                        "passphrase": { "type": "string" },
+                        "serverFingerprint": { "type": "string" },
+                        "skipHostKeyCheck": { "type": "boolean" }
+                    }
+                },
                 "productionConfirmation": { "type": "string" }
             }),
             MUTATE_IDEM_HINTS,
@@ -3218,5 +3241,79 @@ mod tests {
         let cached: serde_json::Value =
             serde_json::from_str(super::cached_mcp_tools_list_result().get()).unwrap();
         assert_eq!(cached["tools"].as_array().unwrap().len(), 20);
+    }
+
+    #[test]
+    fn mcp_tool_definitions_declare_update_ssh_clear_password_and_script_schema_name() {
+        let tools = super::mcp_tool_definitions();
+        assert_eq!(tools.len(), 20);
+
+        let update = tools
+            .iter()
+            .find(|t| t["name"] == "db_update_connection")
+            .expect("db_update_connection tool");
+        assert_eq!(update["inputSchema"]["required"], json!(["connectionId"]));
+        let update_props = update["inputSchema"]["properties"].as_object().unwrap();
+        assert_eq!(update_props["clearPassword"]["type"], "boolean");
+        let ssh = &update_props["ssh"];
+        assert_eq!(ssh["type"], "object");
+        assert_eq!(
+            ssh["required"],
+            json!([
+                "enabled",
+                "host",
+                "port",
+                "username",
+                "authMode",
+                "skipHostKeyCheck"
+            ])
+        );
+        let ssh_props = ssh["properties"].as_object().unwrap();
+        for key in [
+            "enabled",
+            "host",
+            "port",
+            "username",
+            "authMode",
+            "password",
+            "privateKey",
+            "passphrase",
+            "serverFingerprint",
+            "skipHostKeyCheck",
+        ] {
+            assert!(
+                ssh_props.contains_key(key),
+                "db_update_connection.ssh missing property {key}"
+            );
+        }
+        assert_eq!(
+            ssh_props["authMode"]["enum"],
+            json!(["PASSWORD", "PRIVATE_KEY"])
+        );
+
+        let script = tools
+            .iter()
+            .find(|t| t["name"] == "db_execute_script")
+            .expect("db_execute_script tool");
+        assert_eq!(
+            script["inputSchema"]["required"],
+            json!([
+                "connectionId",
+                "script",
+                "transactionMode",
+                "endOfFileAction"
+            ])
+        );
+        assert_eq!(
+            script["inputSchema"]["properties"]["schemaName"]["type"],
+            "string"
+        );
+
+        // Tool definitions must remain strictly English (zero CJK)
+        let serialized = serde_json::to_string(&tools).unwrap();
+        assert!(
+            !zql_core::i18n::contains_cjk(&serialized),
+            "MCP tool definitions must not contain CJK characters"
+        );
     }
 }

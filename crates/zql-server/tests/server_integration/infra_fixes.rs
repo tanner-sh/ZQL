@@ -1,14 +1,15 @@
 use super::common::{
     TestEnv, ephemeral_loopback, loopback_client, mcp_call_with_lang as mcp_call, mcp_initialize,
+    sqlite_conn_req,
 };
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use zql_core::i18n::{Locale, contains_cjk};
-use zql_core::{CellValue, McpAccessLevel};
-use zql_server::ZqlServer;
+use zql_core::{CellValue, Environment, McpAccessLevel};
+use zql_server::{AuthMode, ServerMode, ZqlServer, ZqlServerConfig};
 use zql_store::AuditLogQuery;
 
 #[tokio::test]
@@ -1111,6 +1112,740 @@ async fn fix_20_mcp_truncated_browse_cursor_preserves_sqlite_blob_pk_type() {
         vec!["blob-1", "text-2", "text-1"],
         "clipped backward cursor must distinguish BLOB and TEXT primary keys cleanly"
     );
+
+    handle.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Server / MCP / Web UI contract gaps:
+// 1) zql-web connection type selector includes oceanbase-mysql & oceanbase-oracle
+// 2) MCP tools/list exposes db_update_connection.{ssh,clearPassword} & db_execute_script.schemaName
+// 3) BackgroundScriptSpec + HTTP script submit + MCP db_execute_script enforce schemaName end-to-end
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn web_ui_exposes_oceanbase_dialects_and_accepts_oceanbase_connections() {
+    let env = TestEnv::new("web-oceanbase");
+    let handle = ZqlServer::start_with_config(
+        env.services.clone(),
+        ephemeral_loopback(),
+        ZqlServerConfig {
+            mode: ServerMode::Web,
+            auth_mode: AuthMode::Disabled,
+            write_cli_endpoint: false,
+        },
+    )
+    .await
+    .unwrap();
+    let base = handle.base_url().to_string();
+    let client = loopback_client();
+
+    let html = client
+        .get(format!("{base}/"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        html.contains(r#"<option value="oceanbase-mysql""#),
+        "web UI missing oceanbase-mysql option"
+    );
+    assert!(
+        html.contains(r#"<option value="oceanbase-oracle""#),
+        "web UI missing oceanbase-oracle option"
+    );
+    for db_type in zql_core::DbType::ALL {
+        let opt = format!(r#"value="{}""#, db_type.code());
+        assert!(html.contains(&opt), "web UI missing dbType option {opt}");
+    }
+
+    // Creating OceanBase MySQL & OceanBase Oracle connections via HTTP API round-trips exact dbType values
+    for (name, db_type) in [
+        ("ob-mysql", "oceanbase-mysql"),
+        ("ob-oracle", "oceanbase-oracle"),
+    ] {
+        let created: Value = client
+            .post(format!("{base}/api/connections"))
+            .json(&json!({
+                "name": name,
+                "dbType": db_type,
+                "jdbcUrl": "jdbc:oceanbase://127.0.0.1:2881/demo",
+                "username": "root@sys",
+                "password": null,
+                "environment": "dev",
+                "readonly": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(created["dbType"], db_type);
+    }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_schema_and_background_script_schema_name_work_end_to_end() {
+    let env = TestEnv::new("script-schema");
+    let (dev_id, _) = env.create_sqlite_conn("dev-db");
+    env.exec(
+        dev_id,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)",
+    )
+    .await;
+
+    let ro_path = env.root.join("ro.db");
+    let mut ro_req = sqlite_conn_req(
+        "ro-db",
+        format!("jdbc:sqlite:{}", ro_path.display()),
+        Environment::Dev,
+        false,
+    );
+    let ro_conn = env.services.store.create_connection(&ro_req).unwrap();
+
+    let prod_path = env.root.join("prod.db");
+    let prod_conn = env
+        .services
+        .store
+        .create_connection(&sqlite_conn_req(
+            "prod-db",
+            format!("jdbc:sqlite:{}", prod_path.display()),
+            Environment::Prod,
+            false,
+        ))
+        .unwrap();
+    env.exec(
+        prod_conn.id,
+        "CREATE TABLE p_items (id INTEGER PRIMARY KEY)",
+    )
+    .await;
+
+    let mut settings = env.services.store.get_mcp_settings().unwrap();
+    settings.enabled = true;
+    env.services.store.update_mcp_settings(&settings).unwrap();
+    let agent = env
+        .services
+        .store
+        .create_mcp_agent(
+            "script-schema-agent",
+            true,
+            true,
+            &[
+                (dev_id, McpAccessLevel::Full),
+                (ro_conn.id, McpAccessLevel::Full),
+                (prod_conn.id, McpAccessLevel::Full),
+            ],
+        )
+        .unwrap();
+    // Flip `ro_conn` to readonly after grant so ExecutionGuard's [READONLY_CONNECTION] is exercised directly.
+    ro_req.readonly = true;
+    env.services
+        .store
+        .update_connection(ro_conn.id, &ro_req)
+        .unwrap();
+
+    let handle = ZqlServer::start(env.services.clone(), ephemeral_loopback())
+        .await
+        .unwrap();
+    let base = handle.base_url().to_string();
+    let client = loopback_client();
+    let sid = mcp_initialize(&client, &base, &agent.api_key).await;
+
+    // 1. MCP tools/list exposes db_update_connection.{ssh,clearPassword} and db_execute_script.schemaName
+    let list_resp: Value = mcp_call(
+        &client,
+        &base,
+        &agent.api_key,
+        Some(&sid),
+        None,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 20);
+
+    let update_tool = tools
+        .iter()
+        .find(|t| t["name"] == "db_update_connection")
+        .expect("db_update_connection");
+    assert_eq!(
+        update_tool["inputSchema"]["required"],
+        json!(["connectionId"])
+    );
+    assert_eq!(
+        update_tool["inputSchema"]["properties"]["clearPassword"]["type"],
+        "boolean"
+    );
+    let ssh_schema = &update_tool["inputSchema"]["properties"]["ssh"];
+    assert_eq!(ssh_schema["type"], "object");
+    assert_eq!(
+        ssh_schema["properties"]["authMode"]["enum"],
+        json!(["PASSWORD", "PRIVATE_KEY"])
+    );
+    for key in [
+        "enabled",
+        "host",
+        "port",
+        "username",
+        "authMode",
+        "password",
+        "privateKey",
+        "passphrase",
+        "serverFingerprint",
+        "skipHostKeyCheck",
+    ] {
+        assert!(
+            ssh_schema["properties"]
+                .as_object()
+                .unwrap()
+                .contains_key(key),
+            "tools/list db_update_connection.ssh missing {key}"
+        );
+    }
+
+    let script_tool = tools
+        .iter()
+        .find(|t| t["name"] == "db_execute_script")
+        .expect("db_execute_script");
+    assert_eq!(
+        script_tool["inputSchema"]["properties"]["schemaName"]["type"],
+        "string"
+    );
+    assert_eq!(
+        script_tool["inputSchema"]["required"],
+        json!([
+            "connectionId",
+            "script",
+            "transactionMode",
+            "endOfFileAction"
+        ])
+    );
+
+    // Helper to poll HTTP background script status until terminal
+    let poll_http_script = |task_id: i64| {
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let st: Value = client
+                    .get(format!("{base}/api/sql-file-executions/{task_id}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if st["status"] != "RUNNING" {
+                    return st;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "HTTP script {task_id} timed out: {st}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    };
+
+    // 2. HTTP POST /api/sql-file-executions/scripts with valid schemaName (" main " -> trimmed)
+    let http_ok_sub: Value = client
+        .post(format!("{base}/api/sql-file-executions/scripts"))
+        .json(&json!({
+            "connectionId": dev_id,
+            "sql": "INSERT INTO items VALUES (1, 'http-main');",
+            "schemaName": " main "
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(http_ok_sub["schemaName"], "main");
+    let http_ok_done = poll_http_script(http_ok_sub["id"].as_i64().unwrap()).await;
+    assert_eq!(http_ok_done["status"], "SUCCESS", "{http_ok_done}");
+
+    // 3. HTTP POST /api/sql-file-executions/scripts with invalid schemaName -> fails in activate_namespace before running SQL
+    let http_bad_sub: Value = client
+        .post(format!("{base}/api/sql-file-executions/scripts"))
+        .json(&json!({
+            "connectionId": dev_id,
+            "sql": "INSERT INTO items VALUES (2, 'should-not-insert');",
+            "schemaName": "nonexistent_schema"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(http_bad_sub["schemaName"], "nonexistent_schema");
+    let http_bad_done = poll_http_script(http_bad_sub["id"].as_i64().unwrap()).await;
+    assert_eq!(http_bad_done["status"], "FAILED", "{http_bad_done}");
+    assert_eq!(http_bad_done["successCount"], 0, "{http_bad_done}");
+    assert!(
+        http_bad_done["message"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty()),
+        "{http_bad_done}"
+    );
+
+    // 4. HTTP POST /api/sql-file-executions/scripts omitting schemaName -> backward compatible
+    let http_omitted_sub: Value = client
+        .post(format!("{base}/api/sql-file-executions/scripts"))
+        .json(&json!({
+            "connectionId": dev_id,
+            "sql": "INSERT INTO items VALUES (3, 'http-omitted');"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(http_omitted_sub["schemaName"].is_null());
+    let http_omitted_done = poll_http_script(http_omitted_sub["id"].as_i64().unwrap()).await;
+    assert_eq!(
+        http_omitted_done["status"], "SUCCESS",
+        "{http_omitted_done}"
+    );
+
+    // 5. HTTP SCRIPT transaction mode with schemaName + onError=CONTINUE MUST still stop on error and rollback
+    let http_tx_err_sub: Value = client
+        .post(format!("{base}/api/sql-file-executions/scripts"))
+        .json(&json!({
+            "connectionId": dev_id,
+            "schemaName": "main",
+            "transactionMode": "SCRIPT",
+            "endOfFileAction": "COMMIT",
+            "onError": "CONTINUE",
+            "sql": "INSERT INTO items VALUES (10, 'rolled-back'); INSERT INTO items VALUES (1, 'dup-pk-fail'); INSERT INTO items VALUES (11, 'never-executed');"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let http_tx_err_done = poll_http_script(http_tx_err_sub["id"].as_i64().unwrap()).await;
+    assert_eq!(http_tx_err_done["status"], "FAILED", "{http_tx_err_done}");
+    assert_eq!(http_tx_err_done["successCount"], 1, "{http_tx_err_done}");
+    assert_eq!(http_tx_err_done["unexecutedCount"], 1, "{http_tx_err_done}");
+    assert_eq!(
+        http_tx_err_done["transaction"]["outcome"], "ROLLED_BACK",
+        "{http_tx_err_done}"
+    );
+
+    // 6. HTTP ExecutionGuard rejection paths WITH schemaName
+    let http_ro = client
+        .post(format!("{base}/api/sql-file-executions/scripts"))
+        .json(&json!({
+            "connectionId": ro_conn.id,
+            "schemaName": "main",
+            "sql": "CREATE TABLE forbidden_ro(id INT);"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_ro.status(), StatusCode::FORBIDDEN);
+    let http_ro_body: Value = http_ro.json().await.unwrap();
+    assert_eq!(http_ro_body["code"], "READONLY_CONNECTION");
+
+    let http_prod = client
+        .post(format!("{base}/api/sql-file-executions/scripts"))
+        .json(&json!({
+            "connectionId": prod_conn.id,
+            "schemaName": "main",
+            "sql": "INSERT INTO p_items VALUES (1);"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_prod.status(), StatusCode::CONFLICT);
+    let http_prod_body: Value = http_prod.json().await.unwrap();
+    assert_eq!(http_prod_body["code"], "PRODUCTION_CONFIRMATION_REQUIRED");
+
+    let http_unscoped = client
+        .post(format!("{base}/api/sql-file-executions/scripts"))
+        .json(&json!({
+            "connectionId": dev_id,
+            "schemaName": "main",
+            "sql": "DELETE FROM items;"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_unscoped.status(), StatusCode::CONFLICT);
+    let http_unscoped_body: Value = http_unscoped.json().await.unwrap();
+    assert_eq!(
+        http_unscoped_body["code"],
+        "UNSCOPED_MUTATION_CONFIRMATION_REQUIRED"
+    );
+
+    // 7. MCP db_execute_script with valid schemaName -> executes and preserves explicit null contract
+    let mcp_ok_sub: Value = mcp_call(
+        &client,
+        &base,
+        &agent.api_key,
+        Some(&sid),
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "db_execute_script",
+                "arguments": {
+                    "connectionId": dev_id,
+                    "schemaName": "main",
+                    "script": "INSERT INTO items VALUES (20, 'mcp-main');",
+                    "transactionMode": "SCRIPT",
+                    "endOfFileAction": "COMMIT"
+                }
+            }
+        }),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(mcp_ok_sub["result"]["isError"], false, "{mcp_ok_sub}");
+    let sc = mcp_ok_sub["result"]["structuredContent"]
+        .as_object()
+        .unwrap();
+    for nullable_key in [
+        "failedStartLine",
+        "failedEndLine",
+        "failedSql",
+        "compilationErrors",
+        "message",
+        "finishedAt",
+    ] {
+        assert!(
+            sc.contains_key(nullable_key),
+            "db_execute_script must preserve explicit null key {nullable_key}: {mcp_ok_sub}"
+        );
+    }
+    let mcp_ok_id = sc["taskId"].as_i64().unwrap();
+    let mcp_ok_done: Value = mcp_call(
+        &client,
+        &base,
+        &agent.api_key,
+        Some(&sid),
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "db_script_status",
+                "arguments": {"taskId": mcp_ok_id, "waitSeconds": 5}
+            }
+        }),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        mcp_ok_done["result"]["structuredContent"]["status"], "SUCCESS",
+        "{mcp_ok_done}"
+    );
+    assert!(
+        mcp_ok_done["result"]["structuredContent"]
+            .as_object()
+            .unwrap()
+            .contains_key("compilationErrors")
+    );
+    assert_eq!(
+        mcp_ok_done["result"]["structuredContent"]["compilationErrors"],
+        Value::Null
+    );
+
+    // 8. MCP db_execute_script with invalid schemaName -> fails in activate_namespace with 0 statements executed
+    let mcp_bad_sub: Value = mcp_call(
+        &client,
+        &base,
+        &agent.api_key,
+        Some(&sid),
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "db_execute_script",
+                "arguments": {
+                    "connectionId": dev_id,
+                    "schemaName": "nonexistent_mcp_schema",
+                    "script": "INSERT INTO items VALUES (21, 'mcp-should-not-insert');",
+                    "transactionMode": "SCRIPT",
+                    "endOfFileAction": "COMMIT"
+                }
+            }
+        }),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(mcp_bad_sub["result"]["isError"], false, "{mcp_bad_sub}");
+    let mcp_bad_id = mcp_bad_sub["result"]["structuredContent"]["taskId"]
+        .as_i64()
+        .unwrap();
+    let mcp_bad_done: Value = mcp_call(
+        &client,
+        &base,
+        &agent.api_key,
+        Some(&sid),
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "db_script_status",
+                "arguments": {"taskId": mcp_bad_id, "waitSeconds": 5}
+            }
+        }),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        mcp_bad_done["result"]["structuredContent"]["status"], "FAILED",
+        "{mcp_bad_done}"
+    );
+    assert_eq!(
+        mcp_bad_done["result"]["structuredContent"]["statementDone"], 0,
+        "{mcp_bad_done}"
+    );
+
+    // 9. MCP db_execute_script omitting schemaName -> backward compatible
+    let mcp_omitted_sub: Value = mcp_call(
+        &client,
+        &base,
+        &agent.api_key,
+        Some(&sid),
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "db_execute_script",
+                "arguments": {
+                    "connectionId": dev_id,
+                    "script": "INSERT INTO items VALUES (22, 'mcp-omitted');",
+                    "transactionMode": "BATCH",
+                    "endOfFileAction": "COMMIT"
+                }
+            }
+        }),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        mcp_omitted_sub["result"]["isError"], false,
+        "{mcp_omitted_sub}"
+    );
+    let mcp_omitted_id = mcp_omitted_sub["result"]["structuredContent"]["taskId"]
+        .as_i64()
+        .unwrap();
+    let mcp_omitted_done: Value = mcp_call(
+        &client,
+        &base,
+        &agent.api_key,
+        Some(&sid),
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "name": "db_script_status",
+                "arguments": {"taskId": mcp_omitted_id, "waitSeconds": 5}
+            }
+        }),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        mcp_omitted_done["result"]["structuredContent"]["status"], "SUCCESS",
+        "{mcp_omitted_done}"
+    );
+
+    // 10. MCP SCRIPT & BATCH modes with schemaName MUST stop on error
+    for (rpc_id, mode, first_id, third_id) in [(16, "SCRIPT", 30, 31), (18, "BATCH", 40, 41)] {
+        let sub: Value = mcp_call(
+            &client,
+            &base,
+            &agent.api_key,
+            Some(&sid),
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "db_execute_script",
+                    "arguments": {
+                        "connectionId": dev_id,
+                        "schemaName": "main",
+                        "script": format!(
+                            "INSERT INTO items VALUES ({first_id}, 'first-{mode}'); INSERT INTO items VALUES (1, 'dup-fail'); INSERT INTO items VALUES ({third_id}, 'never-{mode}');"
+                        ),
+                        "transactionMode": mode,
+                        "endOfFileAction": "COMMIT"
+                    }
+                }
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(sub["result"]["isError"], false, "{sub}");
+        let tid = sub["result"]["structuredContent"]["taskId"]
+            .as_i64()
+            .unwrap();
+        let done: Value = mcp_call(
+            &client,
+            &base,
+            &agent.api_key,
+            Some(&sid),
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id + 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "db_script_status",
+                    "arguments": {"taskId": tid, "waitSeconds": 5}
+                }
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(
+            done["result"]["structuredContent"]["status"], "FAILED",
+            "mode={mode}: {done}"
+        );
+        assert_eq!(
+            done["result"]["structuredContent"]["statementDone"], 1,
+            "mode={mode} must stop after error: {done}"
+        );
+    }
+
+    // 11. MCP ExecutionGuard rejection paths WITH schemaName
+    for (rpc_id, target_conn, sql, expected_prefix) in [
+        (
+            20,
+            ro_conn.id,
+            "CREATE TABLE mcp_ro_forbidden(id INT);",
+            "[READONLY_CONNECTION]",
+        ),
+        (
+            21,
+            prod_conn.id,
+            "INSERT INTO p_items VALUES (99);",
+            "[PRODUCTION_CONFIRMATION_REQUIRED]",
+        ),
+        (
+            22,
+            dev_id,
+            "DELETE FROM items;",
+            "[UNSCOPED_MUTATION_CONFIRMATION_REQUIRED]",
+        ),
+    ] {
+        let rejected: Value = mcp_call(
+            &client,
+            &base,
+            &agent.api_key,
+            Some(&sid),
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "db_execute_script",
+                    "arguments": {
+                        "connectionId": target_conn,
+                        "schemaName": "main",
+                        "script": sql,
+                        "transactionMode": "SCRIPT",
+                        "endOfFileAction": "COMMIT"
+                    }
+                }
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(
+            rejected["result"]["isError"], true,
+            "expected {expected_prefix}, got {rejected}"
+        );
+        assert!(
+            rejected["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with(expected_prefix),
+            "expected {expected_prefix}, got {rejected}"
+        );
+    }
+
+    // Verify exact committed rows in dev-db:
+    // - 1 ('http-main'): succeeded with schemaName=" main "
+    // - 2: NEVER inserted (invalid HTTP schemaName)
+    // - 3 ('http-omitted'): succeeded with omitted schemaName
+    // - 10, 11: rolled back / never executed (HTTP SCRIPT stop-on-error)
+    // - 20 ('mcp-main'): succeeded with MCP schemaName="main"
+    // - 21: NEVER inserted (invalid MCP schemaName)
+    // - 22 ('mcp-omitted'): succeeded with omitted MCP schemaName
+    // - 30, 31: rolled back / never executed (MCP SCRIPT stop-on-error)
+    // - 40 ('first-BATCH'): committed before stmt 2 error, 41 NEVER executed (MCP BATCH stop-on-error)
+    let rows = env.query(dev_id, "SELECT id FROM items ORDER BY id").await;
+    let ids: Vec<i64> = rows
+        .into_iter()
+        .map(|r| match r[0] {
+            CellValue::Int(n) => n,
+            ref other => panic!("unexpected cell: {other:?}"),
+        })
+        .collect();
+    assert_eq!(ids, vec![1, 3, 20, 22, 40]);
 
     handle.shutdown().await;
 }
