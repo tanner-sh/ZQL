@@ -27,4 +27,4 @@
 
 ## 待决策
 
-- [ ] **源码中少量历史文档注释路径更新**。当前 `crates/` 中实测有 3 处文档注释仍指向旧大写路径（`crates/zql-store/src/audit.rs`、`crates/zql-store/src/home.rs` 指向 `docs/ARCHITECTURE.md`，`crates/zql-ui-mgmt/src/governance_panels.rs` 指向 `ORIGINAL_SPEC.md`），待主工作区并行改动合入后再统一更新注释，避免合并冲突。
+当前无待决策事项。

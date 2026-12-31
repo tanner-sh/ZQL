@@ -248,12 +248,7 @@ impl RestoreRequest {
         &self,
         state: &ServerState,
         ctx: &AuthContext,
-    ) -> ApiResult<(
-        RestoreStartRequest,
-        RestoreConflictMode,
-        String,
-        Option<zql_ops::backup::BackupFile>,
-    )> {
+    ) -> ApiResult<(RestoreStartRequest, RestoreConflictMode, String)> {
         let store = &state.services.store;
         ctx.require_authenticated()?;
         ctx.require_permissions(
@@ -293,7 +288,6 @@ impl RestoreRequest {
             }
         };
         let owner = ctx.user.as_ref().map(|u| u.id);
-        let materialized = None;
         let (kind, name, path, expected) = match kind.to_ascii_uppercase().as_str() {
             "UPLOAD" => {
                 let file = store.get_restore_upload(id)?;
@@ -415,7 +409,6 @@ impl RestoreRequest {
             request,
             conflict_enum,
             format!("{:x}", Sha256::digest(binding.to_string())),
-            materialized,
         ))
     }
 }
@@ -426,7 +419,7 @@ pub(super) async fn post_restore_preflight(
     Json(req): Json<RestoreRequest>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    let (request, conflict_enum, binding, _file) = req.resolve(&state, &ctx).await?;
+    let (request, conflict_enum, binding) = req.resolve(&state, &ctx).await?;
     let preflight = state
         .services
         .ops
@@ -470,7 +463,7 @@ pub(super) async fn post_restore_start(
     Json(req): Json<RestoreRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let ctx = resolve_auth_context(&state, &headers, true)?;
-    let (mut request, _conflict_enum, binding, file) = req.resolve(&state, &ctx).await?;
+    let (mut request, _conflict_enum, binding) = req.resolve(&state, &ctx).await?;
     let native_opts = req.native_options();
     request.production_confirmation = req
         .production_confirmation
@@ -505,7 +498,7 @@ pub(super) async fn post_restore_start(
         .services
         .ops
         .restore
-        .submit_with_options(&request, req.unscoped_mutation_confirmed, native_opts, file)
+        .submit_with_options(&request, req.unscoped_mutation_confirmed, native_opts)
         .await?;
     Ok((StatusCode::ACCEPTED, Json(public_job(&job))))
 }

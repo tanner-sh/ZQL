@@ -13,7 +13,7 @@
 | Crate | 允许依赖的工作区 Crate | 核心职责与主要导出 |
 | --- | --- | --- |
 | `zql-core` | *(无)* | 零数据库驱动/零网络/零异步运行时领域模型（含 24B `CellValue(Box<str>)` 与扁平连续 `CellRows`）、93 个 `ErrorCode`、`ZqlError`/`ZqlResult`、`ExecutionGuard`、纯零 I/O `CronSchedule`/`CronTimeZone` 抽象、`i18n`（`Locale`/`LanguagePreference`/`define_messages!`/线程局部作用域与词典校验）、HMAC 行定位与游标编解码、外键拓扑排序、物理外键与命名规则 JOIN 推断、未知对象检测、6 格式流式导出（`sql_export.rs` 含纯标准库流式原子写盘辅助） |
-| `zql-store` | `zql-core` | 本地 SQLite WAL 仓库（34 张业务表 + 1 张 `schema_migrations`）、`CryptoService`、`ConfigArchiveCrypto`、`AuditChain`、`AuditAlertDispatcher`、`PreferencesStore`（含三语偏好归一化）、`AppHome` |
+| `zql-store` | `zql-core` | 本地 SQLite WAL 仓库（34 张业务表 + 1 张 `schema_migrations`）、`CryptoService`、`ConfigArchiveCrypto`、`AuditChain`、`AuditWebhookService`、`PreferencesStore`（含三语偏好归一化）、`AppHome` |
 | `zql-dialects` | `zql-core` | `DatabaseDialect`、`SchemaObjectSql`、`DialectRegistry`、11 种方言 + `DefaultDialect`、SQL 拆分/分类/格式化、`:param` 绑定、结果下推改写、跨方言类型映射 |
 | `zql-engine` | `zql-core`, `zql-store`, `zql-dialects` | `EngineHub`、数据库驱动工厂（`open_session`）、连接池、`russh` SSH 隧道、`moka` 元数据缓存，以及 SQL、事务、数据编辑、导入、表设计、可编程对象、会话服务（含外置 Agent `params.locale`/`ZQL_LANG` 与 SQLite 专用线程语种透传） |
 | `zql-ops` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine` | `AppServices`、`OpsHub`、`BackgroundCoordinator`（RAII 守卫）、`timezone`（基于 `jiff` 系统/平台时区库，取代静态 `chrono-tz`）、零 `unsafe` `ScopedLocaleFuture`/`with_locale_async`、备份存储适配器、备份/恢复、流式 SQL 文件执行、定时查询、结构/数据对比、快照、检索、传输、`.zqlpkg` 迁移引擎 |
@@ -21,8 +21,8 @@
 | `zql-cli` | `zql-core` | 独立 `zql` 可执行程序：13 个顶层子命令（含 `diff` / `snapshot` / `completions` 与 `sql fmt`）、全局 `--format`（含 `markdown`）、`ExitCode::DiffDetected (4)` 门禁、`--lang` / `ZQL_LANG` 与 `X-Zql-Lang` 联动、交互式 REPL、Profile 配置与 HTTP 客户端 |
 | `zql-ui-shell` | `zql-core`, `zql-store` | `ThemeTokens`、尺寸常量、纯 Rust 11 方言增量 SQL 高亮器（`ZqlSqlHighlighter` / `configure_sql_editor` / `SqlHighlightHandle`）、`AppState`（含 `locale()` / `set_language_preference()` 与 `sys-locale` 系统语种探测）、`WorkbenchEvent`（含 `LanguageChanged`）、`DockBadgeTone`、顶栏、资源管理器、文档标签栏、状态栏、命令面板、对象检索与通用弹窗 |
 | `zql-ui-sql` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ui-shell` | `SqlWorkspaceView`、`SqlEditorView`、`ResultGridView`、`ExplainInsightsView`、`CommandConsoleView` 及历史/片段/文件抽屉 |
-| `zql-ui-table` | `zql-core`, `zql-engine`, `zql-ui-shell` | `TableWorkspaceView`、`EditableTableView`、`TableQueryBuilderDrawer`、`ObjectDetailView`、`TableDefinitionEditorView`、`SchemaObjectView`、`RoutineInvokeModal` |
-| `zql-ui-mgmt` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ops`, `zql-ui-shell` | `ManagementDrawerView`、`WorkspaceToolView`（含「运行诊断」`Sessions` / `ServerInfo` / `Pool` 连接池实时监控面板 `PoolOverviewPanelView`）、系统设置（含语言与 SQL 格式化实时预览）与 `AccessTokenModal` |
+| `zql-ui-table` | `zql-core`, `zql-engine`, `zql-ui-shell` | `TableWorkspaceView`、`EditableTableView`、`TableQueryBuilderDrawer`、`ObjectDetailWorkspaceView`、`TableDefinitionEditor`、`SchemaObjectManagerView`、`RoutineInvokeModal` |
+| `zql-ui-mgmt` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ops`, `zql-ui-shell` | `ManagementDrawerView`、`WorkspaceToolView`（含「运行诊断」`Sessions` / `ServerInfo` / `Pool` 连接池实时监控面板 `PoolOverviewPanelView`）、系统设置（含语言与 SQL 格式化实时预览）以及连接、备份恢复、对比迁移、MCP 与审计日志面板 |
 | `zql-app` | 除 `zql-cli`、`zql-dialects` 外全部内部 Crate（`zql-server` 关闭 `web-cli` 默认特性） | 桌面入口：安装 `rustls::crypto::ring` 提供者、单实例锁、启动嵌入式 `ZqlServer`、30 秒 Cron 调度、`RootWorkbenchView` 组合、原生菜单/托盘热刷新、`FontFallbacks` 与退出保护 |
 
 **依赖边界硬约束**：

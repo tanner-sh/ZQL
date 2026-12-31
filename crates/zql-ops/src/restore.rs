@@ -1,4 +1,3 @@
-use crate::backup::BackupFile;
 use crate::coordinator::{BackgroundTaskCoordinator, OperationGuard, OperationKind};
 use crate::i18n::backup_restore as i18n;
 use crate::i18n::backup_restore::BackupRestoreMsg;
@@ -480,7 +479,7 @@ impl RestoreService {
     ) -> ZqlResult<RestoreJobRecord> {
         let (job, guard, profile, preflight_tables) =
             self.prepare(req, unscoped_confirmed, native).await?;
-        self.run_prepared(job, guard, None, native.clone(), profile, preflight_tables)
+        self.run_prepared(job, guard, native.clone(), profile, preflight_tables)
             .await
     }
 
@@ -488,15 +487,9 @@ impl RestoreService {
         self: &Arc<Self>,
         req: &RestoreStartRequest,
         unscoped_confirmed: bool,
-        file: Option<BackupFile>,
     ) -> ZqlResult<RestoreJobRecord> {
-        self.submit_with_options(
-            req,
-            unscoped_confirmed,
-            RestoreNativeOptions::default(),
-            file,
-        )
-        .await
+        self.submit_with_options(req, unscoped_confirmed, RestoreNativeOptions::default())
+            .await
     }
 
     pub async fn submit_with_options(
@@ -504,7 +497,6 @@ impl RestoreService {
         req: &RestoreStartRequest,
         unscoped_confirmed: bool,
         native: RestoreNativeOptions,
-        file: Option<BackupFile>,
     ) -> ZqlResult<RestoreJobRecord> {
         let (job, guard, profile, preflight_tables) =
             self.prepare(req, unscoped_confirmed, &native).await?;
@@ -512,7 +504,7 @@ impl RestoreService {
         let pending = job.clone();
         crate::i18n::spawn_with_current_locale(async move {
             let _ = service
-                .run_prepared(pending, guard, file, native, profile, preflight_tables)
+                .run_prepared(pending, guard, native, profile, preflight_tables)
                 .await;
         });
         Ok(job)
@@ -674,7 +666,6 @@ impl RestoreService {
         &self,
         mut job: RestoreJobRecord,
         guard: OperationGuard,
-        file: Option<BackupFile>,
         native: RestoreNativeOptions,
         profile: zql_core::ConnectionProfile,
         preflight_tables: Option<Vec<RestoreTable>>,
@@ -689,7 +680,6 @@ impl RestoreService {
                 .await
         };
         let source_path_for_cache = job.source_file_path.clone();
-        drop(file);
         self.cleanup_cache_file_if_owned(&source_path_for_cache);
 
         if let Err(err) = &result

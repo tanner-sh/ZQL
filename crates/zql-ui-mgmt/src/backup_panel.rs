@@ -2078,7 +2078,7 @@ impl BackupPanelView {
                 if submit_background {
                     svc.ops
                         .restore
-                        .submit_with_options(&r, unscoped, opts, None)
+                        .submit_with_options(&r, unscoped, opts)
                         .await
                 } else {
                     svc.ops
