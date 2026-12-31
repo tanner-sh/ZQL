@@ -22,10 +22,10 @@ pub use drawers::{
 };
 pub use editor::{
     CompletionItem, FormatSqlTarget, ReferencedTable, SqlEditorView, apply_completion_to_text,
-    build_relation_knowledge, byte_offset_to_lsp_position, compute_sql_completions,
-    compute_sql_completions_rich, dialect_sql_functions, extract_referenced_table_refs,
-    extract_referenced_tables, format_sql_for_selection, format_sql_for_selection_or_cursor,
-    identifier_at_cursor, statement_at_cursor, trailing_identifier,
+    byte_offset_to_lsp_position, compute_sql_completions, compute_sql_completions_rich,
+    dialect_sql_functions, extract_referenced_table_refs, extract_referenced_tables,
+    format_sql_for_selection, format_sql_for_selection_or_cursor, identifier_at_cursor,
+    statement_at_cursor, trailing_identifier,
 };
 pub use explain::ExplainInsightsView;
 pub use export_modal::{

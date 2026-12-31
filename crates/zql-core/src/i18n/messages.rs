@@ -159,16 +159,6 @@ crate::define_messages! {
             "準備跨連線傳輸任務",
             "Prepare Cross-connection Transfer"
         ),
-        AuditTableRelationDecide => (
-            "确认 / 否决表关系",
-            "確認 / 否決資料表關聯",
-            "Confirm / Reject Table Relation"
-        ),
-        AuditTableRelationRemove => (
-            "删除表关系判断",
-            "刪除資料表關聯判斷",
-            "Remove Table Relation Decision"
-        ),
         AuditSchemaSnapshotCapture => ("采集结构快照", "擷取結構快照", "Capture Schema Snapshot"),
         AuditSchemaSnapshotUnchanged => ("结构快照无变化", "結構快照無變化", "Schema Snapshot Unchanged"),
         AuditSchemaSnapshotDelete => ("删除结构快照", "刪除結構快照", "Delete Schema Snapshot"),
@@ -379,7 +369,7 @@ crate::define_messages! {
         TokenKindTableCursor => ("分页游标", "分頁游標", "pagination cursor"),
 
         // JOIN inference static labels
-        JoinConfirmedRelation => ("已确认的关联", "已確認的關聯", "Confirmed relation"),
+        JoinForeignKeyRelation => ("外键关联", "外鍵關聯", "Foreign key relation"),
 
         // SQL export static errors
         SqlExportTargetRequired => (
@@ -741,17 +731,6 @@ pub(crate) fn format_cron_invalid_number(raw: &str) -> String {
 }
 
 // JOIN inference formatters
-pub(crate) fn format_join_history_hits(hits: usize) -> String {
-    match current_locale() {
-        Locale::ZhCn => format!("执行历史里用过 {hits} 次"),
-        Locale::ZhTw => format!("執行歷史中使用過 {hits} 次"),
-        Locale::En => format!(
-            "Used {hits} {} in execution history",
-            en_plural(hits, "time", "times")
-        ),
-    }
-}
-
 pub(crate) fn format_join_same_name_pk(referrer: &str, ref_col: &str, owner: &str) -> String {
     match current_locale() {
         Locale::ZhCn => format!("{referrer}.{ref_col} 与 {owner} 的主键同名"),

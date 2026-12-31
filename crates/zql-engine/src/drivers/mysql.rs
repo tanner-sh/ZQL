@@ -1353,51 +1353,11 @@ impl DbSession for MySqlSession {
             .collect())
     }
 
-    async fn inspect_schema_columns_and_fks(
+    async fn inspect_schema_foreign_keys(
         &self,
         namespace: Option<&str>,
-    ) -> ZqlResult<Option<super::SchemaColumnsAndFks>> {
+    ) -> ZqlResult<Option<super::SchemaForeignKeys>> {
         let mut conn = self.conn.lock().await;
-        let col_rows: Vec<(
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-            String,
-            String,
-            Option<String>,
-        )> = conn
-            .exec(
-                "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, EXTRA, COLUMN_COMMENT \
-                 FROM information_schema.COLUMNS \
-                 WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) \
-                 ORDER BY TABLE_NAME, ORDINAL_POSITION",
-                (namespace,),
-            )
-            .await
-            .map_err(mysql_err)?;
-
-        let mut cols_by_table: HashMap<String, Vec<ColumnInfo>> = HashMap::new();
-        for (table_name, name, ty, nullable, dflt, key, extra, comment) in col_rows {
-            cols_by_table
-                .entry(table_name)
-                .or_default()
-                .push(ColumnInfo {
-                    name,
-                    type_name: ty,
-                    column_size: None,
-                    decimal_digits: None,
-                    nullable: nullable.eq_ignore_ascii_case("YES"),
-                    default_value: dflt,
-                    primary_key: key.eq_ignore_ascii_case("PRI"),
-                    auto_increment: extra.to_ascii_lowercase().contains("auto_increment"),
-                    remarks: comment.filter(|c| !c.is_empty()),
-                    extra: if extra.is_empty() { None } else { Some(extra) },
-                    generated_expression: None,
-                });
-        }
-
         let fk_rows: Vec<(String, String, String, String, String, String)> = conn
             .exec(
                 "SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
@@ -1423,7 +1383,7 @@ impl DbSession for MySqlSession {
                 });
         }
 
-        Ok(Some((cols_by_table, fks_by_table)))
+        Ok(Some(fks_by_table))
     }
 
     async fn inspect_ddl(

@@ -6,15 +6,15 @@ use futures::stream::{self, StreamExt};
 use moka::future::Cache;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use zql_core::{
-    CellValue, DbType, DiagramKeyColumn, DiagramRelation, DiagramTable, ErrorCode, ForeignKeyInfo,
-    ObjectDetail, OracleTableStorageInfo, SchemaDiagram, SchemaObjectKind, ZqlError, ZqlResult,
+    CellValue, DbType, ErrorCode, ForeignKeyInfo, ObjectDetail, OracleTableStorageInfo,
+    SchemaObjectKind, ZqlError, ZqlResult,
 };
 use zql_dialects::DialectRegistry;
 use zql_store::Store;
@@ -979,183 +979,126 @@ impl MetadataCacheService {
         Ok(stmts.join(";\n") + ";")
     }
 
-    pub async fn schema_diagram(
+    /// Look up physical foreign keys in `schema` that reference `target_table`.
+    /// Each returned [`ForeignKeyInfo`] represents an inbound edge where:
+    /// - `column` is the referenced column on `target_table`,
+    /// - `referenced_schema` / `referenced_table` / `referenced_column` identify the referencing
+    ///   child table and column.
+    pub async fn incoming_foreign_keys(
         &self,
         connection_id: i64,
         schema: Option<&str>,
-    ) -> ZqlResult<SchemaDiagram> {
-        let objects = self.list_all_objects_shared(connection_id, schema).await?;
-        let base_tables: Vec<&RawObjectSummary> = objects
-            .iter()
-            .filter(|o| o.object_type.eq_ignore_ascii_case("TABLE"))
-            .take(150)
-            .collect();
-
-        let mut tables = Vec::with_capacity(base_tables.len());
-        let mut relations = Vec::new();
-        if base_tables.is_empty() {
-            return Ok(SchemaDiagram {
-                schema_name: schema.map(Into::into),
-                tables,
-                relations,
-            });
+        target_table: &str,
+    ) -> ZqlResult<Vec<ForeignKeyInfo>> {
+        let target = target_table.trim();
+        if target.is_empty() {
+            return Ok(Vec::new());
         }
-
-        // Fast path: 1-3 schema-wide catalog queries (PostgreSQL, MySQL/MariaDB, MSSQL, SQLite)
-        // retrieving columns + foreign keys in bulk without querying unused indexes.
-        let batch_schema = clean_schema_param(
-            base_tables
-                .first()
-                .and_then(|o| o.schema_name.as_deref())
-                .or(schema),
-        );
-        let single_schema = base_tables.iter().all(|o| {
-            let eff = clean_schema_param(o.schema_name.as_deref().or(schema));
-            match (eff, batch_schema) {
-                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                (None, None) => true,
-                _ => false,
+        let req_schema = clean_schema_param(schema);
+        let matches_target = |fk: &ForeignKeyInfo| -> bool {
+            if !fk.referenced_table.eq_ignore_ascii_case(target) {
+                return false;
             }
-        });
-        let batch_res = if single_schema {
+            match (
+                clean_schema_param(fk.referenced_schema.as_deref()),
+                req_schema,
+            ) {
+                (Some(fk_sc), Some(target_sc)) => fk_sc.eq_ignore_ascii_case(target_sc),
+                _ => true,
+            }
+        };
+
+        // Fast path: single schema-wide foreign key catalog query (PostgreSQL, MySQL/MariaDB,
+        // MSSQL, SQLite) avoiding N+1 per-table round-trips and unused column scans.
+        let batch_fks = {
             let pooled = self.pools.borrow(connection_id).await?;
             let res = pooled
                 .session()
-                .inspect_schema_columns_and_fks(batch_schema)
+                .inspect_schema_foreign_keys(req_schema)
                 .await;
             drop(pooled);
             res.ok().flatten()
-        } else {
-            None
         };
 
-        if let Some((cols_map, fks_map)) = batch_res {
-            let cols_ci: HashMap<String, &Vec<zql_core::ColumnInfo>> = cols_map
-                .iter()
-                .map(|(k, v)| (k.to_lowercase(), v))
-                .collect();
-            let fks_ci: HashMap<String, &Vec<ForeignKeyInfo>> =
-                fks_map.iter().map(|(k, v)| (k.to_lowercase(), v)).collect();
-
-            for obj in base_tables {
-                let cols = cols_map
-                    .get(&obj.name)
-                    .or_else(|| cols_ci.get(&obj.name.to_lowercase()).copied());
-                let fks = fks_map
-                    .get(&obj.name)
-                    .or_else(|| fks_ci.get(&obj.name.to_lowercase()).copied());
-
-                let fk_cols: HashSet<String> = fks
-                    .into_iter()
-                    .flatten()
-                    .map(|fk| fk.column.to_lowercase())
-                    .collect();
-                for fk in fks.into_iter().flatten() {
-                    relations.push(DiagramRelation {
-                        constraint_name: fk.name.clone(),
-                        from_table: obj.name.clone(),
-                        from_column: fk.column.clone(),
-                        to_table: fk.referenced_table.clone(),
-                        to_column: fk.referenced_column.clone(),
-                    });
+        let mut incoming = Vec::new();
+        if let Some(fks_map) = batch_fks {
+            for (from_table, fks) in fks_map {
+                for fk in fks {
+                    if matches_target(&fk) {
+                        incoming.push(ForeignKeyInfo {
+                            name: fk.name,
+                            column: fk.referenced_column,
+                            referenced_schema: req_schema.map(Into::into),
+                            referenced_table: from_table.clone(),
+                            referenced_column: fk.column,
+                        });
+                    }
                 }
-                let key_columns: Vec<DiagramKeyColumn> = cols
-                    .into_iter()
-                    .flatten()
-                    .filter(|c| c.primary_key || fk_cols.contains(&c.name.to_lowercase()))
-                    .map(|c| DiagramKeyColumn {
-                        name: c.name.clone(),
-                        type_name: Some(c.type_name.clone()),
-                        primary_key: c.primary_key,
-                        foreign_key: fk_cols.contains(&c.name.to_lowercase()),
-                    })
-                    .collect();
-                tables.push(DiagramTable {
-                    name: obj.name.clone(),
-                    schema_name: obj
-                        .schema_name
-                        .clone()
-                        .or_else(|| schema.map(Into::into))
-                        .unwrap_or_default(),
-                    key_columns,
-                    column_count: cols.map_or(0, Vec::len),
-                });
             }
         } else {
-            // Bounded concurrent fallback for drivers without schema-wide batch inspection
+            // Bounded concurrent fallback for drivers without schema-wide batch FK inspection
             // (ClickHouse / Oracle / Dameng / H2 external agents).
-            // Collect owned task tuples before `stream::iter` so the returned future stays `Send`
-            // across `tokio::spawn` / Axum handlers without higher-ranked borrow bounds.
-            let concurrency = self.pools.max_pool_size().clamp(1, 4);
-            let fallback_tasks: Vec<(usize, String, String, Option<String>)> = base_tables
-                .into_iter()
-                .enumerate()
-                .map(|(idx, obj)| {
-                    let eff_schema = obj
+            let objects = self.list_all_objects_shared(connection_id, schema).await?;
+            let base_tables: Vec<(String, Option<String>)> = objects
+                .iter()
+                .filter(|o| o.object_type.eq_ignore_ascii_case("TABLE"))
+                .take(150)
+                .map(|o| {
+                    let eff_schema = o
                         .schema_name
                         .clone()
-                        .or_else(|| schema.map(str::to_string));
-                    let display_schema = eff_schema.clone().unwrap_or_default();
-                    (idx, obj.name.clone(), display_schema, eff_schema)
+                        .or_else(|| req_schema.map(str::to_string));
+                    (o.name.clone(), eff_schema)
                 })
                 .collect();
-            let mut indexed_details: Vec<(usize, String, String, Arc<ObjectDetail>)> =
-                Vec::with_capacity(fallback_tasks.len());
-            let mut stream = stream::iter(fallback_tasks.into_iter().map(
-                |(idx, name, display_schema, eff_schema)| async move {
+            let concurrency = self.pools.max_pool_size().clamp(1, 4);
+            let mut details: Vec<(String, Option<String>, Arc<ObjectDetail>)> =
+                Vec::with_capacity(base_tables.len());
+            let mut stream = stream::iter(base_tables.into_iter().map(
+                |(name, eff_schema)| async move {
                     let detail = self
                         .object_detail_shared(connection_id, eff_schema.as_deref(), &name)
                         .await?;
-                    Ok::<_, ZqlError>((idx, name, display_schema, detail))
+                    Ok::<_, ZqlError>((name, eff_schema, detail))
                 },
             ))
             .buffer_unordered(concurrency);
 
             while let Some(res) = stream.next().await {
-                indexed_details.push(res?);
+                details.push(res?);
             }
-            indexed_details.sort_by_key(|(idx, _, _, _)| *idx);
 
-            for (_, obj_name, display_schema, detail) in indexed_details {
-                let fk_cols: HashSet<String> = detail
-                    .foreign_keys
-                    .iter()
-                    .map(|fk| fk.column.to_lowercase())
-                    .collect();
+            for (from_table, eff_schema, detail) in details {
                 for fk in &detail.foreign_keys {
-                    relations.push(DiagramRelation {
-                        constraint_name: fk.name.clone(),
-                        from_table: obj_name.clone(),
-                        from_column: fk.column.clone(),
-                        to_table: fk.referenced_table.clone(),
-                        to_column: fk.referenced_column.clone(),
-                    });
+                    if matches_target(fk) {
+                        incoming.push(ForeignKeyInfo {
+                            name: fk.name.clone(),
+                            column: fk.referenced_column.clone(),
+                            referenced_schema: eff_schema.clone(),
+                            referenced_table: from_table.clone(),
+                            referenced_column: fk.column.clone(),
+                        });
+                    }
                 }
-                let key_columns: Vec<DiagramKeyColumn> = detail
-                    .columns
-                    .iter()
-                    .filter(|c| c.primary_key || fk_cols.contains(&c.name.to_lowercase()))
-                    .map(|c| DiagramKeyColumn {
-                        name: c.name.clone(),
-                        type_name: Some(c.type_name.clone()),
-                        primary_key: c.primary_key,
-                        foreign_key: fk_cols.contains(&c.name.to_lowercase()),
-                    })
-                    .collect();
-                tables.push(DiagramTable {
-                    name: obj_name,
-                    schema_name: display_schema,
-                    key_columns,
-                    column_count: detail.columns.len(),
-                });
             }
         }
 
-        Ok(SchemaDiagram {
-            schema_name: schema.map(Into::into),
-            tables,
-            relations,
-        })
+        incoming.sort_by(|a, b| {
+            (
+                a.referenced_table.to_lowercase(),
+                a.referenced_column.to_lowercase(),
+                a.column.to_lowercase(),
+                a.name.as_deref().unwrap_or("").to_lowercase(),
+            )
+                .cmp(&(
+                    b.referenced_table.to_lowercase(),
+                    b.referenced_column.to_lowercase(),
+                    b.column.to_lowercase(),
+                    b.name.as_deref().unwrap_or("").to_lowercase(),
+                ))
+        });
+
+        Ok(incoming)
     }
 
     pub async fn object_row_count(
@@ -1766,9 +1709,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schema_diagram_batch_fast_path_extracts_tables_pks_and_fks() {
+    async fn incoming_foreign_keys_batch_fast_path_extracts_referencing_tables() {
         let db_path =
-            std::env::temp_dir().join(format!("zql-er-batch-{}.db", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("zql-fk-batch-{}.db", uuid::Uuid::new_v4()));
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch(
@@ -1788,7 +1731,7 @@ mod tests {
         let metadata = MetadataCacheService::new(store.clone(), pools, dialects);
         let conn = store
             .create_connection(&zql_core::ConnectionRequest {
-                name: "er-sqlite".into(),
+                name: "fk-sqlite".into(),
                 db_type: DbType::Sqlite,
                 jdbc_url: format!("jdbc:sqlite:{}", db_path.display()),
                 username: String::new(),
@@ -1808,30 +1751,20 @@ mod tests {
         fn assert_send<T: std::future::Future + Send>(fut: T) -> T {
             fut
         }
-        let diagram = assert_send(metadata.schema_diagram(conn.id, Some("main")))
+        let incoming = assert_send(metadata.incoming_foreign_keys(conn.id, Some("main"), "users"))
             .await
             .unwrap();
-        assert_eq!(diagram.tables.len(), 2);
-        let orders = diagram.tables.iter().find(|t| t.name == "orders").unwrap();
-        assert_eq!(orders.column_count, 3);
-        assert_eq!(orders.key_columns.len(), 2);
-        assert!(
-            orders
-                .key_columns
-                .iter()
-                .any(|c| c.name == "id" && c.primary_key)
-        );
-        assert!(
-            orders
-                .key_columns
-                .iter()
-                .any(|c| c.name == "user_id" && c.foreign_key)
-        );
-        assert_eq!(diagram.relations.len(), 1);
-        assert_eq!(diagram.relations[0].from_table, "orders");
-        assert_eq!(diagram.relations[0].from_column, "user_id");
-        assert_eq!(diagram.relations[0].to_table, "users");
-        assert_eq!(diagram.relations[0].to_column, "id");
+        assert_eq!(incoming.len(), 1);
+        assert_eq!(incoming[0].column, "id");
+        assert_eq!(incoming[0].referenced_schema.as_deref(), Some("main"));
+        assert_eq!(incoming[0].referenced_table, "orders");
+        assert_eq!(incoming[0].referenced_column, "user_id");
+
+        let orders_incoming = metadata
+            .incoming_foreign_keys(conn.id, Some("main"), "orders")
+            .await
+            .unwrap();
+        assert!(orders_incoming.is_empty());
 
         let _ = std::fs::remove_file(db_path);
     }

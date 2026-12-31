@@ -1121,8 +1121,6 @@ pub const KNOWN_AUDIT_ACTIONS: &[&str] = &[
     "DATA_SEARCH",
     "DATA_TRANSFER_READ",
     "DATA_TRANSFER_PREPARE",
-    "TABLE_RELATION_DECIDE",
-    "TABLE_RELATION_REMOVE",
     "SCHEMA_SNAPSHOT_CAPTURE",
     "SCHEMA_SNAPSHOT_UNCHANGED",
     "SCHEMA_SNAPSHOT_DELETE",
@@ -1284,8 +1282,6 @@ pub fn audit_action_meta_for(action: &str, locale: Locale) -> Option<AuditAction
         "DATA_SEARCH" => m(CoreMsg::AuditDataSearch, Data, false),
         "DATA_TRANSFER_READ" => m(CoreMsg::AuditDataTransferRead, Data, false),
         "DATA_TRANSFER_PREPARE" => m(CoreMsg::AuditDataTransferPrepare, Data, false),
-        "TABLE_RELATION_DECIDE" => m(CoreMsg::AuditTableRelationDecide, Data, false),
-        "TABLE_RELATION_REMOVE" => m(CoreMsg::AuditTableRelationRemove, Data, false),
         "SCHEMA_SNAPSHOT_CAPTURE" => m(CoreMsg::AuditSchemaSnapshotCapture, Data, false),
         "SCHEMA_SNAPSHOT_UNCHANGED" => m(CoreMsg::AuditSchemaSnapshotUnchanged, Data, false),
         "SCHEMA_SNAPSHOT_DELETE" => m(CoreMsg::AuditSchemaSnapshotDelete, Data, true),
@@ -1549,7 +1545,7 @@ mod tests {
             );
         }
 
-        assert_eq!(KNOWN_AUDIT_ACTIONS.len(), 148);
+        assert_eq!(KNOWN_AUDIT_ACTIONS.len(), 146);
         let unique: std::collections::HashSet<&str> = KNOWN_AUDIT_ACTIONS.iter().copied().collect();
         assert_eq!(
             unique.len(),

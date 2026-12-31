@@ -2540,16 +2540,16 @@ async fn r17_r19_r20_p04_p11_mydatadev_regressions() {
     assert_eq!(s_all["items"].as_array().unwrap().len(), 4);
     assert_eq!(s_all["truncated"], false);
 
-    // P-11: /api/metadata/{id}/diagram?refresh=true bypasses stale ER cache
+    // P-11: /api/metadata/{id}/completion-catalog?refresh=true bypasses stale metadata cache
     let d1: Value = client
-        .get(format!("{base}/api/metadata/{}/diagram", conn.id))
+        .get(format!("{base}/api/metadata/{}/completion-catalog", conn.id))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(d1["tables"].as_array().unwrap().len(), 4);
+    assert_eq!(d1["names"].as_array().unwrap().len(), 4);
 
     // Add a 5th table directly via dedicated DB session (bypassing metadata cache invalidation)
     {
@@ -2565,18 +2565,18 @@ async fn r17_r19_r20_p04_p11_mydatadev_regressions() {
             .unwrap();
     }
     let d_cached: Value = client
-        .get(format!("{base}/api/metadata/{}/diagram", conn.id))
+        .get(format!("{base}/api/metadata/{}/completion-catalog", conn.id))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(d_cached["tables"].as_array().unwrap().len(), 4);
+    assert_eq!(d_cached["names"].as_array().unwrap().len(), 4);
 
     let d_refreshed: Value = client
         .get(format!(
-            "{base}/api/metadata/{}/diagram?refresh=true",
+            "{base}/api/metadata/{}/completion-catalog?refresh=true",
             conn.id
         ))
         .send()
@@ -2585,7 +2585,7 @@ async fn r17_r19_r20_p04_p11_mydatadev_regressions() {
         .json()
         .await
         .unwrap();
-    assert_eq!(d_refreshed["tables"].as_array().unwrap().len(), 5);
+    assert_eq!(d_refreshed["names"].as_array().unwrap().len(), 5);
 
     // R-19: cancel_restore persists CANCELLING and NEVER overrides COMMITTING to CANCELLED
     let now_iso = Utc::now().to_rfc3339();

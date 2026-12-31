@@ -3,7 +3,6 @@ pub mod codec;
 pub mod command_palette;
 pub mod cron_eval;
 pub mod enums;
-pub mod er_layout;
 pub mod error;
 pub mod guard;
 pub mod i18n;

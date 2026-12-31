@@ -168,9 +168,6 @@ pub struct ThemeTokens {
     pub table_stripe: u32,
     /// Borderless keycap fill.
     pub kbd_bg: u32,
-    /// Engineering dot-grid canvas fill & dot tint (ER diagram).
-    pub canvas_bg: u32,
-    pub canvas_dot: u32,
     /// Primary 1px hairline separator inside panels.
     pub border: u32,
     /// Emphasized hairline for interactive control frames & focused containers.
@@ -242,8 +239,6 @@ impl ThemeTokens {
             surface_active: 0xe6e6e9,
             table_stripe: 0xf8f8f9,
             kbd_bg: 0xe7e7ea,
-            canvas_bg: 0xf3f3f4,
-            canvas_dot: 0xcbcbd0,
             border: 0xe0e0e4,
             border_strong: 0xcacbd1,
             border_subtle: 0xebebee,
@@ -299,8 +294,6 @@ impl ThemeTokens {
             surface_active: 0x2f3035,
             table_stripe: 0x1a1b1e,
             kbd_bg: 0x2a2b30,
-            canvas_bg: 0x131417,
-            canvas_dot: 0x313238,
             border: 0x2a2b30,
             border_strong: 0x42434a,
             border_subtle: 0x222327,

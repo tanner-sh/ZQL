@@ -1636,42 +1636,6 @@ pub struct TableDesignRequest {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct DiagramKeyColumn {
-    pub name: String,
-    pub type_name: Option<String>,
-    pub primary_key: bool,
-    pub foreign_key: bool,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct DiagramTable {
-    pub name: String,
-    pub schema_name: String,
-    pub key_columns: Vec<DiagramKeyColumn>,
-    pub column_count: usize,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct DiagramRelation {
-    pub constraint_name: Option<String>,
-    pub from_table: String,
-    pub from_column: String,
-    pub to_table: String,
-    pub to_column: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SchemaDiagram {
-    pub schema_name: Option<String>,
-    pub tables: Vec<DiagramTable>,
-    pub relations: Vec<DiagramRelation>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
 pub struct DatabaseSession {
     pub session_id: Option<String>,
     pub user: Option<String>,
@@ -1817,25 +1781,6 @@ pub struct AuditLogEntry {
     pub prev_hash: Option<String>,
     pub event_hash: Option<String>,
     pub created_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct TableRelationPair {
-    pub left_table: String,
-    pub left_column: String,
-    pub right_table: String,
-    pub right_column: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct MinedTableRelation {
-    pub left_table: String,
-    pub left_column: String,
-    pub right_table: String,
-    pub right_column: String,
-    pub hits: usize,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

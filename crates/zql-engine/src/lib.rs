@@ -680,7 +680,7 @@ mod tests {
         assert!(hub.close_pool(conn.id, "tester").await.unwrap());
         assert_eq!(hub.pool_overview().await.active_pools, 0);
 
-        // Metadata object detail + DDL + ER diagram
+        // Metadata object detail + DDL + inbound physical foreign keys
         let objs = hub
             .metadata
             .list_objects_page(conn.id, Some("main"), None, Some("TABLE"), 0, 50)
@@ -702,13 +702,15 @@ mod tests {
             .unwrap();
         assert!(ddl.contains("CREATE TABLE orders"));
 
-        let diagram = hub
+        let incoming = hub
             .metadata
-            .schema_diagram(conn.id, Some("main"))
+            .incoming_foreign_keys(conn.id, Some("main"), "users")
             .await
             .unwrap();
-        assert_eq!(diagram.tables.len(), 2);
-        assert_eq!(diagram.relations.len(), 1);
+        assert_eq!(incoming.len(), 1);
+        assert_eq!(incoming[0].referenced_table, "orders");
+        assert_eq!(incoming[0].referenced_column, "user_id");
+        assert_eq!(incoming[0].column, "id");
 
         // Audit chain valid
         let verify = hub.store.verify_audit_chain().unwrap();

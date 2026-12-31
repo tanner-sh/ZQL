@@ -56,8 +56,7 @@ pub use sql_dev::{
     ActorStat, DEFAULT_MAX_COMPLETED_COMMAND_LOG_JOBS, DEFAULT_MAX_SQL_HISTORY_ROWS, FailedSqlStat,
     HistoryGroup, HistorySummary, HistoryWindow, NewSqlCommandLog, SqlCommandJobRecord,
     SqlCommandLogRecord, SqlFileExecutionRecord, SqlHistoryQuery, SqlHistoryRecord,
-    SqlHistoryStats, SqlSnippetRecord, SqlSnippetRequest, TableRelationRecord,
-    canonical_relation_key,
+    SqlHistoryStats, SqlSnippetRecord, SqlSnippetRequest,
 };
 pub use zql_core;
 
@@ -380,34 +379,6 @@ mod tests {
         let used = store.mark_sql_snippet_used(snip.id).unwrap();
         assert_eq!(used.use_count, 1);
         assert!(used.last_used_at.is_some());
-
-        // Table relations canonical key upsert
-        let rel1 = store
-            .upsert_table_relation(
-                conn.id,
-                "orders",
-                "user_id",
-                "users",
-                "id",
-                "CONFIRMED",
-                "USER",
-                Some("alice"),
-            )
-            .unwrap();
-        let rel2 = store
-            .upsert_table_relation(
-                conn.id,
-                "users",
-                "id",
-                "orders",
-                "user_id",
-                "REJECTED",
-                "USER",
-                Some("bob"),
-            )
-            .unwrap();
-        assert_eq!(rel1.id, rel2.id);
-        assert_eq!(rel2.status, "REJECTED");
     }
 
     #[test]

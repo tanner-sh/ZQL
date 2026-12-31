@@ -494,10 +494,6 @@ pub fn api_router() -> Router<ServerState> {
             "/api/metadata/{conn_id}/objects/row-count",
             get(get_metadata_row_count),
         )
-        .route(
-            "/api/metadata/{conn_id}/diagram",
-            get(get_metadata_schema_diagram),
-        )
         .route("/api/metadata/{conn_id}/objects/ddl", get(get_metadata_ddl))
         .route("/api/metadata/{conn_id}/search", get(get_metadata_search))
         .route(
@@ -4219,25 +4215,6 @@ async fn get_metadata_completion_catalog(
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
     ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
-    let catalog = state
-        .services
-        .engine
-        .metadata
-        .completion_catalog(conn_id, q.schema_name.as_deref())
-        .await?;
-    Ok(Json(
-        serde_json::to_value(catalog).unwrap_or_else(|_| json!({})),
-    ))
-}
-
-async fn get_metadata_schema_diagram(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(conn_id): Path<i64>,
-    Query(q): Query<MetadataSchemaQuery>,
-) -> ApiResult<Json<Value>> {
-    let ctx = resolve_auth_context(&state, &headers, false)?;
-    ctx.require_permissions(&state.services.store, conn_id, &[Perm::ViewMetadata])?;
     if q.refresh {
         state
             .services
@@ -4246,14 +4223,14 @@ async fn get_metadata_schema_diagram(
             .invalidate_schema(conn_id, q.schema_name.as_deref())
             .await;
     }
-    let diagram = state
+    let catalog = state
         .services
         .engine
         .metadata
-        .schema_diagram(conn_id, q.schema_name.as_deref())
+        .completion_catalog(conn_id, q.schema_name.as_deref())
         .await?;
     Ok(Json(
-        serde_json::to_value(diagram).unwrap_or_else(|_| json!({})),
+        serde_json::to_value(catalog).unwrap_or_else(|_| json!({})),
     ))
 }
 

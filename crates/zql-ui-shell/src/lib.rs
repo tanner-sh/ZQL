@@ -238,8 +238,6 @@ mod tests {
                 ("surface_active", t.surface_active),
                 ("table_stripe", t.table_stripe),
                 ("kbd_bg", t.kbd_bg),
-                ("canvas_bg", t.canvas_bg),
-                ("canvas_dot", t.canvas_dot),
                 ("border", t.border),
                 ("border_strong", t.border_strong),
                 ("border_subtle", t.border_subtle),

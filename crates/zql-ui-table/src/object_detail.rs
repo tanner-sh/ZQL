@@ -508,27 +508,14 @@ impl ObjectDetailWorkspaceView {
                     .await
                     .unwrap_or_default();
 
-                // Populate inbound foreign keys from schema diagram if not directly provided
+                // Populate inbound physical foreign keys via lightweight schema-wide FK lookup if not directly provided
                 let incoming_fks = if !detail.incoming_foreign_keys.is_empty() {
                     detail.incoming_foreign_keys.clone()
                 } else {
                     engine
                         .metadata
-                        .schema_diagram(conn_id, schema.as_deref())
+                        .incoming_foreign_keys(conn_id, schema.as_deref(), &name)
                         .await
-                        .map(|diag| {
-                            diag.relations
-                                .into_iter()
-                                .filter(|r| r.to_table.eq_ignore_ascii_case(&name))
-                                .map(|r| ForeignKeyInfo {
-                                    name: r.constraint_name,
-                                    column: r.to_column,
-                                    referenced_schema: schema.clone(),
-                                    referenced_table: r.from_table,
-                                    referenced_column: r.from_column,
-                                })
-                                .collect()
-                        })
                         .unwrap_or_default()
                 };
 

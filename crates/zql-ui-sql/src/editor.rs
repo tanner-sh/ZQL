@@ -35,10 +35,8 @@ use zql_core::i18n::{Locale, current_locale, with_locale};
 use zql_core::{
     DbType, Environment, SchemaObjectKind,
     join_inference::{
-        JoinColumn, JoinTable, RelationKnowledge, canonical_relation_key, infer_join_conditions,
-        join_condition_text,
+        ForeignKeyPair, JoinColumn, JoinTable, infer_join_conditions, join_condition_text,
     },
-    models::TableRelationPair,
     unknown_objects::{
         KnownSchemaObjects, SqlObjectRef, UnknownObjectMark, find_sql_object_ref_at_offset,
         find_unknown_objects,
@@ -373,28 +371,6 @@ pub fn dialect_sql_functions(db_type: DbType) -> &'static [&'static str] {
     }
 }
 
-/// Convert loaded foreign keys into a `RelationKnowledge` structure
-/// ready for `infer_join_conditions`.
-pub fn build_relation_knowledge(fk_pairs: &[TableRelationPair]) -> RelationKnowledge {
-    let mut knowledge = RelationKnowledge::default();
-    let mut seen_confirmed = HashSet::new();
-
-    // Foreign keys discovered from ObjectDetail act as confirmed relations
-    for fk in fk_pairs {
-        let key = canonical_relation_key(
-            &fk.left_table,
-            &fk.left_column,
-            &fk.right_table,
-            &fk.right_column,
-        );
-        if !knowledge.rejected_keys.contains(&key) && seen_confirmed.insert(key) {
-            knowledge.confirmed.push(fk.clone());
-        }
-    }
-
-    knowledge
-}
-
 /// Compute metadata-driven SQL completions (backwards-compatible wrapper).
 pub fn compute_sql_completions(
     sql: &str,
@@ -408,15 +384,14 @@ pub fn compute_sql_completions(
         catalog,
         table_columns,
         &empty_pks,
-        None,
+        &[],
         DbType::PostgreSql,
         prefix,
     )
 }
 
 /// Rich metadata-driven SQL completions:
-/// - 4-tier smart JOIN suggestions backed by real `primary_keys` + `RelationKnowledge`
-///   (confirmed relations, FK metadata, SQL history mining, rejection suppression)
+/// - 3-tier smart JOIN suggestions backed by real `primary_keys` + physical foreign keys
 /// - Dot-qualified `alias.` / `table.` column lookup
 /// - Schema objects (tables/views/procedures/functions/sequences)
 /// - Referenced table columns
@@ -427,7 +402,7 @@ pub fn compute_sql_completions_rich(
     catalog: Option<&SchemaCatalog>,
     table_columns: &[(String, Vec<JoinColumn>)],
     table_primary_keys: &HashMap<String, Vec<String>>,
-    knowledge: Option<&RelationKnowledge>,
+    foreign_keys: &[ForeignKeyPair],
     db_type: DbType,
     prefix: &str,
 ) -> Vec<CompletionItem> {
@@ -441,7 +416,7 @@ pub fn compute_sql_completions_rich(
         None,
         None,
         table_primary_keys,
-        knowledge,
+        foreign_keys,
         db_type,
         prefix,
         current_locale(),
@@ -577,7 +552,7 @@ fn statement_completions(
     qualified_columns: Option<&QualifiedColumnsMap>,
     default_schema: Option<&str>,
     table_primary_keys: &HashMap<String, Vec<String>>,
-    knowledge: Option<&RelationKnowledge>,
+    foreign_keys: &[ForeignKeyPair],
     db_type: DbType,
     prefix: &str,
     locale: Locale,
@@ -734,7 +709,7 @@ fn statement_completions(
             })
             .collect();
         for suggestion in with_locale(locale, || {
-            infer_join_conditions(&joined, &existing, knowledge)
+            infer_join_conditions(&joined, &existing, foreign_keys)
         })
         .into_iter()
         .take(5)
@@ -1450,7 +1425,7 @@ struct SharedTableColumns {
     table_name: String,
     columns: Vec<JoinColumn>,
     primary_keys: Vec<String>,
-    fk_pairs: Vec<TableRelationPair>,
+    fk_pairs: Vec<ForeignKeyPair>,
 }
 
 #[derive(Default)]
@@ -1666,8 +1641,7 @@ pub struct SqlEditorView {
     pub known_columns: Vec<(String, Vec<JoinColumn>)>,
     known_columns_map: QualifiedColumnsMap,
     known_primary_keys: HashMap<String, Vec<String>>,
-    known_fk_pairs: Vec<TableRelationPair>,
-    relation_knowledge: RelationKnowledge,
+    known_fk_pairs: Vec<ForeignKeyPair>,
     loaded_column_tables: HashSet<(String, String)>,
     pending_column_tables: HashSet<(String, String)>,
     tab_schema_catalog: Option<Arc<SchemaCatalog>>,
@@ -1865,7 +1839,6 @@ impl SqlEditorView {
             known_columns_map: HashMap::new(),
             known_primary_keys: HashMap::new(),
             known_fk_pairs: Vec::new(),
-            relation_knowledge: RelationKnowledge::default(),
             loaded_column_tables: HashSet::new(),
             pending_column_tables: HashSet::new(),
             tab_schema_catalog: None,
@@ -2075,7 +2048,6 @@ impl SqlEditorView {
         self.cached_known_objects = None;
         self.catalog_fetch_failed_at = None;
         self.tab_schema_catalog_loading = false;
-        self.relation_knowledge = build_relation_knowledge(&[]);
     }
 
     pub fn sql_text(&self, cx: &gpui_kit::App) -> String {
@@ -2435,8 +2407,21 @@ impl SqlEditorView {
         self.loaded_column_tables.insert(key.clone());
         self.known_primary_keys
             .insert(tbl_low, shared.primary_keys.clone());
-        self.known_fk_pairs.extend(shared.fk_pairs.iter().cloned());
-        self.relation_knowledge = build_relation_knowledge(&self.known_fk_pairs);
+        for fk in &shared.fk_pairs {
+            let duplicate = self.known_fk_pairs.iter().any(|existing| {
+                (existing.left_table.eq_ignore_ascii_case(&fk.left_table)
+                    && existing.left_column.eq_ignore_ascii_case(&fk.left_column)
+                    && existing.right_table.eq_ignore_ascii_case(&fk.right_table)
+                    && existing.right_column.eq_ignore_ascii_case(&fk.right_column))
+                    || (existing.left_table.eq_ignore_ascii_case(&fk.right_table)
+                        && existing.left_column.eq_ignore_ascii_case(&fk.right_column)
+                        && existing.right_table.eq_ignore_ascii_case(&fk.left_table)
+                        && existing.right_column.eq_ignore_ascii_case(&fk.left_column))
+            });
+            if !duplicate {
+                self.known_fk_pairs.push(fk.clone());
+            }
+        }
         self.known_columns_map
             .insert(key, (shared.table_name.clone(), shared.columns.clone()));
     }
@@ -2720,7 +2705,7 @@ impl SqlEditorView {
                     Some(&self.known_columns_map),
                     self.metadata_schema.as_deref(),
                     &self.known_primary_keys,
-                    Some(&self.relation_knowledge),
+                    &self.known_fk_pairs,
                     db_type,
                     &prefix,
                     locale,
@@ -3009,10 +2994,10 @@ impl SqlEditorView {
                                 })
                                 .collect();
                             let tbl_name = detail.name.clone();
-                            let fk_pairs: Vec<TableRelationPair> = detail
+                            let fk_pairs: Vec<ForeignKeyPair> = detail
                                 .foreign_keys
                                 .iter()
-                                .map(|fk| TableRelationPair {
+                                .map(|fk| ForeignKeyPair {
                                     left_table: tbl_name.clone(),
                                     left_column: fk.column.clone(),
                                     right_table: fk.referenced_table.clone(),
@@ -4287,7 +4272,7 @@ mod tests {
     }
 
     #[test]
-    fn rich_completion_uses_relation_knowledge_real_pks_and_dialect_functions() {
+    fn rich_completion_uses_foreign_keys_real_pks_and_dialect_functions() {
         let cat = sample_catalog("public", &["bd_org", "bd_dept"]);
         let cols = vec![
             (
@@ -4321,20 +4306,19 @@ mod tests {
         pks.insert("bd_org".to_string(), vec!["pk_org".to_string()]);
         pks.insert("bd_dept".to_string(), vec!["pk_dept".to_string()]);
 
-        let fk_pairs = vec![TableRelationPair {
+        let fk_pairs = vec![ForeignKeyPair {
             left_table: "bd_org".into(),
             left_column: "org_code".into(),
             right_table: "bd_dept".into(),
             right_column: "parent_org_code".into(),
         }];
-        let knowledge = build_relation_knowledge(&fk_pairs);
 
         let items = compute_sql_completions_rich(
             "SELECT * FROM bd_org o JOIN bd_dept d ON",
             Some(&cat),
             &cols,
             &pks,
-            Some(&knowledge),
+            &fk_pairs,
             DbType::PostgreSql,
             "",
         );
@@ -4342,7 +4326,7 @@ mod tests {
             items
                 .iter()
                 .any(|c| c.kind == "JOIN" && c.label.contains("o.org_code = d.parent_org_code")),
-            "expected relation-knowledge JOIN suggestion with aliases, got {items:?}"
+            "expected physical-FK JOIN suggestion with aliases, got {items:?}"
         );
 
         // Dialect-aware functions: PostgreSQL suggests DATE_TRUNC, Oracle suggests NVL
@@ -4351,7 +4335,7 @@ mod tests {
             Some(&cat),
             &cols,
             &pks,
-            None,
+            &[],
             DbType::PostgreSql,
             "date_tr",
         );
@@ -4366,7 +4350,7 @@ mod tests {
             Some(&cat),
             &cols,
             &pks,
-            None,
+            &[],
             DbType::Oracle,
             "nv",
         );
@@ -4383,7 +4367,7 @@ mod tests {
             None,
             None,
             &pks,
-            Some(&knowledge),
+            &fk_pairs,
             DbType::PostgreSql,
             "",
             Locale::ZhCn,
@@ -4398,7 +4382,7 @@ mod tests {
             Some(&cat),
             &cols,
             &pks,
-            None,
+            &[],
             DbType::PostgreSql,
             "",
         );
@@ -4531,7 +4515,7 @@ mod tests {
             None,
             Some("public"),
             &HashMap::new(),
-            None,
+            &[],
             DbType::PostgreSql,
             "ev",
             Locale::ZhCn,
@@ -4576,7 +4560,7 @@ mod tests {
             Some(&qcols),
             Some("public"),
             &HashMap::new(),
-            None,
+            &[],
             DbType::PostgreSql,
             "",
             Locale::ZhCn,
@@ -4596,7 +4580,7 @@ mod tests {
             Some(&qcols),
             Some("public"),
             &HashMap::new(),
-            None,
+            &[],
             DbType::PostgreSql,
             "",
             Locale::ZhCn,
@@ -4634,7 +4618,7 @@ mod tests {
             Some(&partial_qcols),
             Some("public"),
             &HashMap::new(),
-            None,
+            &[],
             DbType::PostgreSql,
             "",
             Locale::ZhCn,
@@ -4788,7 +4772,7 @@ mod tests {
                 None,
                 Some("app"),
                 &HashMap::new(),
-                None,
+                &[],
                 DbType::PostgreSql,
                 prefix,
                 Locale::En,
@@ -4836,7 +4820,7 @@ mod tests {
             None,
             Some("app"),
             &HashMap::new(),
-            None,
+            &[],
             DbType::PostgreSql,
             "WH",
             Locale::En,

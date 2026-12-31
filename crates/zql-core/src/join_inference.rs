@@ -1,5 +1,4 @@
 use crate::i18n::{CoreMsg, messages};
-use crate::models::{MinedTableRelation, TableRelationPair};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -21,11 +20,20 @@ pub struct JoinTable {
     pub primary_keys: Vec<String>,
 }
 
+/// A physical foreign-key column pair between two tables.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForeignKeyPair {
+    pub left_table: String,
+    pub left_column: String,
+    pub right_table: String,
+    pub right_column: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum JoinReason {
-    Confirmed,
-    History,
+    ForeignKey,
     SameNameKey,
     IdSuffix,
 }
@@ -48,51 +56,21 @@ pub struct JoinSuggestion {
     pub explanation: String,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct RelationKnowledge {
-    pub confirmed: Vec<TableRelationPair>,
-    pub mined: Vec<MinedTableRelation>,
-    pub rejected_keys: HashSet<String>,
-}
-
 const GENERIC_KEYS: &[&str] = &["id", "rowid", "uuid", "guid", "code", "name"];
 
-/// Canonical symmetric relation key (`a.col=b.col`, lowercase, sorted).
-pub fn canonical_relation_key(
-    left_table: &str,
-    left_col: &str,
-    right_table: &str,
-    right_col: &str,
-) -> String {
-    let a = format!("{}.{}", left_table.to_lowercase(), left_col.to_lowercase());
-    let b = format!(
-        "{}.{}",
-        right_table.to_lowercase(),
-        right_col.to_lowercase()
-    );
-    if a <= b {
-        format!("{a}={b}")
-    } else {
-        format!("{b}={a}")
-    }
-}
-
-/// 4-tier JOIN inference: Confirmed (100) > Frequent History (82..94) > Same-name PK (90/70) >
-/// `xxx_id` suffix (80/60), with proximity boost and strict rejection suppression.
+/// 3-tier JOIN inference: Physical foreign key (100) > Same-name PK (90/70) >
+/// `xxx_id` suffix (80/60), with proximity boost.
 pub fn infer_join_conditions(
     joined: &JoinTable,
     existing: &[JoinTable],
-    knowledge: Option<&RelationKnowledge>,
+    foreign_keys: &[ForeignKeyPair],
 ) -> Vec<JoinSuggestion> {
     let mut candidates = Vec::new();
     let denom = (existing.len() + 1) as f64;
 
     for (idx, other) in existing.iter().enumerate() {
         let proximity = ((idx + 1) as f64) / denom;
-        let mut between = Vec::new();
-        if let Some(k) = knowledge {
-            between.extend(from_knowledge(joined, other, k));
-        }
+        let mut between = from_foreign_keys(joined, other, foreign_keys);
         between.extend(infer_between(other, joined, true));
         between.extend(infer_between(joined, other, false));
         for mut cand in between {
@@ -104,7 +82,6 @@ pub fn infer_join_conditions(
     candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
 
     let mut seen = HashSet::new();
-    let rejected = knowledge.map(|k| &k.rejected_keys);
     candidates
         .into_iter()
         .filter(|cand| {
@@ -115,16 +92,7 @@ pub fn infer_join_conditions(
                 cand.joined.qualifier,
                 cand.joined.column.to_lowercase()
             );
-            if !seen.insert(cond_key) {
-                return false;
-            }
-            let pair_key = canonical_relation_key(
-                &cand.existing.table,
-                &cand.existing.column,
-                &cand.joined.table,
-                &cand.joined.column,
-            );
-            !rejected.map(|r| r.contains(&pair_key)).unwrap_or(false)
+            seen.insert(cond_key)
         })
         .collect()
 }
@@ -139,20 +107,29 @@ pub fn join_condition_text(suggestion: &JoinSuggestion, quote: impl Fn(&str) -> 
     )
 }
 
-fn from_knowledge(
+fn from_foreign_keys(
     joined: &JoinTable,
     other: &JoinTable,
-    knowledge: &RelationKnowledge,
+    foreign_keys: &[ForeignKeyPair],
 ) -> Vec<JoinSuggestion> {
     let mut results = Vec::new();
-    let mut apply = |lt: &str,
-                     lc: &str,
-                     rt: &str,
-                     rc: &str,
-                     reason: JoinReason,
-                     score: f64,
-                     explanation: String| {
-        for (et, ec, jt, jc) in [(lt, lc, rt, rc), (rt, rc, lt, lc)] {
+    let explanation: String = CoreMsg::JoinForeignKeyRelation.text().into();
+
+    for fk in foreign_keys {
+        for (et, ec, jt, jc) in [
+            (
+                fk.left_table.as_str(),
+                fk.left_column.as_str(),
+                fk.right_table.as_str(),
+                fk.right_column.as_str(),
+            ),
+            (
+                fk.right_table.as_str(),
+                fk.right_column.as_str(),
+                fk.left_table.as_str(),
+                fk.left_column.as_str(),
+            ),
+        ] {
             if et.to_lowercase() != other.name.to_lowercase()
                 || jt.to_lowercase() != joined.name.to_lowercase()
             {
@@ -175,35 +152,13 @@ fn from_knowledge(
                     column: jm.name.clone(),
                     table: joined.name.clone(),
                 },
-                reason,
-                score,
+                reason: JoinReason::ForeignKey,
+                score: 100.0,
                 explanation: explanation.clone(),
             });
         }
-    };
+    }
 
-    for rel in &knowledge.confirmed {
-        apply(
-            &rel.left_table,
-            &rel.left_column,
-            &rel.right_table,
-            &rel.right_column,
-            JoinReason::Confirmed,
-            100.0,
-            CoreMsg::JoinConfirmedRelation.text().into(),
-        );
-    }
-    for rel in &knowledge.mined {
-        apply(
-            &rel.left_table,
-            &rel.left_column,
-            &rel.right_table,
-            &rel.right_column,
-            JoinReason::History,
-            82.0 + (rel.hits.min(12) as f64),
-            messages::format_join_history_hits(rel.hits),
-        );
-    }
     results
 }
 
@@ -410,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn four_tier_priority_and_rejection_suppression() {
+    fn three_tier_priority_and_type_compatibility() {
         let users = JoinTable {
             qualifier: "u".into(),
             name: "t_users".into(),
@@ -428,8 +383,8 @@ mod tests {
             primary_keys: vec!["id".into()],
         };
 
-        // Without knowledge: id-suffix infers u.id = o.user_id, does NOT infer generic u.id = o.id
-        let inferred = infer_join_conditions(&orders, std::slice::from_ref(&users), None);
+        // Without foreign keys: id-suffix infers u.id = o.user_id, does NOT infer generic u.id = o.id
+        let inferred = infer_join_conditions(&orders, std::slice::from_ref(&users), &[]);
         assert_eq!(inferred.len(), 1);
         assert_eq!(inferred[0].reason, JoinReason::IdSuffix);
         assert_eq!(
@@ -437,30 +392,28 @@ mod tests {
             "u.id = o.user_id"
         );
 
-        // Confirmed beats mined beats naming; rejected suppresses completely
-        let mut knowledge = RelationKnowledge {
-            confirmed: vec![TableRelationPair {
-                left_table: "t_users".into(),
-                left_column: "pk_org".into(),
-                right_table: "orders".into(),
-                right_column: "pk_org".into(),
-            }],
-            mined: vec![],
-            rejected_keys: HashSet::from([canonical_relation_key(
-                "t_users", "id", "orders", "user_id",
-            )]),
-        };
-        let ranked = infer_join_conditions(&orders, std::slice::from_ref(&users), Some(&knowledge));
-        assert_eq!(ranked.len(), 1);
-        assert_eq!(ranked[0].reason, JoinReason::Confirmed);
+        // Physical foreign key beats naming heuristics
+        let fks = vec![ForeignKeyPair {
+            left_table: "orders".into(),
+            left_column: "pk_org".into(),
+            right_table: "t_users".into(),
+            right_column: "pk_org".into(),
+        }];
+        let ranked = infer_join_conditions(&orders, std::slice::from_ref(&users), &fks);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].reason, JoinReason::ForeignKey);
+        assert_eq!(
+            join_condition_text(&ranked[0], |s| s.to_string()),
+            "u.pk_org = o.pk_org"
+        );
+        assert_eq!(ranked[1].reason, JoinReason::IdSuffix);
 
         // Type mismatch prevents false naming inference
-        knowledge.rejected_keys.clear();
         let bad_orders = JoinTable {
             columns: vec![jcol("id", "BIGINT"), jcol("user_id", "VARCHAR(32)")],
             ..orders
         };
-        let mismatch = infer_join_conditions(&bad_orders, &[users], None);
+        let mismatch = infer_join_conditions(&bad_orders, &[users], &[]);
         assert!(mismatch.is_empty());
     }
 
@@ -485,7 +438,7 @@ mod tests {
             columns: vec![jcol("pk_dept", "CHAR(20)"), jcol("pk_org", "CHAR(20)")],
             primary_keys: vec!["pk_dept".into()],
         };
-        let res = infer_join_conditions(&dept, &[org], None);
+        let res = infer_join_conditions(&dept, &[org], &[]);
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].reason, JoinReason::SameNameKey);
         assert_eq!(res[0].existing.column, "pk_org");

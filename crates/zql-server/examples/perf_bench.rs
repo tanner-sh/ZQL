@@ -9,12 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use zql_core::codec::{RowLocatorCodec, RowLocatorPayload};
-use zql_core::er_layout::build_er_model;
 use zql_core::sql_export::{ExportOptions, export_result};
 use zql_core::{
-    CellValue, ConnectionProfile, ConnectionRequest, DbType, DiagramRelation, DiagramTable,
-    Environment, ExecutionGuard, ExportFormat, McpAccessLevel, ResultColumn, SchemaDiagram,
-    SshTunnelSummary, StatementKind, TableQuery,
+    CellValue, ConnectionProfile, ConnectionRequest, DbType, Environment, ExecutionGuard,
+    ExportFormat, McpAccessLevel, ResultColumn, SshTunnelSummary, StatementKind, TableQuery,
 };
 use zql_dialects::{
     DialectRegistry, SqlClassifier, SqlFormatter, SqlParameters, SqlResultPushdown, SqlSplitter,
@@ -323,38 +321,6 @@ async fn main() {
         let tok = RowLocatorCodec::encode(&payload, &hmac_key).unwrap();
         let dec = RowLocatorCodec::decode(&tok, &hmac_key).unwrap();
         std::hint::black_box(dec.connection_id);
-    });
-
-    // ER diagram layout for 50 tables, 120 relations
-    let er_tables: Vec<DiagramTable> = (0..50)
-        .map(|i| DiagramTable {
-            name: format!("table_{i:02}"),
-            schema_name: "public".into(),
-            key_columns: vec![],
-            column_count: 10 + (i % 8),
-        })
-        .collect();
-    let er_rels: Vec<DiagramRelation> = (0..120)
-        .map(|i| {
-            let from = (i % 49) + 1;
-            let to = i % from;
-            DiagramRelation {
-                constraint_name: Some(format!("fk_{i}")),
-                from_table: format!("table_{from:02}"),
-                from_column: "parent_id".into(),
-                to_table: format!("table_{to:02}"),
-                to_column: "id".into(),
-            }
-        })
-        .collect();
-    let diagram = SchemaDiagram {
-        schema_name: Some("public".into()),
-        tables: er_tables,
-        relations: er_rels,
-    };
-    bench_sync("er_layout::build_er_model (50 tbl, 120 FK)", 5, 100, || {
-        let m = build_er_model(&diagram);
-        std::hint::black_box(m.nodes.len());
     });
 
     // 6-format export benchmark on 10,000 rows x 8 columns

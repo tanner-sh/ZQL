@@ -72,9 +72,9 @@ enum SqliteCmd {
         String,
         oneshot::Sender<ZqlResult<Vec<ForeignKeyInfo>>>,
     ),
-    InspectSchemaColumnsAndFks(
+    InspectSchemaForeignKeys(
         Option<String>,
-        oneshot::Sender<ZqlResult<super::SchemaColumnsAndFks>>,
+        oneshot::Sender<ZqlResult<super::SchemaForeignKeys>>,
     ),
     InspectDdl(
         Option<String>,
@@ -444,8 +444,8 @@ fn handle_cmd(conn: &Connection, cmd: SqliteCmd) {
             let res = inspect_sqlite_table_fks(conn, ns.as_deref(), &table);
             let _ = reply.send(res);
         }
-        SqliteCmd::InspectSchemaColumnsAndFks(ns, reply) => {
-            let res = (|| -> ZqlResult<super::SchemaColumnsAndFks> {
+        SqliteCmd::InspectSchemaForeignKeys(ns, reply) => {
+            let res = (|| -> ZqlResult<super::SchemaForeignKeys> {
                 let catalog_sql = match ns.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(sc) => format!(
                         "SELECT name FROM \"{}\".sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
@@ -459,17 +459,14 @@ fn handle_cmd(conn: &Connection, cmd: SqliteCmd) {
                     .map_err(map_sqlite_error)?
                     .collect::<Result<_, _>>()
                     .map_err(map_sqlite_error)?;
-                let mut cols_by_table = HashMap::with_capacity(table_names.len());
                 let mut fks_by_table = HashMap::with_capacity(table_names.len());
                 for table in table_names {
-                    let cols = inspect_sqlite_table_columns(conn, ns.as_deref(), &table)?;
                     let fks = inspect_sqlite_table_fks(conn, ns.as_deref(), &table)?;
-                    cols_by_table.insert(table.clone(), cols);
                     if !fks.is_empty() {
                         fks_by_table.insert(table, fks);
                     }
                 }
-                Ok((cols_by_table, fks_by_table))
+                Ok(fks_by_table)
             })();
             let _ = reply.send(res);
         }
@@ -1151,12 +1148,12 @@ impl DbSession for SqliteSession {
             .map_err(|_| ZqlError::internal(DriverMsg::SqliteChannelClosed.text()))?
     }
 
-    async fn inspect_schema_columns_and_fks(
+    async fn inspect_schema_foreign_keys(
         &self,
         ns: Option<&str>,
-    ) -> ZqlResult<Option<super::SchemaColumnsAndFks>> {
+    ) -> ZqlResult<Option<super::SchemaForeignKeys>> {
         let (tx, rx) = oneshot::channel();
-        self.send_cmd(SqliteCmd::InspectSchemaColumnsAndFks(
+        self.send_cmd(SqliteCmd::InspectSchemaForeignKeys(
             ns.map(Into::into),
             tx,
         ))?;

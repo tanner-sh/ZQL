@@ -12,9 +12,9 @@
 
 | Crate | 允许依赖的工作区 Crate | 核心职责与主要导出 |
 | --- | --- | --- |
-| `zql-core` | *(无)* | 零数据库驱动/零网络/零异步运行时领域模型（含 24B `CellValue(Box<str>)` 与扁平连续 `CellRows`）、93 个 `ErrorCode`、`ZqlError`/`ZqlResult`、`ExecutionGuard`、纯零 I/O `CronSchedule`/`CronTimeZone` 抽象、`i18n`（`Locale`/`LanguagePreference`/`define_messages!`/线程局部作用域与词典校验）、HMAC 行定位与游标编解码、外键拓扑排序、JOIN 推断、未知对象检测、ER 布局、6 格式流式导出（`sql_export.rs` 含纯标准库流式原子写盘辅助） |
+| `zql-core` | *(无)* | 零数据库驱动/零网络/零异步运行时领域模型（含 24B `CellValue(Box<str>)` 与扁平连续 `CellRows`）、93 个 `ErrorCode`、`ZqlError`/`ZqlResult`、`ExecutionGuard`、纯零 I/O `CronSchedule`/`CronTimeZone` 抽象、`i18n`（`Locale`/`LanguagePreference`/`define_messages!`/线程局部作用域与词典校验）、HMAC 行定位与游标编解码、外键拓扑排序、物理外键与命名规则 JOIN 推断、未知对象检测、6 格式流式导出（`sql_export.rs` 含纯标准库流式原子写盘辅助） |
 | `zql-store` | `zql-core` | 本地 SQLite WAL 仓库（34 张业务表 + 1 张 `schema_migrations`）、`CryptoService`、`ConfigArchiveCrypto`、`AuditChain`、`AuditAlertDispatcher`、`PreferencesStore`（含三语偏好归一化）、`AppHome` |
-| `zql-dialects` | `zql-core` | `DatabaseDialect`、`SchemaObjectSql`、`DialectRegistry`、11 种方言 + `DefaultDialect`、SQL 拆分/分类/格式化、`:param` 绑定、结果下推改写、JOIN 挖掘、跨方言类型映射 |
+| `zql-dialects` | `zql-core` | `DatabaseDialect`、`SchemaObjectSql`、`DialectRegistry`、11 种方言 + `DefaultDialect`、SQL 拆分/分类/格式化、`:param` 绑定、结果下推改写、跨方言类型映射 |
 | `zql-engine` | `zql-core`, `zql-store`, `zql-dialects` | `EngineHub`、数据库驱动工厂（`open_session`）、连接池、`russh` SSH 隧道、`moka` 元数据缓存，以及 SQL、事务、数据编辑、导入、表设计、可编程对象、会话服务（含外置 Agent `params.locale`/`ZQL_LANG` 与 SQLite 专用线程语种透传） |
 | `zql-ops` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine` | `AppServices`、`OpsHub`、`BackgroundCoordinator`（RAII 守卫）、`timezone`（基于 `jiff` 系统/平台时区库，取代静态 `chrono-tz`）、零 `unsafe` `ScopedLocaleFuture`/`with_locale_async`、备份存储适配器、备份/恢复、流式 SQL 文件执行、定时查询、结构/数据对比、快照、检索、传输、`.zqlpkg` 迁移引擎 |
 | `zql-server` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ops` | `ZqlServer`、`ZqlServerConfig`、请求级 `locale_middleware`、`/api/*` REST 路由、`/mcp` Streamable HTTP（20 工具）、独立 `zql-web` 入口、嵌入式三语 Web 控制台、会话/PAT/MCP 鉴权、`cli-endpoint.json` 生命周期管理 |
@@ -69,7 +69,7 @@
 ### 3.1 元数据库边界（`data/zql.db`）
 本地 SQLite 以 WAL 模式运行，由 `crates/zql-store/src/migrations.rs` 管理 **34 张业务表**（外加 1 张内部 `schema_migrations`），按领域分为：
 - **连接与连接池（2）**：`db_connection`、`remote_pool_settings`
-- **SQL 开发与关系（6）**：`sql_history`、`sql_snippet`、`sql_file_execution`、`sql_command_job`、`sql_command_log`、`table_relation`
+- **SQL 开发（5 张活跃表 + 1 张迁移 v1 历史兼容保留表）**：`sql_history`、`sql_snippet`、`sql_file_execution`、`sql_command_job`、`sql_command_log`（以及迁移 v1 为兼容旧库保留的未启用表 `table_relation`）
 - **备份、恢复与定时任务（8）**：`storage_profile`、`backup_task`、`backup_task_table`、`backup_history`、`restore_upload`、`restore_job`、`scheduled_query`、`scheduled_query_run`
 - **快照与异构迁移（5）**：`schema_snapshot`、`schema_snapshot_target`、`migration_artifact`、`migration_job`、`migration_item`
 - **MCP 治理（4）**：`mcp_settings`、`mcp_agent`、`mcp_agent_connection`、`mcp_allowed_origin`
@@ -144,7 +144,7 @@
 安装脚本 `agents/install_agents.sh` 默认跳过未启用 OCI、DPI 的诊断代理，保留既有安装。显式选择原生代理仍按既有路径解析。JDBC 热重载将打开中的会话计入引用。代理完整读取 BLOB、CLOB、NCLOB，单值超过 16 MiB 二进制或 16 × 1024 × 1024 个字符时返回错误，不将预览写入备份。
 
 ### 4.2 连接池、SSH 隧道与会话生命周期
-- 归档覆盖在存储事务提交后按连接 ID 逐出旧池，并清理元数据、关系缓存。运行时的 `AppServices::import_config_archive*` 为异步调用。连接借用和事务执行均复核配置，旧事务不得继续执行或提交，仍可回滚。
+- 归档覆盖在存储事务提交后按连接 ID 逐出旧池，并清理元数据缓存。运行时的 `AppServices::import_config_archive*` 为异步调用。连接借用和事务执行均复核配置，旧事务不得继续执行或提交，仍可回滚。
 - 初始化 SQL 限于 `crates/zql-engine/src/execution_policy.rs` 列明的会话设置。切换命名空间失败则停止执行，未能恢复命名空间的会话退出连接池。
 - 普通池化执行拒绝事务控制。整段托管脚本允许保存点，拒绝改变外层事务边界的语句。提交和回滚以驱动确认结果为准。后台托管脚本遇错即停止，避免数据库自动回滚后在事务外继续写入。`CONTINUE` 仅适用于自动提交。
 - SSH 隧道基于纯 Rust `russh`，绑定到连接池条目生命周期；开启隧道后自动重写目标连接串 `host:port` 为本地回环临时端口。

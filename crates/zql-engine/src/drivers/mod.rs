@@ -867,10 +867,7 @@ pub struct QueryBatchSummary {
 }
 
 /// Live database session trait implemented by every driver.
-pub type SchemaColumnsAndFks = (
-    HashMap<String, Vec<ColumnInfo>>,
-    HashMap<String, Vec<ForeignKeyInfo>>,
-);
+pub type SchemaForeignKeys = HashMap<String, Vec<ForeignKeyInfo>>;
 
 #[async_trait]
 pub trait DbSession: Send + Sync {
@@ -1067,12 +1064,12 @@ pub trait DbSession: Send + Sync {
         table: &str,
     ) -> ZqlResult<Vec<ForeignKeyInfo>>;
 
-    /// Optional schema-wide batch lookup returning `(columns_by_table, foreign_keys_by_table)`
-    /// in 1-3 catalog queries so ER diagrams avoid N+1 per-table round-trips.
-    async fn inspect_schema_columns_and_fks(
+    /// Optional schema-wide batch lookup returning foreign keys grouped by table
+    /// in a single catalog query so inbound foreign key lookups avoid N+1 per-table round-trips.
+    async fn inspect_schema_foreign_keys(
         &self,
         _namespace: Option<&str>,
-    ) -> ZqlResult<Option<SchemaColumnsAndFks>> {
+    ) -> ZqlResult<Option<SchemaForeignKeys>> {
         Ok(None)
     }
     async fn inspect_ddl(

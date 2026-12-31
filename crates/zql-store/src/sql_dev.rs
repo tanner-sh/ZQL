@@ -165,22 +165,6 @@ pub struct SqlCommandLogRecord {
     pub created_at: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct TableRelationRecord {
-    pub id: i64,
-    pub connection_id: i64,
-    pub relation_key: String,
-    pub left_table: String,
-    pub left_column: String,
-    pub right_table: String,
-    pub right_column: String,
-    pub status: String, // CONFIRMED | REJECTED
-    pub source: String,
-    pub decided_by: Option<String>,
-    pub decided_at: String,
-}
-
 pub const DEFAULT_MAX_SQL_HISTORY_ROWS: usize = 5_000;
 pub const DEFAULT_MAX_COMPLETED_COMMAND_LOG_JOBS: usize = 50;
 
@@ -1162,93 +1146,6 @@ impl Store {
             .map_err(sqlite_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
     }
-
-    // ── Table Relations (CONFIRMED / REJECTED) ──────────────────────────────────
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn upsert_table_relation(
-        &self,
-        connection_id: i64,
-        left_table: &str,
-        left_column: &str,
-        right_table: &str,
-        right_column: &str,
-        status: &str,
-        source: &str,
-        decided_by: Option<&str>,
-    ) -> ZqlResult<TableRelationRecord> {
-        let status_up = status.trim().to_ascii_uppercase();
-        if status_up != "CONFIRMED" && status_up != "REJECTED" {
-            return Err(ZqlError::bad_request(
-                "Table relation status must be CONFIRMED or REJECTED",
-            ));
-        }
-        let relation_key =
-            canonical_relation_key(left_table, left_column, right_table, right_column);
-        let now = Utc::now().to_rfc3339();
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO table_relation (
-                connection_id, relation_key, left_table, left_column, right_table, right_column,
-                status, source, decided_by, decided_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-            ON CONFLICT(connection_id, relation_key) DO UPDATE SET
-                status = excluded.status,
-                source = excluded.source,
-                decided_by = excluded.decided_by,
-                decided_at = excluded.decided_at",
-            params![
-                connection_id,
-                &relation_key,
-                left_table,
-                left_column,
-                right_table,
-                right_column,
-                &status_up,
-                source,
-                decided_by,
-                &now
-            ],
-        )
-        .map_err(sqlite_err)?;
-        conn.query_row(
-            "SELECT id, connection_id, relation_key, left_table, left_column, right_table, right_column, status, source, decided_by, decided_at
-             FROM table_relation WHERE connection_id = ?1 AND relation_key = ?2",
-            params![connection_id, &relation_key],
-            map_relation_row,
-        )
-        .map_err(sqlite_err)
-    }
-
-    pub fn list_table_relations(
-        &self,
-        connection_id: i64,
-        status: Option<&str>,
-    ) -> ZqlResult<Vec<TableRelationRecord>> {
-        let conn = self.lock_read_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, connection_id, relation_key, left_table, left_column, right_table, right_column, status, source, decided_by, decided_at
-                 FROM table_relation
-                 WHERE connection_id = ?1 AND (?2 IS NULL OR UPPER(status) = UPPER(?2))
-                 ORDER BY id ASC",
-            )
-            .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map(params![connection_id, status], map_relation_row)
-            .map_err(sqlite_err)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
-    }
-
-    pub fn delete_table_relation(&self, connection_id: i64, id: i64) -> ZqlResult<()> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "DELETE FROM table_relation WHERE id = ?1 AND connection_id = ?2",
-            params![id, connection_id],
-        )
-        .map_err(sqlite_err)?;
-        Ok(())
-    }
 }
 
 fn normalize_snippet_visibility(raw: &str) -> ZqlResult<&'static str> {
@@ -1275,29 +1172,6 @@ pub(crate) fn escape_like_pattern(raw: &str) -> String {
     }
     escaped.push('%');
     escaped
-}
-
-pub fn canonical_relation_key(
-    left_table: &str,
-    left_column: &str,
-    right_table: &str,
-    right_column: &str,
-) -> String {
-    let a = format!(
-        "{}.{}",
-        left_table.trim().to_ascii_lowercase(),
-        left_column.trim().to_ascii_lowercase()
-    );
-    let b = format!(
-        "{}.{}",
-        right_table.trim().to_ascii_lowercase(),
-        right_column.trim().to_ascii_lowercase()
-    );
-    if a <= b {
-        format!("{a}={b}")
-    } else {
-        format!("{b}={a}")
-    }
 }
 
 fn map_history_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SqlHistoryRecord> {
@@ -1369,22 +1243,6 @@ fn map_sql_file_exec_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SqlFileExecu
         started_at: r.get(31)?,
         finished_at: r.get(32)?,
         created_at: r.get(33)?,
-    })
-}
-
-fn map_relation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TableRelationRecord> {
-    Ok(TableRelationRecord {
-        id: r.get(0)?,
-        connection_id: r.get(1)?,
-        relation_key: r.get(2)?,
-        left_table: r.get(3)?,
-        left_column: r.get(4)?,
-        right_table: r.get(5)?,
-        right_column: r.get(6)?,
-        status: r.get(7)?,
-        source: r.get(8)?,
-        decided_by: r.get(9)?,
-        decided_at: r.get(10)?,
     })
 }
 

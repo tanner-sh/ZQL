@@ -836,8 +836,6 @@ mod tests {
                     messages::format_cron_out_of_range("99"),
                     messages::format_cron_empty_field(""),
                     messages::format_cron_invalid_number("abc"),
-                    messages::format_join_history_hits(1),
-                    messages::format_join_history_hits(7),
                     messages::format_join_same_name_pk("orders", "org_id", "orgs"),
                     messages::format_join_id_suffix("orders", "user_id", "users", "user"),
                     messages::format_export_create_dir_failed("io"),
