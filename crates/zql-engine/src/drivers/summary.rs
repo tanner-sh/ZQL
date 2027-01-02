@@ -19,13 +19,7 @@ pub(super) fn component_installed() {
     COMPONENT_REVISION.fetch_add(1, Ordering::Release);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DriverRuntimeSummary {
-    pub jdbc_agent_ready: bool,
-    pub installed_jdbc_jars: usize,
-    pub installed_external_agents: usize,
-}
+pub use zql_core::dto::engine::DriverRuntimeSummary;
 
 fn inspect(root: &Path) -> DriverRuntimeSummary {
     DriverRuntimeSummary {

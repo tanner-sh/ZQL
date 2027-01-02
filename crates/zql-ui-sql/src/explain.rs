@@ -7,8 +7,7 @@ use gpui_kit::{
     div, px,
 };
 use zql_core::i18n::Locale;
-use zql_core::{CellValue, ResultColumn};
-use zql_engine::ExplainResponse;
+use zql_core::{CellValue, ExplainResponse, ResultColumn};
 use zql_ui_shell::{
     AppState, FONT_GRID, FONT_MD, FONT_SM, FONT_XS, ICON_MD, PanelEmpty, ROW_GRID, SPACE_2XS,
     SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, ThemeTokens, active_mono_font, null_pill, progress_bar,

@@ -10,7 +10,6 @@ use crate::storage::BackupStorageRegistry;
 use crate::timezone::parse_timezone;
 use base64::Engine as _;
 use chrono::{Duration, Utc};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
@@ -28,26 +27,7 @@ use zql_engine::{
 };
 use zql_store::{BackupHistoryRecord, BackupTaskRequest, NewAuditEvent, Store};
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct BackupVerificationResponse {
-    pub history_id: i64,
-    pub valid: bool,
-    pub expected_size: Option<i64>,
-    pub actual_size: u64,
-    pub expected_checksum: Option<String>,
-    pub actual_checksum: String,
-    pub tail_hint: Option<String>,
-    pub message: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct CronPreviewResponse {
-    pub cron: String,
-    pub zone_id: String,
-    pub next_runs: Vec<String>,
-}
+pub use zql_core::dto::ops::{BackupVerificationResponse, CronPreviewResponse};
 
 /// 远端文件只在读取期间保留暂存副本，本地文件始终归备份历史所有。
 pub struct BackupFile {

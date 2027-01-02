@@ -128,6 +128,15 @@ impl AppHome {
         self.root.join("preferences.json")
     }
 
+    pub fn user_preferences_dir(&self) -> PathBuf {
+        self.root.join("preferences")
+    }
+
+    pub fn user_preferences_path(&self, user_id: i64) -> PathBuf {
+        self.user_preferences_dir()
+            .join(format!("user-{user_id}.json"))
+    }
+
     pub fn cli_endpoint_path(&self) -> PathBuf {
         self.runtime_dir().join("cli-endpoint.json")
     }

@@ -10,7 +10,7 @@ use crate::{
             format_sub_tab_indexes, format_target_ddl_heading, format_uq_count,
         },
     },
-    runtime::{ensure_production_confirmation, run_on_tokio_result, update_weak},
+    runtime::{ensure_production_confirmation, update_weak},
     style::constraint_toggle_pill,
 };
 use gpui_kit::{
@@ -28,12 +28,12 @@ use gpui_kit::{
     px,
 };
 use std::sync::Arc;
+use zql_client::WorkbenchClient;
 use zql_core::{
     ColumnDesign, DbType, ErrorCode, ForeignKeyInfo, IndexDesign, ObjectDetail, StatusKind,
     TableDesignRequest, WorkspaceStatus,
     i18n::Locale,
 };
-use zql_engine::EngineHub;
 use zql_ui_shell::{
     AppState, DiffLineKind, DropdownOption, DropdownSelect, DropdownTone, FONT_MD, FONT_SM,
     ICON_SM, PanelEmpty, ROW_LIST, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
@@ -499,7 +499,7 @@ enum DesignerSubTab {
 /// writable column comments (hidden on SQLite & SQL Server), secondary indexes, foreign-key/constraint
 /// summary, red/green structural DDL Diff preview, and optimistic `StaleTableDesign` warning.
 pub struct TableDefinitionEditor {
-    engine: Arc<EngineHub>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     connection_id: i64,
     draft: TableDesignDraft,
@@ -532,7 +532,7 @@ impl EventEmitter<TableDesignerEvent> for TableDefinitionEditor {}
 
 impl TableDefinitionEditor {
     pub fn new(
-        engine: Arc<EngineHub>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         connection_id: i64,
         db_type: DbType,
@@ -553,7 +553,7 @@ impl TableDefinitionEditor {
             },
         );
         let mut editor = Self {
-            engine,
+            client,
             app_state,
             connection_id,
             draft,
@@ -883,16 +883,12 @@ impl TableDefinitionEditor {
         self.stale_warning = None;
         cx.notify();
 
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let conn_id = self.connection_id;
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let res =
-                run_on_tokio_result(
-                    async move { engine.design.preview_design(conn_id, &req).await },
-                )
-                .await;
+            let res = client.metadata().preview_design(conn_id, req).await;
             update_weak(&weak, cx, |this, window, cx| {
                 if this.op_revision != op_rev {
                     return;
@@ -963,7 +959,7 @@ impl TableDefinitionEditor {
             .read(cx)
             .connection_by_id(self.connection_id)
             .cloned();
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let conn_id = self.connection_id;
         let table = self.draft.table_name.clone();
@@ -992,10 +988,7 @@ impl TableDefinitionEditor {
             };
             req.production_confirmation = prod_confirm;
 
-            let res = run_on_tokio_result(async move {
-                engine.design.execute_design(conn_id, &req, "desktop").await
-            })
-            .await;
+            let res = client.metadata().execute_design(conn_id, req).await;
 
             update_weak(&weak, cx, |this, _, cx| {
                 if this.op_revision != op_rev {

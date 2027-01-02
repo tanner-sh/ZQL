@@ -2,7 +2,6 @@ use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -34,37 +33,7 @@ pub const DEFAULT_MCP_SESSION_TTL_MINUTES: i32 = 60;
 pub const DEFAULT_MAX_SSE_STREAMS: usize = 128;
 pub const DEFAULT_SSE_MAX_DURATION_SECS: u64 = 30 * 60;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ServerMode {
-    Desktop,
-    Web,
-}
-
-impl ServerMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Desktop => "desktop",
-            Self::Web => "web",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum AuthMode {
-    Disabled,
-    Local,
-}
-
-impl AuthMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Disabled => "DISABLED",
-            Self::Local => "LOCAL",
-        }
-    }
-}
+pub use zql_core::{AuthMode, ServerMode};
 
 #[derive(Clone, Debug)]
 pub struct WebSession {

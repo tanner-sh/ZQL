@@ -2,8 +2,8 @@
 //! Config Archive (`config_archive_panel.rs`), Management Drawer / Workspace Tool shell
 //! (`drawer.rs`), shared styles (`style.rs`), and runtime helpers (`runtime.rs`).
 
+use zql_core::dto::ConfigArchiveImportSummary;
 use zql_core::i18n::{LanguagePreference, Locale, en_plural};
-use zql_store::ConfigArchiveImportSummary;
 
 zql_core::define_messages! {
     pub enum SettingsMsg {

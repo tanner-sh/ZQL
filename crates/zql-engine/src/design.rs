@@ -1,49 +1,14 @@
 use crate::i18n::ops::{OpsMsg, format_invalid_mysql_ident_value, format_table_design_unsupported};
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+pub use zql_core::dto::engine::{
+    MySqlTablePropertiesChange, TableDesignResponse, TableLifecycleAction,
+};
 use zql_core::{ErrorCode, ExecutionGuard, StatementKind, TableDesignRequest, ZqlError, ZqlResult};
 use zql_dialects::DialectRegistry;
 use zql_store::{NewAuditEvent, Store};
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct TableDesignResponse {
-    pub statements: Vec<String>,
-    pub executed: bool,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub enum TableLifecycleAction {
-    Create {
-        design: TableDesignRequest,
-    },
-    Rename {
-        schema_name: Option<String>,
-        table_name: String,
-        new_table_name: String,
-    },
-    Drop {
-        schema_name: Option<String>,
-        table_name: String,
-    },
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct MySqlTablePropertiesChange {
-    pub schema_name: Option<String>,
-    pub table_name: String,
-    pub engine: Option<String>,
-    pub charset: Option<String>,
-    pub collation: Option<String>,
-    pub auto_increment: Option<i64>,
-    pub table_comment: Option<String>,
-    pub production_confirmation: Option<String>,
-}
 
 pub struct TableDesignService {
     store: Arc<Store>,

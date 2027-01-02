@@ -2,7 +2,41 @@ use crate::i18n::{ShortcutCategory, ShortcutMsg};
 use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use zql_core::i18n::Locale;
+
+static SHORTCUT_DISPLAY_IS_MAC: AtomicBool = AtomicBool::new(cfg!(target_os = "macos"));
+static SHORTCUT_WEB_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Configure whether shortcut defaults and keycap formatting use macOS modifier symbols (`⌘`/`⌥`/`⇧`)
+/// at runtime. Defaults to `cfg!(target_os = "macos")` on native hosts; Web (`wasm32`) hosts call
+/// this during bootstrap with `cx.platform_info().is_mac()`.
+pub fn set_shortcut_display_is_mac(is_mac: bool) {
+    SHORTCUT_DISPLAY_IS_MAC.store(is_mac, Ordering::Relaxed);
+}
+
+/// Returns `true` when shortcut defaults and display formatting should use macOS conventions.
+pub fn shortcut_display_is_mac() -> bool {
+    SHORTCUT_DISPLAY_IS_MAC.load(Ordering::Relaxed)
+}
+
+/// Configure whether browser-reserved defaults (`view.settings`, `view.close_tab`, `view.toggle_theme`)
+/// resolve and display their Web-safe `alt-*` bindings (`⌥,`/`⌥W`/`⌥⇧T` or `Alt+,`/`Alt+W`/`Alt+Shift+T`).
+/// Defaults to `false` on desktop hosts; Web (`wasm32`) hosts call `set_shortcut_web_mode(true)` at startup.
+pub fn set_shortcut_web_mode(is_web: bool) {
+    SHORTCUT_WEB_MODE.store(is_web, Ordering::Relaxed);
+}
+
+/// Returns `true` when Web-safe shortcut defaults are active.
+pub fn shortcut_web_mode() -> bool {
+    SHORTCUT_WEB_MODE.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn test_mode_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 gpui_kit::actions!(
     zql_shell,
@@ -59,15 +93,21 @@ pub struct ShortcutDescriptor {
 }
 
 impl ShortcutDescriptor {
-    pub fn default_binding(&self) -> &'static str {
-        #[cfg(target_os = "macos")]
+    pub fn default_binding_for(&self, is_mac: bool, is_web: bool) -> &'static str {
+        if is_web
+            && let Some(web_alt) = web_safe_alternate_binding(self.id)
         {
-            self.default_macos
+            return web_alt;
         }
-        #[cfg(not(target_os = "macos"))]
-        {
+        if is_mac {
+            self.default_macos
+        } else {
             self.default_other
         }
+    }
+
+    pub fn default_binding(&self) -> &'static str {
+        self.default_binding_for(shortcut_display_is_mac(), shortcut_web_mode())
     }
 
     pub const fn category_for(&self, locale: Locale) -> &'static str {
@@ -475,8 +515,14 @@ fn action_for_shortcut_id(id: &str) -> Option<Box<dyn Action>> {
     }
 }
 
-/// Resolve the active canonical GPUI keybinding string for a shortcut descriptor id.
-pub fn effective_shortcut_raw(id: &str, overrides: &BTreeMap<String, String>) -> String {
+/// Resolve the active canonical GPUI keybinding string for a shortcut descriptor id
+/// using explicit `(is_mac, is_web)` platform flags.
+pub fn effective_shortcut_raw_for(
+    id: &str,
+    overrides: &BTreeMap<String, String>,
+    is_mac: bool,
+    is_web: bool,
+) -> String {
     let Some(desc) = shortcut_descriptor(id) else {
         return String::new();
     };
@@ -486,7 +532,17 @@ pub fn effective_shortcut_raw(id: &str, overrides: &BTreeMap<String, String>) ->
     {
         return normalize_binding_str(custom);
     }
-    normalize_binding_str(desc.default_binding())
+    normalize_binding_str(desc.default_binding_for(is_mac, is_web))
+}
+
+/// Resolve the active canonical GPUI keybinding string for a shortcut descriptor id.
+pub fn effective_shortcut_raw(id: &str, overrides: &BTreeMap<String, String>) -> String {
+    effective_shortcut_raw_for(
+        id,
+        overrides,
+        shortcut_display_is_mac(),
+        shortcut_web_mode(),
+    )
 }
 
 /// Normalize a GPUI keybinding string (`"Cmd+Shift+F"` / `"shift-cmd-f"` -> `"cmd-shift-f"`).
@@ -585,15 +641,15 @@ pub fn keystroke_to_binding_str_for(
     Ok(parts.join("-"))
 }
 
-/// Format a canonical GPUI binding string for crisp human-readable display in keycaps & tooltips.
-pub fn format_keystroke_for_display(raw: &str) -> String {
+/// Format a canonical GPUI binding string for crisp human-readable display in keycaps & tooltips,
+/// selecting macOS glyph style (`⌘`/`⌥`/`⇧`/`⌃`/`↵`) when `is_mac == true`.
+pub fn format_keystroke_for_display_for(raw: &str, is_mac: bool) -> String {
     let norm = normalize_binding_str(raw);
     if norm.is_empty() {
         return String::new();
     }
     let parts: Vec<&str> = norm.split('-').collect();
-    #[cfg(target_os = "macos")]
-    {
+    if is_mac {
         let mut out = String::new();
         for p in parts {
             match p {
@@ -621,9 +677,7 @@ pub fn format_keystroke_for_display(raw: &str) -> String {
             }
         }
         out
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
+    } else {
         parts
             .into_iter()
             .map(|p| match p {
@@ -652,6 +706,11 @@ pub fn format_keystroke_for_display(raw: &str) -> String {
             .collect::<Vec<_>>()
             .join("+")
     }
+}
+
+/// Format a canonical GPUI binding string for crisp human-readable display in keycaps & tooltips.
+pub fn format_keystroke_for_display(raw: &str) -> String {
+    format_keystroke_for_display_for(raw, shortcut_display_is_mac())
 }
 
 /// Detect whether binding `candidate_binding` to `target_id` conflicts with any other active
@@ -702,6 +761,16 @@ pub(crate) fn merge_binding_layers<T>(
     out
 }
 
+/// Web 浏览器环境下的安全备选快捷键：避开浏览器保留键（`Cmd+,`、`Cmd+W`、`Cmd+Shift+T`）。
+pub const fn web_safe_alternate_binding(id: &str) -> Option<&'static str> {
+    match id.as_bytes() {
+        b"view.settings" => Some("alt-,"),
+        b"view.close_tab" => Some("alt-w"),
+        b"view.toggle_theme" => Some("alt-shift-t"),
+        _ => None,
+    }
+}
+
 /// Register all global ZQL workbench keyboard shortcuts using defaults.
 pub fn register_keybindings(cx: &mut App) {
     register_keybindings_with_overrides(&BTreeMap::new(), cx);
@@ -715,6 +784,16 @@ pub fn register_keybindings(cx: &mut App) {
 /// `PopupMenu` escape handlers dismiss open dropdowns first instead of closing the underlying
 /// settings/modal tab; all customizable `zql_shell::*` bindings remain *after* `preserved`.
 pub fn register_keybindings_with_overrides(overrides: &BTreeMap<String, String>, cx: &mut App) {
+    register_keybindings_for_platform(overrides, cfg!(target_family = "wasm") || shortcut_web_mode(), cx);
+}
+
+/// Same as [`register_keybindings_with_overrides`] with explicit Web-mode switch, registering
+/// browser-safe alternate bindings (`alt-,`, `alt-w`, `alt-shift-t`) when `is_web == true`.
+pub fn register_keybindings_for_platform(
+    overrides: &BTreeMap<String, String>,
+    is_web: bool,
+    cx: &mut App,
+) {
     let preserved: Vec<KeyBinding> = {
         let map = cx.key_bindings();
         let borrowed = map.borrow();
@@ -729,7 +808,8 @@ pub fn register_keybindings_with_overrides(overrides: &BTreeMap<String, String>,
     let mut shell_bindings: Vec<KeyBinding> =
         Vec::with_capacity(ALL_SHORTCUT_DESCRIPTORS.len() + 1);
     for desc in ALL_SHORTCUT_DESCRIPTORS {
-        let raw = effective_shortcut_raw(desc.id, overrides);
+        let is_mac = shortcut_display_is_mac();
+        let raw = effective_shortcut_raw_for(desc.id, overrides, is_mac, is_web);
         if raw.is_empty() {
             continue;
         }
@@ -751,12 +831,13 @@ pub fn register_keybindings_with_overrides(overrides: &BTreeMap<String, String>,
         )
         .ok()
         .or_else(|| {
-            if desc.default_binding().is_empty() {
+            let default_raw = desc.default_binding_for(is_mac, is_web);
+            if default_raw.is_empty() {
                 return None;
             }
             let fallback_action = action_for_shortcut_id(desc.id)?;
             KeyBinding::load(
-                desc.default_binding(),
+                default_raw,
                 fallback_action,
                 predicate,
                 use_key_equivalents,
@@ -775,8 +856,8 @@ pub fn register_keybindings_with_overrides(overrides: &BTreeMap<String, String>,
     }
 
     // Preserve secondary Windows/Linux `ctrl-y` redo convenience when `table.redo` is at default.
-    #[cfg(not(target_os = "macos"))]
-    if !overrides.contains_key("table.redo")
+    if !shortcut_display_is_mac()
+        && !overrides.contains_key("table.redo")
         && let Ok(pred) = KeyBindingContextPredicate::parse("EditableTable")
         && let Ok(b) = KeyBinding::load(
             "ctrl-y",
@@ -790,9 +871,135 @@ pub fn register_keybindings_with_overrides(overrides: &BTreeMap<String, String>,
         shell_bindings.push(b);
     }
 
+    // In Web mode, ensure browser-safe alternate shortcuts (`alt-,`, `alt-w`, `alt-shift-t`) are
+    // registered unless the user explicitly customized them, and on macOS browsers also keep
+    // `ctrl-*` compatibility alongside primary `cmd-*` bindings for non-browser-reserved actions.
+    if is_web {
+        let is_mac = shortcut_display_is_mac();
+        for desc in ALL_SHORTCUT_DESCRIPTORS {
+            if overrides.contains_key(desc.id) {
+                continue;
+            }
+            let primary_raw = effective_shortcut_raw(desc.id, overrides);
+            let extra_raw = if let Some(alt_raw) = web_safe_alternate_binding(desc.id) {
+                (normalize_binding_str(alt_raw) != primary_raw).then_some(alt_raw)
+            } else if is_mac && !desc.default_other.is_empty() {
+                (normalize_binding_str(desc.default_other) != primary_raw)
+                    .then_some(desc.default_other)
+            } else {
+                None
+            };
+            let Some(extra_raw) = extra_raw else {
+                continue;
+            };
+            let Some(action) = action_for_shortcut_id(desc.id) else {
+                continue;
+            };
+            let predicate = desc
+                .context
+                .and_then(|ctx| KeyBindingContextPredicate::parse(ctx).ok())
+                .map(Rc::new);
+            if let Ok(binding) = KeyBinding::load(extra_raw, action, predicate, false, None, cx) {
+                shell_bindings.push(binding);
+            }
+        }
+    }
+
     let ordered = merge_binding_layers(fallback_bindings, preserved, shell_bindings);
     cx.clear_key_bindings();
     if !ordered.is_empty() {
         cx.bind_keys(ordered);
+    }
+}
+
+#[cfg(test)]
+mod runtime_display_tests {
+    use super::*;
+
+    struct RestoreShortcutFlags {
+        prev_mac: bool,
+        prev_web: bool,
+    }
+
+    impl Drop for RestoreShortcutFlags {
+        fn drop(&mut self) {
+            set_shortcut_display_is_mac(self.prev_mac);
+            set_shortcut_web_mode(self.prev_web);
+        }
+    }
+
+    #[test]
+    fn runtime_shortcut_defaults_and_display_cover_all_four_platform_web_combinations() {
+        let _lock = test_mode_lock();
+        let _restore = RestoreShortcutFlags {
+            prev_mac: shortcut_display_is_mac(),
+            prev_web: shortcut_web_mode(),
+        };
+        let empty = BTreeMap::new();
+
+        // 1. Desktop macOS (is_mac = true, is_web = false)
+        set_shortcut_display_is_mac(true);
+        set_shortcut_web_mode(false);
+        assert!(shortcut_display_is_mac());
+        assert!(!shortcut_web_mode());
+        assert_eq!(effective_shortcut_raw("sql.execute", &empty), "cmd-enter");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("sql.execute", &empty)), "⌘↵");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("sql.format", &empty)), "⇧⌘F");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("sql.save", &empty)), "⌘S");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("view.command_palette", &empty)), "⌘K");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("view.object_search", &empty)), "⌘P");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("view.toggle_explorer", &empty)), "⌘B");
+        assert_eq!(effective_shortcut_raw("view.settings", &empty), "cmd-,");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("view.settings", &empty)), "⌘,");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("view.close_tab", &empty)), "⌘W");
+        assert_eq!(effective_shortcut_raw("view.toggle_theme", &empty), "");
+
+        // 2. Desktop non-macOS (is_mac = false, is_web = false)
+        set_shortcut_display_is_mac(false);
+        set_shortcut_web_mode(false);
+        assert!(!shortcut_display_is_mac());
+        assert_eq!(effective_shortcut_raw("sql.execute", &empty), "ctrl-enter");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("sql.execute", &empty)), "Ctrl+Enter");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("sql.format", &empty)), "Ctrl+Shift+F");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("sql.save", &empty)), "Ctrl+S");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("view.command_palette", &empty)), "Ctrl+K");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("view.settings", &empty)), "Ctrl+,");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("view.close_tab", &empty)), "Ctrl+W");
+        assert_eq!(effective_shortcut_raw("view.toggle_theme", &empty), "");
+
+        // 3. Web macOS (is_mac = true, is_web = true): non-reserved use macOS ⌘, browser-reserved use ⌥ Web-safe keys
+        set_shortcut_display_is_mac(true);
+        set_shortcut_web_mode(true);
+        assert!(shortcut_display_is_mac());
+        assert!(shortcut_web_mode());
+        assert_eq!(effective_shortcut_raw("sql.execute", &empty), "cmd-enter");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("sql.execute", &empty)), "⌘↵");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("sql.format", &empty)), "⇧⌘F");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("sql.save", &empty)), "⌘S");
+        assert_eq!(effective_shortcut_raw("view.settings", &empty), "alt-,");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("view.settings", &empty)), "⌥,");
+        assert_eq!(effective_shortcut_raw("view.close_tab", &empty), "alt-w");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("view.close_tab", &empty)), "⌥W");
+        assert_eq!(effective_shortcut_raw("view.toggle_theme", &empty), "alt-shift-t");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("view.toggle_theme", &empty)), "⌥⇧T");
+
+        // 4. Web non-macOS (is_mac = false, is_web = true): non-reserved use Ctrl, browser-reserved use Alt Web-safe keys
+        set_shortcut_display_is_mac(false);
+        set_shortcut_web_mode(true);
+        assert_eq!(effective_shortcut_raw("sql.execute", &empty), "ctrl-enter");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("sql.execute", &empty)), "Ctrl+Enter");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("sql.save", &empty)), "Ctrl+S");
+        assert_eq!(effective_shortcut_raw("view.settings", &empty), "alt-,");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("view.settings", &empty)), "Alt+,");
+        assert_eq!(effective_shortcut_raw("view.close_tab", &empty), "alt-w");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("view.close_tab", &empty)), "Alt+W");
+        assert_eq!(effective_shortcut_raw("view.toggle_theme", &empty), "alt-shift-t");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("view.toggle_theme", &empty)), "Alt+Shift+T");
+
+        // User overrides always take precedence over Web-safe defaults
+        let mut custom = BTreeMap::new();
+        custom.insert("view.settings".into(), "ctrl-shift-,".into());
+        assert_eq!(effective_shortcut_raw("view.settings", &custom), "ctrl-shift-,");
+        assert_eq!(format_keystroke_for_display(&effective_shortcut_raw("view.settings", &custom)), "Ctrl+Shift+,");
     }
 }

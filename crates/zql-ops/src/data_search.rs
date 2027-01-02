@@ -1,7 +1,6 @@
 use crate::diff::is_binary_or_lob;
 use crate::i18n::diff_transfer as i18n;
 use crate::i18n::diff_transfer::DiffTransferMsg;
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 pub use tokio_util::sync::CancellationToken;
@@ -17,46 +16,7 @@ pub const HARD_MAX_SEARCH_TABLES: usize = 500;
 pub const HARD_MAX_SEARCH_ROWS_PER_TABLE: usize = 1_000;
 pub const HARD_MAX_SEARCH_TIME_BUDGET_SECS: u64 = 300;
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct DataSearchRequest {
-    pub connection_id: i64,
-    pub schema_name: Option<String>,
-    pub keyword: String,
-    pub max_tables: Option<usize>,
-    #[serde(alias = "rowsPerTable")]
-    pub max_rows_per_table: Option<usize>,
-    #[serde(alias = "budgetSeconds")]
-    pub time_budget_secs: Option<u64>,
-    pub production_confirmation: Option<String>,
-    pub actor: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct DataSearchTableHit {
-    pub table_name: String,
-    pub matched_columns: Vec<String>,
-    pub sample_rows: Vec<Vec<CellValue>>,
-    pub columns: Vec<String>,
-    pub truncated_rows: bool,
-    /// Ready-to-run SELECT statement users can open directly in SQL Workbench.
-    pub drill_down_sql: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct DataSearchResponse {
-    pub keyword: String,
-    pub scanned_tables: usize,
-    pub total_tables: usize,
-    /// `false` whenever any of the 3 hard limits (table cap, row sample cap, time budget) was reached.
-    pub complete: bool,
-    pub stop_reason: Option<String>,
-    pub warnings: Vec<String>,
-    pub hits: Vec<DataSearchTableHit>,
-    pub elapsed_ms: u64,
-}
+pub use zql_core::dto::ops::{DataSearchRequest, DataSearchResponse, DataSearchTableHit};
 
 /// Full-schema value search across base tables (skipping views and binary/LOB columns),
 /// sharing `SqlResultPushdown` text/LIKE semantics and strictly reporting incomplete scans.

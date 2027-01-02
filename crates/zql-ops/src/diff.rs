@@ -1,7 +1,6 @@
 use crate::i18n::diff_transfer as i18n;
 use crate::i18n::diff_transfer::{DiffSide, DiffTransferMsg};
 use futures::stream::{self, StreamExt};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,65 +17,12 @@ use zql_store::{NewAuditEvent, Store};
 pub const DATA_DIFF_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 pub const DATA_DIFF_MAX_CELL_CHARS: usize = 262_144;
 pub const DATA_DIFF_MAX_CONCURRENT: usize = 2;
-pub const DATA_DIFF_MAX_DIFFERENCES: usize = 2_000;
 
-// ── Schema Diff ──────────────────────────────────────────────────────────────
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct SchemaDiffRequest {
-    pub source_connection_id: i64,
-    pub source_schema: Option<String>,
-    pub target_connection_id: i64,
-    pub target_schema: Option<String>,
-    pub actor: Option<String>,
-}
-
-/// Optional extensions for schema diff without breaking existing `SchemaDiffRequest` struct literals.
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct SchemaDiffOptions {
-    /// Emit `DROP TABLE` statements for tables only present in target (defaults to `false` for safety).
-    #[serde(default)]
-    pub include_drops: bool,
-    /// Optional case-insensitive subset of table names to compare.
-    #[serde(default)]
-    pub tables: Option<Vec<String>>,
-}
-
-/// Combined JSON-friendly request carrying both `SchemaDiffRequest` and `SchemaDiffOptions`.
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct SchemaDiffCompareRequest {
-    #[serde(flatten)]
-    pub base: SchemaDiffRequest,
-    #[serde(flatten)]
-    pub options: SchemaDiffOptions,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct TableDiffItem {
-    pub table_name: String,
-    /// `ADDED` (only in source), `REMOVED` (only in target), `MODIFIED`, `IDENTICAL`
-    pub status: String,
-    pub column_diffs: Vec<String>,
-    pub index_diffs: Vec<String>,
-    pub ddl_statements: Vec<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct SchemaDiffResponse {
-    pub added_tables: usize,
-    pub removed_tables: usize,
-    pub modified_tables: usize,
-    pub identical_tables: usize,
-    pub items: Vec<TableDiffItem>,
-    pub migration_script: String,
-    #[serde(default)]
-    pub warnings: Vec<String>,
-}
+pub use zql_core::dto::ops::{
+    DATA_DIFF_MAX_DIFFERENCES, DataDiffRequest, DataDiffResponse, DataDiffRowChange,
+    SchemaDiffCompareRequest, SchemaDiffOptions, SchemaDiffRequest, SchemaDiffResponse,
+    TableDiffItem,
+};
 
 pub struct SchemaDiffService {
     store: Arc<Store>,
@@ -597,49 +543,6 @@ fn detail_to_design(
 }
 
 // ── Data Diff (PK-Hash Row-by-Row Comparison) ────────────────────────────────
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct DataDiffRequest {
-    pub source_connection_id: i64,
-    pub source_schema: Option<String>,
-    pub source_table: String,
-    pub target_connection_id: i64,
-    pub target_schema: Option<String>,
-    pub target_table: String,
-    #[serde(default)]
-    #[serde(alias = "includeDeletes")]
-    pub include_delete: bool, // default false!
-    pub max_rows: Option<usize>,
-    pub actor: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct DataDiffRowChange {
-    pub key: Vec<(String, CellValue)>,
-    pub kind: String, // SOURCE_ONLY | TARGET_ONLY | MODIFIED
-    pub source_values: Option<HashMap<String, CellValue>>,
-    pub target_values: Option<HashMap<String, CellValue>>,
-    pub changed_columns: Vec<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct DataDiffResponse {
-    pub key_columns: Vec<String>,
-    pub compared_columns: Vec<String>,
-    pub skipped_columns: Vec<String>,
-    pub warnings: Vec<String>,
-    pub source_only_count: usize,
-    pub target_only_count: usize,
-    pub modified_count: usize,
-    pub identical_count: usize,
-    pub changes: Vec<DataDiffRowChange>,
-    pub sync_script: String,
-    #[serde(default)]
-    pub truncated: bool,
-}
 
 pub struct DataDiffService {
     store: Arc<Store>,

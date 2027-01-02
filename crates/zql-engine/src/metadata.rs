@@ -4,7 +4,6 @@ use crate::pool::PoolRegistry;
 use crate::schema_objects::SchemaObjectSummary;
 use futures::stream::{self, StreamExt};
 use moka::future::Cache;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,127 +31,10 @@ fn clean_schema_param(schema: Option<&str>) -> Option<&str> {
     schema.map(str::trim).filter(|s| !s.is_empty())
 }
 
-/// Complete `moka`-cached metadata snapshot for a single `(connection_id, schema)`:
-/// exposes zero-copy `Arc` slices shared across Resource Explorer, SQL autocomplete/diagnostics,
-/// and `⌘P` object search without duplicating `VIEW`/`MATERIALIZED_VIEW` queries.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompleteSchemaCatalog {
-    pub schema_name: Option<String>,
-    /// All tables/views (and materialized views where natively returned) from `objects_cache`.
-    pub objects: Arc<Vec<RawObjectSummary>>,
-    /// All supported non-table schema objects (`VIEW`, `MATERIALIZED_VIEW`, `SEQUENCE`,
-    /// `TRIGGER`, `PROCEDURE`, `FUNCTION`) from `schema_objects_cache`.
-    pub schema_objects: Arc<Vec<SchemaObjectSummary>>,
-}
-
-impl CompleteSchemaCatalog {
-    /// Iterate over base `TABLE` entries in [`Self::objects`].
-    pub fn tables(&self) -> impl Iterator<Item = &RawObjectSummary> {
-        self.objects
-            .iter()
-            .filter(|o| o.object_type.eq_ignore_ascii_case("TABLE"))
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.objects.is_empty() && self.schema_objects.is_empty()
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectPage {
-    pub schema_name: Option<String>,
-    pub items: Vec<RawObjectSummary>,
-    pub total: usize,
-    pub page: usize,
-    pub page_size: usize,
-    pub has_more: bool,
-    pub loaded_keyword: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectSearchHit {
-    pub kind: String,
-    pub schema_name: Option<String>,
-    pub name: String,
-    pub remarks: Option<String>,
-}
-
-/// Paginated object search result carrying exact `limit + 1` truncation detection (R-17).
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectSearchResult {
-    pub items: Vec<ObjectSearchHit>,
-    pub truncated: bool,
-    pub total_matched: usize,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct CompletionCatalog {
-    pub schema_name: String,
-    pub names: Vec<String>,
-    pub has_more: bool,
-    pub loaded_keyword: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct MySqlTableProperties {
-    pub engine: Option<String>,
-    pub charset: Option<String>,
-    pub collation: Option<String>,
-    pub auto_increment: Option<i64>,
-    pub table_comment: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct OracleTablePartition {
-    pub partition_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub partition_position: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tablespace_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub high_value: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub num_rows: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compression: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct OracleTableStorage {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<String>,
-    #[serde(default)]
-    pub table_name: String,
-    pub tablespace_name: Option<String>,
-    pub partitioned: bool,
-    #[serde(default)]
-    pub temporary: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compression: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pct_free: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_extent: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_extent: Option<i64>,
-    pub num_rows: Option<i64>,
-    pub blocks: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub partitioning_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subpartitioning_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub partition_count: Option<i64>,
-    #[serde(default)]
-    pub partitions: Vec<OracleTablePartition>,
-}
+pub use zql_core::dto::engine::{
+    CompleteSchemaCatalog, CompletionCatalog, MySqlTableProperties, ObjectPage, ObjectSearchHit,
+    ObjectSearchResult, OracleTablePartition, OracleTableStorage,
+};
 
 pub(crate) const OBJECTS_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const SCHEMA_OBJECTS_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;

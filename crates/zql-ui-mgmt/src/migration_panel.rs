@@ -9,10 +9,7 @@ use crate::i18n::migration::{
     format_verified_at, format_verified_diff_tables, format_verified_matched_tables,
     format_verify_completed,
 };
-use crate::runtime::{
-    ensure_production_confirmation, request_confirmation, run_on_tokio, run_on_tokio_result,
-    update_weak,
-};
+use crate::runtime::{ensure_production_confirmation, request_confirmation, update_weak};
 use crate::select_item::PlainSelectItem;
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
@@ -35,14 +32,14 @@ use gpui_kit::{
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use zql_core::i18n::Locale;
-use zql_core::{ConnectionProfile, Environment};
-use zql_ops::{
-    AppServices, DirectMigrationRequest, ExportArtifactRequest, IdentifierCasePolicy,
-    ImportArtifactRequest, MigrationAssessRequest, MigrationAssessment, MigrationConflictMode,
-    MigrationOptions, MigrationVerificationReport, VerificationLevel,
+use zql_client::{FilePickOptions, FileSource, SaveOutcome, WorkbenchClient};
+use zql_core::dto::{
+    DirectMigrationRequest, ExportArtifactRequest, IdentifierCasePolicy, ImportArtifactRequest,
+    MigrationArtifactRecord, MigrationAssessRequest, MigrationAssessment, MigrationItemRecord,
+    MigrationJobRecord, MigrationOptions, MigrationVerificationReport, VerificationLevel,
 };
-use zql_store::{MigrationArtifactRecord, MigrationItemRecord, MigrationJobRecord};
+use zql_core::i18n::Locale;
+use zql_core::{ConnectionProfile, Environment, MigrationConflictMode};
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, ConnectionSelectCallback, ConnectionSelectOptions, FONT_MD,
     FONT_SM, FONT_XS, ICON_SM, ICON_XS, MGMT_CONTENT_MAX_W, NotificationKind, PanelEmpty,
@@ -253,10 +250,12 @@ pub fn parse_column_type_overrides(raw: &str) -> BTreeMap<String, String> {
 /// Execution monitor with checkpoint `retry_failed` & cancel, and `L1`/`L2`/`L3_FULL_HASH`
 /// verification + Markdown report export.
 pub struct MigrationPanelView {
-    services: Arc<AppServices>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     sub_tab: MigrationSubTab,
     wizard_step: usize,
+    dialect_count: usize,
+    reload_revision: u64,
     mode: MigrationWizardMode,
     mode_select: Entity<SelectState<SearchableVec<PlainSelectItem<MigrationWizardMode>>>>,
 
@@ -331,7 +330,7 @@ async fn confirm_migration(
 
 impl MigrationPanelView {
     pub fn new(
-        services: Arc<AppServices>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -501,10 +500,12 @@ impl MigrationPanelView {
             },
         );
         let mut view = Self {
-            services,
+            client,
             app_state,
             sub_tab: MigrationSubTab::Wizard,
             wizard_step: 0,
+            dialect_count: zql_core::DbType::ALL.len(),
+            reload_revision: 0,
             mode: MigrationWizardMode::DirectOnline,
             mode_select,
             source_conn_id: active,
@@ -567,36 +568,216 @@ impl MigrationPanelView {
                 verify_level_sub,
             ],
         };
-        view.reload_records(cx);
+        view.reload_records(window, cx);
         view
     }
 
-    pub fn reload_records(&mut self, cx: &mut Context<Self>) {
-        self.jobs = self
-            .services
-            .ops
-            .migration
-            .list_jobs(50)
-            .unwrap_or_default();
-        self.artifacts = self
-            .services
-            .ops
-            .migration
-            .list_artifacts(50)
-            .unwrap_or_default();
-        if self.selected_artifact_id.is_none() {
-            self.selected_artifact_id = self.artifacts.first().map(|a| a.id);
-        }
-        self.artifact_select_dirty = true;
-        if let Some(jid) = self.selected_job_id {
-            self.selected_job_items = self
-                .services
-                .ops
-                .migration
-                .list_job_items(jid)
+    pub fn reload_records(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_revision = self.reload_revision.wrapping_add(1);
+        let rev = self.reload_revision;
+        let selected_jid = self.selected_job_id;
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let dialects = client.ops().migration_dialects().await.ok();
+            let jobs = client
+                .ops()
+                .list_migration_jobs(50)
+                .await
                 .unwrap_or_default();
+            let artifacts = client
+                .ops()
+                .list_migration_artifacts(50)
+                .await
+                .unwrap_or_default();
+            let items = match selected_jid {
+                Some(jid) => client
+                    .ops()
+                    .list_migration_items(jid)
+                    .await
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            update_weak(&weak, cx, |this, _, cx| {
+                if this.reload_revision != rev {
+                    return;
+                }
+                if let Some(d) = dialects
+                    && !d.is_empty()
+                {
+                    this.dialect_count = d.len();
+                }
+                this.jobs = jobs;
+                this.artifacts = artifacts;
+                if this.selected_artifact_id.is_none()
+                    || this
+                        .selected_artifact_id
+                        .is_some_and(|id| !this.artifacts.iter().any(|a| a.id == id))
+                {
+                    this.selected_artifact_id = this.artifacts.first().map(|a| a.id);
+                }
+                this.artifact_select_dirty = true;
+                if this.selected_job_id == selected_jid {
+                    this.selected_job_items = items;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn upload_artifact(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
         }
+        let locale = self.app_state.read(cx).locale();
+        let platform = self.app_state.read(cx).platform().clone();
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+        self.busy = true;
+        self.status_msg = None;
         cx.notify();
+        cx.spawn_in(window, async move |_, cx| {
+            let picked = platform
+                .pick_file(
+                    FilePickOptions::new(MigrationMsg::PromptUploadArtifact.get(locale))
+                        .with_extensions(["zqlpkg"]),
+                )
+                .await;
+            let res = match picked {
+                Ok(Some(file)) => Some(
+                    client
+                        .ops()
+                        .upload_migration_artifact(FileSource::from(file))
+                        .await,
+                ),
+                Ok(None) => None,
+                Err(err) => Some(Err(err)),
+            };
+            update_weak(&weak, cx, |this, window, cx| {
+                let cur_locale = this.app_state.read(cx).locale();
+                this.busy = false;
+                match res {
+                    Some(Ok(art)) => {
+                        this.selected_artifact_id = Some(art.id);
+                        this.status_msg = Some((
+                            true,
+                            format!(
+                                "{}: #{} {}",
+                                MigrationMsg::StatusArtifactUploaded.get(cur_locale),
+                                art.id,
+                                art.name
+                            ),
+                        ));
+                        this.reload_records(window, cx);
+                    }
+                    Some(Err(err)) => this.status_msg = Some((false, err.message)),
+                    None => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn download_artifact(&mut self, artifact_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        cx.notify();
+        let client = self.client.clone();
+        let platform = self.app_state.read(cx).platform().clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = match client.ops().download_migration_artifact(artifact_id).await {
+                Ok(file) => {
+                    platform
+                        .save_bytes(&file.file_name, &file.content_type, file.bytes)
+                        .await
+                }
+                Err(err) => Err(err),
+            };
+            update_weak(&weak, cx, |this, _, cx| {
+                let cur_locale = this.app_state.read(cx).locale();
+                this.busy = false;
+                match res {
+                    Ok(SaveOutcome::SavedToPath(p)) => {
+                        this.app_state
+                            .update(cx, |s, cx| s.remember_export_dir(&p, cx));
+                        this.status_msg = Some((
+                            true,
+                            format!(
+                                "{}: {}",
+                                MigrationMsg::StatusArtifactDownloaded.get(cur_locale),
+                                p.display()
+                            ),
+                        ));
+                    }
+                    Ok(SaveOutcome::TriggeredBrowserDownload { file_name }) => {
+                        this.status_msg = Some((
+                            true,
+                            format!(
+                                "{}: {}",
+                                MigrationMsg::StatusArtifactDownloaded.get(cur_locale),
+                                file_name
+                            ),
+                        ));
+                    }
+                    Ok(SaveOutcome::Cancelled) => {}
+                    Err(err) => this.status_msg = Some((false, err.message)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn delete_artifact(&mut self, artifact_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let locale = self.app_state.read(cx).locale();
+        let app_state = self.app_state.clone();
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let confirmed = request_confirmation(
+                app_state,
+                ConfirmationPrompt::NoticeConfirm {
+                    title: MigrationMsg::ConfirmDeleteArtifactTitle.get(locale).into(),
+                    description: MigrationMsg::ConfirmDeleteArtifactDesc.get(locale).into(),
+                    confirm_label: MigrationMsg::BtnDeleteArtifact.get(locale).into(),
+                    danger: true,
+                },
+                cx,
+            )
+            .await;
+            if confirmed.is_none() {
+                return;
+            }
+            let res = client.ops().delete_migration_artifact(artifact_id).await;
+            update_weak(&weak, cx, |this, window, cx| {
+                let cur_locale = this.app_state.read(cx).locale();
+                match res {
+                    Ok(()) => {
+                        if this.selected_artifact_id == Some(artifact_id) {
+                            this.selected_artifact_id = None;
+                        }
+                        this.status_msg = Some((
+                            true,
+                            MigrationMsg::StatusArtifactDeleted.get(cur_locale).into(),
+                        ));
+                        this.reload_records(window, cx);
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn sync_artifact_select(
@@ -759,11 +940,10 @@ impl MigrationPanelView {
         self.status_msg = None;
         cx.notify();
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res =
-                run_on_tokio_result(async move { services.ops.migration.assess(&req).await }).await;
+            let res = client.ops().assess_migration(req).await;
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
                 let locale = this.app_state.read(cx).locale();
@@ -834,7 +1014,7 @@ impl MigrationPanelView {
         self.status_msg = None;
         cx.notify();
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let weak = cx.entity().downgrade();
 
@@ -888,44 +1068,37 @@ impl MigrationPanelView {
             options.production_confirmation = dst;
             options.source_production_confirmation = src;
 
-            let res = run_on_tokio_result(async move {
-                match mode {
-                    MigrationWizardMode::DirectOnline => {
-                        let s = src_cid.ok_or_else(|| {
-                            zql_core::ZqlError::bad_request(
-                                MigrationMsg::ErrSelectSourceConn.get(locale),
-                            )
-                        })?;
-                        let t = dst_cid.ok_or_else(|| {
-                            zql_core::ZqlError::bad_request(
-                                MigrationMsg::ErrSelectTargetConn.get(locale),
-                            )
-                        })?;
-                        services
-                            .ops
-                            .migration
-                            .start_direct_migration(DirectMigrationRequest {
-                                source_connection_id: s,
-                                source_schema: src_sc,
-                                target_connection_id: t,
-                                target_schema: dst_sc,
-                                tables,
-                                conflict_mode,
-                                options,
-                                actor: "desktop".into(),
-                            })
-                            .await
+            let res = match mode {
+                MigrationWizardMode::DirectOnline => {
+                    match (src_cid, dst_cid) {
+                        (Some(s), Some(t)) => {
+                            client
+                                .ops()
+                                .start_direct_migration(DirectMigrationRequest {
+                                    source_connection_id: s,
+                                    source_schema: src_sc,
+                                    target_connection_id: t,
+                                    target_schema: dst_sc,
+                                    tables,
+                                    conflict_mode,
+                                    options,
+                                    actor: String::new(),
+                                })
+                                .await
+                        }
+                        (None, _) => Err(zql_core::ZqlError::bad_request(
+                            MigrationMsg::ErrSelectSourceConn.get(locale),
+                        )),
+                        (_, None) => Err(zql_core::ZqlError::bad_request(
+                            MigrationMsg::ErrSelectTargetConn.get(locale),
+                        )),
                     }
-                    MigrationWizardMode::ExportArtifact => {
-                        let s = src_cid.ok_or_else(|| {
-                            zql_core::ZqlError::bad_request(
-                                MigrationMsg::ErrSelectSourceConn.get(locale),
-                            )
-                        })?;
-                        services
-                            .ops
-                            .migration
-                            .export_to_artifact(ExportArtifactRequest {
+                }
+                MigrationWizardMode::ExportArtifact => match src_cid {
+                    Some(s) => {
+                        client
+                            .ops()
+                            .start_export_artifact(ExportArtifactRequest {
                                 source_connection_id: s,
                                 source_schema: src_sc,
                                 tables,
@@ -933,40 +1106,39 @@ impl MigrationPanelView {
                                 storage_profile_id: None,
                                 remote_path: None,
                                 options,
-                                actor: "desktop".into(),
+                                actor: String::new(),
                             })
                             .await
                     }
-                    MigrationWizardMode::ImportArtifact => {
-                        let a = art_id.ok_or_else(|| {
-                            zql_core::ZqlError::bad_request(
-                                MigrationMsg::ErrSelectArtifact.get(locale),
-                            )
-                        })?;
-                        let t = dst_cid.ok_or_else(|| {
-                            zql_core::ZqlError::bad_request(
-                                MigrationMsg::ErrSelectTargetConn.get(locale),
-                            )
-                        })?;
-                        services
-                            .ops
-                            .migration
-                            .import_from_artifact(ImportArtifactRequest {
+                    None => Err(zql_core::ZqlError::bad_request(
+                        MigrationMsg::ErrSelectSourceConn.get(locale),
+                    )),
+                },
+                MigrationWizardMode::ImportArtifact => match (art_id, dst_cid) {
+                    (Some(a), Some(t)) => {
+                        client
+                            .ops()
+                            .start_import_artifact(ImportArtifactRequest {
                                 artifact_id: a,
                                 target_connection_id: t,
                                 target_schema: dst_sc,
                                 tables,
                                 conflict_mode,
                                 options,
-                                actor: "desktop".into(),
+                                actor: String::new(),
                             })
                             .await
                     }
-                }
-            })
-            .await;
+                    (None, _) => Err(zql_core::ZqlError::bad_request(
+                        MigrationMsg::ErrSelectArtifact.get(locale),
+                    )),
+                    (_, None) => Err(zql_core::ZqlError::bad_request(
+                        MigrationMsg::ErrSelectTargetConn.get(locale),
+                    )),
+                },
+            };
 
-            update_weak(&weak, cx, |this, _, cx| {
+            update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
                 let locale = this.app_state.read(cx).locale();
                 match res {
@@ -987,7 +1159,7 @@ impl MigrationPanelView {
                             ),
                         ));
                         this.sub_tab = MigrationSubTab::Jobs;
-                        this.reload_records(cx);
+                        this.reload_records(window, cx);
                     }
                     Err(err) => this.status_msg = Some((false, err.message)),
                 }
@@ -998,18 +1170,17 @@ impl MigrationPanelView {
     }
 
     fn cancel_job(&mut self, job_id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res =
-                run_on_tokio(async move { services.ops.migration.cancel_job(job_id).await }).await;
-            update_weak(&weak, cx, |this, _, cx| {
+            let res = client.ops().cancel_migration_job(job_id).await;
+            update_weak(&weak, cx, |this, window, cx| {
                 let locale = this.app_state.read(cx).locale();
                 match res {
                     Ok(cancelled) => {
                         this.status_msg =
                             Some((cancelled, format_job_cancelled(job_id, cancelled, locale)));
-                        this.reload_records(cx);
+                        this.reload_records(window, cx);
                     }
                     Err(err) => this.status_msg = Some((false, err.message)),
                 }
@@ -1036,7 +1207,7 @@ impl MigrationPanelView {
             .and_then(|id| state.read(cx).connection_by_id(id).cloned());
         self.busy = true;
         cx.notify();
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let Ok((src, dst)) = confirm_migration(state, source, target, locale, cx).await else {
@@ -1046,15 +1217,8 @@ impl MigrationPanelView {
                 });
                 return;
             };
-            let res = run_on_tokio_result(async move {
-                services
-                    .ops
-                    .migration
-                    .retry_with_confirmations(job_id, "desktop", src, dst)
-                    .await
-            })
-            .await;
-            update_weak(&weak, cx, |this, _, cx| {
+            let res = client.ops().retry_migration_job(job_id, src, dst).await;
+            update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
                 let locale = this.app_state.read(cx).locale();
                 match res {
@@ -1063,7 +1227,7 @@ impl MigrationPanelView {
                             s.job.failed_items == 0,
                             format_retry_completed(s.job.id, &s.job.status, locale),
                         ));
-                        this.reload_records(cx);
+                        this.reload_records(window, cx);
                     }
                     Err(err) => this.status_msg = Some((false, err.message)),
                 }
@@ -1085,19 +1249,20 @@ impl MigrationPanelView {
         }
         self.busy = true;
         cx.notify();
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                let rep = services.ops.migration.verify_job(job_id, level).await?;
-                let md = services
-                    .ops
-                    .migration
-                    .generate_markdown_report(job_id)
-                    .unwrap_or_default();
-                Ok::<_, zql_core::ZqlError>((rep, md))
-            })
-            .await;
+            let res = match client.ops().verify_migration_job(job_id, level).await {
+                Ok(rep) => {
+                    let md = client
+                        .ops()
+                        .migration_report_markdown(job_id)
+                        .await
+                        .unwrap_or_default();
+                    Ok((rep, md))
+                }
+                Err(err) => Err(err),
+            };
             update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
                 let locale = this.app_state.read(cx).locale();
@@ -1817,7 +1982,7 @@ impl MigrationPanelView {
             let st = self.app_state.read(cx);
             (st.connections.clone(), st.favorite_connection_ids.clone())
         };
-        let dialect_count = self.services.ops.migration.supported_dialects().len();
+        let dialect_count = self.dialect_count;
 
         let step_body = match self.wizard_step {
             0 => self.render_wizard_step_0(&connections, &favorites, locale, tokens, cx),
@@ -1938,7 +2103,9 @@ impl MigrationPanelView {
                                 .small()
                                 .icon(IconName::RefreshCw)
                                 .label(MigrationMsg::BtnRefresh.get(locale))
-                                .on_click(cx.listener(|this, _, _, cx| this.reload_records(cx)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reload_records(window, cx);
+                                }))
                                 .into_any_element(),
                         ),
                         section_card(tokens).child(if jobs.is_empty() {
@@ -2084,9 +2251,9 @@ impl MigrationPanelView {
                                                     .small()
                                                     .label(MigrationMsg::BtnTableDetails.get(locale))
                                                     .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
+                                                        move |this, _, window, cx| {
                                                             this.selected_job_id = Some(jid);
-                                                            this.reload_records(cx);
+                                                            this.reload_records(window, cx);
                                                         },
                                                     )),
                                             )
@@ -2316,48 +2483,28 @@ impl MigrationPanelView {
                                             .label(MigrationMsg::BtnDownloadMd.get(locale))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 let data = md_save.clone();
-                                                let default_dir =
-                                                    this.app_state.read(cx).default_export_dir();
                                                 let suggested = this
                                                     .selected_job_id
                                                     .map(|id| format!("migration-report-{id}.md"))
                                                     .unwrap_or_else(|| {
                                                         "migration-report.md".to_string()
                                                     });
-                                                let rx = cx.prompt_for_new_path(
-                                                    &default_dir,
-                                                    Some(&suggested),
-                                                );
+                                                let platform =
+                                                    this.app_state.read(cx).platform().clone();
                                                 let weak = cx.entity().downgrade();
                                                 cx.spawn_in(window, async move |_, cx| {
-                                                    let Ok(Ok(Some(path))) = rx.await else {
-                                                        return;
-                                                    };
-                                                    let res = run_on_tokio_result(async move {
-                                                        if let Some(parent) = path.parent() {
-                                                            tokio::fs::create_dir_all(parent)
-                                                                .await
-                                                                .map_err(|e| {
-                                                                    zql_core::ZqlError::internal(
-                                                                        e.to_string(),
-                                                                    )
-                                                                })?;
-                                                        }
-                                                        tokio::fs::write(&path, data)
-                                                            .await
-                                                            .map_err(|e| {
-                                                                zql_core::ZqlError::internal(
-                                                                    e.to_string(),
-                                                                )
-                                                            })?;
-                                                        Ok(path)
-                                                    })
-                                                    .await;
+                                                    let res = platform
+                                                        .save_bytes(
+                                                            &suggested,
+                                                            "text/markdown; charset=utf-8",
+                                                            data.into_bytes(),
+                                                        )
+                                                        .await;
                                                     update_weak(&weak, cx, |this, _, cx| {
                                                         let locale =
                                                             this.app_state.read(cx).locale();
                                                         match res {
-                                                            Ok(p) => {
+                                                            Ok(SaveOutcome::SavedToPath(p)) => {
                                                                 let ps = p.display().to_string();
                                                                 let msg = format_report_saved(
                                                                     &ps, locale,
@@ -2380,6 +2527,26 @@ impl MigrationPanelView {
                                                                     },
                                                                 );
                                                             }
+                                                            Ok(SaveOutcome::TriggeredBrowserDownload { file_name }) => {
+                                                                let msg = format_report_saved(
+                                                                    &file_name, locale,
+                                                                );
+                                                                this.status_msg =
+                                                                    Some((true, msg.clone()));
+                                                                this.app_state.update(
+                                                                    cx,
+                                                                    |s, cx| {
+                                                                        s.push_notification(
+                                                                            NotificationKind::Success,
+                                                                            MigrationMsg::ReportNotifTitle.get(locale),
+                                                                            msg,
+                                                                            None,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }
+                                                            Ok(SaveOutcome::Cancelled) => {}
                                                             Err(err) => {
                                                                 this.status_msg = Some((
                                                                     false,
@@ -2426,12 +2593,31 @@ impl MigrationPanelView {
                 format_artifacts_section_title(arts.len(), locale),
                 None,
                 Some(
-                    Button::new("mig-refresh-arts")
-                        .secondary()
-                        .small()
-                        .icon(IconName::RefreshCw)
-                        .label(MigrationMsg::BtnRefresh.get(locale))
-                        .on_click(cx.listener(|this, _, _, cx| this.reload_records(cx)))
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_SM))
+                        .child(
+                            Button::new("mig-upload-art")
+                                .primary()
+                                .small()
+                                .icon(IconName::Upload)
+                                .label(MigrationMsg::BtnUploadArtifact.get(locale))
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.upload_artifact(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("mig-refresh-arts")
+                                .secondary()
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .label(MigrationMsg::BtnRefresh.get(locale))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reload_records(window, cx);
+                                })),
+                        )
                         .into_any_element(),
                 ),
                 section_card(tokens).child(if arts.is_empty() {
@@ -2495,33 +2681,90 @@ impl MigrationPanelView {
                                                 ),
                                         )
                                         .child(
-                                            Button::new(("mig-use-art", aid as usize))
-                                                .secondary()
-                                                .small()
-                                                .label(MigrationMsg::BtnUseForImport.get(locale))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.selected_artifact_id = Some(aid);
-                                                        this.artifact_select.update(cx, |s, cx| {
-                                                            s.set_selected_value(&aid, window, cx);
-                                                        });
-                                                        let _ = apply_wizard_mode_transition(
-                                                            &mut this.mode,
-                                                            MigrationWizardMode::ImportArtifact,
-                                                            &mut this.assessment,
-                                                        );
-                                                        this.mode_select.update(cx, |s, cx| {
-                                                            s.set_selected_value(
-                                                        &MigrationWizardMode::ImportArtifact,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                        });
-                                                        this.wizard_step = 0;
-                                                        this.sub_tab = MigrationSubTab::Wizard;
-                                                        cx.notify();
-                                                    },
-                                                )),
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(SPACE_XS))
+                                                .flex_shrink_0()
+                                                .child(
+                                                    Button::new(("mig-use-art", aid as usize))
+                                                        .secondary()
+                                                        .small()
+                                                        .label(
+                                                            MigrationMsg::BtnUseForImport
+                                                                .get(locale),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.selected_artifact_id =
+                                                                    Some(aid);
+                                                                this.artifact_select.update(
+                                                                    cx,
+                                                                    |s, cx| {
+                                                                        s.set_selected_value(
+                                                                            &aid, window, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                                let _ =
+                                                                    apply_wizard_mode_transition(
+                                                                        &mut this.mode,
+                                                                        MigrationWizardMode::ImportArtifact,
+                                                                        &mut this.assessment,
+                                                                    );
+                                                                this.mode_select.update(
+                                                                    cx,
+                                                                    |s, cx| {
+                                                                        s.set_selected_value(
+                                                                            &MigrationWizardMode::ImportArtifact,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                                this.wizard_step = 0;
+                                                                this.sub_tab =
+                                                                    MigrationSubTab::Wizard;
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new(("mig-dl-art", aid as usize))
+                                                        .ghost()
+                                                        .small()
+                                                        .icon(IconName::Download)
+                                                        .label(
+                                                            MigrationMsg::BtnDownloadArtifact
+                                                                .get(locale),
+                                                        )
+                                                        .disabled(self.busy)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.download_artifact(
+                                                                    aid, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new(("mig-del-art", aid as usize))
+                                                        .ghost()
+                                                        .small()
+                                                        .icon(IconName::Trash)
+                                                        .label(
+                                                            MigrationMsg::BtnDeleteArtifact
+                                                                .get(locale),
+                                                        )
+                                                        .disabled(self.busy)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.delete_artifact(
+                                                                    aid, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
                                         )
                                 }))
                                 .into_any_element()

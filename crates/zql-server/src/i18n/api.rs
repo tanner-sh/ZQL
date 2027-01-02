@@ -839,6 +839,68 @@ zql_core::define_messages! {
             "請選擇一筆包含 keyToken 的衝突紀錄。",
             "Please select a conflict record with a keyToken."
         ),
+
+        // ── `api/workbench.rs` & extended workbench REST endpoints ───────────
+        DriverInstallTargetRequired => (
+            "请指定要安装的数据库类型（dbType）或组件（component: \"jre\"）。",
+            "請指定要安裝的資料庫類型（dbType）或元件（component: \"jre\"）。",
+            "Please specify a database type (dbType) or component (component: \"jre\") to install."
+        ),
+        DriverInstallUnsupportedComponent => (
+            "不支持的驱动安装组件类型（仅支持 jdbc 或 jre）。",
+            "不支援的驅動程式安裝元件類型（僅支援 jdbc 或 jre）。",
+            "Unsupported driver install component (supported: jdbc or jre)."
+        ),
+        DriverInstallNotJdbcManaged => (
+            "该数据库类型使用内置原生驱动，无需下载外部 JDBC 驱动包。",
+            "此資料庫類型使用內建原生驅動程式，無需下載外部 JDBC 驅動程式套件。",
+            "This database type uses a built-in native driver and does not require a downloadable JDBC driver."
+        ),
+        DriverInstallJreTitle => (
+            "安装托管 Java 17 运行时",
+            "安裝受控 Java 17 執行環境",
+            "Install managed Java 17 runtime"
+        ),
+        OperationCancelDenied => (
+            "当前身份无权取消该后台任务或任务不存在。",
+            "目前身分無權取消此背景任務，或任務不存在。",
+            "Not authorized to cancel this background operation, or the operation does not exist."
+        ),
+        DraftTestReenterDbPassword => (
+            "数据库类型、连接地址、用户名或 SSH 隧道配置已变更，出于安全考虑请重新输入数据库密码后再测试。",
+            "資料庫類型、連線位址、使用者名稱或 SSH 通道設定已變更，基於安全考量請重新輸入資料庫密碼後再測試。",
+            "Database type, URL, username, or SSH tunnel configuration changed; re-enter the database password before testing."
+        ),
+        DraftTestReenterSshSecret => (
+            "SSH 隧道主机、端口、用户名或主机密钥校验策略已变更，出于安全考虑请重新输入 SSH 凭据后再测试。",
+            "SSH 通道主機、連接埠、使用者名稱或主機金鑰驗證策略已變更，基於安全考量請重新輸入 SSH 憑證後再測試。",
+            "SSH tunnel host, port, username, or host-key verification policy changed; re-enter SSH credentials before testing."
+        ),
+        StorageDraftReenterCredentials => (
+            "存储目标主机、端口、协议或校验策略已变更，出于安全考虑请重新输入存储凭据后再测试。",
+            "儲存目標主機、連接埠、通訊協定或驗證策略已變更，基於安全考量請重新輸入儲存憑證後再測試。",
+            "Storage target host, port, protocol, or verification policy changed; re-enter storage credentials before testing."
+        ),
+        TableImportPayloadRequired => (
+            "导入内容不能为空，请提供 content 或 contentBase64。",
+            "匯入內容不能為空，請提供 content 或 contentBase64。",
+            "Import payload cannot be empty; provide content or contentBase64."
+        ),
+        TableImportInvalidBase64 => (
+            "导入文件 Base64 编码无效。",
+            "匯入檔案的 Base64 編碼無效。",
+            "Invalid Base64 content for table import."
+        ),
+        TableImportPayloadTooLarge => (
+            "导入文件大小超过 16 MiB 限制。",
+            "匯入檔案大小超過 16 MiB 限制。",
+            "Table import payload exceeds the 16 MiB limit."
+        ),
+        TableImportUnsupportedFormat => (
+            "不支持的导入格式（支持 csv、json、xlsx、sql）。",
+            "不支援的匯入格式（支援 csv、json、xlsx、sql）。",
+            "Unsupported import format (supported: csv, json, xlsx, sql)."
+        ),
     }
 }
 
@@ -1011,5 +1073,13 @@ pub fn format_routine_succeeded_summary(name: &str, elapsed_ms: u64) -> String {
         Locale::ZhCn => format!("例程 {name} 执行成功（{elapsed_ms}ms）"),
         Locale::ZhTw => format!("常式 {name} 執行成功（{elapsed_ms}ms）"),
         Locale::En => format!("Routine {name} succeeded ({elapsed_ms}ms)"),
+    }
+}
+
+pub fn format_driver_install_jdbc_title(db_label: &str) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("安装 {db_label} JDBC 驱动"),
+        Locale::ZhTw => format!("安裝 {db_label} JDBC 驅動程式"),
+        Locale::En => format!("Install {db_label} JDBC driver"),
     }
 }

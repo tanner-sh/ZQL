@@ -1,7 +1,7 @@
 //! Core internationalization primitives for ZQL.
 //!
 //! This module is strictly zero-I/O and free of async/OS-locale dependencies so every crate in the
-//! 12-crate workspace can share [`Locale`], [`LanguagePreference`], thread-scoped locale bindings,
+//! 16-crate workspace can share [`Locale`], [`LanguagePreference`], thread-scoped locale bindings,
 //! compile-time exhaustive trilingual message dictionaries ([`define_messages!`]), and quality
 //! validation helpers.
 

@@ -1,4 +1,4 @@
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod interaction_tests;
 mod popup;
 use crate::i18n::{EditorMsg, editor as i18n_editor};
@@ -30,10 +30,12 @@ use gpui_kit::{
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use zql_client::WorkbenchClient;
+use zql_client::time::Instant;
 use zql_core::i18n::{Locale, current_locale, with_locale};
 use zql_core::{
-    DbType, Environment, SchemaObjectKind,
+    CompleteSchemaCatalog, DbType, Environment, SchemaObjectKind,
     join_inference::{
         ForeignKeyPair, JoinColumn, JoinTable, infer_join_conditions, join_condition_text,
     },
@@ -43,7 +45,6 @@ use zql_core::{
     },
 };
 use zql_dialects::{SqlFormatter, SqlSplitter};
-use zql_engine::{CompleteSchemaCatalog, EngineHub};
 use zql_ui_shell::{
     AppState, BREADCRUMB_HEIGHT, CONTROL_SM, CaseTransform, CatalogObjectItem,
     ConnectionSelectCallback, DocumentTab, DocumentTabId, EditorCursorStatus, EditorTextEdit,
@@ -1547,7 +1548,7 @@ pub struct SqlEditorView {
     tab_id: Option<DocumentTabId>,
     connection_id: i64,
     execution_schema: Option<String>,
-    engine: Arc<EngineHub>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     pub editor_state: Entity<EditorState>,
     highlight_handle: zql_ui_shell::SqlHighlightHandle,
@@ -1626,7 +1627,7 @@ impl SqlEditorView {
     pub fn new(
         connection_id: i64,
         execution_schema: Option<String>,
-        engine: Arc<EngineHub>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         initial_sql: Option<String>,
         window: &mut Window,
@@ -1744,7 +1745,7 @@ impl SqlEditorView {
             tab_id: None,
             connection_id,
             execution_schema,
-            engine,
+            client,
             app_state,
             editor_state,
             highlight_handle,
@@ -2734,26 +2735,22 @@ impl SqlEditorView {
             self.sync_editor_diagnostics(cx);
         }
 
-        if let Some(exec_sc) = schema_to_fetch
-            && let Ok(rt_handle) = tokio::runtime::Handle::try_current()
-        {
+        if let Some(exec_sc) = schema_to_fetch {
             self.tab_schema_catalog_loading = true;
             let force_inv = std::mem::take(&mut self.pending_force_invalidate);
             let conn_id = self.connection_id;
-            let eng = self.engine.clone();
+            let client = self.client.clone();
             cx.spawn(async move |this, cx| {
                 let req_sc = exec_sc.clone();
-                let outcome = rt_handle
-                    .spawn(async move {
-                        if force_inv {
-                            eng.metadata
-                                .invalidate_schema(conn_id, req_sc.as_deref())
-                                .await;
-                        }
-                        eng.metadata
-                            .list_complete_schema_catalog(conn_id, req_sc.as_deref())
-                            .await
-                    })
+                if force_inv {
+                    let _ = client
+                        .metadata()
+                        .invalidate_schema(conn_id, req_sc.clone())
+                        .await;
+                }
+                let outcome = client
+                    .metadata()
+                    .complete_schema_catalog(conn_id, req_sc, force_inv)
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     if this.metadata_generation != generation {
@@ -2761,7 +2758,7 @@ impl SqlEditorView {
                     }
                     this.tab_schema_catalog_loading = false;
                     match outcome {
-                        Ok(Ok(complete)) => {
+                        Ok(complete) => {
                             this.catalog_fetch_failed_at = None;
                             let live_schemas = this
                                 .app_state
@@ -2797,7 +2794,7 @@ impl SqlEditorView {
                             this.recompute_intelligence(false, cx);
                             cx.notify();
                         }
-                        _ => {
+                        Err(_) => {
                             this.catalog_fetch_failed_at = Some(Instant::now());
                         }
                     }
@@ -2806,27 +2803,23 @@ impl SqlEditorView {
             .detach();
         }
 
-        if let Some(other_sc) = cross_schema_to_fetch
-            && let Ok(rt_handle) = tokio::runtime::Handle::try_current()
-        {
+        if let Some(other_sc) = cross_schema_to_fetch {
             let norm_other = normalize_schema_key(Some(&other_sc));
             self.pending_cross_schemas.insert(norm_other.clone());
             let force_inv = std::mem::take(&mut self.pending_force_invalidate);
             let conn_id = self.connection_id;
-            let eng = self.engine.clone();
+            let client = self.client.clone();
             cx.spawn(async move |this, cx| {
                 let sc_req = other_sc.clone();
-                let outcome = rt_handle
-                    .spawn(async move {
-                        if force_inv {
-                            eng.metadata
-                                .invalidate_schema(conn_id, Some(sc_req.as_str()))
-                                .await;
-                        }
-                        eng.metadata
-                            .list_complete_schema_catalog(conn_id, Some(sc_req.as_str()))
-                            .await
-                    })
+                if force_inv {
+                    let _ = client
+                        .metadata()
+                        .invalidate_schema(conn_id, Some(sc_req.clone()))
+                        .await;
+                }
+                let outcome = client
+                    .metadata()
+                    .complete_schema_catalog(conn_id, Some(sc_req), force_inv)
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     if this.metadata_generation != generation {
@@ -2834,7 +2827,7 @@ impl SqlEditorView {
                     }
                     this.pending_cross_schemas.remove(&norm_other);
                     match outcome {
-                        Ok(Ok(complete)) => {
+                        Ok(complete) => {
                             this.cross_schema_failed_at.remove(&norm_other);
                             let live_schemas = this
                                 .app_state
@@ -2869,7 +2862,7 @@ impl SqlEditorView {
                             this.recompute_intelligence(false, cx);
                             cx.notify();
                         }
-                        _ => {
+                        Err(_) => {
                             this.cross_schema_failed_at
                                 .insert(norm_other, Instant::now());
                         }
@@ -2879,36 +2872,27 @@ impl SqlEditorView {
             .detach();
         }
 
-        if !tables_to_fetch.is_empty()
-            && let Ok(rt_handle) = tokio::runtime::Handle::try_current()
-        {
+        if !tables_to_fetch.is_empty() {
             let conn_id = self.connection_id;
             let default_schema = self.metadata_schema.clone();
-            let engine = self.engine.clone();
+            let client = self.client.clone();
             for ref_tbl in tables_to_fetch {
                 let target_sc = ref_tbl.schema.clone().or_else(|| default_schema.clone());
                 let tbl_low = ref_tbl.table.to_ascii_lowercase();
                 let col_key = (normalize_schema_key(target_sc.as_deref()), tbl_low.clone());
                 self.pending_column_tables.insert(col_key.clone());
-                let eng = engine.clone();
+                let client = client.clone();
                 let sc = target_sc.clone();
                 let sc_cache = target_sc;
-                let handle = rt_handle.clone();
                 cx.spawn(async move |this, cx| {
                     let tbl_req = ref_tbl.table.clone();
-                    let outcome = handle
-                        .spawn(async move {
-                            eng.metadata
-                                .object_detail_shared(conn_id, sc.as_deref(), &tbl_req)
-                                .await
-                        })
-                        .await;
+                    let outcome = client.metadata().object_detail(conn_id, sc, tbl_req).await;
                     let _ = this.update(cx, |this, cx| {
                         if this.metadata_generation != generation {
                             return;
                         }
                         this.pending_column_tables.remove(&col_key);
-                        if let Ok(Ok(detail)) = outcome {
+                        if let Ok(detail) = outcome {
                             let cols: Vec<JoinColumn> = detail
                                 .columns
                                 .iter()
@@ -2954,7 +2938,7 @@ impl SqlEditorView {
     }
 
     fn is_definition_modifier(modifiers: Modifiers) -> bool {
-        let primary_cmd = if cfg!(target_os = "macos") {
+        let primary_cmd = if zql_ui_shell::shortcut_display_is_mac() {
             modifiers.platform && !modifiers.control
         } else {
             modifiers.control && !modifiers.platform
@@ -4571,13 +4555,13 @@ mod tests {
         let complete = CompleteSchemaCatalog {
             schema_name: Some("sales".into()),
             objects: Arc::new(vec![
-                zql_engine::RawObjectSummary {
+                zql_core::RawObjectSummary {
                     schema_name: Some("sales".into()),
                     name: "orders".into(),
                     object_type: "TABLE".into(),
                     remarks: None,
                 },
-                zql_engine::RawObjectSummary {
+                zql_core::RawObjectSummary {
                     schema_name: Some("sales".into()),
                     name: "v_orders".into(),
                     object_type: "VIEW".into(),
@@ -4585,7 +4569,7 @@ mod tests {
                 },
             ]),
             schema_objects: Arc::new(vec![
-                zql_engine::SchemaObjectSummary {
+                zql_core::SchemaObjectSummary {
                     kind: SchemaObjectKind::View,
                     schema_name: Some("sales".into()),
                     name: "v_orders".into(),
@@ -4593,7 +4577,7 @@ mod tests {
                     object_key: "View:sales:v_orders".into(),
                     subtype: None,
                 },
-                zql_engine::SchemaObjectSummary {
+                zql_core::SchemaObjectSummary {
                     kind: SchemaObjectKind::Function,
                     schema_name: Some("sales".into()),
                     name: "calc_tax".into(),
@@ -4601,7 +4585,7 @@ mod tests {
                     object_key: "Function:sales:calc_tax".into(),
                     subtype: Some("SCALAR".into()),
                 },
-                zql_engine::SchemaObjectSummary {
+                zql_core::SchemaObjectSummary {
                     kind: SchemaObjectKind::Procedure,
                     schema_name: Some("sales".into()),
                     name: "sync_ledger".into(),
@@ -4609,7 +4593,7 @@ mod tests {
                     object_key: "Procedure:sales:sync_ledger".into(),
                     subtype: None,
                 },
-                zql_engine::SchemaObjectSummary {
+                zql_core::SchemaObjectSummary {
                     kind: SchemaObjectKind::Sequence,
                     schema_name: Some("sales".into()),
                     name: "seq_order_id".into(),
@@ -4844,27 +4828,23 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[gpui_kit::test]
     fn p1_3_p2_3_ui09_metadata_generation_known_objects_cache_and_soft_wrap(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use gpui_kit::{base::Root, px, size};
-        use zql_dialects::DialectRegistry;
-        use zql_store::Store;
 
         cx.update(gpui_kit::init);
         cx.update(zql_ui_shell::register_keybindings);
 
-        let engine = Arc::new(EngineHub::new(
-            Arc::new(Store::open_in_memory("editor-p1-3-p2-3-ui09-test").unwrap()),
-            Arc::new(DialectRegistry::default()),
-        ));
+        let client: Arc<dyn WorkbenchClient> = Arc::new(zql_ui_shell::NoopWorkbenchClient);
 
         let mut view_slot = None;
         let mut state_slot = None;
         let window = cx.open_window(size(px(1000.), px(640.)), |window, cx| {
             let state = cx.new(|_| {
-                let mut s = AppState::new(None);
+                let mut s = AppState::new_noop();
                 s.schema_catalogs.insert(
                     (1, "app".to_string()),
                     Arc::new(sample_catalog("app", &["orders", "users"])),
@@ -4875,7 +4855,7 @@ mod tests {
                 SqlEditorView::new(
                     1,
                     Some("app".into()),
-                    engine.clone(),
+                    client.clone(),
                     state.clone(),
                     Some("SELECT * FROM orders".into()),
                     window,

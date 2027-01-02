@@ -1,13 +1,9 @@
 use crate::i18n::backup::{self, BackupMsg};
-use crate::runtime::{
-    delete_backup_history, ensure_production_confirmation, list_restore_jobs, request_confirmation,
-    run_on_tokio, run_on_tokio_result, update_weak,
-};
+use crate::runtime::{ensure_production_confirmation, request_confirmation, update_weak};
 use crate::select_item::PlainSelectItem;
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription,
-    UniformListScrollHandle, Window,
+    ParentElement as _, Render, Styled as _, Subscription, UniformListScrollHandle, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IndexPath, Sizable as _,
@@ -25,21 +21,24 @@ use gpui_kit::{
 };
 use std::collections::HashMap;
 use std::ops::Range;
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use zql_client::{
+    FilePickOptions, FileSource, RestorePreflightRequest, SaveOutcome, WorkbenchClient,
+};
+use zql_core::dto::{
+    BackupHistoryRecord, BackupTaskRequest, BackupVerificationResponse, NativeToolsResponse,
+    RestoreJobRecord, RestoreNativeOptions, RestorePreflightResponse, RestoreStartRequest,
+    StorageProfileRecord, StorageProfileRequest, detect_restore_file_format,
+};
+#[cfg(test)]
+use zql_core::dto::StorageProfileSecrets;
 use zql_core::i18n::Locale;
-use zql_core::{BackupTask, DbType, ErrorCode, RestoreConflictMode, ZqlError, ZqlResult};
-use zql_ops::{
-    AppServices, BackupStorageRegistry, BackupVerificationResponse, NativeToolsResponse,
-    RestoreNativeOptions, RestorePreflightResponse, RestoreStartRequest,
-    detect_restore_file_format, preview_cron_schedule,
-};
-use zql_store::{
-    BackupHistoryRecord, BackupTaskRequest, RestoreJobRecord, StorageProfileRecord,
-    StorageProfileRequest, StorageProfileSecrets,
-};
+use zql_core::{BackupTask, DbType, ErrorCode, RestoreConflictMode};
+#[cfg(test)]
+use zql_core::{ZqlError, ZqlResult};
 use zql_ui_shell::{
     AppState, CONTROL_MD, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, FONT_XS, ICON_SM,
     MGMT_CONTENT_MAX_W, PanelEmpty, PanelLoading, ROW_LIST_TWO_LINE, SPACE_2XS, SPACE_LG, SPACE_MD,
@@ -75,27 +74,30 @@ const COMMON_IANA_TIMEZONES: &[&str] = &[
 
 /// Best-effort detection of the host OS IANA timezone name (falls back to `"UTC"`).
 pub fn detect_local_iana_timezone() -> String {
-    if let Ok(tz) = std::env::var("TZ") {
-        let trimmed = tz.trim().trim_start_matches(':');
-        if !trimmed.is_empty() && (trimmed == "UTC" || trimmed.contains('/')) {
-            return trimmed.to_string();
-        }
-    }
-    #[cfg(unix)]
+    #[cfg(not(target_family = "wasm"))]
     {
-        if let Ok(link) = std::fs::read_link("/etc/localtime") {
-            let link_str = link.to_string_lossy();
-            if let Some((_, zone)) = link_str.split_once("zoneinfo/") {
-                let z = zone.trim_matches('/');
+        if let Ok(tz) = std::env::var("TZ") {
+            let trimmed = tz.trim().trim_start_matches(':');
+            if !trimmed.is_empty() && (trimmed == "UTC" || trimmed.contains('/')) {
+                return trimmed.to_string();
+            }
+        }
+        #[cfg(unix)]
+        {
+            if let Ok(link) = std::fs::read_link("/etc/localtime") {
+                let link_str = link.to_string_lossy();
+                if let Some((_, zone)) = link_str.split_once("zoneinfo/") {
+                    let z = zone.trim_matches('/');
+                    if !z.is_empty() {
+                        return z.to_string();
+                    }
+                }
+            }
+            if let Ok(content) = std::fs::read_to_string("/etc/timezone") {
+                let z = content.trim();
                 if !z.is_empty() {
                     return z.to_string();
                 }
-            }
-        }
-        if let Ok(content) = std::fs::read_to_string("/etc/timezone") {
-            let z = content.trim();
-            if !z.is_empty() {
-                return z.to_string();
             }
         }
     }
@@ -148,7 +150,7 @@ pub fn parse_retention_count_for(raw: &str, locale: Locale) -> Result<Option<i32
         .ok_or_else(|| BackupMsg::ErrRetentionCountPositive.get(locale).into())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 /// Pure helper resolving per-task retention days strictly from persisted task map (with optional
 /// global env fallback) — NEVER reading an unrelated form input box (`P1-07`).
 pub(crate) fn resolve_task_retention_days(
@@ -163,7 +165,7 @@ pub(crate) fn resolve_task_retention_days(
         .or_else(|| env_fallback.filter(|&d| d > 0))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) fn load_retention_days_store(path: &Path) -> HashMap<i64, u32> {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return HashMap::new();
@@ -178,7 +180,7 @@ pub(crate) fn load_retention_days_store(path: &Path) -> HashMap<i64, u32> {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) fn save_retention_days_store(path: &Path, map: &HashMap<i64, u32>) -> ZqlResult<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| ZqlError::internal(e.to_string()))?;
@@ -243,6 +245,7 @@ pub fn storage_target_changed(saved: &StorageProfileRecord, draft: &StorageProfi
 /// Safely resolve credentials for testing an edited storage profile draft.
 /// Never backfills stored decrypted secrets when target host/endpoint/username/TLS/verification
 /// policy changed (`P1-06`), while permitting fresh key or auth-mode swaps without false positives.
+#[cfg(test)]
 pub(crate) fn resolve_storage_draft_secrets(
     saved: &StorageProfileRecord,
     existing_secrets: &StorageProfileSecrets,
@@ -563,9 +566,10 @@ impl BackupSubTab {
 /// Restore Center (+Preflight + implicit-DDL warning), File Services (SMB/NFS/FTP/SFTP),
 /// and Native CLI Tools auto-detection.
 pub struct BackupPanelView {
-    services: Arc<AppServices>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     sub_tab: BackupSubTab,
+    reload_revision: u64,
 
     // Data
     tasks: Vec<BackupTask>,
@@ -606,6 +610,8 @@ pub struct BackupPanelView {
     restore_file_input: Entity<InputState>,
     restore_source_kind: String,
     restore_source_id: i64,
+    restore_uploaded_display: Option<String>,
+    restore_uploaded_path: Option<String>,
     restore_conflict_mode: RestoreConflictMode,
     restore_conflict_select:
         Entity<SelectState<SearchableVec<ToneSelectItem<RestoreConflictMode>>>>,
@@ -647,7 +653,7 @@ pub struct BackupPanelView {
 
 impl BackupPanelView {
     pub fn new(
-        services: Arc<AppServices>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -885,9 +891,10 @@ impl BackupPanelView {
             },
         );
         let mut view = Self {
-            services,
+            client,
             app_state,
             sub_tab: BackupSubTab::Tasks,
+            reload_revision: 0,
             tasks: Vec::new(),
             history: Vec::new(),
             history_scroll_handle: UniformListScrollHandle::new(),
@@ -942,6 +949,8 @@ impl BackupPanelView {
             restore_file_input,
             restore_source_kind: "UPLOAD".into(),
             restore_source_id: 0,
+            restore_uploaded_display: None,
+            restore_uploaded_path: None,
             restore_conflict_mode: RestoreConflictMode::Safe,
             restore_conflict_select,
             restore_format_override: None,
@@ -1223,38 +1232,56 @@ impl BackupPanelView {
             let state = self.app_state.read(cx);
             (state.active_connection_id, state.locale())
         };
-        let services = self.services.clone();
-        self.tasks = services.ops.backup.list_tasks(conn_id).unwrap_or_default();
-        self.history = services
-            .ops
-            .backup
-            .list_history(None, 200)
-            .unwrap_or_default();
-        self.restore_jobs = list_restore_jobs(&services.store, 50).unwrap_or_default();
-        self.storage_profiles = services.store.list_storage_profiles().unwrap_or_default();
-        self.task_retention_days_map = self
-            .tasks
-            .iter()
-            .filter_map(|t| {
-                services
-                    .ops
-                    .backup
-                    .configured_retention_days(t)
-                    .map(|d| (t.id, d))
-            })
-            .collect();
-        self.sync_storage_select(locale, window, cx);
+        self.reload_revision = self.reload_revision.wrapping_add(1);
+        let rev = self.reload_revision;
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let tasks = client
+                .ops()
+                .list_backup_tasks(conn_id)
+                .await
+                .unwrap_or_default();
+            let history = client
+                .ops()
+                .list_backup_history(None, 200)
+                .await
+                .unwrap_or_default();
+            let restore_jobs = client.ops().list_restore_jobs(50).await.unwrap_or_default();
+            let storage_profiles = client
+                .ops()
+                .list_storage_profiles()
+                .await
+                .unwrap_or_default();
+            update_weak(&weak, cx, |this, window, cx| {
+                if this.reload_revision != rev {
+                    return;
+                }
+                let cur_locale = this.app_state.read(cx).locale();
+                this.task_retention_days_map = tasks
+                    .iter()
+                    .filter_map(|t| t.retention_days.filter(|&d| d > 0).map(|d| (t.id, d as u32)))
+                    .collect();
+                this.tasks = tasks;
+                this.history = history;
+                this.restore_jobs = restore_jobs;
+                this.storage_profiles = storage_profiles;
+                this.sync_storage_select(cur_locale, window, cx);
+                this.sync_task_method_select(cur_locale, window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
         self.sync_task_method_select(locale, window, cx);
         self.detect_native_tools(window, cx);
         cx.notify();
     }
 
     fn detect_native_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res =
-                run_on_tokio(async move { services.ops.native_tools.detect_all().await }).await;
+            let res = client.ops().native_tools().await;
             update_weak(&weak, cx, |this, _, cx| {
                 match res {
                     Ok(resp) => this.native_tools = Some(resp),
@@ -1266,22 +1293,31 @@ impl BackupPanelView {
         .detach();
     }
 
-    fn preview_cron(&mut self, cx: &mut Context<Self>) {
-        let locale = self.app_state.read(cx).locale();
+    fn preview_cron(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let expr = self.task_cron_input.read(cx).value().trim().to_string();
         let tz = self.task_tz.trim().to_string();
-        match preview_cron_schedule(&expr, if tz.is_empty() { None } else { Some(&tz) }, 5) {
-            Ok(runs) => {
-                self.cron_preview = runs;
-                self.status_msg =
-                    Some((true, BackupMsg::StatusCronValidPreview.get(locale).into()));
-            }
-            Err(err) => {
-                self.cron_preview.clear();
-                self.status_msg = Some((false, err.message));
-            }
-        }
-        cx.notify();
+        let zone = (!tz.is_empty()).then_some(tz);
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = client.ops().preview_cron(expr, zone, 5).await;
+            update_weak(&weak, cx, |this, _, cx| {
+                let locale = this.app_state.read(cx).locale();
+                match res {
+                    Ok(resp) => {
+                        this.cron_preview = resp.next_runs;
+                        this.status_msg =
+                            Some((true, BackupMsg::StatusCronValidPreview.get(locale).into()));
+                    }
+                    Err(err) => {
+                        this.cron_preview.clear();
+                        this.status_msg = Some((false, err.message));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn begin_edit_task(&mut self, task: &BackupTask, window: &mut Window, cx: &mut Context<Self>) {
@@ -1376,43 +1412,30 @@ impl BackupPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let req = BackupTaskRequest {
-            name: task.name.clone(),
-            connection_id: task.connection_id,
-            scope: task.scope.clone(),
-            schema_name: task.schema_name.clone(),
-            table_name: task.table_name.clone(),
-            table_names: task.table_names.clone(),
-            backup_method: task.backup_method.clone(),
-            tool_path: task.tool_path.clone(),
-            extra_args: task.extra_args.clone(),
-            native_connect_name: task.native_connect_name.clone(),
-            cron: task.cron.clone(),
-            schedule_zone: task.schedule_zone.clone(),
-            retention_count: task.retention_count,
-            storage_profile_id: task.storage_profile_id,
-            remote_path: task.remote_path.clone(),
-            enabled: !task.enabled,
-        };
-        match self
-            .services
-            .ops
-            .backup
-            .save_task(Some(task.id), &req, "desktop")
-        {
-            Ok(updated) => {
-                let locale = self.app_state.read(cx).locale();
-                self.status_msg = Some((
-                    true,
-                    backup::format_task_toggled(updated.enabled, &updated.name, locale),
-                ));
-                self.reload_all(window, cx);
-            }
-            Err(err) => {
-                self.status_msg = Some((false, err.message));
-                cx.notify();
-            }
-        }
+        let task_id = task.id;
+        let next_enabled = !task.enabled;
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = client.ops().toggle_backup_task(task_id, next_enabled).await;
+            update_weak(&weak, cx, |this, window, cx| {
+                let locale = this.app_state.read(cx).locale();
+                match res {
+                    Ok(updated) => {
+                        this.status_msg = Some((
+                            true,
+                            backup::format_task_toggled(updated.enabled, &updated.name, locale),
+                        ));
+                        this.reload_all(window, cx);
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn cancel_backup_run(
@@ -1426,10 +1449,11 @@ impl BackupPanelView {
         }
         self.busy = true;
         cx.notify();
-        let services = self.services.clone();
+        let client = self.client.clone();
+        let task_id = rec.task_id;
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move { services.ops.backup.cancel_run(&rec).await }).await;
+            let res = client.ops().cancel_backup_task(task_id).await;
             update_weak(&weak, cx, |this, window, cx| {
                 let locale = this.app_state.read(cx).locale();
                 this.busy = false;
@@ -1464,6 +1488,7 @@ impl BackupPanelView {
         }
         let locale = self.app_state.read(cx).locale();
         let app_state = self.app_state.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let confirmed = request_confirmation(
@@ -1480,9 +1505,10 @@ impl BackupPanelView {
             if confirmed.is_none() {
                 return;
             }
+            let res = client.ops().delete_backup_task(task_id).await;
             update_weak(&weak, cx, |this, window, cx| {
                 let cur_locale = this.app_state.read(cx).locale();
-                match this.services.ops.backup.delete_task(task_id, "desktop") {
+                match res {
                     Ok(()) => {
                         this.task_retention_days_map.remove(&task_id);
                         if this.editing_task_id == Some(task_id) {
@@ -1514,6 +1540,7 @@ impl BackupPanelView {
         }
         let locale = self.app_state.read(cx).locale();
         let app_state = self.app_state.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let confirmed = request_confirmation(
@@ -1532,12 +1559,105 @@ impl BackupPanelView {
             if confirmed.is_none() {
                 return;
             }
+            let res = client.ops().delete_backup_history(history_id).await;
             update_weak(&weak, cx, |this, window, cx| {
                 let cur_locale = this.app_state.read(cx).locale();
-                match delete_backup_history(&this.services.store, history_id) {
+                match res {
                     Ok(()) => {
                         this.status_msg =
                             Some((true, backup::format_history_deleted(history_id, cur_locale)));
+                        this.reload_all(window, cx);
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn download_backup_history(
+        &mut self,
+        history_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        cx.notify();
+        let client = self.client.clone();
+        let platform = self.app_state.read(cx).platform().clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = match client.ops().download_backup(history_id).await {
+                Ok(file) => {
+                    platform
+                        .save_bytes(&file.file_name, &file.content_type, file.bytes)
+                        .await
+                }
+                Err(err) => Err(err),
+            };
+            update_weak(&weak, cx, |this, _, cx| {
+                let locale = this.app_state.read(cx).locale();
+                this.busy = false;
+                match res {
+                    Ok(SaveOutcome::SavedToPath(p)) => {
+                        this.app_state
+                            .update(cx, |s, cx| s.remember_export_dir(&p, cx));
+                        this.status_msg = Some((
+                            true,
+                            format!(
+                                "{}: {}",
+                                BackupMsg::StatusBackupDownloaded.get(locale),
+                                p.display()
+                            ),
+                        ));
+                    }
+                    Ok(SaveOutcome::TriggeredBrowserDownload { file_name }) => {
+                        this.status_msg = Some((
+                            true,
+                            format!(
+                                "{}: {}",
+                                BackupMsg::StatusBackupDownloaded.get(locale),
+                                file_name
+                            ),
+                        ));
+                    }
+                    Ok(SaveOutcome::Cancelled) => {}
+                    Err(err) => this.status_msg = Some((false, err.message)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn retry_backup_upload(
+        &mut self,
+        history_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        cx.notify();
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = client.ops().retry_backup_upload(history_id).await;
+            update_weak(&weak, cx, |this, window, cx| {
+                let locale = this.app_state.read(cx).locale();
+                this.busy = false;
+                match res {
+                    Ok(_) => {
+                        this.status_msg =
+                            Some((true, BackupMsg::StatusUploadRetried.get(locale).into()));
                         this.reload_all(window, cx);
                     }
                     Err(err) => {
@@ -1562,6 +1682,7 @@ impl BackupPanelView {
         }
         let locale = self.app_state.read(cx).locale();
         let app_state = self.app_state.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let confirmed = request_confirmation(
@@ -1578,9 +1699,10 @@ impl BackupPanelView {
             if confirmed.is_none() {
                 return;
             }
+            let res = client.ops().delete_storage_profile(sp_id).await;
             update_weak(&weak, cx, |this, window, cx| {
                 let cur_locale = this.app_state.read(cx).locale();
-                match this.services.store.delete_storage_profile(sp_id) {
+                match res {
                     Ok(()) => {
                         if this.editing_sp_id == Some(sp_id) {
                             this.reset_storage_form(window, cx);
@@ -1605,13 +1727,10 @@ impl BackupPanelView {
         }
         self.busy = true;
         cx.notify();
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                services.ops.restore.cancel_restore_job(job_id).await
-            })
-            .await;
+            let res = client.ops().cancel_restore_job(job_id).await;
             update_weak(&weak, cx, |this, window, cx| {
                 let locale = this.app_state.read(cx).locale();
                 this.busy = false;
@@ -1715,6 +1834,7 @@ impl BackupPanelView {
             cron: opt(&self.task_cron_input),
             schedule_zone: tz_opt,
             retention_count: retention,
+            retention_days: retention_days.map(|d| d as i32),
             storage_profile_id: self.task_storage_id,
             remote_path: opt(&self.task_remote_path_input),
             enabled: self.task_enabled,
@@ -1722,39 +1842,44 @@ impl BackupPanelView {
         };
 
         let editing = self.editing_task_id;
-        match self.services.ops.backup.save_task(editing, &req, "desktop") {
-            Ok(task) => {
-                if let Err(err) = self
-                    .services
-                    .ops
-                    .backup
-                    .set_task_retention_days(task.id, retention_days.map(|d| d as i32))
-                {
-                    self.status_msg = Some((false, err.message));
-                    cx.notify();
-                    return;
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = match editing {
+                Some(id) => client.ops().update_backup_task(id, req).await,
+                None => client.ops().create_backup_task(req).await,
+            };
+            update_weak(&weak, cx, |this, window, cx| {
+                let cur_locale = this.app_state.read(cx).locale();
+                match res {
+                    Ok(task) => {
+                        if let Some(days) = retention_days {
+                            this.task_retention_days_map.insert(task.id, days);
+                        } else {
+                            this.task_retention_days_map.remove(&task.id);
+                        }
+                        this.status_msg = Some((
+                            true,
+                            backup::format_task_saved(editing.is_some(), &task.name, cur_locale),
+                        ));
+                        this.reset_task_form(window, cx);
+                        this.reload_all(window, cx);
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                        cx.notify();
+                    }
                 }
-                if let Some(days) = retention_days {
-                    self.task_retention_days_map.insert(task.id, days);
-                } else {
-                    self.task_retention_days_map.remove(&task.id);
-                }
-                self.status_msg = Some((
-                    true,
-                    backup::format_task_saved(editing.is_some(), &task.name, locale),
-                ));
-                self.reset_task_form(window, cx);
-                self.reload_all(window, cx);
-            }
-            Err(err) => {
-                self.status_msg = Some((false, err.message));
-                cx.notify();
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     fn effective_retention_days_for_task(&self, task: &BackupTask) -> Option<u32> {
-        self.services.ops.backup.effective_retention_days(task)
+        task.retention_days
+            .filter(|&d| d > 0)
+            .map(|d| d as u32)
+            .or_else(|| self.task_retention_days_map.get(&task.id).copied())
     }
 
     fn prune_task_retention(
@@ -1782,17 +1907,10 @@ impl BackupPanelView {
         cx.notify();
         let tid = task.id;
         let tname = task.name.clone();
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
-                services
-                    .ops
-                    .backup
-                    .prune_retention(tid, keep_count, retention_days)
-                    .await
-            })
-            .await;
+            let res = client.ops().prune_backup_task(tid).await;
             update_weak(&weak, cx, |this, window, cx| {
                 let locale = this.app_state.read(cx).locale();
                 this.busy = false;
@@ -1818,28 +1936,25 @@ impl BackupPanelView {
         self.busy = true;
         self.status_msg = None;
         cx.notify();
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                services
-                    .ops
-                    .backup
-                    .run_task_with_prune_count(task_id, "desktop")
-                    .await
-            })
-            .await;
+            let res = client.ops().run_backup_task(task_id).await;
             update_weak(&weak, cx, |this, window, cx| {
                 let locale = this.app_state.read(cx).locale();
                 this.busy = false;
                 match res {
-                    Ok((rec, pruned)) => {
+                    Ok(rec) => {
+                        let ok = matches!(
+                            rec.status.trim().to_ascii_uppercase().as_str(),
+                            "SUCCESS" | "RUNNING" | "QUEUED"
+                        );
                         this.status_msg = Some((
-                            rec.status == "SUCCESS",
+                            ok,
                             backup::format_backup_run_done(
                                 &rec.status,
                                 rec.file_path.as_deref().unwrap_or("-"),
-                                pruned,
+                                0,
                                 locale,
                             ),
                         ));
@@ -1867,13 +1982,11 @@ impl BackupPanelView {
         self.busy = true;
         self.last_verify = None;
         cx.notify();
-        let services = self.services.clone();
+        let client = self.client.clone();
+        let history_id = rec.id;
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                services.ops.backup.verify_history(&rec, "desktop").await
-            })
-            .await;
+            let res = client.ops().verify_backup(history_id).await;
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
                 match res {
@@ -1918,34 +2031,73 @@ impl BackupPanelView {
             if v.is_empty() { None } else { Some(v) }
         };
         let explicit_format = self.restore_format_override.clone();
+        let detected_format = resolve_restore_file_format(&path, explicit_format.as_deref());
+        let is_binary_native = matches!(detected_format.as_str(), "PG_DUMP" | "ORACLE_DMP");
+        let native_opts = RestoreNativeOptions {
+            file_format: Some(detected_format),
+            use_native_tool: self.restore_use_native_tool || is_binary_native,
+            ..Default::default()
+        };
         let conflict_mode = self.restore_conflict_mode;
+        let source_kind = self.restore_source_kind.clone();
+        let needs_local_upload = source_kind == "UPLOAD"
+            && (self.restore_source_id <= 0
+                || self.restore_uploaded_display.as_deref() != Some(path.as_str()));
+        let mut source_id = self.restore_source_id;
 
         self.busy = true;
         self.restore_preflight = None;
         self.status_msg = None;
         cx.notify();
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                services
-                    .ops
-                    .restore
-                    .preflight_inspect(
-                        &PathBuf::from(&path),
-                        conn_id,
-                        None,
-                        explicit_format.as_deref(),
-                        ns_map.as_deref(),
-                        Some(conflict_mode),
-                    )
+            let mut uploaded_meta: Option<(i64, String, String)> = None;
+            if needs_local_upload {
+                match client
+                    .ops()
+                    .upload_restore_file(FileSource::LocalPath(PathBuf::from(&path)), None)
                     .await
-            })
-            .await;
+                {
+                    Ok(up) => {
+                        source_id = up.id;
+                        uploaded_meta = Some((up.id, path.clone(), up.file_path));
+                    }
+                    Err(err) => {
+                        update_weak(&weak, cx, |this, _, cx| {
+                            this.busy = false;
+                            this.status_msg = Some((false, err.message));
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
+            }
+            let res = client
+                .ops()
+                .preflight_restore_with_options(
+                    RestorePreflightRequest {
+                        source_kind,
+                        source_id,
+                        target_connection_id: conn_id,
+                        source_db_type: None,
+                        file_format: explicit_format,
+                        namespace_mapping: ns_map,
+                        conflict_mode: Some(conflict_mode),
+                    },
+                    Some(native_opts),
+                )
+                .await;
             update_weak(&weak, cx, |this, _, cx| {
                 let locale = this.app_state.read(cx).locale();
                 this.busy = false;
+                if let Some((uid, disp, server_path)) = uploaded_meta {
+                    this.restore_source_kind = "UPLOAD".into();
+                    this.restore_source_id = uid;
+                    this.restore_uploaded_display = Some(disp);
+                    this.restore_uploaded_path = Some(server_path);
+                }
                 match res {
                     Ok(pf) => {
                         let summary = if pf.requires_native_tool {
@@ -2016,7 +2168,17 @@ impl BackupPanelView {
             .map(|p| p.name.clone())
             .unwrap_or_else(|| format!("conn#{conn_id}"));
         let source_kind = self.restore_source_kind.clone();
-        let source_id = self.restore_source_id;
+        let needs_local_upload = source_kind == "UPLOAD"
+            && (self.restore_source_id <= 0
+                || self.restore_uploaded_display.as_deref() != Some(path.as_str()));
+        let mut source_id = self.restore_source_id;
+        let mut effective_source_path = if source_kind == "UPLOAD" && !needs_local_upload {
+            self.restore_uploaded_path
+                .clone()
+                .unwrap_or_else(|| path.clone())
+        } else {
+            path.clone()
+        };
         let conflict_mode = self.restore_conflict_mode;
         let detected_format =
             resolve_restore_file_format(&path, self.restore_format_override.as_deref());
@@ -2031,7 +2193,7 @@ impl BackupPanelView {
         self.status_msg = None;
         cx.notify();
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let weak = cx.entity().downgrade();
 
@@ -2059,42 +2221,50 @@ impl BackupPanelView {
                 }
             };
 
+            let mut uploaded_meta: Option<(i64, String, String)> = None;
+            if needs_local_upload {
+                match client
+                    .ops()
+                    .upload_restore_file(FileSource::LocalPath(PathBuf::from(&path)), None)
+                    .await
+                {
+                    Ok(up) => {
+                        source_id = up.id;
+                        effective_source_path = up.file_path.clone();
+                        uploaded_meta = Some((up.id, path.clone(), up.file_path));
+                    }
+                    Err(err) => {
+                        update_weak(&weak, cx, |this, _, cx| {
+                            this.busy = false;
+                            this.status_msg = Some((false, err.message));
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
+            }
+
             let req = RestoreStartRequest {
                 source_kind,
                 source_id,
                 source_name,
-                source_file_path: path,
+                source_file_path: effective_source_path,
                 target_connection_id: conn_id,
                 conflict_mode: conflict_mode.code().to_string(),
                 namespace_mapping: ns_map,
                 production_confirmation: prod_confirm,
-                actor: Some("desktop".into()),
+                actor: None,
             };
 
-            let run_once = |svc: Arc<AppServices>,
-                            r: RestoreStartRequest,
-                            opts: RestoreNativeOptions,
-                            unscoped: bool| async move {
-                if submit_background {
-                    svc.ops
-                        .restore
-                        .submit_with_options(&r, unscoped, opts)
-                        .await
-                } else {
-                    svc.ops
-                        .restore
-                        .execute_restore_with_options(&r, unscoped, &opts)
-                        .await
-                }
-            };
-
-            let first_res = run_on_tokio_result(run_once(
-                services.clone(),
-                req.clone(),
-                native_opts.clone(),
-                false,
-            ))
-            .await;
+            let first_res = client
+                .ops()
+                .start_restore_with_mode(
+                    req.clone(),
+                    Some(native_opts.clone()),
+                    false,
+                    submit_background,
+                )
+                .await;
 
             let res = match first_res {
                 Err(err) if err.code == ErrorCode::UnscopedMutationConfirmationRequired => {
@@ -2112,7 +2282,10 @@ impl BackupPanelView {
                     )
                     .await;
                     if confirmed.is_some() {
-                        run_on_tokio_result(run_once(services, req, native_opts, true)).await
+                        client
+                            .ops()
+                            .start_restore_with_mode(req, Some(native_opts), true, submit_background)
+                            .await
                     } else {
                         update_weak(&weak, cx, |this, _, cx| {
                             this.busy = false;
@@ -2127,6 +2300,12 @@ impl BackupPanelView {
             update_weak(&weak, cx, |this, window, cx| {
                 let locale = this.app_state.read(cx).locale();
                 this.busy = false;
+                if let Some((uid, disp, server_path)) = uploaded_meta {
+                    this.restore_source_kind = "UPLOAD".into();
+                    this.restore_source_id = uid;
+                    this.restore_uploaded_display = Some(disp);
+                    this.restore_uploaded_path = Some(server_path);
+                }
                 match res {
                     Ok(job) => {
                         if is_restore_job_unknown(&job) {
@@ -2362,28 +2541,37 @@ impl BackupPanelView {
                 return;
             }
         };
-        let res = match self.editing_sp_id {
-            Some(id) => self.services.store.update_storage_profile(id, &req),
-            None => self.services.store.create_storage_profile(&req),
-        };
-        match res {
-            Ok(sp) => {
-                self.status_msg = Some((
-                    true,
-                    backup::format_storage_profile_saved(
-                        self.editing_sp_id.is_some(),
-                        &sp.name,
-                        locale,
-                    ),
-                ));
-                self.reset_storage_form(window, cx);
-                self.reload_all(window, cx);
-            }
-            Err(err) => {
-                self.status_msg = Some((false, err.message));
-                cx.notify();
-            }
-        }
+        let editing_id = self.editing_sp_id;
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = match editing_id {
+                Some(id) => client.ops().update_storage_profile(id, req).await,
+                None => client.ops().create_storage_profile(req).await,
+            };
+            update_weak(&weak, cx, |this, window, cx| {
+                let cur_locale = this.app_state.read(cx).locale();
+                match res {
+                    Ok(sp) => {
+                        this.status_msg = Some((
+                            true,
+                            backup::format_storage_profile_saved(
+                                editing_id.is_some(),
+                                &sp.name,
+                                cur_locale,
+                            ),
+                        ));
+                        this.reset_storage_form(window, cx);
+                        this.reload_all(window, cx);
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn test_draft_storage_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2403,53 +2591,13 @@ impl BackupPanelView {
         self.status_msg = None;
         cx.notify();
         let editing_id = self.editing_sp_id;
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                let secrets = if let Some(id) = editing_id {
-                    let saved = services.store.get_storage_profile(id)?;
-                    let existing_secrets = services.store.get_storage_profile_secrets(id)?;
-                    resolve_storage_draft_secrets(&saved, &existing_secrets, &req, locale)?
-                } else {
-                    StorageProfileSecrets {
-                        password: req.password.clone(),
-                        private_key: req.private_key.clone(),
-                        private_key_passphrase: req.private_key_passphrase.clone(),
-                    }
-                };
-                let draft_profile = StorageProfileRecord {
-                    id: editing_id.unwrap_or(0),
-                    name: req.name,
-                    storage_type: req.storage_type,
-                    host: req.host,
-                    port: req.port,
-                    base_path: req.base_path,
-                    username: req.username,
-                    has_password: secrets.password.is_some(),
-                    smb_share: req.smb_share,
-                    smb_domain: req.smb_domain,
-                    nfs_export_path: req.nfs_export_path,
-                    nfs_uid: req.nfs_uid,
-                    nfs_gid: req.nfs_gid,
-                    nfs_groups: req.nfs_groups,
-                    ftp_tls_mode: req.ftp_tls_mode,
-                    sftp_auth_mode: req.sftp_auth_mode,
-                    has_private_key: secrets.private_key.is_some(),
-                    has_private_key_passphrase: secrets.private_key_passphrase.is_some(),
-                    server_fingerprint: req.server_fingerprint,
-                    skip_server_verification: req.skip_server_verification,
-                    enabled: true,
-                    last_test_status: None,
-                    last_test_message: None,
-                    last_tested_at: None,
-                    created_at: String::new(),
-                    updated_at: String::new(),
-                };
-                let storage = BackupStorageRegistry::for_profile(draft_profile, secrets)?;
-                storage.test_connection().await
-            })
-            .await;
+            let res = client
+                .ops()
+                .test_storage_profile_draft(req, editing_id)
+                .await;
             update_weak(&weak, cx, |this, _, cx| {
                 let locale = this.app_state.read(cx).locale();
                 this.busy = false;
@@ -2473,34 +2621,10 @@ impl BackupPanelView {
         self.busy = true;
         self.status_msg = None;
         cx.notify();
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                let profile = services.store.get_storage_profile(id)?;
-                let secrets = services.store.get_storage_profile_secrets(id)?;
-                let test_res = match BackupStorageRegistry::for_profile(profile, secrets) {
-                    Ok(storage) => storage.test_connection().await,
-                    Err(err) => Err(err),
-                };
-                match &test_res {
-                    Ok(msg) => {
-                        let _ =
-                            services
-                                .store
-                                .record_storage_profile_test(id, "SUCCESS", Some(msg));
-                    }
-                    Err(err) => {
-                        let _ = services.store.record_storage_profile_test(
-                            id,
-                            "FAILED",
-                            Some(&err.message),
-                        );
-                    }
-                }
-                test_res
-            })
-            .await;
+            let res = client.ops().test_storage_profile(id).await;
             update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
                 match res {
@@ -2660,8 +2784,8 @@ impl BackupPanelView {
                                         .small()
                                         .icon(IconName::Clock)
                                         .label(BackupMsg::BtnPreviewCron.get(locale))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.preview_cron(cx);
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.preview_cron(window, cx);
                                         }))
                                         .into_any_element(),
                                     Input::new(&self.task_cron_input).into_any_element(),
@@ -3073,6 +3197,7 @@ impl BackupPanelView {
                         let h_cancel = h.clone();
                         let is_running = matches!(h.status.as_str(), "RUNNING" | "PENDING");
                         let fp = h.file_path.clone().unwrap_or_default();
+                        let has_remote_storage = h.storage_profile_id.is_some();
                         let fp_copy = fp.clone();
                         let fp_del = fp.clone();
                         let fp_restore = fp.clone();
@@ -3085,8 +3210,27 @@ impl BackupPanelView {
                                 .dropdown_menu(move |menu: PopupMenu, _, _| {
                                     let fp_c = fp_copy.clone();
                                     let fp_d = fp_del.clone();
+                                    let e_dl = e_menu.clone();
+                                    let e_retry = e_menu.clone();
                                     let e_del = e_menu.clone();
-                                    menu.min_w(px(200.0))
+                                    let menu = menu
+                                        .min_w(px(200.0))
+                                        .item(
+                                            PopupMenuItem::new(
+                                                BackupMsg::MenuDownloadBackup.get(locale),
+                                            )
+                                            .icon(IconName::Download)
+                                            .disabled(row_busy)
+                                            .on_click(
+                                                move |_, window, cx| {
+                                                    e_dl.update(cx, |this, cx| {
+                                                        this.download_backup_history(
+                                                            hid, window, cx,
+                                                        );
+                                                    });
+                                                },
+                                            ),
+                                        )
                                         .item(
                                             PopupMenuItem::new(
                                                 BackupMsg::MenuCopyArtifactPath.get(locale),
@@ -3099,26 +3243,41 @@ impl BackupPanelView {
                                                     );
                                                 },
                                             ),
-                                        )
-                                        .separator()
-                                        .item(
+                                        );
+                                    let menu = if has_remote_storage {
+                                        menu.item(
                                             PopupMenuItem::new(
-                                                BackupMsg::MenuDeleteHistory.get(locale),
+                                                BackupMsg::MenuRetryUpload.get(locale),
                                             )
-                                            .icon(IconName::Trash)
-                                            .danger()
+                                            .icon(IconName::Upload)
                                             .disabled(row_busy)
-                                            .on_click(
-                                                move |_, window, cx| {
-                                                    let fp_arg = fp_d.clone();
-                                                    e_del.update(cx, |this, cx| {
-                                                        this.delete_backup_history_confirmed(
-                                                            hid, fp_arg, window, cx,
-                                                        );
-                                                    });
-                                                },
-                                            ),
+                                            .on_click(move |_, window, cx| {
+                                                e_retry.update(cx, |this, cx| {
+                                                    this.retry_backup_upload(hid, window, cx);
+                                                });
+                                            }),
                                         )
+                                    } else {
+                                        menu
+                                    };
+                                    menu.separator().item(
+                                        PopupMenuItem::new(
+                                            BackupMsg::MenuDeleteHistory.get(locale),
+                                        )
+                                        .icon(IconName::Trash)
+                                        .danger()
+                                        .disabled(row_busy)
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                let fp_arg = fp_d.clone();
+                                                e_del.update(cx, |this, cx| {
+                                                    this.delete_backup_history_confirmed(
+                                                        hid, fp_arg, window, cx,
+                                                    );
+                                                });
+                                            },
+                                        ),
+                                    )
                                 });
 
                         let size_txt = format_byte_size(h.file_size.unwrap_or(0).max(0) as u64);
@@ -3405,34 +3564,71 @@ impl BackupPanelView {
                     .label(BackupMsg::BtnChooseFile.get(locale))
                     .on_click(cx.listener(|this, _, window, cx| {
                         let click_locale = this.app_state.read(cx).locale();
-                        let rx = cx.prompt_for_paths(PathPromptOptions {
-                            files: true,
-                            directories: false,
-                            multiple: false,
-                            prompt: Some(
-                                BackupMsg::PromptChooseRestoreFile.get(click_locale).into(),
-                            ),
-                        });
+                        let platform = this.app_state.read(cx).platform().clone();
+                        let client = this.client.clone();
                         let inp = this.restore_file_input.clone();
                         let weak = cx.entity().downgrade();
                         cx.spawn_in(window, async move |_, cx| {
-                            if let Ok(Ok(Some(paths))) = rx.await
-                                && let Some(first) = paths.into_iter().next()
-                            {
-                                let p = first.to_string_lossy().to_string();
-                                let _ = inp.update_in(cx, |st, window, cx| {
-                                    st.set_value(p, window, cx);
-                                });
-                                update_weak(&weak, cx, |this, window, cx| {
-                                    this.restore_source_kind = "UPLOAD".into();
-                                    this.restore_source_id = 0;
-                                    this.restore_format_override = None;
-                                    this.restore_format_select.update(cx, |s, cx| {
-                                        s.set_selected_value(&None, window, cx);
+                            let picked = platform
+                                .pick_file(
+                                    FilePickOptions::new(
+                                        BackupMsg::PromptChooseRestoreFile.get(click_locale),
+                                    )
+                                    .with_extensions(["sql", "dump", "dmp"]),
+                                )
+                                .await;
+                            let Ok(Some(file)) = picked else {
+                                if let Err(err) = picked {
+                                    update_weak(&weak, cx, |this, _, cx| {
+                                        this.status_msg = Some((false, err.message));
+                                        cx.notify();
                                     });
-                                    this.restore_preflight = None;
-                                    cx.notify();
-                                });
+                                }
+                                return;
+                            };
+                            let display_name = match &file {
+                                zql_client::PickedFile::LocalPath(p) => {
+                                    p.to_string_lossy().to_string()
+                                }
+                                zql_client::PickedFile::Bytes { file_name, .. } => {
+                                    file_name.clone()
+                                }
+                            };
+                            let upload_res = client
+                                .ops()
+                                .upload_restore_file(FileSource::from(file), None)
+                                .await;
+                            match upload_res {
+                                Ok(up) => {
+                                    let _ = inp.update_in(cx, |st, window, cx| {
+                                        st.set_value(display_name.clone(), window, cx);
+                                    });
+                                    update_weak(&weak, cx, |this, window, cx| {
+                                        let cur_locale = this.app_state.read(cx).locale();
+                                        this.restore_source_kind = "UPLOAD".into();
+                                        this.restore_source_id = up.id;
+                                        this.restore_uploaded_display = Some(display_name);
+                                        this.restore_uploaded_path = Some(up.file_path);
+                                        this.restore_format_override = None;
+                                        this.restore_format_select.update(cx, |s, cx| {
+                                            s.set_selected_value(&None, window, cx);
+                                        });
+                                        this.restore_preflight = None;
+                                        this.status_msg = Some((
+                                            true,
+                                            BackupMsg::StatusRestoreFileUploaded
+                                                .get(cur_locale)
+                                                .into(),
+                                        ));
+                                        cx.notify();
+                                    });
+                                }
+                                Err(err) => {
+                                    update_weak(&weak, cx, |this, _, cx| {
+                                        this.status_msg = Some((false, err.message));
+                                        cx.notify();
+                                    });
+                                }
                             }
                         })
                         .detach();
@@ -4999,6 +5195,7 @@ mod tests {
         assert_eq!(resolved_pw.private_key_passphrase, None);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn retention_days_store_persists_per_task_and_never_falls_back_to_unrelated_form() {
         let dir = std::env::temp_dir().join(format!("zql-ret-days-{}", uuid::Uuid::new_v4()));

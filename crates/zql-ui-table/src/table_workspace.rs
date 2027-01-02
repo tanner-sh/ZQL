@@ -12,7 +12,8 @@ use crate::{
             format_badge_pending_delete_count, format_badge_total_sql, format_badge_update_count,
             format_commit_count, format_commit_error_source, format_commit_refresh_failed,
             format_committed_status, format_count_recalc_label, format_discard_prompt_title,
-            format_dock_filter_count, format_export_modal_title, format_export_success,
+            format_dock_filter_count, format_export_download_success,
+            format_export_download_truncated, format_export_modal_title, format_export_success,
             format_export_truncated, format_filter_invalid_val, format_filter_unknown_col,
             format_filtered_count_recalc_label, format_filtered_rows_status,
             format_import_file_too_large, format_import_modal_title, format_import_preview_ok,
@@ -20,26 +21,23 @@ use crate::{
             format_loaded_page_status, format_page_size_label, format_page_summary,
             format_prod_commit_action, format_prod_commit_detail, format_prod_count_action,
             format_prod_count_detail, format_prod_export_action, format_prod_export_detail,
-            format_prod_import_action, format_prod_import_detail, format_read_file_err,
-            format_short_filter_count, format_table_data_error_source, format_total_rows_status,
+            format_prod_import_action, format_prod_import_detail, format_short_filter_count,
+            format_table_data_error_source, format_total_rows_status,
             format_validation_blocked_status,
         },
     },
     query_builder::TableQueryBuilderDrawer,
-    runtime::{
-        ensure_production_confirmation, request_confirmation, run_on_tokio, run_on_tokio_result,
-        update_weak,
-    },
+    runtime::{ensure_production_confirmation, request_confirmation, update_weak},
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IconName as ComponentIconName, IndexPath, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Editor, EditorState, Input, InputState},
+        input::{Editor, EditorState, Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         scroll::ScrollableElement as _,
         searchable_list::{SearchableListItem, SearchableVec},
@@ -52,17 +50,20 @@ use gpui_kit::{
     px,
 };
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
-use zql_core::{
-    CellValue, ColumnInfo, DataEditConflictDetail, DbType, ErrorCode, ExportFormat, FilterLogic,
-    FilterOperator, ImportConflictMode, StatusKind, TableFilterRule, TableQuery, WorkspaceStatus,
-    ZqlError, ZqlResult, i18n::Locale, sql_export::quote_sql_identifier_for_db,
+use zql_client::{
+    ExportOutcome, ExportTarget, FilePickOptions, PickedFile, PlatformBridge, SaveOutcome,
+    WorkbenchClient,
 };
-use zql_engine::{
-    DataPreviewResponse, EngineHub, ImportFormat, ImportRequest, SqlExecuteRequest,
-    TableDataRequest, TableExportRequest,
+use zql_core::{
+    CellValue, ColumnInfo, DataEditConflictDetail, DataPreviewResponse, DbType, ErrorCode,
+    ExportFormat, FilterLogic, FilterOperator, ImportConflictMode, ImportFormat, ImportRequest,
+    SqlExecuteRequest, StatusKind, TableDataRequest, TableExportRequest, TableFilterRule,
+    TableQuery, WorkspaceStatus, ZqlError, ZqlResult, i18n::Locale,
+    sql_export::quote_sql_identifier_for_db,
 };
 use zql_ui_shell::{
     AppState, BADGE_HEIGHT, CONTROL_SM, ConfirmationPrompt, DockBadgeTone, DocumentTab,
@@ -691,16 +692,17 @@ fn filter_rule_syntax_parts(rule: &TableFilterRule) -> (&'static str, Option<(St
 }
 
 enum ImportSource {
-    FilePath(String),
+    LocalPath(PathBuf),
+    PickedBytes { file_name: String, bytes: Vec<u8> },
     Inline(Vec<u8>),
 }
 
 async fn load_import_source_with_limit(
     source: ImportSource,
+    platform: &dyn PlatformBridge,
     max_bytes: u64,
     locale: Locale,
 ) -> zql_core::ZqlResult<Vec<u8>> {
-    use tokio::io::AsyncReadExt as _;
     let limit_mb = max_bytes.div_ceil(1024 * 1024).max(1);
     match source {
         ImportSource::Inline(bytes) => {
@@ -712,35 +714,26 @@ async fn load_import_source_with_limit(
             }
             Ok(bytes)
         }
-        ImportSource::FilePath(path) => {
-            if let Ok(meta) = tokio::fs::metadata(&path).await
-                && meta.is_file()
-                && meta.len() > max_bytes
-            {
-                let size_mb = meta.len().div_ceil(1024 * 1024).max(1);
+        ImportSource::PickedBytes { file_name, bytes } => {
+            if bytes.len() as u64 > max_bytes {
+                let size_mb = (bytes.len() as u64).div_ceil(1024 * 1024).max(1);
                 return Err(zql_core::ZqlError::bad_request(
-                    format_import_file_too_large(&path, size_mb, limit_mb, locale),
+                    format_import_file_too_large(&file_name, size_mb, limit_mb, locale),
                 ));
             }
-            let file = tokio::fs::File::open(&path).await.map_err(|e| {
-                zql_core::ZqlError::bad_request(format_read_file_err(&path, &e.to_string(), locale))
-            })?;
-            // Hard-cap memory read via `take(max_bytes + 1)` to defend against FIFO/device/growing files (P2-05).
-            let mut buf = Vec::new();
-            file.take(max_bytes.saturating_add(1))
-                .read_to_end(&mut buf)
-                .await
-                .map_err(|e| {
-                    zql_core::ZqlError::bad_request(format_read_file_err(
-                        &path,
-                        &e.to_string(),
-                        locale,
-                    ))
-                })?;
+            Ok(bytes)
+        }
+        ImportSource::LocalPath(path) => {
+            let buf = platform.read_file_bytes(path.clone(), max_bytes).await?;
             if buf.len() as u64 > max_bytes {
                 let size_mb = (buf.len() as u64).div_ceil(1024 * 1024).max(1);
                 return Err(zql_core::ZqlError::bad_request(
-                    format_import_file_too_large(&path, size_mb, limit_mb, locale),
+                    format_import_file_too_large(
+                        &path.display().to_string(),
+                        size_mb,
+                        limit_mb,
+                        locale,
+                    ),
                 ));
             }
             Ok(buf)
@@ -748,8 +741,12 @@ async fn load_import_source_with_limit(
     }
 }
 
-async fn load_import_source(source: ImportSource, locale: Locale) -> zql_core::ZqlResult<Vec<u8>> {
-    load_import_source_with_limit(source, MAX_IMPORT_FILE_BYTES, locale).await
+async fn load_import_source(
+    source: ImportSource,
+    platform: &dyn PlatformBridge,
+    locale: Locale,
+) -> zql_core::ZqlResult<Vec<u8>> {
+    load_import_source_with_limit(source, platform, MAX_IMPORT_FILE_BYTES, locale).await
 }
 
 struct ImportModalState {
@@ -758,6 +755,7 @@ struct ImportModalState {
     conflict_mode: ImportConflictMode,
     conflict_select: Entity<SelectState<SearchableVec<PlainSelectItem<ImportConflictMode>>>>,
     stage_small_locally: bool,
+    picked_file: Option<PickedFile>,
     file_path_input: Entity<InputState>,
     inline_text_editor: Entity<EditorState>,
     preview_statements: Vec<String>,
@@ -768,13 +766,14 @@ struct ImportModalState {
     error: Option<String>,
     _format_sub: Subscription,
     _conflict_sub: Subscription,
+    _file_input_sub: Subscription,
 }
 
 /// Full Table Data Workspace: cursor pagination, on-demand `COUNT(*)`, uneditable protection,
 /// virtualized `EditableTableView`, `TableQueryBuilderDrawer`, `Cmd/Ctrl+S` SQL preview & commit,
 /// optimistic conflict resolution modal, 6-format export modal, and staged/streamed import modal.
 pub struct TableWorkspaceView {
-    engine: Arc<EngineHub>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     instance_id: String,
     connection_id: i64,
@@ -816,7 +815,7 @@ pub struct TableWorkspaceView {
 
 impl TableWorkspaceView {
     pub fn new(
-        engine: Arc<EngineHub>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         connection_id: i64,
         schema_name: Option<String>,
@@ -828,7 +827,7 @@ impl TableWorkspaceView {
             take_pending_table_query(connection_id, schema_name.as_deref(), &table_name)
                 .unwrap_or_default();
         Self::new_with_query(
-            engine,
+            client,
             app_state,
             connection_id,
             schema_name,
@@ -841,7 +840,7 @@ impl TableWorkspaceView {
 
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_query(
-        engine: Arc<EngineHub>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         connection_id: i64,
         schema_name: Option<String>,
@@ -972,12 +971,19 @@ impl TableWorkspaceView {
                             );
                             sel.set_selected_value(&cur_conflict, window, cx);
                         });
+                        let file_ph = if this
+                            .app_state
+                            .read(cx)
+                            .platform()
+                            .capabilities()
+                            .local_filesystem
+                        {
+                            TableWorkspaceMsg::ImportPathPlaceholder.get(*locale)
+                        } else {
+                            TableWorkspaceMsg::ImportWebFilePlaceholder.get(*locale)
+                        };
                         modal.file_path_input.update(cx, |inp, cx| {
-                            inp.set_placeholder(
-                                TableWorkspaceMsg::ImportPathPlaceholder.get(*locale),
-                                window,
-                                cx,
-                            );
+                            inp.set_placeholder(file_ph, window, cx);
                         });
                     }
                     this.sync_header_dock(cx);
@@ -1023,7 +1029,7 @@ impl TableWorkspaceView {
         let sub_app_state = cx.observe(&app_state, |_, _, cx| cx.notify());
 
         let mut view = Self {
-            engine,
+            client,
             app_state,
             instance_id: Uuid::new_v4().simple().to_string(),
             connection_id,
@@ -1358,7 +1364,7 @@ impl TableWorkspaceView {
         self.sync_header_dock(cx);
         cx.notify();
 
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let conn_id = self.connection_id;
         let schema = self.schema_name.clone();
         let table = self.table_name.clone();
@@ -1368,10 +1374,10 @@ impl TableWorkspaceView {
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                let page = engine
-                    .data_edit
-                    .browse_table_lazy(&TableDataRequest {
+            let res = async {
+                let page = client
+                    .table_data()
+                    .browse_table(TableDataRequest {
                         connection_id: conn_id,
                         schema_name: schema.clone(),
                         table_name: table.clone(),
@@ -1379,17 +1385,17 @@ impl TableWorkspaceView {
                         cursor,
                         offset: None,
                         query,
-                        actor: Some("desktop".into()),
+                        actor: None,
                     })
                     .await?;
-                let fks = engine
-                    .metadata
-                    .object_detail(conn_id, schema.as_deref(), &table)
+                let fks = client
+                    .metadata()
+                    .object_detail(conn_id, schema, table)
                     .await
                     .map(|d| d.foreign_keys)
                     .unwrap_or_default();
                 Ok::<_, zql_core::ZqlError>((page, fks))
-            })
+            }
             .await;
 
             update_weak(&weak, cx, |this, _window, cx| {
@@ -1470,7 +1476,7 @@ impl TableWorkspaceView {
         self.row_count_error = None;
         cx.notify();
 
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let profile = self
             .app_state
@@ -1516,11 +1522,11 @@ impl TableWorkspaceView {
                 None
             };
 
-            let res = run_on_tokio_result(async move {
+            let res = async {
                 if !has_filters {
-                    return engine
-                        .data_edit
-                        .count_rows(conn_id, schema.as_deref(), &table, 15)
+                    return client
+                        .table_data()
+                        .count_rows(conn_id, schema, table, Some(15))
                         .await;
                 }
                 let (sql, params) = build_filtered_count_sql(
@@ -1531,23 +1537,20 @@ impl TableWorkspaceView {
                     &columns,
                     req_locale,
                 )?;
-                let exec_res = engine
-                    .sql
-                    .execute(
-                        &SqlExecuteRequest {
-                            connection_id: conn_id,
-                            schema_name: schema,
-                            sql,
-                            execution_id: None,
-                            max_rows: Some(1),
-                            timeout_secs: Some(15),
-                            params: Some(params),
-                            production_confirmation: prod_confirm,
-                            unscoped_mutation_confirmed: false,
-                            actor: Some("desktop".into()),
-                        },
-                        true,
-                    )
+                let exec_res = client
+                    .sql()
+                    .execute(SqlExecuteRequest {
+                        connection_id: conn_id,
+                        schema_name: schema,
+                        sql,
+                        execution_id: None,
+                        max_rows: Some(1),
+                        timeout_secs: Some(15),
+                        params: Some(params),
+                        production_confirmation: prod_confirm,
+                        unscoped_mutation_confirmed: false,
+                        actor: None,
+                    })
                     .await
                     .map_err(|e| {
                         if e.code == ErrorCode::SqlTimeout {
@@ -1574,7 +1577,7 @@ impl TableWorkspaceView {
                     })
                     .unwrap_or(0);
                 Ok(count)
-            })
+            }
             .await;
 
             update_weak(&weak, cx, |this, _, cx| {
@@ -1673,8 +1676,9 @@ impl TableWorkspaceView {
         });
     }
 
-    /// Preview staged changes (`Cmd/Ctrl+S`) via `EngineHub::data_edit.preview_changes`.
+    /// Preview staged changes (`Cmd/Ctrl+S`) via `TableDataApi::preview_changes`.
     /// First commits any active inline cell edit and guards against re-entrant preview spawns (P2-04).
+    /// Row locators are always taken verbatim from server/backend `browse_table` responses.
     pub fn open_commit_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.loading || self.previewing_commit || self.commit_modal.is_some() {
             return;
@@ -1690,19 +1694,9 @@ impl TableWorkspaceView {
             );
             return;
         }
-        let conn_id_loc = self.connection_id;
-        let eng_loc = self.engine.clone();
         let mut validation_violations = Vec::new();
         self.editable_table.update(cx, |et, cx| {
             et.update_store(cx, |s| {
-                s.materialize_missing_locators_with_types(
-                    conn_id_loc,
-                    |db_type, cid, sc, tbl, cols, row, row_idx, bin_cells, pks| {
-                        eng_loc.data_edit.encode_row_locator_with_types(
-                            db_type, cid, sc, tbl, cols, row, row_idx, bin_cells, pks,
-                        )
-                    },
-                );
                 validation_violations = s.validate_staged();
             });
         });
@@ -1742,12 +1736,10 @@ impl TableWorkspaceView {
         self.sync_header_dock(cx);
         cx.notify();
 
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res =
-                run_on_tokio_result(async move { engine.data_edit.preview_changes(&batch).await })
-                    .await;
+            let res = client.table_data().preview_changes(batch).await;
             update_weak(&weak, cx, |this, window, cx| {
                 this.previewing_commit = false;
                 this.sync_header_dock(cx);
@@ -1800,7 +1792,7 @@ impl TableWorkspaceView {
         .detach();
     }
 
-    /// Execute commit via `EngineHub::data_edit.commit_changes` with production confirmation
+    /// Execute commit via `TableDataApi::commit_changes` with production confirmation
     /// and automatic `DataEditConflict` -> `fetch_conflict_row` side-by-side modal.
     fn execute_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = self.app_state.read(cx).locale();
@@ -1878,7 +1870,7 @@ impl TableWorkspaceView {
                     .collect()
             });
 
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let conn_id = self.connection_id;
         let schema = self.schema_name.clone();
@@ -1926,12 +1918,7 @@ impl TableWorkspaceView {
                 .map(|d| d.row_locator.clone())
                 .collect();
 
-            let engine_commit = engine.clone();
-            let commit_res =
-                run_on_tokio_result(
-                    async move { engine_commit.data_edit.commit_changes(&batch).await },
-                )
-                .await;
+            let commit_res = client.table_data().commit_changes(batch).await;
 
             match commit_res {
                 Ok(resp) => {
@@ -1983,7 +1970,7 @@ impl TableWorkspaceView {
                         &delete_locators,
                         conflict_detail.as_ref(),
                     );
-                    let probed = run_on_tokio(async move {
+                    let probed = async {
                         if let Some(ref target_loc) = target_locator
                             && let Some(pos) = conflict_candidates
                                 .iter()
@@ -1991,14 +1978,13 @@ impl TableWorkspaceView {
                         {
                             let mut cands = conflict_candidates;
                             let cand = cands.swap_remove(pos);
-                            let latest = engine
-                                .data_edit
+                            let latest = client
+                                .table_data()
                                 .fetch_conflict_row(
                                     conn_id,
-                                    schema.as_deref(),
-                                    &table,
-                                    &cand.row_locator,
-                                    "desktop",
+                                    schema.clone(),
+                                    table.clone(),
+                                    cand.row_locator.clone(),
                                 )
                                 .await
                                 .ok()
@@ -2010,14 +1996,13 @@ impl TableWorkspaceView {
                             Option<HashMap<String, CellValue>>,
                         )> = None;
                         for cand in conflict_candidates {
-                            let latest = engine
-                                .data_edit
+                            let latest = client
+                                .table_data()
                                 .fetch_conflict_row(
                                     conn_id,
-                                    schema.as_deref(),
-                                    &table,
-                                    &cand.row_locator,
-                                    "desktop",
+                                    schema.clone(),
+                                    table.clone(),
+                                    cand.row_locator.clone(),
                                 )
                                 .await
                                 .ok()
@@ -2030,10 +2015,8 @@ impl TableWorkspaceView {
                             }
                         }
                         fallback
-                    })
-                    .await
-                    .ok()
-                    .flatten();
+                    }
+                    .await;
                     update_weak(&weak, cx, |this, window, cx| {
                         this.commit_modal = None;
                         if let Some((cand, latest_row)) = probed {
@@ -2213,16 +2196,15 @@ impl TableWorkspaceView {
         }
         cx.notify();
 
-        let default_dir = self.app_state.read(cx).default_export_dir();
         let suggested = format!("{}.{}", self.table_name, format.extension());
-        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+        let platform = self.app_state.read(cx).platform().clone();
 
         let profile = self
             .app_state
             .read(cx)
             .connection_by_id(self.connection_id)
             .cloned();
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let app_state_notify = self.app_state.clone();
         let conn_id = self.connection_id;
@@ -2232,16 +2214,33 @@ impl TableWorkspaceView {
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let Ok(Ok(Some(output_path))) = rx.await else {
-                update_weak(&weak, cx, |this, _, cx| {
-                    if let Some(ref mut m) = this.export_modal {
-                        m.exporting = false;
-                    }
-                    cx.notify();
-                });
-                return;
+            let target = match platform.choose_export_target(&suggested).await {
+                Ok(Some(t)) => t,
+                Ok(None) => {
+                    update_weak(&weak, cx, |this, _, cx| {
+                        if let Some(ref mut m) = this.export_modal {
+                            m.exporting = false;
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(err) => {
+                    let err_msg = err.message.clone();
+                    update_weak(&weak, cx, |this, _, cx| {
+                        if let Some(ref mut m) = this.export_modal {
+                            m.exporting = false;
+                            m.error = Some(err_msg.clone());
+                        }
+                        this.set_status(StatusKind::Error, err_msg, cx);
+                        cx.notify();
+                    });
+                    return;
+                }
             };
-            app_state_notify.update(cx, |s, cx| s.remember_export_dir(&output_path, cx));
+            if let ExportTarget::LocalFile(ref output_path) = target {
+                app_state_notify.update(cx, |s, cx| s.remember_export_dir(output_path, cx));
+            }
 
             let prod_confirm = match ensure_production_confirmation(
                 app_state,
@@ -2264,41 +2263,113 @@ impl TableWorkspaceView {
                 }
             };
 
-            let res = run_on_tokio_result(async move {
-                let summary = engine
-                    .data_edit
-                    .export_table_to_file(
-                        &TableExportRequest {
-                            connection_id: conn_id,
-                            schema_name: schema,
-                            table_name: table,
-                            format,
-                            query,
-                            csv_bom,
-                            max_rows,
-                            production_confirmation: prod_confirm,
-                            actor: Some("desktop".into()),
-                        },
-                        &output_path,
-                    )
-                    .await?;
-                Ok::<_, zql_core::ZqlError>((
-                    summary.row_count,
-                    summary.byte_len as usize,
-                    output_path.display().to_string(),
-                    summary.truncated,
-                    summary.row_limit,
-                ))
-            })
-            .await;
+            let export_res = client
+                .table_data()
+                .export_table(
+                    TableExportRequest {
+                        connection_id: conn_id,
+                        schema_name: schema,
+                        table_name: table,
+                        format,
+                        query,
+                        csv_bom,
+                        max_rows,
+                        production_confirmation: prod_confirm,
+                        actor: None,
+                    },
+                    target,
+                )
+                .await;
+
+            struct FinalizedTableExport {
+                rows: Option<usize>,
+                bytes: usize,
+                label: String,
+                reveal_path: Option<String>,
+                truncated: bool,
+                row_limit: Option<usize>,
+            }
+
+            // Finalize browser/in-memory artifacts through PlatformBridge::save_bytes.
+            let finalized: ZqlResult<Option<FinalizedTableExport>> = match export_res {
+                Ok(ExportOutcome::SavedToFile { path, summary }) => {
+                    let path_str = path.display().to_string();
+                    Ok(Some(FinalizedTableExport {
+                        rows: Some(summary.row_count),
+                        bytes: summary.byte_len as usize,
+                        label: path_str.clone(),
+                        reveal_path: Some(path_str),
+                        truncated: summary.truncated,
+                        row_limit: summary.row_limit,
+                    }))
+                }
+                Ok(ExportOutcome::Artifact(artifact)) => {
+                    let rows = (artifact.row_count > 0 || artifact.bytes.is_empty())
+                        .then_some(artifact.row_count);
+                    let bytes = artifact.bytes.len();
+                    let truncated = artifact.truncated;
+                    let row_limit = artifact.row_limit;
+                    match platform
+                        .save_bytes(&artifact.file_name, &artifact.content_type, artifact.bytes)
+                        .await
+                    {
+                        Ok(SaveOutcome::Cancelled) => Ok(None),
+                        Ok(SaveOutcome::SavedToPath(path)) => {
+                            let path_str = path.display().to_string();
+                            Ok(Some(FinalizedTableExport {
+                                rows,
+                                bytes,
+                                label: path_str.clone(),
+                                reveal_path: Some(path_str),
+                                truncated,
+                                row_limit,
+                            }))
+                        }
+                        Ok(SaveOutcome::TriggeredBrowserDownload { file_name }) => {
+                            Ok(Some(FinalizedTableExport {
+                                rows,
+                                bytes,
+                                label: file_name,
+                                reveal_path: None,
+                                truncated,
+                                row_limit,
+                            }))
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                Err(err) => Err(err),
+            };
 
             // Always emit global notification via `app_state_notify`, even if the modal OR
             // the entire table tab was closed while the background export was in flight (P2-05).
             let status_locale = app_state_notify.read_with(cx, |s, _| s.locale());
-            match res {
-                Ok((rows, _, path, true, limit)) => {
-                    let msg =
-                        format_export_truncated(rows, limit.unwrap_or(rows), &path, status_locale);
+            match finalized {
+                Ok(None) => {
+                    update_weak(&weak, cx, |this, _, cx| {
+                        if let Some(ref mut m) = this.export_modal {
+                            m.exporting = false;
+                        }
+                        cx.notify();
+                    });
+                }
+                Ok(Some(FinalizedTableExport {
+                    rows: rows_opt,
+                    label,
+                    reveal_path,
+                    truncated: true,
+                    row_limit: limit,
+                    ..
+                })) => {
+                    let msg = match rows_opt {
+                        Some(rows) => format_export_truncated(
+                            rows,
+                            limit.unwrap_or(rows),
+                            &label,
+                            status_locale,
+                        ),
+                        None => format_export_download_truncated(limit, &label, status_locale),
+                    };
                     update_weak(&weak, cx, |this, _, cx| {
                         if let Some(ref mut m) = this.export_modal {
                             m.exporting = false;
@@ -2312,13 +2383,23 @@ impl TableWorkspaceView {
                             zql_ui_shell::NotificationKind::Warning,
                             TableWorkspaceMsg::ExportNotifTitle.get(status_locale),
                             msg,
-                            Some(path),
+                            reveal_path,
                             cx,
                         );
                     });
                 }
-                Ok((rows, bytes, path, false, _)) => {
-                    let msg = format_export_success(rows, bytes, &path, status_locale);
+                Ok(Some(FinalizedTableExport {
+                    rows: rows_opt,
+                    bytes,
+                    label,
+                    reveal_path,
+                    truncated: false,
+                    ..
+                })) => {
+                    let msg = match rows_opt {
+                        Some(rows) => format_export_success(rows, bytes, &label, status_locale),
+                        None => format_export_download_success(bytes, &label, status_locale),
+                    };
                     update_weak(&weak, cx, |this, _, cx| {
                         if let Some(ref mut m) = this.export_modal {
                             m.exporting = false;
@@ -2332,7 +2413,7 @@ impl TableWorkspaceView {
                             zql_ui_shell::NotificationKind::Success,
                             TableWorkspaceMsg::ExportNotifTitle.get(status_locale),
                             msg,
-                            Some(path),
+                            reveal_path,
                             cx,
                         );
                     });
@@ -2409,10 +2490,38 @@ impl TableWorkspaceView {
                 }
             },
         );
-        let file_path_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(TableWorkspaceMsg::ImportPathPlaceholder.get(locale))
-        });
+        let local_fs = self
+            .app_state
+            .read(cx)
+            .platform()
+            .capabilities()
+            .local_filesystem;
+        let file_ph = if local_fs {
+            TableWorkspaceMsg::ImportPathPlaceholder.get(locale)
+        } else {
+            TableWorkspaceMsg::ImportWebFilePlaceholder.get(locale)
+        };
+        let file_path_input = cx.new(|cx| InputState::new(window, cx).placeholder(file_ph));
+        let file_input_sub = cx.subscribe_in(
+            &file_path_input,
+            window,
+            |this, inp, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change)
+                    && let Some(ref mut m) = this.import_modal
+                {
+                    let cur = inp.read(cx).value().to_string();
+                    let matches_picked = match &m.picked_file {
+                        Some(PickedFile::LocalPath(p)) => p.to_string_lossy() == cur,
+                        Some(PickedFile::Bytes { file_name, .. }) => file_name == &cur,
+                        None => false,
+                    };
+                    if !matches_picked {
+                        m.picked_file = None;
+                    }
+                    cx.notify();
+                }
+            },
+        );
         let inline_text_editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .line_number(true)
@@ -2425,6 +2534,7 @@ impl TableWorkspaceView {
             conflict_mode: initial_conflict,
             conflict_select,
             stage_small_locally: true,
+            picked_file: None,
             file_path_input,
             inline_text_editor,
             preview_statements: Vec::new(),
@@ -2435,6 +2545,7 @@ impl TableWorkspaceView {
             error: None,
             _format_sub: format_sub,
             _conflict_sub: conflict_sub,
+            _file_input_sub: file_input_sub,
         });
         self.sync_local_modals(cx);
         window.focus(&self.modal_focus, cx);
@@ -2460,9 +2571,24 @@ impl TableWorkspaceView {
         modal: &ImportModalState,
         cx: &Context<Self>,
     ) -> Result<ImportSource, String> {
+        if let Some(ref picked) = modal.picked_file {
+            return Ok(match picked {
+                PickedFile::LocalPath(p) => ImportSource::LocalPath(p.clone()),
+                PickedFile::Bytes { file_name, bytes } => ImportSource::PickedBytes {
+                    file_name: file_name.clone(),
+                    bytes: bytes.clone(),
+                },
+            });
+        }
+        let local_fs = self
+            .app_state
+            .read(cx)
+            .platform()
+            .capabilities()
+            .local_filesystem;
         let path = modal.file_path_input.read(cx).value().trim().to_string();
-        if !path.is_empty() {
-            Ok(ImportSource::FilePath(path))
+        if local_fs && !path.is_empty() {
+            Ok(ImportSource::LocalPath(PathBuf::from(path)))
         } else {
             let text = modal.inline_text_editor.read(cx).value().to_string();
             if text.trim().is_empty() {
@@ -2503,18 +2629,19 @@ impl TableWorkspaceView {
         };
         cx.notify();
 
-        let engine = self.engine.clone();
+        let client = self.client.clone();
+        let platform = self.app_state.read(cx).platform().clone();
         let conn_id = self.connection_id;
         let schema = self.schema_name.clone();
         let table = self.table_name.clone();
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                let payload = load_import_source(source, locale).await?;
-                engine
-                    .import
-                    .generate_import_statements(&ImportRequest {
+            let res = async {
+                let payload = load_import_source(source, platform.as_ref(), locale).await?;
+                client
+                    .table_data()
+                    .preview_import_table(ImportRequest {
                         connection_id: conn_id,
                         schema_name: schema,
                         table_name: table,
@@ -2522,10 +2649,10 @@ impl TableWorkspaceView {
                         conflict_mode,
                         payload,
                         production_confirmation: None,
-                        actor: Some("desktop".into()),
+                        actor: None,
                     })
                     .await
-            })
+            }
             .await;
 
             update_weak(&weak, cx, |this, _, cx| {
@@ -2535,10 +2662,12 @@ impl TableWorkspaceView {
                 {
                     m.previewing = false;
                     match res {
-                        Ok((stmts, rows)) => {
+                        Ok(preview) => {
                             m.error = None;
-                            m.preview_statements = stmts.into_iter().take(10).collect();
-                            m.status_message = Some(format_import_preview_ok(rows, status_locale));
+                            m.preview_statements =
+                                preview.statements.into_iter().take(10).collect();
+                            m.status_message =
+                                Some(format_import_preview_ok(preview.row_count, status_locale));
                         }
                         Err(err) => m.error = Some(err.message),
                     }
@@ -2588,7 +2717,8 @@ impl TableWorkspaceView {
             .read(cx)
             .connection_by_id(self.connection_id)
             .cloned();
-        let engine = self.engine.clone();
+        let client = self.client.clone();
+        let platform = self.app_state.read(cx).platform().clone();
         let app_state = self.app_state.clone();
         let conn_id = self.connection_id;
         let schema = self.schema_name.clone();
@@ -2596,7 +2726,7 @@ impl TableWorkspaceView {
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let payload = match run_on_tokio_result(load_import_source(source, locale)).await {
+            let payload = match load_import_source(source, platform.as_ref(), locale).await {
                 Ok(p) => p,
                 Err(err) => {
                     update_weak(&weak, cx, |this, _, cx| {
@@ -2616,14 +2746,11 @@ impl TableWorkspaceView {
                 && can_stage_import(format, conflict_mode)
                 && payload.len() <= SMALL_IMPORT_STAGE_LIMIT_BYTES
             {
-                let parsed = run_on_tokio_result(async move {
-                    match format {
-                        ImportFormat::Csv => parse_small_csv_for_staging(&payload),
-                        ImportFormat::Json => parse_small_json_for_staging(&payload),
-                        _ => unreachable!(),
-                    }
-                })
-                .await;
+                let parsed = match format {
+                    ImportFormat::Csv => parse_small_csv_for_staging(&payload),
+                    ImportFormat::Json => parse_small_json_for_staging(&payload),
+                    _ => unreachable!(),
+                };
                 update_weak(&weak, cx, |this, _, cx| {
                     let status_locale = this.app_state.read(cx).locale();
                     match parsed {
@@ -2654,7 +2781,7 @@ impl TableWorkspaceView {
                 return;
             }
 
-            // Larger files (>10MB), XLSX, SQL, or direct streaming mode -> DataImportService
+            // Larger files (>10MB), XLSX, SQL, or direct streaming mode -> TableDataApi::import_table
             let prod_confirm = match ensure_production_confirmation(
                 app_state,
                 profile,
@@ -2680,22 +2807,19 @@ impl TableWorkspaceView {
                 }
             };
 
-            let res = run_on_tokio_result(async move {
-                engine
-                    .import
-                    .execute_import(&ImportRequest {
-                        connection_id: conn_id,
-                        schema_name: schema,
-                        table_name: table,
-                        format,
-                        conflict_mode,
-                        payload,
-                        production_confirmation: prod_confirm,
-                        actor: Some("desktop".into()),
-                    })
-                    .await
-            })
-            .await;
+            let res = client
+                .table_data()
+                .import_table(ImportRequest {
+                    connection_id: conn_id,
+                    schema_name: schema,
+                    table_name: table,
+                    format,
+                    conflict_mode,
+                    payload,
+                    production_confirmation: prod_confirm,
+                    actor: None,
+                })
+                .await;
 
             update_weak(&weak, cx, |this, window, cx| {
                 let status_locale = this.app_state.read(cx).locale();
@@ -2919,7 +3043,17 @@ impl TableWorkspaceView {
                     TableWorkspaceMsg::ExportFooterHint.get(locale),
                 )),
                 confirm_label: SharedString::from(
-                    TableWorkspaceMsg::BtnChoosePathAndExport.get(locale),
+                    if self
+                        .app_state
+                        .read(cx)
+                        .platform()
+                        .capabilities()
+                        .native_file_dialogs
+                    {
+                        TableWorkspaceMsg::BtnChoosePathAndExport.get(locale)
+                    } else {
+                        TableWorkspaceMsg::BtnDownloadExport.get(locale)
+                    },
                 ),
                 exporting,
                 can_export: !exporting,
@@ -2976,6 +3110,15 @@ impl TableWorkspaceView {
             .id("imp-conflict-select")
             .disabled(busy);
 
+        let local_fs = self
+            .app_state
+            .read(cx)
+            .platform()
+            .capabilities()
+            .local_filesystem;
+        let has_selected_file =
+            modal.picked_file.is_some() || !file_inp.read(cx).value().trim().is_empty();
+
         let file_picker_row = div()
             .w_full()
             .min_w_0()
@@ -2986,8 +3129,23 @@ impl TableWorkspaceView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&file_inp).disabled(busy)),
+                    .child(Input::new(&file_inp).disabled(busy || !local_fs)),
             )
+            .when(has_selected_file, |d| {
+                d.child(
+                    zql_icon_button("imp-clear-file", ComponentIconName::Close)
+                        .disabled(busy)
+                        .tooltip(TableWorkspaceMsg::BtnClearFile.get(locale))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(ref mut m) = this.import_modal {
+                                m.picked_file = None;
+                                m.file_path_input
+                                    .update(cx, |i, cx| i.set_value("", window, cx));
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
             .child(
                 Button::new("imp-browse-file")
                     .secondary()
@@ -2996,38 +3154,58 @@ impl TableWorkspaceView {
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, window, cx| {
                         let loc = this.app_state.read(cx).locale();
-                        let rx = cx.prompt_for_paths(PathPromptOptions {
-                            files: true,
-                            directories: false,
-                            multiple: false,
-                            prompt: Some(TableWorkspaceMsg::PromptChooseImportFile.get(loc).into()),
-                        });
+                        let platform = this.app_state.read(cx).platform().clone();
+                        let opts = FilePickOptions::new(
+                            TableWorkspaceMsg::PromptChooseImportFile.get(loc),
+                        )
+                        .with_extensions(["csv", "xlsx", "xls", "json", "sql"]);
                         let weak = cx.entity().downgrade();
                         cx.spawn_in(window, async move |_, cx| {
-                            if let Ok(Ok(Some(paths))) = rx.await
-                                && let Some(first) = paths.into_iter().next()
-                            {
-                                let p = first.to_string_lossy().to_string();
-                                let ext = first
-                                    .extension()
-                                    .and_then(|e| e.to_str())
-                                    .map(|e| e.to_ascii_lowercase());
-                                update_weak(&weak, cx, |this, window, cx| {
-                                    if let Some(ref mut m) = this.import_modal {
-                                        m.file_path_input.update(cx, |i, cx| {
-                                            i.set_value(p, window, cx);
-                                        });
-                                        if let Some(detected) =
-                                            import_format_from_extension(ext.as_deref())
-                                        {
-                                            m.format = detected;
-                                            m.format_select.update(cx, |sel, cx| {
-                                                sel.set_selected_value(&detected, window, cx);
+                            match platform.pick_file(opts).await {
+                                Ok(Some(picked)) => {
+                                    let (display_label, ext) = match &picked {
+                                        PickedFile::LocalPath(p) => (
+                                            p.to_string_lossy().to_string(),
+                                            p.extension()
+                                                .and_then(|e| e.to_str())
+                                                .map(|e| e.to_ascii_lowercase()),
+                                        ),
+                                        PickedFile::Bytes { file_name, .. } => (
+                                            file_name.clone(),
+                                            Path::new(file_name)
+                                                .extension()
+                                                .and_then(|e| e.to_str())
+                                                .map(|e| e.to_ascii_lowercase()),
+                                        ),
+                                    };
+                                    update_weak(&weak, cx, |this, window, cx| {
+                                        if let Some(ref mut m) = this.import_modal {
+                                            m.file_path_input.update(cx, |i, cx| {
+                                                i.set_value(display_label, window, cx);
                                             });
+                                            m.picked_file = Some(picked);
+                                            m.error = None;
+                                            if let Some(detected) =
+                                                import_format_from_extension(ext.as_deref())
+                                            {
+                                                m.format = detected;
+                                                m.format_select.update(cx, |sel, cx| {
+                                                    sel.set_selected_value(&detected, window, cx);
+                                                });
+                                            }
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    update_weak(&weak, cx, |this, _, cx| {
+                                        if let Some(ref mut m) = this.import_modal {
+                                            m.error = Some(err.message);
                                         }
                                         cx.notify();
-                                    }
-                                });
+                                    });
+                                }
                             }
                         })
                         .detach();
@@ -4349,17 +4527,20 @@ mod tests {
         assert_eq!(lit_nan, Some(("'NaN'".into(), false)));
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn p2_05_load_import_source_rejects_oversized_inline_and_file_payloads() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("tokio runtime");
+        let platform = zql_client_local::DesktopPlatformBridge::new();
 
         // Inline within limit succeeds; exceeding limit fails
         let small = rt
             .block_on(load_import_source_with_limit(
                 ImportSource::Inline(b"id,name\n1,a\n".to_vec()),
+                &platform,
                 16,
                 Locale::En,
             ))
@@ -4368,12 +4549,38 @@ mod tests {
 
         let huge_inline = rt.block_on(load_import_source_with_limit(
             ImportSource::Inline(vec![b'x'; 17]),
+            &platform,
             16,
             Locale::En,
         ));
         assert!(huge_inline.is_err(), "oversized inline payload must error");
 
-        // Real temp files: within limit succeeds, exceeding limit fails
+        // Browser-picked bytes within limit succeed; exceeding limit fails
+        let small_bytes = rt
+            .block_on(load_import_source_with_limit(
+                ImportSource::PickedBytes {
+                    file_name: "web.csv".into(),
+                    bytes: b"a,b\n1,2\n".to_vec(),
+                },
+                &platform,
+                16,
+                Locale::En,
+            ))
+            .expect("small picked bytes");
+        assert_eq!(small_bytes, b"a,b\n1,2\n");
+
+        let huge_bytes = rt.block_on(load_import_source_with_limit(
+            ImportSource::PickedBytes {
+                file_name: "huge.csv".into(),
+                bytes: vec![b'y'; 17],
+            },
+            &platform,
+            16,
+            Locale::En,
+        ));
+        assert!(huge_bytes.is_err(), "oversized picked bytes must error");
+
+        // Real temp files via DesktopPlatformBridge::read_file_bytes: within limit succeeds, exceeding fails
         let tmp_dir =
             std::env::temp_dir().join(format!("zql-imp-test-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
@@ -4384,7 +4591,8 @@ mod tests {
 
         let ok_file = rt
             .block_on(load_import_source_with_limit(
-                ImportSource::FilePath(small_path.to_string_lossy().to_string()),
+                ImportSource::LocalPath(small_path),
+                &platform,
                 16,
                 Locale::En,
             ))
@@ -4392,18 +4600,202 @@ mod tests {
         assert_eq!(ok_file, b"a,b\n1,2\n");
 
         let err_file = rt.block_on(load_import_source_with_limit(
-            ImportSource::FilePath(big_path.to_string_lossy().to_string()),
+            ImportSource::LocalPath(big_path),
+            &platform,
             16,
             Locale::En,
         ));
         assert!(err_file.is_err(), "oversized file must be rejected");
 
         let missing = rt.block_on(load_import_source(
-            ImportSource::FilePath(tmp_dir.join("missing.csv").to_string_lossy().to_string()),
+            ImportSource::LocalPath(tmp_dir.join("missing.csv")),
+            &platform,
             Locale::En,
         ));
         assert!(missing.is_err());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn client_table_data_server_signed_locators_edit_import_export_and_incoming_fks() {
+        use crate::editable_table::StagedEditStore;
+        use zql_client_local::LocalWorkbenchClient;
+        use zql_core::{ConnectionRequest, DriverMode, Environment};
+        use zql_ops::AppServices;
+        use zql_store::{AppHome, CryptoService, Store};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = AppHome::new(dir.path().to_path_buf());
+        home.ensure_dirs().expect("ensure dirs");
+        let crypto = Arc::new(CryptoService::new("zql-ui-table-test-master-key"));
+        let store = Arc::new(Store::open_with_crypto(home, crypto).expect("open store"));
+        let services = AppServices::from_store(store);
+        let client: Arc<dyn WorkbenchClient> = Arc::new(LocalWorkbenchClient::new(services));
+
+        rt.block_on(async move {
+            let db_path = dir.path().join("table_ws_e2e.sqlite");
+            let conn = client
+                .connections()
+                .create(ConnectionRequest {
+                    name: "table-e2e".into(),
+                    db_type: DbType::Sqlite,
+                    jdbc_url: format!("jdbc:sqlite:{}", db_path.display()),
+                    username: String::new(),
+                    password: None,
+                    environment: Environment::Dev,
+                    readonly: false,
+                    driver_mode: DriverMode::Auto,
+                    group_name: None,
+                    tags: None,
+                    default_schema: None,
+                    init_sql: None,
+                    description: None,
+                    ssh: None,
+                })
+                .await
+                .expect("create sqlite conn");
+
+            for ddl in [
+                "CREATE TABLE parents (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+                "CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parents(id))",
+                "INSERT INTO parents (id, name) VALUES (1, 'Alpha')",
+            ] {
+                client
+                    .sql()
+                    .execute(SqlExecuteRequest {
+                        connection_id: conn.id,
+                        sql: ddl.into(),
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("seed sql");
+            }
+
+            // 1. Server-signed row_locators returned by browse_table work directly for commit without client HMAC signing.
+            let page = client
+                .table_data()
+                .browse_table(TableDataRequest {
+                    connection_id: conn.id,
+                    schema_name: Some("main".into()),
+                    table_name: "parents".into(),
+                    page_size: Some(50),
+                    cursor: None,
+                    offset: None,
+                    query: TableQuery::default(),
+                    actor: None,
+                })
+                .await
+                .expect("browse_table");
+            assert!(page.editable);
+            assert_eq!(page.row_locators.len(), 1);
+            assert!(
+                page.row_locators[0].is_some(),
+                "browse_table must populate server-signed row_locators"
+            );
+
+            let mut staged = StagedEditStore::default();
+            staged.load_page(DbType::Sqlite, page, Vec::new());
+            assert!(staged.set_cell(0, 1, CellValue::from("Beta")));
+            let batch = staged.to_change_batch(conn.id, None).expect("change batch");
+
+            let preview = client
+                .table_data()
+                .preview_changes(batch.clone())
+                .await
+                .expect("preview_changes");
+            assert_eq!(preview.update_count, 1);
+
+            let committed = client
+                .table_data()
+                .commit_changes(batch)
+                .await
+                .expect("commit_changes");
+            assert_eq!(committed.updated, 1);
+
+            // 2. Preview & execute CSV import via TableDataApi.
+            let csv_bytes = b"id,name\n2,Gamma\n".to_vec();
+            let imp_preview = client
+                .table_data()
+                .preview_import_table(ImportRequest {
+                    connection_id: conn.id,
+                    schema_name: Some("main".into()),
+                    table_name: "parents".into(),
+                    format: ImportFormat::Csv,
+                    conflict_mode: ImportConflictMode::Insert,
+                    payload: csv_bytes.clone(),
+                    production_confirmation: None,
+                    actor: None,
+                })
+                .await
+                .expect("preview_import_table");
+            assert_eq!(imp_preview.row_count, 1);
+            assert!(!imp_preview.statements.is_empty());
+
+            let imp_res = client
+                .table_data()
+                .import_table(ImportRequest {
+                    connection_id: conn.id,
+                    schema_name: Some("main".into()),
+                    table_name: "parents".into(),
+                    format: ImportFormat::Csv,
+                    conflict_mode: ImportConflictMode::Insert,
+                    payload: csv_bytes,
+                    production_confirmation: None,
+                    actor: None,
+                })
+                .await
+                .expect("import_table");
+            assert_eq!(imp_res.rows_imported, 1);
+
+            // 3. Export via TableDataApi (both BrowserDownload artifact & LocalFile).
+            let artifact_out = client
+                .table_data()
+                .export_table(
+                    TableExportRequest {
+                        connection_id: conn.id,
+                        schema_name: Some("main".into()),
+                        table_name: "parents".into(),
+                        format: ExportFormat::Csv,
+                        query: TableQuery::default(),
+                        csv_bom: false,
+                        max_rows: Some(100),
+                        production_confirmation: None,
+                        actor: None,
+                    },
+                    ExportTarget::BrowserDownload {
+                        suggested_name: "parents.csv".into(),
+                    },
+                )
+                .await
+                .expect("export artifact");
+            match artifact_out {
+                ExportOutcome::Artifact(art) => {
+                    let csv_text = String::from_utf8_lossy(&art.bytes);
+                    assert!(csv_text.contains("Beta"));
+                    assert!(csv_text.contains("Gamma"));
+                }
+                ExportOutcome::SavedToFile { .. } => panic!("expected Artifact for BrowserDownload"),
+            }
+
+            // 4. Inbound physical foreign keys are resolved via MetadataApi::incoming_foreign_keys.
+            let incoming = client
+                .metadata()
+                .incoming_foreign_keys(conn.id, Some("main".into()), "parents".into())
+                .await
+                .expect("incoming_foreign_keys");
+            assert!(
+                incoming
+                    .iter()
+                    .any(|fk| fk.referenced_table.eq_ignore_ascii_case("children")),
+                "expected inbound FK from children -> parents, got {incoming:?}"
+            );
+        });
     }
 }

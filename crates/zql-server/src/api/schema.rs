@@ -561,6 +561,8 @@ pub(super) struct Definition {
     source: Option<String>,
     structure_version: Option<String>,
     confirmation: Option<String>,
+    #[serde(default)]
+    target_table: Option<String>,
 }
 fn validate_source(d: &Definition, db: DbType) -> ZqlResult<()> {
     let sql = d.source.as_deref().unwrap_or_default().trim();
@@ -616,6 +618,7 @@ pub(super) async fn object_lifecycle<const EXEC: bool>(
     if matches!(d.operation, Operation::Create | Operation::Replace) {
         validate_source(&d, s.services.store.get_connection(id)?.db_type)?;
     }
+    let mut loaded_target_table: Option<String> = None;
     if d.operation != Operation::Create {
         let key = d
             .object_key
@@ -625,7 +628,8 @@ pub(super) async fn object_lifecycle<const EXEC: bool>(
         if current.kind != d.kind
             || current.schema_name != d.schema_name
             || current.name != d.object_name
-            || d.structure_version.as_deref() != Some(&version(&json!(current.source)))
+            || d.structure_version.as_deref()
+                != Some(zql_core::schema_object_structure_version(&current.source).as_str())
         {
             return Err(ZqlError::conflict(
                 ErrorCode::StaleTableDesign,
@@ -633,7 +637,15 @@ pub(super) async fn object_lifecycle<const EXEC: bool>(
             )
             .into());
         }
+        loaded_target_table = current.target_table;
     }
+    let resolved_target_table = d
+        .target_table
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or(loaded_target_table);
     let req = SchemaObjectLifecycleRequest {
         kind: d.kind,
         operation: d.operation,
@@ -644,9 +656,11 @@ pub(super) async fn object_lifecycle<const EXEC: bool>(
     };
     let service = &s.services.engine.schema_objects;
     let result = if EXEC {
-        service.execute_lifecycle(id, &req, &actor).await?
+        service
+            .execute_lifecycle_for_table(id, &req, resolved_target_table.as_deref(), &actor)
+            .await?
     } else {
-        service.preview_lifecycle(id, &req)?
+        service.preview_lifecycle_for_table(id, &req, resolved_target_table.as_deref())?
     };
     let mut response = ddl_response(result.statements, EXEC);
     response.0["compilationErrors"] = json!(result.compilation_errors);

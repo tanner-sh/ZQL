@@ -6,100 +6,11 @@ use crate::{
 use chrono::Utc;
 use rand::Rng;
 use rusqlite::{OptionalExtension, Transaction, params};
-use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+pub use zql_core::dto::store::{
+    McpAgentConnectionGrant, McpAgentCreated, McpAgentRecord, McpSettings, validate_mcp_settings,
+};
 use zql_core::{ErrorCode, McpAccessLevel, ZqlError, ZqlResult};
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct McpSettings {
-    pub enabled: bool,
-    pub default_query_rows: i32,
-    pub max_query_rows: i32,
-    pub max_result_cells: i32,
-    pub max_result_text_chars: i32,
-    pub max_cell_text_chars: i32,
-    pub max_sql_chars: i32,
-    pub query_timeout_seconds: i32,
-    pub execute_timeout_seconds: i32,
-    pub export_max_kilobytes: i32,
-    pub script_max_concurrent_per_connection: i32,
-    pub metadata_page_size: i32,
-    pub max_metadata_page_size: i32,
-    pub table_page_size: i32,
-    pub max_table_page_size: i32,
-    pub session_ttl_minutes: i32,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct McpAgentConnectionGrant {
-    pub agent_id: String,
-    pub connection_id: i64,
-    pub access_level: McpAccessLevel,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct McpAgentRecord {
-    pub id: i64,
-    pub agent_id: String,
-    pub enabled: bool,
-    pub allow_production: bool,
-    pub allow_connection_management: bool,
-    pub connections: Vec<McpAgentConnectionGrant>,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct McpAgentCreated {
-    pub agent: McpAgentRecord,
-    pub api_key: String,
-}
-
-impl std::fmt::Debug for McpAgentCreated {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("McpAgentCreated")
-            .field("agent", &self.agent)
-            .field("api_key", &"<redacted>")
-            .finish()
-    }
-}
-
-/// Validate all numeric lower/upper bounds and cross-field constraints on [`McpSettings`].
-pub fn validate_mcp_settings(settings: &McpSettings) -> ZqlResult<()> {
-    let limits = [
-        (settings.default_query_rows, settings.max_query_rows),
-        (settings.max_query_rows, 5_000),
-        (settings.max_result_cells, 200_000),
-        (settings.max_result_text_chars, 20_000_000),
-        (
-            settings.max_cell_text_chars,
-            settings.max_result_text_chars.min(100_000),
-        ),
-        (settings.max_sql_chars, 1_000_000),
-        (settings.query_timeout_seconds, 300),
-        (settings.execute_timeout_seconds, 300),
-        (settings.metadata_page_size, settings.max_metadata_page_size),
-        (settings.max_metadata_page_size, 1_000),
-        (settings.table_page_size, settings.max_table_page_size),
-        (settings.max_table_page_size, 1_000),
-        (settings.script_max_concurrent_per_connection, 16),
-        (settings.session_ttl_minutes, 1_440),
-    ];
-    if limits.iter().any(|&(v, max)| v < 1 || v > max)
-        || !(64..=10_240).contains(&settings.export_max_kilobytes)
-    {
-        return Err(ZqlError::bad_request(
-            StoreMsg::McpSettingsOutOfRange.text(),
-        ));
-    }
-    Ok(())
-}
 
 /// Validate MCP connection grants inside a transaction: reject duplicate connection IDs,
 /// missing connections, and any non-`ReadOnly` grant targeting a `readonly` connection.

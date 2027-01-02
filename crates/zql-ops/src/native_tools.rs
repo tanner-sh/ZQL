@@ -1,7 +1,6 @@
 use crate::i18n::backup_restore as i18n;
 use crate::i18n::backup_restore::BackupRestoreMsg;
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -15,75 +14,7 @@ pub const NATIVE_PROBE_TIMEOUT_SECS: u64 = 3;
 /// Hard ceiling on retained stderr bytes per native tool invocation (full pipe is still drained to EOF).
 pub(crate) const MAX_NATIVE_STDERR_BYTES: usize = 256 * 1024;
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum NativeToolKind {
-    Mysqldump,
-    Mysql,
-    PgDump,
-    PgRestore,
-    OracleExp,
-    OracleImp,
-}
-
-impl NativeToolKind {
-    pub const ALL: &'static [NativeToolKind] = &[
-        Self::Mysqldump,
-        Self::Mysql,
-        Self::PgDump,
-        Self::PgRestore,
-        Self::OracleExp,
-        Self::OracleImp,
-    ];
-
-    pub fn display_name(&self) -> &'static str {
-        match self {
-            Self::Mysqldump => "MySQL/MariaDB mysqldump",
-            Self::Mysql => "MySQL/MariaDB mysql",
-            Self::PgDump => "PostgreSQL pg_dump",
-            Self::PgRestore => "PostgreSQL pg_restore",
-            Self::OracleExp => "Oracle exp",
-            Self::OracleImp => "Oracle imp",
-        }
-    }
-
-    pub fn file_names(&self) -> &'static [&'static str] {
-        match self {
-            Self::Mysqldump => &["mysqldump", "mariadb-dump"],
-            Self::Mysql => &["mysql", "mariadb"],
-            Self::PgDump => &["pg_dump"],
-            Self::PgRestore => &["pg_restore"],
-            Self::OracleExp => &["exp"],
-            Self::OracleImp => &["imp"],
-        }
-    }
-
-    pub fn probe_arg(&self) -> &'static str {
-        match self {
-            Self::OracleExp | Self::OracleImp => "help=y",
-            _ => "--version",
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct NativeToolStatus {
-    pub tool: NativeToolKind,
-    pub display_name: String,
-    pub available: bool,
-    pub resolved_path: Option<String>,
-    pub version: Option<String>,
-    pub source: String,
-    pub message: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct NativeToolsResponse {
-    pub detected_at: String,
-    pub tools: Vec<NativeToolStatus>,
-}
+pub use zql_core::dto::ops::{NativeToolKind, NativeToolStatus, NativeToolsResponse};
 
 /// Probes native database backup/restore CLI binaries on `PATH` and common Homebrew/system directories.
 pub struct NativeToolLocator {

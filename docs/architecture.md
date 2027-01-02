@@ -1,6 +1,6 @@
 # ZQL 架构与跨 Crate 契约
 
-> 对照基线为 `2ba0cf3`、[本轮审查修复](reviews/2026-12-21-review-fixes.md) 及多语言（`zh-CN` / `zh-TW` / `en`）全栈改造 · 面向 ZQL 12-crate 工作区的现行架构约束与跨边界协议说明。
+> 对照基线为 `2ba0cf3`、[本轮审查修复](reviews/2026-12-21-review-fixes.md)、多语言（`zh-CN` / `zh-TW` / `en`）全栈改造及 GPUI-on-WASM 跨端重构 · 面向 ZQL 16-crate 工作区的现行架构约束与跨边界协议说明。
 >
 > 结构体字段与建表 SQL 细节以对应源码为单一事实源，本文只固化**依赖方向、不变量、字节级编码协议、能力矩阵与接口契约**。
 
@@ -8,7 +8,7 @@
 
 ## 1. 工作区拓扑与严格无环依赖
 
-全仓统一使用 **Rust Edition 2024**，界面依赖统一通过根 `Cargo.toml` 锁定 `gpui-kit = "1.1.0"`（启用 `gpui-pre`、`component`、`assets`、`tree-sitter`；在 `crates/zql-app/src/assets.rs` 以 `Assets` + `icon_assets!` 按需组合替代全量 1,830 图标的 `AllAssets` 并内嵌 12 个静态 SVG；JSON 高亮与诊断状态色复用内置 `tree-sitter` 子模块，SQL 语法高亮由 `zql-ui-shell::sql_highlighter` 纯 Rust 11 方言增量状态机提供，不引入 `tree-sitter-sequel` 静态语法表）。根 `Cargo.toml` 另提供 `[profile.dist]`（继承 `[profile.release]` 并启用 `lto = "fat"`）供正式打包使用，并经 `[patch.crates-io]` 将 `tiberius` 统一至 `patches/tiberius` 纯 Rust `rustls` + `ring` 后端。以下依赖表已逐项核对各 crate 的 `Cargo.toml`：
+全仓统一使用 **Rust Edition 2024**，界面依赖统一通过根 `Cargo.toml` 锁定 `gpui-kit = "1.1.0"`（根默认特性收敛为跨端纯 Rust 的 `gpui-pre`、`component`、`assets`，桌面原生目标按需附加 `tree-sitter` 与 `x11`；在 `crates/zql-ui-workbench/src/assets.rs` 以跨端全离线 `ZqlAssets` 提供桌面 `Assets` + 45 个 `ZqlExtraIcons` + 12 个 ZQL 品牌/方言 SVG，以及 WASM 静态内嵌的 107 个 `ZqlDefaultWebIcons` + 45 `ZqlExtraIcons` + 12 ZQL SVG，零远程 HTTP 图标拉取；SQL 语法高亮由 `zql-ui-shell::sql_highlighter` 纯 Rust 11 方言增量状态机提供，不引入 `tree-sitter-sequel` 静态语法表）。根 `Cargo.toml` 另提供 `[profile.dist]`（继承 `[profile.release]` 并启用 `lto = "fat"`）供桌面打包使用，以及 `[profile.wasm-release]`（继承 `[profile.release]` 并关闭符号剥离 `strip = false` 以保留 `wasm-bindgen` 自定义段，由 `wasm-opt -Oz --strip-debug` 执行最终裁剪）供 WebAssembly 构建使用；并经 `[patch.crates-io]` 将 `tiberius` 统一至 `patches/tiberius` 纯 Rust `rustls` + `ring` 后端、将 `gpui_platform_web` 指向 `patches/gpui_platform_web` 本地补丁以增强浏览器 IME 光标追踪与组合态稳定性。以下依赖表已逐项核对各 crate 的 `Cargo.toml`：
 
 | Crate | 允许依赖的工作区 Crate | 核心职责与主要导出 |
 | --- | --- | --- |
@@ -17,17 +17,22 @@
 | `zql-dialects` | `zql-core` | `DatabaseDialect`、`SchemaObjectSql`、`DialectRegistry`、11 种方言 + `DefaultDialect`、SQL 拆分/分类/格式化、`:param` 绑定、结果下推改写、跨方言类型映射 |
 | `zql-engine` | `zql-core`, `zql-store`, `zql-dialects` | `EngineHub`、数据库驱动工厂（`open_session`）、连接池、`russh` SSH 隧道、`moka` 元数据缓存，以及 SQL、事务、数据编辑、导入、表设计、可编程对象、会话服务（含外置 Agent `params.locale`/`ZQL_LANG` 与 SQLite 专用线程语种透传） |
 | `zql-ops` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine` | `AppServices`、`OpsHub`、`BackgroundCoordinator`（RAII 守卫）、`timezone`（基于 `jiff` 系统/平台时区库，取代静态 `chrono-tz`）、零 `unsafe` `ScopedLocaleFuture`/`with_locale_async`、备份存储适配器、备份/恢复、流式 SQL 文件执行、定时查询、结构/数据对比、快照、检索、传输、`.zqlpkg` 迁移引擎 |
-| `zql-server` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ops` | `ZqlServer`、`ZqlServerConfig`、请求级 `locale_middleware`、`/api/*` REST 路由、`/mcp` Streamable HTTP（20 工具）、独立 `zql-web` 入口、嵌入式三语 Web 控制台（11 方言完整支持）、会话/PAT/MCP 鉴权、`cli-endpoint.json` 生命周期管理 |
+| `zql-server` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ops` | `ZqlServer`、`ZqlServerConfig`、请求级 `locale_middleware`、`/api/*` REST 路由（含 `/api/preferences`、`/api/operations/stream` SSE、`/api/backups/{id}/prune`、`/api/metadata/{conn_id}/objects/relations`）、`/mcp` Streamable HTTP（20 工具）、独立 `zql-web` 入口、`web_static.rs` 静态托管（CSP/MIME/`.br`&`.gz` 预压缩协商与四级静态目录自动发现）、嵌入式零构建三语 Web 控制台、会话/PAT/MCP 鉴权、`cli-endpoint.json` 生命周期管理 |
 | `zql-cli` | `zql-core` | 独立 `zql` 可执行程序：13 个顶层子命令（含 `diff` / `snapshot` / `completions` 与 `sql fmt`）、全局 `--format`（含 `markdown`）、`ExitCode::DiffDetected (4)` 门禁、`--lang` / `ZQL_LANG` 与 `X-Zql-Lang` 联动、交互式 REPL、Profile 配置与 HTTP 客户端 |
-| `zql-ui-shell` | `zql-core`, `zql-store` | `ThemeTokens`、尺寸常量、纯 Rust 11 方言增量 SQL 高亮器（`ZqlSqlHighlighter` / `configure_sql_editor` / `SqlHighlightHandle`）、`AppState`（含 `locale()` / `set_language_preference()` 与 `sys-locale` 系统语种探测）、`WorkbenchEvent`（含 `LanguageChanged`）、`DockBadgeTone`、顶栏、资源管理器、文档标签栏、状态栏、命令面板、对象检索与通用弹窗 |
-| `zql-ui-sql` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ui-shell` | `SqlWorkspaceView`、`SqlEditorView`、`ResultGridView`、`ExplainInsightsView`、`CommandConsoleView` 及历史/片段/文件抽屉 |
-| `zql-ui-table` | `zql-core`, `zql-engine`, `zql-ui-shell` | `TableWorkspaceView`、`EditableTableView`、`TableQueryBuilderDrawer`、`ObjectDetailWorkspaceView`、`TableDefinitionEditor`、`SchemaObjectManagerView`、`RoutineInvokeModal` |
-| `zql-ui-mgmt` | `zql-core`, `zql-store`, `zql-dialects`, `zql-engine`, `zql-ops`, `zql-ui-shell` | `ManagementDrawerView`、`WorkspaceToolView`（含「运行诊断」`Sessions` / `ServerInfo` / `Pool` 连接池实时监控面板 `PoolOverviewPanelView`）、系统设置（含语言与 SQL 格式化实时预览）以及连接、备份恢复、对比迁移、MCP 与审计日志面板 |
-| `zql-app` | 除 `zql-cli`、`zql-dialects` 外全部内部 Crate（`zql-server` 关闭 `web-cli` 默认特性） | 桌面入口：安装 `rustls::crypto::ring` 提供者、单实例锁、启动嵌入式 `ZqlServer`、30 秒 Cron 调度、`RootWorkbenchView` 组合、原生菜单/托盘热刷新、`FontFallbacks` 与退出保护 |
+| `zql-client` | `zql-core`, `zql-dialects` | 跨端（原生 + `wasm32`）客户端与平台契约层：10 领域 API trait 聚合 `WorkbenchClient`、`PlatformBridge`、`PlatformCapabilities`、`HttpWorkbenchClient`（WASM 端基于 `web_sys::fetch` + `EventSource` 自动重连；原生 `http-native` 特性基于纯 Rust `reqwest` + `rustls`/`ring`）、`WebPlatformBridge`（文件选/下载、剪贴板、`navigator.languages`）、跨端单调时钟 `zql_client::time::Instant`（`web-time`） |
+| `zql-client-local` | `zql-core`, `zql-dialects`, `zql-store`, `zql-engine`, `zql-ops`, `zql-client` | 桌面进程内直调适配器：`LocalWorkbenchClient`（复用共享 Tokio 运行时卸载 I/O 并捕获 panic，不经过本地 HTTP 回环）与 `DesktopPlatformBridge`（本机文件/目录选择、系统打开、同步落盘偏好与大小受限安全读盘） |
+| `zql-ui-shell` | `zql-core`, `zql-client` | `ThemeTokens`、尺寸常量、纯 Rust 11 方言增量 SQL 高亮器（`ZqlSqlHighlighter` / `configure_sql_editor` / `SqlHighlightHandle`）、`AppState`（基于 `WorkbenchClient` + `PlatformBridge`、`AuthState`、250ms 防抖异步偏好保存与 `locale()` / `set_language_preference()`）、`WorkbenchEvent`（含 `LanguageChanged` / `RequestLogout`）、`DockBadgeTone`、跨端快捷键（含 Web 安全备选绑定）、顶栏、资源管理器、文档标签栏、状态栏（含登录用户胶囊与登出槽位）、命令面板、对象检索与通用弹窗 |
+| `zql-ui-sql` | `zql-core`, `zql-dialects`, `zql-client`, `zql-ui-shell` | `SqlWorkspaceView`、`SqlEditorView`、`ResultGridView`、`ExplainInsightsView`、`CommandConsoleView` 及历史/片段/文件抽屉（零 `tokio`/`zql-engine`/`std::fs`，全量经 `WorkbenchClient` 与后端签发 `row_locators` 运行） |
+| `zql-ui-table` | `zql-core`, `zql-client`, `zql-ui-shell` | `TableWorkspaceView`、`EditableTableView`、`TableQueryBuilderDrawer`、`ObjectDetailWorkspaceView`、`TableDefinitionEditor`、`SchemaObjectManagerView`、`RoutineInvokeModal`、`TableLifecyclePanel`（全量经 `WorkbenchClient` + `PlatformBridge` 运行） |
+| `zql-ui-mgmt` | `zql-core`, `zql-dialects`, `zql-client`, `zql-ui-shell` | `ManagementDrawerView`、`WorkspaceToolView`（含「运行诊断」`Sessions` / `ServerInfo` / `Pool` 连接池监控）、系统设置、连接/备份恢复/对比迁移/MCP/审计面板，以及 Web/团队模式 `PersonalTokensPanelView`（PAT）与 `UsersAccessPanelView`（RBAC 用户/组/策略）面板（零 `rusqlite`/`reqwest`/`tokio`） |
+| `zql-ui-workbench` | `zql-core`, `zql-dialects`, `zql-client`, `zql-ui-shell`, `zql-ui-sql`, `zql-ui-table`, `zql-ui-mgmt` | 桌面与 Web 共享根工作台：`WorkbenchRootView`、`ZqlAssets`（桌面/WASM 双端全离线图标源）、`WorkbenchHostHooks` / `NoopHostHooks`、`LoginGateView`（Winc 极简登录门控）与 `register_global_workbench_actions`（零告警编译至 `wasm32-unknown-unknown`） |
+| `zql-web-app` | `zql-core`, `zql-client`, `zql-ui-shell`, `zql-ui-workbench` | WebAssembly GPUI 薄宿主（`crate-type = ["cdylib", "rlib"]`）：单线程 `WebPlatform`（自动 WebGPU/WebGL2 回退 + `CanvasFontFallback::EmojiAndCjk`）、注册静态 OFL 字体（`assets/fonts/*.ttf`）、挂载同源 `HttpWorkbenchClient` + `WebPlatformBridge` + `WorkbenchRootView`，并在 `window.__ZQL_WEB__` 暴露最小只读零凭据诊断对象 |
+| `zql-app` | `zql-core`, `zql-store`, `zql-engine`, `zql-ops`, `zql-server`（关 `web-cli`）, `zql-client`, `zql-client-local`, `zql-ui-shell`, `zql-ui-sql`, `zql-ui-table`, `zql-ui-mgmt`, `zql-ui-workbench` | 桌面薄宿主：安装 `rustls::crypto::ring` 提供者、单实例锁、启动嵌入式 `ZqlServer`、30 秒 Cron 调度、以 `DesktopHostHooks` 与 `DesktopWorkbenchHost` 包裹共享 `WorkbenchRootView`（同时承载桌面基准示例 `examples/perf_desktop.rs`），承接原生 OS 菜单/托盘热刷新、自更新、`ZQL_VISUAL_SCRIPT` 与退出保护 |
 
 **依赖边界硬约束**：
 - `zql-core` 保持零内部依赖、零数据库驱动、零网络与零异步运行时（仅 `sql_export.rs` 包含基于 `std::fs` 的纯标准库流式原子写盘导出辅助；`cron_eval.rs`、`ExecutionGuard`、领域模型与 `i18n` 子模块均保持纯内存零 I/O，运行时 IANA 时区解析位于 `zql-ops::timezone`）。
-- `zql-ui-sql`、`zql-ui-table`、`zql-ui-mgmt` 之间禁止横向互相依赖，全部通过 `zql-ui-shell` 的 `Entity<AppState>` 与 `WorkbenchEvent` 协作。
+- `zql-client` 与全部 UI 层 Crate（`zql-ui-shell`、`zql-ui-sql`、`zql-ui-table`、`zql-ui-mgmt`、`zql-ui-workbench`、`zql-web-app`）的正常 `[dependencies]` **严禁依赖** `tokio`、`rusqlite`、`reqwest`、`zql-store`、`zql-engine`、`zql-ops`、`zql-server`、`openssl-sys`、`aws-lc-rs` 或 `cmake`，确保 `wasm32-unknown-unknown` 目标零告警纯净编译。
+- `zql-ui-sql`、`zql-ui-table`、`zql-ui-mgmt` 之间禁止横向互相依赖，全部通过 `zql-ui-shell` 的 `Entity<AppState>` 与 `WorkbenchEvent` 协作，最终由 `zql-ui-workbench` 统一组合。
 - `zql-cli` 不直接依赖本地引擎或数据库驱动，所有操作均经 HTTP 调用 `zql-server`。
 
 ---
@@ -218,7 +223,14 @@
   - 全局 `--format` 支持 `table | json | ndjson | csv | markdown`（含 `md` 别名），`markdown` 面向 CI/PR 评论输出 GFM 摘要表与可选 SQL / diff 代码块。
   - `completions <bash|zsh|fish|powershell>`（含 `pwsh` 别名）离线基于 `clap` 元数据生成补全脚本，无需连接服务端。
 - **`zql` CLI 多语言与请求头联动**：支持全局 `--lang <LANG>` 与环境变量 `ZQL_LANG`（解析优先级：`--lang` → `ZQL_LANG` → `sys-locale` 探测，非中/英文兜底 `en`；无效显式值返回 `[INVALID_LOCALE]` 与退出码 `2`）。`--help`、交互式表格表头、REPL 帮助与二次确认引导随语种切换，子命令、flag、退出码、`[ERROR_CODE]` 与 JSON/NDJSON/CSV 键名保持英文机器契约不变；`ApiClient`（`crates/zql-cli/src/client.rs`）在全部探测、业务与取消请求中自动附带 `X-Zql-Lang` 与 `Accept-Language` 请求头。
-- **独立 Web 服务端 `zql-web`**：位于 `crates/zql-server/src/bin/zql-web.rs`，支持全局 `--lang <LANG>` 与 `ZQL_LANG`（兜底 `en`），动态三语化 `--help` 与启动报错，并通过 `ZqlServerOptions.default_locale` 注入 Web 模式默认语种；嵌入式 Web 控制台完整支持全部 11 种数据库方言。
+- **独立 Web 服务端 `zql-web` 与 GPUI-on-WASM 静态托管**：位于 `crates/zql-server/src/bin/zql-web.rs` 与 `crates/zql-server/src/web_static.rs`，支持全局 `--lang <LANG>` 与 `ZQL_LANG`（兜底 `en`），动态三语化 `--help` 与启动报错，并通过 `ZqlServerOptions.default_locale` 注入 Web 模式默认语种。静态前端目录遵循四级自动发现优先级：
+  1. CLI `--static-dir <DIR>`
+  2. 环境变量 `ZQL_WEB_STATIC_DIR`
+  3. `<exe_dir>/web-dist`（仅当包含 `index.html`）
+  4. `<exe_dir>/../share/zql/web-dist`（仅当包含 `index.html`）
+  - 未命中外部静态目录时自动回退内置零构建 `EMBEDDED_WEB_INDEX_HTML`（`crates/zql-server/src/web_ui/index.html`），保持单二进制零依赖启动。
+  - `web_static.rs` 面向 GPUI-on-WASM 产物提供安全响应头（`DEFAULT_WEB_CSP` 放行 `'wasm-unsafe-eval'` 并锁定 `default-src 'self'`、`object-src 'none'`、`frame-ancestors 'none'`）、完整 MIME 映射（`application/wasm`、`font/ttf`、`font/woff2`、`application/javascript` 等）、遵循 RFC 9110 `q=` 权重的 `.br` / `.gz` 预压缩伴随文件协商（带 `Vary: Accept-Encoding`）、`/assets/*` 路径 `Cache-Control: public, max-age=31536000, immutable`、缺失静态资源严格返回 `404`（防止 WASM/JS/字体误回退 HTML），以及路径穿越与软链逃逸阻断。
+  - 新增并打通供 Web 工作台使用的 REST/SSE 契约：`GET/PUT /api/preferences`、`GET /api/operations/stream`（SSE 实时推送活跃任务快照）、`POST /api/backups/{id}/prune`、`GET /api/metadata/{conn_id}/objects/relations`（含入向外键）及 `/api/migrations/artifacts/upload`。
 
 ### 5.5 HTTP 请求级 Locale 中间件与嵌入式 Web 工作台
 - **请求级 Locale 中间件（`crates/zql-server/src/i18n/mod.rs`）**：`locale_middleware` 复用零 `unsafe` 的 `zql_ops::i18n::with_locale_async` / `ScopedLocaleFuture`，挂载于全部 `/api/*`、`/mcp` 与静态回退路由（CORS `allow_headers` 放行 `X-Zql-Lang` 与 `Accept-Language`）。单次请求按严格优先级解析语种：
@@ -230,9 +242,9 @@
 
 ---
 
-## 6. GPUI 状态协调与桌面组合
+## 6. GPUI 状态协调与跨端工作台组合
 
-本节覆盖 `zql-ui-shell`、`zql-ui-sql`、`zql-ui-table`、`zql-ui-mgmt` 与 `zql-app`。
+本节覆盖 `zql-ui-shell`、`zql-ui-sql`、`zql-ui-table`、`zql-ui-mgmt`、`zql-ui-workbench`、`zql-web-app` 与 `zql-app`。
 
 - 生产、只读、Schema 标识跟随活动执行标签。未提交表编辑在翻页、刷新、排序与关闭时受确认保护。提交成功即移除已提交批次。小文件本地暂存限普通插入，跳过与更新冲突策略直接交给引擎。
 - 每个数据目录由进程持有 `runtime/app.guard` 的系统独占锁。退出保留锁文件，移除 `runtime/app.lock` 中的实例信息。判断实例存活以锁的持有状态为准。
@@ -245,5 +257,9 @@
 - SQL 补全通过 `zql-dialects::SqlSplitter::completion_context` 读取光标所在语句和相对字节偏移，屏蔽注释与字符串，允许引用光标后的表别名。`SqlEditorView` 按查询标签的执行 Schema 选择元数据。当侧栏目录被分页或过滤时，编辑器从引擎获取完整目录。切换 Schema 或元数据失效后，先前发出的目录和字段请求不能覆盖新结果。
 - `AppState::apply_set_catalog` 按连接递增目录版本。对象有替换时需通过该方法发布，即使对象总数未变。编辑器在共享状态通知时只比较本连接的方言、目录版本和完整性。输入、激活标签、分隔符变化和元数据失效仍有各自的更新入口。
 - 表数据右键菜单通过页版本和行标识读取当前暂存值。换页、提交确认或冲突重定位后旧目标失效。单格编辑的撤销记录保留该列先前的暂存状态，结构和批量操作仍按快照撤销，提交确认使用独立快照。
-- **桌面组合（`zql-app`）**：`WorkbenchRootView` 在 `app_bg` 底座上以 `SHELL_INSET = 6px` 间距承托两张圆角浮层面板——左侧资源侧栏（首行 `40px` 内嵌 macOS 红绿灯 + 收起按钮 + 快捷操作，次行 `36px` 全宽连接切换器，可 `⌘B` 收起，进入管理标签页时自动临时收起）与右侧主面板（`40px` 轻胶囊标签栏，宽屏 `>=1200px` 时右侧承接 `HeaderDockView` 工作区主操作），底部为 `28px` 透明状态栏，命令面板/确认弹窗为浮层；不存在通栏标题栏与左侧图标轨。视觉刻度以 `crates/zql-ui-shell/src/theme.rs` 为唯一事实源，gpui-kit rem 基准固定为 `REM_BASE = 16`。`WorkbenchRootView` 响应 `WorkbenchEvent::LanguageChanged` 动态热重建 macOS 原生 `NSMenu`（保留品牌菜单 `ZQL`）与 `tray-icon` 系统托盘菜单/Tooltip，并在根节点按生效 `Locale` 注入跨平台 `FontFallbacks`（繁中优先 `PingFang TC` / `Hiragino Sans CNS` 或 Windows `Microsoft JhengHei UI` / `Microsoft JhengHei`，简中优先 `PingFang SC` 或 Windows `Microsoft YaHei UI` / `Microsoft YaHei`；Linux 依赖系统 Fontconfig）。启动前先注册 `rustls::crypto::ring::default_provider()`，每 `ZQL_HOME` 持有独立单实例锁并运行 30 秒周期的 Cron 定时导出检查。
+- **跨端共享根壳（`zql-ui-workbench`）与双薄宿主（`zql-app` / `zql-web-app`）**：
+  - `zql-ui-workbench::WorkbenchRootView` 在 `app_bg` 底座上以 `SHELL_INSET = 6px` 间距承托两张圆角浮层面板——左侧资源侧栏（首行 `40px` 桌面 macOS 内嵌红绿灯 + 收起按钮 + 快捷操作，Web 端自动省略红绿灯安全区；次行 `36px` 全宽连接切换器，可 `⌘B` 收起，进入管理标签页时自动临时收起）与右侧主面板（`40px` 轻胶囊标签栏，宽屏 `>=1200px` 时右侧承接 `HeaderDockView` 工作区主操作），底部为 `28px` 透明状态栏（Web 认证模式右侧增设用户角色胶囊与登出按钮），命令面板/确认弹窗为浮层；不存在通栏标题栏与左侧图标轨。视觉刻度以 `crates/zql-ui-shell/src/theme.rs` 为唯一事实源，gpui-kit rem 基准固定为 `REM_BASE = 16`。
+  - **认证门控与会话生命周期**：`AuthMode::Local` 启动时由 `WorkbenchRootView` 自动探测 `GET /api/auth/status`，未登录时呈现居中 `380px` Winc 软卡 `LoginGateView`（支持右上角即时浅/深主题与三语切换），登录成功或会话复用后拉取 `whoami` 与远端 `preferences` 再接入工作台与 SSE 后台任务流；401 自动退回登录页，登出前触发 `CloseGuard` 保护。
+  - **桌面薄宿主（`zql-app`）**：通过 `DesktopHostHooks` 与 `DesktopWorkbenchHost` 包裹 `WorkbenchRootView`，注入 `LocalWorkbenchClient` + `DesktopPlatformBridge`，承接 macOS/Windows 原生菜单与托盘热刷新、自更新、`ZQL_VISUAL_SCRIPT`、每 `ZQL_HOME` 独立单实例锁、嵌入式 `ZqlServer` 与 30 秒周期 Cron 调度；启动前先注册 `rustls::crypto::ring::default_provider()`。
+  - **WebAssembly 薄宿主（`zql-web-app`）**：通过 `scripts/build_web_ui.sh`（零 Node 纯 Rust：`cargo --profile wasm-release` + `wasm-bindgen` + `wasm-opt -Oz --strip-debug` + `gzip -9` + `brotli -11`）产出 `dist/web/`（含带 8 位内容哈希的 `/assets/zql_web_app.<hash>.js`/`.wasm` 与 3 份 SIL OFL 1.1 静态字体 `assets/fonts/*.ttf`）。浏览器端以单线程 `WebPlatform`（`WebBackendPreference::Auto` + `CanvasFontFallback::EmojiAndCjk`）配合 `patches/gpui_platform_web` IME 光标追踪补丁启动，注入同源 `HttpWorkbenchClient` + `WebPlatformBridge` + `NoopHostHooks` + 100% 离线 `ZqlAssets`，并在 `window.__ZQL_WEB__` 暴露最小只读零凭据诊断对象（`ready`、`startupMs`、`backend`、`authMode`、`authenticated`、`theme`、`locale`、`imeTextareaRect`、`errors`、`bootError`）。
 - 详细的 GPUI API 用法、布局避坑、多语言前端规范与视觉变量见 [GPUI 开发与视觉验收规范](agents/gpui.md)。

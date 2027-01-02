@@ -38,7 +38,28 @@ zql repl
 
 - 全局语种参数：`zql` 支持 `--lang <zh-CN|zh-TW|en|system>` 与环境变量 `ZQL_LANG`，并在全部请求中自动附带 `X-Zql-Lang` 与 `Accept-Language` 请求头（子命令、选项与 JSON/NDJSON/CSV 字段名保持稳定）。
 - 目标实例优先级：`--profile`、`--server`、`ZQL_SERVER` 与默认配置文件均高于桌面端自动发现。自定义 `ZQL_HOME` 时，桌面端与 CLI 需指向同一目录。
-- 独立 Web 服务端 `zql-web` 同样支持 `--lang` / `ZQL_LANG`，可通过 `cargo run --locked -p zql-server --bin zql-web` 启动。
+- 独立 Web 服务端 `zql-web` 同样支持 `--lang` / `ZQL_LANG`，可通过 `cargo run --locked -p zql-server --bin zql-web` 启动（未指定静态目录时默认提供内置零构建三语 Web 控制台）。
+
+### 构建并运行 GPUI-on-WASM 完整 Web 工作台（纯 Rust、零 Node）
+
+ZQL Web 前端由与桌面端共享的 `zql-ui-workbench` + `zql-web-app` 编译为 `wasm32-unknown-unknown`，全程无需 Node.js、npm 或任何 JS 打包器：
+
+```sh
+# 一次性准备工具链（wasm-bindgen-cli 版本须与 Cargo.lock 中 wasm-bindgen 一致）
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --locked --version 0.2.132
+
+# 可选：安装 binaryen (wasm-opt) 与 brotli 以进一步压缩传输体积
+# 构建 dist/web/（含 8 位内容哈希 .js/.wasm、assets/fonts/*.ttf 及 .br/.gz 伴随文件）
+./scripts/build_web_ui.sh
+
+# 使用隔离目录启动 zql-web 托管 dist/web/
+tmp_home=$(mktemp -d)
+ZQL_HOME="$tmp_home" ZQL_MASTER_KEY="zql-web-dev-key" \
+  cargo run --locked -p zql-server --bin zql-web -- --static-dir dist/web --host 127.0.0.1 --port 15173
+```
+
+`zql-web` 按 `--static-dir` → `ZQL_WEB_STATIC_DIR` → `<exe_dir>/web-dist` → `<exe_dir>/../share/zql/web-dist` 顺序自动发现含 `index.html` 的静态目录，均不存在时自动回退内置零构建控制台。
 
 ---
 
@@ -89,6 +110,7 @@ pwsh -File scripts/package_windows.ps1
 | `ZQL_THEME`、`ZQL_TRAY` | 启动主题选 `light` 或 `dark`；设 `ZQL_TRAY=0` 可关闭系统托盘图标 |
 | `ZQL_UPDATE_URL` | 内置升级检查源。默认使用官方 GitHub Releases API；可覆盖为企业内网兼容 GitHub Releases 响应格式的 HTTPS 地址，或设为 `off` / `0` 禁用联网更新检查 |
 | `ZQL_SERVER`、`ZQL_TOKEN` | 显式指定 CLI 目标服务地址与 PAT（显式地址不继承配置文件中的保存凭据，单独设置令牌需配合 `--server`） |
+| `ZQL_WEB_STATIC_DIR` | 指定 `zql-web` 托管的 GPUI-on-WASM 静态目录（优先级低于 CLI `--static-dir`，高于发行目录自动探测） |
 | `ZQL_CONFIG` | CLI 配置文件路径，默认 `$XDG_CONFIG_HOME/zql/profiles.json` 或 `~/.config/zql/profiles.json` |
 | `ZQL_LOG` | 日志过滤规则，例如 `debug,zql_app=trace` |
 | `ZQL_ALLOW_MULTI_INSTANCE` | 设为 `1` 可跳过同一数据目录的单实例锁 |
@@ -121,7 +143,7 @@ pwsh -File scripts/package_windows.ps1
 
 ## 5. 参与开发与代码质量检查
 
-工作区由 12 个严格无环分层的 Rust crate 组成。修改代码前建议按顺序阅读：
+工作区由 16 个严格无环分层的 Rust crate 组成。修改代码前建议按顺序阅读：
 
 1. [产品原则](../PRODUCT.md) — 了解默认体验与安全红线；
 2. [仓库协作规范](../AGENTS.md) — 了解红线、阅读路由与中文提交规范；

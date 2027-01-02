@@ -1,53 +1,6 @@
-use gpui_kit::{AsyncWindowContext, Entity, WeakEntity, Window};
-use std::future::Future;
-use std::sync::OnceLock;
-use tokio::runtime::{Handle, Runtime};
+use gpui_kit::{AsyncWindowContext, ClipboardItem, Entity, WeakEntity, Window};
 use zql_core::{ConnectionProfile, Environment, ZqlError, ZqlResult};
 use zql_ui_shell::{AppState, ConfirmationPrompt, ConfirmationResult};
-
-static FALLBACK_RT: OnceLock<Runtime> = OnceLock::new();
-
-/// Obtain the active Tokio runtime handle, or fall back to a shared multi-threaded runtime.
-pub fn tokio_handle() -> Handle {
-    if let Ok(handle) = Handle::try_current() {
-        return handle;
-    }
-    FALLBACK_RT
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .thread_name("zql-ui-table-tokio")
-                .build()
-                .expect("failed to start zql-ui-table tokio runtime")
-        })
-        .handle()
-        .clone()
-}
-
-/// Run an async `Send + 'static` future on Tokio and await its result safely from GPUI's executor.
-/// Captures `JoinError` (including task panics / cancellation) and returns a `ZqlError` instead of
-/// panicking on the UI thread (which would abort the desktop process under release `panic = "abort"`).
-pub async fn run_on_tokio<F, T>(fut: F) -> ZqlResult<T>
-where
-    F: Future<Output = T> + Send + 'static,
-    T: Send + 'static,
-{
-    let handle = tokio_handle();
-    handle.spawn(fut).await.map_err(|join_err| {
-        eprintln!("[zql-ui-table] background engine task join error: {join_err}");
-        let locale = zql_core::i18n::current_locale();
-        ZqlError::internal(crate::i18n::CommonMsg::ErrBackgroundTaskFailed.get(locale))
-    })
-}
-
-/// Run an async `Send + 'static` future returning `ZqlResult<T>` on Tokio and flatten `JoinError`.
-pub async fn run_on_tokio_result<F, T>(fut: F) -> ZqlResult<T>
-where
-    F: Future<Output = ZqlResult<T>> + Send + 'static,
-    T: Send + 'static,
-{
-    run_on_tokio(fut).await?
-}
 
 /// Prompt the user via `AppState::open_confirmation` and await their typed confirmation response.
 pub async fn request_confirmation(
@@ -55,7 +8,7 @@ pub async fn request_confirmation(
     prompt: ConfirmationPrompt,
     cx: &mut AsyncWindowContext,
 ) -> Option<ConfirmationResult> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (tx, rx) = zql_ui_shell::confirmation_oneshot::channel();
     app_state.update(cx, |state, cx| {
         state.open_confirmation(prompt, tx, cx);
     });
@@ -105,23 +58,42 @@ pub fn update_weak<T: 'static>(
     let _ = weak.update_in(cx, f);
 }
 
+/// Copy plain text to the clipboard across Desktop GPUI and Web GPUI (`gpui_platform_web`).
+pub fn copy_text_to_clipboard(text: String, cx: &mut gpui_kit::App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use zql_ui_shell::{ConfirmationPrompt, ConfirmationResult, PendingConfirmation};
 
     #[test]
-    fn run_on_tokio_catches_background_panic_without_aborting() {
-        let rt = tokio_handle();
-        let res: ZqlResult<i32> = rt.block_on(async {
-            run_on_tokio(async {
-                panic!("simulated driver panic");
-            })
-            .await
-        });
-        assert!(res.is_err());
+    fn confirmation_oneshot_resolves_and_cancels_cleanly_without_tokio() {
+        let (tx, mut rx) = zql_ui_shell::confirmation_oneshot::channel();
+        let pending = PendingConfirmation::new(
+            ConfirmationPrompt::Production {
+                connection_name: "prod-db".into(),
+                action_label: "Commit".into(),
+                detail: None,
+            },
+            tx,
+        );
+        pending.resolve(Some(ConfirmationResult {
+            typed_text: "prod-db".into(),
+        }));
+        let resolved = rx.try_recv().unwrap().flatten().unwrap();
+        assert_eq!(resolved.typed_text, "prod-db");
 
-        let ok_res =
-            rt.block_on(async { run_on_tokio_result(async { Ok::<_, ZqlError>(42) }).await });
-        assert_eq!(ok_res.ok(), Some(42));
+        let (tx_cancel, mut rx_cancel) = zql_ui_shell::confirmation_oneshot::channel();
+        let pending_cancel = PendingConfirmation::new(
+            ConfirmationPrompt::Production {
+                connection_name: "prod-db".into(),
+                action_label: "Commit".into(),
+                detail: None,
+            },
+            tx_cancel,
+        );
+        pending_cancel.resolve(None);
+        assert!(rx_cancel.try_recv().unwrap().flatten().is_none());
     }
 }

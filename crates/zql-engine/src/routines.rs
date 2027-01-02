@@ -4,7 +4,6 @@ use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
 use crate::schema_objects::introspect_routine_params_on_session;
 use crate::sql::SqlExecutionRegistry;
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
@@ -15,48 +14,9 @@ use zql_core::{
 use zql_dialects::{DatabaseDialect, DialectRegistry};
 use zql_store::{NewAuditEvent, Store};
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "UPPERCASE")]
-pub enum RoutineParamMode {
-    In,
-    Out,
-    InOut,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct RoutineParamInput {
-    pub name: String,
-    pub mode: RoutineParamMode,
-    pub value: CellValue,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct RoutineInvokeRequest {
-    pub connection_id: i64,
-    pub kind: SchemaObjectKind, // Procedure | Function
-    pub schema_name: Option<String>,
-    pub name: String,
-    #[serde(default)]
-    pub params: Vec<RoutineParamInput>,
-    pub execution_id: Option<String>,
-    pub timeout_secs: Option<u64>,
-    pub production_confirmation: Option<String>,
-    pub actor: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct RoutineInvokeResponse {
-    pub elapsed_ms: u64,
-    pub return_value: Option<CellValue>,
-    pub out_params: Vec<(String, CellValue)>,
-    pub result_sets: Vec<SqlResult>,
-    pub output_lines: Vec<String>,
-    #[serde(default)]
-    pub warnings: Vec<String>,
-}
+pub use zql_core::dto::engine::{
+    RoutineInvokeRequest, RoutineInvokeResponse, RoutineParamInput, RoutineParamMode,
+};
 
 pub struct RoutineInvocationService {
     store: Arc<Store>,

@@ -25,16 +25,15 @@ use gpui_kit::{
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use zql_client::WorkbenchClient;
+use zql_client::time::Instant;
 use zql_core::i18n::Locale;
 use zql_core::{
-    CellValue, DbType, ErrorCode, ScriptEofAction, ScriptTransactionMode, StatusKind, TableQuery,
-    WorkspaceStatus,
+    CellValue, DbType, ErrorCode, ScriptEofAction, ScriptTransactionMode, SqlExecuteRequest,
+    SqlPageRequest, SqlScriptRequest, SqlScriptResponse, SqlStatementResult, SqlTransactionInfo,
+    SqlTransactionScriptResponse, StatusKind, TableQuery, WorkspaceStatus,
 };
 use zql_dialects::{DetailedStatementKind, SqlClassifier, SqlParameters, SqlSplitter};
-use zql_engine::{
-    EngineHub, SqlExecuteRequest, SqlPageRequest, SqlScriptRequest, SqlTransactionInfo,
-};
 use zql_ui_shell::{
     ActiveTxStatus, AppState, CONTROL_SM, CaseTransform, ConfirmationPrompt, DockBadgeTone,
     DocumentTab, DocumentTabId, FONT_MD, FONT_SM, FOOTER_BAR_HEIGHT, HeaderDockAction,
@@ -91,7 +90,7 @@ fn is_tx_invalidated_error(code: ErrorCode) -> bool {
 
 fn script_status(
     status: &str,
-    statements: &[zql_engine::SqlStatementResult],
+    statements: &[SqlStatementResult],
     elapsed_ms: u64,
     transaction_outcome: Option<&str>,
     locale: Locale,
@@ -170,7 +169,7 @@ pub struct SqlWorkspaceView {
     pub tab_id: DocumentTabId,
     pub connection_id: i64,
     pub execution_schema: Option<String>,
-    engine: Arc<EngineHub>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
 
     pub editor: Entity<SqlEditorView>,
@@ -210,7 +209,7 @@ impl SqlWorkspaceView {
         connection_id: i64,
         execution_schema: Option<String>,
         initial_sql: Option<String>,
-        engine: Arc<EngineHub>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -220,7 +219,7 @@ impl SqlWorkspaceView {
             SqlEditorView::new(
                 connection_id,
                 execution_schema.clone(),
-                engine.clone(),
+                client.clone(),
                 app_state.clone(),
                 initial_sql,
                 window,
@@ -229,7 +228,7 @@ impl SqlWorkspaceView {
             .with_tab_id(tab_id.clone())
         });
         let results = cx.new(|cx| {
-            ResultGridView::new(engine.clone(), app_state.clone(), window, cx)
+            ResultGridView::new(client.clone(), app_state.clone(), window, cx)
                 .with_tab_id(tab_id.clone())
         });
 
@@ -396,13 +395,11 @@ impl SqlWorkspaceView {
                         }
                         if let Some(tx) = this.active_tx.take() {
                             this.sync_status_bar_tx(cx);
-                            if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
-                                let eng = this.engine.clone();
-                                rt_handle.spawn(async move {
-                                    let _ =
-                                        eng.sql.finish_transaction(&tx.id, false, "desktop").await;
-                                });
-                            }
+                            let client = this.client.clone();
+                            cx.spawn(async move |_, _| {
+                                let _ = client.sql().rollback_transaction(tx.id).await;
+                            })
+                            .detach();
                         }
                         let tid = this.tab_id.clone();
                         this.app_state.update(cx, |s, _| {
@@ -497,7 +494,7 @@ impl SqlWorkspaceView {
             tab_id,
             connection_id,
             execution_schema,
-            engine,
+            client,
             app_state,
             editor,
             results,
@@ -689,13 +686,15 @@ impl SqlWorkspaceView {
 
     fn sync_header_dock(&self, cx: &mut Context<Self>) {
         self.sync_editor_runtime_state(cx);
-        let (is_active, locale, readonly) = {
+        let (is_active, locale, readonly, format_sc, run_sc) = {
             let s = self.app_state.read(cx);
             (
                 s.active_tab_id.as_ref() == Some(&self.tab_id),
                 s.locale(),
                 s.connection_by_id(self.connection_id)
                     .is_some_and(|c| c.readonly),
+                s.effective_shortcut_display("sql.format"),
+                s.effective_shortcut_display("sql.execute"),
             )
         };
         if !is_active {
@@ -703,12 +702,12 @@ impl SqlWorkspaceView {
         }
         let delim_code = delimiter_code(self.editor.read(cx).delimiter.as_deref());
         // Exact ZQL docked SQL action order:
-        // `Format ⌘⇧F` | `History` | `Snippets` | `EXPLAIN` | `Manual Tx` (hidden while one is open) | `[Cancel]` | `[▶ Run ⌘↵ | ▾]`
+        // `Format` | `History` | `Snippets` | `EXPLAIN` | `Manual Tx` (hidden while one is open) | `[Cancel]` | `[▶ Run | ▾]`
         let mut actions = vec![
             HeaderDockAction {
                 id: "sql.format".into(),
                 label: WorkspaceMsg::DockFormat.get(locale).into(),
-                shortcut: Some("⌘⇧F".into()),
+                shortcut: (!format_sc.is_empty()).then_some(format_sc),
                 primary: false,
                 danger: false,
                 disabled: false,
@@ -771,7 +770,7 @@ impl SqlWorkspaceView {
         actions.push(HeaderDockAction {
             id: "sql.run".into(),
             label: WorkspaceMsg::DockRun.get(locale).into(),
-            shortcut: Some("⌘↵".into()),
+            shortcut: (!run_sc.is_empty()).then_some(run_sc),
             primary: true,
             danger: false,
             disabled: self.running,
@@ -928,9 +927,9 @@ impl SqlWorkspaceView {
         if let Some(ref m) = self.export_modal {
             return m.clone();
         }
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
-        let modal = cx.new(|cx| SqlExportModal::new(engine, app_state, window, cx));
+        let modal = cx.new(|cx| SqlExportModal::new(client, app_state, window, cx));
         self.export_modal = Some(modal.clone());
         modal
     }
@@ -943,11 +942,11 @@ impl SqlWorkspaceView {
         if let Some(ref d) = self.history_drawer {
             return d.clone();
         }
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let ed_for_hist = self.editor.clone();
         let drawer = cx.new(|cx| {
-            let mut d = SqlHistoryDrawer::new(engine, app_state, window, cx);
+            let mut d = SqlHistoryDrawer::new(client, app_state, window, cx);
             d.on_load_sql = Some(Rc::new(move |sql, window, cx| {
                 ed_for_hist.update(cx, |ed, cx| ed.set_sql(sql, window, cx));
             }));
@@ -965,11 +964,11 @@ impl SqlWorkspaceView {
         if let Some(ref d) = self.snippet_drawer {
             return d.clone();
         }
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let ed_for_snip = self.editor.clone();
         let drawer = cx.new(|cx| {
-            let mut d = SqlSnippetDrawer::new(engine, app_state, window, cx);
+            let mut d = SqlSnippetDrawer::new(client, app_state, window, cx);
             d.on_insert_sql = Some(Rc::new(move |sql, window, cx| {
                 ed_for_snip.update(cx, |ed, cx| ed.insert_text(sql, window, cx));
             }));
@@ -987,12 +986,12 @@ impl SqlWorkspaceView {
         if let Some(ref d) = self.file_drawer {
             return d.clone();
         }
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let submit_cb = self.on_submit_file.clone();
         let cancel_cb = self.on_cancel_file.clone();
         let drawer = cx.new(|cx| {
-            let mut d = SqlFileExecutionDrawer::new(engine, app_state, window, cx);
+            let mut d = SqlFileExecutionDrawer::new(client, app_state, window, cx);
             d.on_submit_file = submit_cb;
             d.on_cancel_file = cancel_cb;
             d
@@ -1137,7 +1136,7 @@ impl SqlWorkspaceView {
             return;
         };
         let exec_id = request_id.clone();
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let delimiter = self.editor.read(cx).delimiter.clone();
         let delimiter_for_ddl = delimiter.clone();
@@ -1160,8 +1159,8 @@ impl SqlWorkspaceView {
         cx.spawn(async move |this, cx| {
             enum ExecOutcome {
                 Single(zql_core::MultiSqlResult),
-                Script(zql_engine::SqlScriptResponse),
-                Tx(zql_engine::SqlTransactionScriptResponse),
+                Script(SqlScriptResponse),
+                Tx(SqlTransactionScriptResponse),
                 Err(zql_core::ZqlError),
             }
 
@@ -1173,64 +1172,60 @@ impl SqlWorkspaceView {
                 .read_with(cx, |ws, _| ws.page_size)
                 .unwrap_or(500)
                 .clamp(1, 10_000);
-            let outcome = tokio::runtime::Handle::current()
-                .spawn(async move {
-                    if let Some(tx_id) = active_tx_id {
-                        match engine
-                            .sql
-                            .execute_in_transaction_with_params(
-                                &tx_id,
-                                &sql_clone,
-                                params_clone.as_ref(),
-                                "desktop",
-                                unscoped_confirm,
-                                Some(&exec_id),
-                                Some(page_size),
-                            )
-                            .await
-                        {
-                            Ok(resp) => ExecOutcome::Tx(resp),
-                            Err(e) => ExecOutcome::Err(e),
-                        }
-                    } else if as_script {
-                        let req = SqlScriptRequest {
-                            connection_id: conn_id,
-                            schema_name: schema_clone,
-                            script: sql_clone,
-                            delimiter,
-                            execution_id: Some(exec_id),
-                            max_rows: Some(page_size),
-                            timeout_secs: Some(60),
-                            transaction_mode: ScriptTransactionMode::Autocommit,
-                            end_of_file_action: ScriptEofAction::Rollback,
-                            production_confirmation: prod_for_req,
-                            unscoped_mutation_confirmed: unscoped_confirm,
-                            actor: Some("desktop".to_string()),
-                        };
-                        match engine.sql.execute_script_lazy(&req).await {
-                            Ok(resp) => ExecOutcome::Script(resp),
-                            Err(e) => ExecOutcome::Err(e),
-                        }
-                    } else {
-                        let req = SqlExecuteRequest {
-                            connection_id: conn_id,
-                            schema_name: schema_clone,
-                            sql: sql_clone,
-                            execution_id: Some(exec_id),
-                            max_rows: Some(page_size),
-                            timeout_secs: Some(60),
-                            params: params_clone,
-                            production_confirmation: prod_for_req,
-                            unscoped_mutation_confirmed: unscoped_confirm,
-                            actor: Some("desktop".to_string()),
-                        };
-                        match engine.sql.execute_multi_lazy(&req, false).await {
-                            Ok(res) => ExecOutcome::Single(res),
-                            Err(e) => ExecOutcome::Err(e),
-                        }
-                    }
-                })
-                .await;
+            let outcome = if let Some(tx_id) = active_tx_id {
+                let req = SqlExecuteRequest {
+                    connection_id: conn_id,
+                    schema_name: schema_clone,
+                    sql: sql_clone,
+                    execution_id: Some(exec_id),
+                    max_rows: Some(page_size),
+                    timeout_secs: Some(60),
+                    params: params_clone,
+                    production_confirmation: prod_for_req,
+                    unscoped_mutation_confirmed: unscoped_confirm,
+                    actor: None,
+                };
+                match client.sql().execute_in_transaction(tx_id, req).await {
+                    Ok(resp) => ExecOutcome::Tx(resp),
+                    Err(e) => ExecOutcome::Err(e),
+                }
+            } else if as_script {
+                let req = SqlScriptRequest {
+                    connection_id: conn_id,
+                    schema_name: schema_clone,
+                    script: sql_clone,
+                    delimiter,
+                    execution_id: Some(exec_id),
+                    max_rows: Some(page_size),
+                    timeout_secs: Some(60),
+                    transaction_mode: ScriptTransactionMode::Autocommit,
+                    end_of_file_action: ScriptEofAction::Rollback,
+                    production_confirmation: prod_for_req,
+                    unscoped_mutation_confirmed: unscoped_confirm,
+                    actor: None,
+                };
+                match client.sql().execute_script(req).await {
+                    Ok(resp) => ExecOutcome::Script(resp),
+                    Err(e) => ExecOutcome::Err(e),
+                }
+            } else {
+                let req = SqlExecuteRequest {
+                    connection_id: conn_id,
+                    schema_name: schema_clone,
+                    sql: sql_clone,
+                    execution_id: Some(exec_id),
+                    max_rows: Some(page_size),
+                    timeout_secs: Some(60),
+                    params: params_clone,
+                    production_confirmation: prod_for_req,
+                    unscoped_mutation_confirmed: unscoped_confirm,
+                    actor: None,
+                };
+                match client.sql().execute_multi(req).await {
+                    Ok(res) => ExecOutcome::Single(res),
+                    Err(e) => ExecOutcome::Err(e),
+                }
+            };
 
             if !this
                 .update(cx, |this, cx| this.complete_execution(&request_id, cx))
@@ -1239,7 +1234,7 @@ impl SqlWorkspaceView {
                 return;
             }
             match outcome {
-                Ok(ExecOutcome::Single(multi)) => {
+                ExecOutcome::Single(multi) => {
                     let _ = this.update(cx, |this, cx| {
                         let locale = app_state.read(cx).locale();
                         let ddl_changed =
@@ -1290,7 +1285,7 @@ impl SqlWorkspaceView {
                         cx.notify();
                     });
                 }
-                Ok(ExecOutcome::Script(resp)) => {
+                ExecOutcome::Script(resp) => {
                     let _ = this.update(cx, |this, cx| {
                         let locale = app_state.read(cx).locale();
                         this.result_connection_id = Some(conn_id);
@@ -1322,7 +1317,7 @@ impl SqlWorkspaceView {
                         cx.notify();
                     });
                 }
-                Ok(ExecOutcome::Tx(resp)) => {
+                ExecOutcome::Tx(resp) => {
                     let _ = this.update(cx, |this, cx| {
                         let locale = app_state.read(cx).locale();
                         this.result_connection_id = Some(conn_id);
@@ -1347,11 +1342,11 @@ impl SqlWorkspaceView {
                         cx.notify();
                     });
                 }
-                Ok(ExecOutcome::Err(err))
+                ExecOutcome::Err(err)
                     if err.code == ErrorCode::ProductionConfirmationRequired
                         || err.code == ErrorCode::UnscopedMutationConfirmationRequired =>
                 {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let (tx, rx) = zql_ui_shell::confirmation_oneshot::channel();
                     let _ = this.update(cx, |this, cx| {
                         let locale = app_state.read(cx).locale();
                         let prompt = if err.code == ErrorCode::ProductionConfirmationRequired {
@@ -1412,7 +1407,7 @@ impl SqlWorkspaceView {
                         });
                     }
                 }
-                Ok(ExecOutcome::Err(err)) if err.code == ErrorCode::SqlCancelled => {
+                ExecOutcome::Err(err) if err.code == ErrorCode::SqlCancelled => {
                     let _ = this.update(cx, |this, cx| {
                         let locale = app_state.read(cx).locale();
                         let tid = this.tab_id.clone();
@@ -1431,7 +1426,7 @@ impl SqlWorkspaceView {
                         cx.notify();
                     });
                 }
-                Ok(ExecOutcome::Err(err)) => {
+                ExecOutcome::Err(err) => {
                     let tx_invalidated = is_tx_invalidated_error(err.code);
                     let msg = format!("[{}] {}", err.code, err.message);
                     let _ = this.update(cx, |this, cx| {
@@ -1457,15 +1452,6 @@ impl SqlWorkspaceView {
                         cx.notify();
                     });
                 }
-                Err(e) => {
-                    let _ = this.update(cx, |this, cx| {
-                        let locale = app_state.read(cx).locale();
-                        let msg = i18n_ws::format_exec_task_error(&e.to_string(), locale);
-                        this.results.update(cx, |r, cx| r.set_error(msg, cx));
-                        this.sync_header_dock(cx);
-                        cx.notify();
-                    });
-                }
             }
         })
         .detach();
@@ -1487,7 +1473,7 @@ impl SqlWorkspaceView {
             return;
         };
         self.results.update(cx, |r, cx| r.begin_explain(cx));
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let conn_id = self.connection_id;
         let conn_name = app_state
@@ -1501,13 +1487,11 @@ impl SqlWorkspaceView {
             sql: sql.clone(),
             execution_id: Some(request_id.clone()),
             production_confirmation: prod_confirm,
-            actor: Some("desktop".to_string()),
+            actor: None,
             ..Default::default()
         };
         cx.spawn(async move |this, cx| {
-            let outcome = tokio::runtime::Handle::current()
-                .spawn(async move { engine.sql.explain(&req).await })
-                .await;
+            let outcome = client.sql().explain(req).await;
             if !this
                 .update(cx, |this, cx| this.complete_execution(&request_id, cx))
                 .unwrap_or(false)
@@ -1515,15 +1499,15 @@ impl SqlWorkspaceView {
                 return;
             }
             match outcome {
-                Ok(Ok(resp)) => {
+                Ok(resp) => {
                     let _ = this.update(cx, |this, cx| {
                         this.results.update(cx, |r, cx| r.set_explain(resp, cx));
                         this.sync_header_dock(cx);
                         cx.notify();
                     });
                 }
-                Ok(Err(e)) if e.code == ErrorCode::ProductionConfirmationRequired => {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
+                Err(e) if e.code == ErrorCode::ProductionConfirmationRequired => {
+                    let (tx, rx) = zql_ui_shell::confirmation_oneshot::channel();
                     let _ = this.update(cx, |this, cx| {
                         let locale = app_state.read(cx).locale();
                         let prompt = ConfirmationPrompt::Production {
@@ -1556,7 +1540,7 @@ impl SqlWorkspaceView {
                         });
                     }
                 }
-                Ok(Err(e)) if e.code == ErrorCode::SqlCancelled => {
+                Err(e) if e.code == ErrorCode::SqlCancelled => {
                     let _ = this.update(cx, |this, cx| {
                         let locale = app_state.read(cx).locale();
                         this.results.update(cx, |r, cx| {
@@ -1585,20 +1569,10 @@ impl SqlWorkspaceView {
                         cx.notify();
                     });
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     let _ = this.update(cx, |this, cx| {
                         this.results.update(cx, |r, cx| {
                             r.set_error(format!("[{}] {}", e.code, e.message), cx)
-                        });
-                        this.sync_header_dock(cx);
-                        cx.notify();
-                    });
-                }
-                Err(e) => {
-                    let _ = this.update(cx, |this, cx| {
-                        let locale = app_state.read(cx).locale();
-                        this.results.update(cx, |r, cx| {
-                            r.set_error(i18n_ws::format_explain_failed(&e.to_string(), locale), cx)
                         });
                         this.sync_header_dock(cx);
                         cx.notify();
@@ -1677,7 +1651,7 @@ impl SqlWorkspaceView {
         let Some(request_id) = self.start_execution(cx) else {
             return;
         };
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let (conn_id, schema) = self.locked_result_target(cx);
         let active_tx_id = self
@@ -1700,21 +1674,14 @@ impl SqlWorkspaceView {
             params: (!self.last_params.is_empty()).then(|| self.last_params.clone()),
             execution_id: Some(request_id.clone()),
             production_confirmation: prod_confirm,
-            actor: Some("desktop".to_string()),
+            actor: None,
         };
         cx.spawn(async move |this, cx| {
-            let outcome = tokio::runtime::Handle::current()
-                .spawn(async move {
-                    if let Some(tx_id) = active_tx_id.as_deref() {
-                        engine
-                            .sql
-                            .query_page_in_transaction_lazy(tx_id, &req, "desktop")
-                            .await
-                    } else {
-                        engine.sql.query_page_lazy(&req).await
-                    }
-                })
-                .await;
+            let outcome = if let Some(tx_id) = active_tx_id {
+                client.sql().query_page_in_transaction(tx_id, req).await
+            } else {
+                client.sql().query_page(req).await
+            };
             if !this
                 .update(cx, |this, cx| this.complete_execution(&request_id, cx))
                 .unwrap_or(false)
@@ -1722,7 +1689,7 @@ impl SqlWorkspaceView {
                 return;
             }
             match outcome {
-                Ok(Ok(res)) => {
+                Ok(res) => {
                     let _ = this.update(cx, |this, cx| {
                         let locale = app_state.read(cx).locale();
                         let rows = res.rows.len();
@@ -1747,8 +1714,8 @@ impl SqlWorkspaceView {
                         cx.notify();
                     });
                 }
-                Ok(Err(e)) if e.code == ErrorCode::ProductionConfirmationRequired => {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
+                Err(e) if e.code == ErrorCode::ProductionConfirmationRequired => {
+                    let (tx, rx) = zql_ui_shell::confirmation_oneshot::channel();
                     let _ = this.update(cx, |this, cx| {
                         let locale = app_state.read(cx).locale();
                         let prompt = ConfirmationPrompt::Production {
@@ -1787,7 +1754,7 @@ impl SqlWorkspaceView {
                         });
                     }
                 }
-                Ok(Err(e)) if e.code == ErrorCode::SqlCancelled => {
+                Err(e) if e.code == ErrorCode::SqlCancelled => {
                     let _ = this.update(cx, |this, cx| {
                         let locale = app_state.read(cx).locale();
                         let tid = this.tab_id.clone();
@@ -1806,7 +1773,7 @@ impl SqlWorkspaceView {
                         cx.notify();
                     });
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     let tx_invalidated = is_tx_invalidated_error(e.code);
                     let _ = this.update(cx, |this, cx| {
                         if tx_invalidated {
@@ -1820,16 +1787,6 @@ impl SqlWorkspaceView {
                         if tx_invalidated {
                             this.sync_active_tx_from_server(conn_id, cx);
                         }
-                        cx.notify();
-                    });
-                }
-                Err(e) => {
-                    let _ = this.update(cx, |this, cx| {
-                        let locale = app_state.read(cx).locale();
-                        this.results.update(cx, |r, cx| {
-                            r.set_error(i18n_ws::format_paging_failed(&e.to_string(), locale), cx)
-                        });
-                        this.sync_header_dock(cx);
                         cx.notify();
                     });
                 }
@@ -1932,7 +1889,7 @@ impl SqlWorkspaceView {
         let Some(id) = self.execution.cancel() else {
             return;
         };
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         self.sync_header_dock(cx);
         cx.notify();
         // 用户可能在驱动注册取消令牌前点击取消。仅在同一请求仍运行时重试。
@@ -1941,7 +1898,7 @@ impl SqlWorkspaceView {
                 .update(cx, |this, _| this.execution.id.as_ref() == Some(&id))
                 .unwrap_or(false)
             {
-                if engine.sql.cancel(&id).await {
+                if client.sql().cancel(id.clone()).await.unwrap_or(false) {
                     break;
                 }
                 cx.background_executor()
@@ -1957,11 +1914,12 @@ impl SqlWorkspaceView {
     }
 
     fn sync_active_tx_from_server(&mut self, conn_id: i64, cx: &mut Context<Self>) {
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         cx.spawn(async move |this, cx| {
-            let server_tx = tokio::runtime::Handle::current()
-                .spawn(async move { engine.sql.active_transaction(conn_id, "desktop").await })
+            let server_tx = client
+                .sql()
+                .active_transaction(conn_id)
                 .await
                 .ok()
                 .flatten();
@@ -2023,7 +1981,7 @@ impl SqlWorkspaceView {
         });
         self.sync_header_dock(cx);
         cx.notify();
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let conn_id = self.connection_id;
         let schema = self.execution_schema.clone();
@@ -2033,13 +1991,9 @@ impl SqlWorkspaceView {
             .map(|c| c.name.clone())
             .unwrap_or_else(|| format!("conn#{conn_id}"));
         cx.spawn(async move |this, cx| {
-            let outcome = tokio::runtime::Handle::current()
-                .spawn(async move {
-                    engine
-                        .sql
-                        .begin_transaction(conn_id, schema, "desktop", prod_confirm.as_deref())
-                        .await
-                })
+            let outcome = client
+                .sql()
+                .begin_transaction(conn_id, schema, prod_confirm)
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.running = false;
@@ -2051,7 +2005,7 @@ impl SqlWorkspaceView {
                 cx.notify();
             });
             match outcome {
-                Ok(Ok(info)) => {
+                Ok(info) => {
                     let _ = this.update(cx, |this, cx| {
                         this.active_tx = Some(info);
                         this.sync_header_dock(cx);
@@ -2059,8 +2013,8 @@ impl SqlWorkspaceView {
                         cx.notify();
                     });
                 }
-                Ok(Err(e)) if e.code == ErrorCode::ProductionConfirmationRequired => {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
+                Err(e) if e.code == ErrorCode::ProductionConfirmationRequired => {
+                    let (tx, rx) = zql_ui_shell::confirmation_oneshot::channel();
                     let _ = this.update(cx, |_, cx| {
                         let locale = app_state.read(cx).locale();
                         let prompt = ConfirmationPrompt::Production {
@@ -2081,7 +2035,7 @@ impl SqlWorkspaceView {
                         });
                     }
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     let already_open = e.code == ErrorCode::TransactionAlreadyOpen;
                     let _ = this.update(cx, |this, cx| {
                         this.results.update(cx, |r, cx| {
@@ -2090,15 +2044,6 @@ impl SqlWorkspaceView {
                         if already_open {
                             this.sync_active_tx_from_server(conn_id, cx);
                         }
-                        cx.notify();
-                    });
-                }
-                Err(e) => {
-                    let _ = this.update(cx, |this, cx| {
-                        let locale = app_state.read(cx).locale();
-                        this.results.update(cx, |r, cx| {
-                            r.set_error(i18n_ws::format_begin_tx_failed(&e.to_string(), locale), cx)
-                        });
                         cx.notify();
                     });
                 }
@@ -2121,18 +2066,15 @@ impl SqlWorkspaceView {
         });
         self.sync_header_dock(cx);
         cx.notify();
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let tx_conn_id = tx.connection_id;
         cx.spawn(async move |this, cx| {
-            let outcome = tokio::runtime::Handle::current()
-                .spawn(async move {
-                    engine
-                        .sql
-                        .finish_transaction(&tx.id, commit, "desktop")
-                        .await
-                })
-                .await;
+            let outcome = if commit {
+                client.sql().commit_transaction(tx.id).await
+            } else {
+                client.sql().rollback_transaction(tx.id).await
+            };
             let _ = this.update(cx, |this, cx| {
                 this.running = false;
                 let tid = this.tab_id.clone();
@@ -2142,7 +2084,7 @@ impl SqlWorkspaceView {
                 this.sync_header_dock(cx);
                 let close = std::mem::take(&mut this.close_requested);
                 match outcome {
-                    Ok(Ok(_)) => {
+                    Ok(_) => {
                         this.active_tx = None;
                         this.sync_header_dock(cx);
                         this.sync_status_bar_tx(cx);
@@ -2166,7 +2108,7 @@ impl SqlWorkspaceView {
                             this.close_confirmed(cx);
                         }
                     }
-                    Ok(Err(e)) => {
+                    Err(e) => {
                         if is_tx_invalidated_error(e.code) {
                             this.active_tx = None;
                             this.sync_header_dock(cx);
@@ -2195,15 +2137,6 @@ impl SqlWorkspaceView {
                                 r.set_error(format!("[{}] {}", e.code, e.message), cx)
                             });
                         }
-                    }
-                    Err(e) => {
-                        let locale = app_state.read(cx).locale();
-                        this.results.update(cx, |r, cx| {
-                            r.set_error(
-                                i18n_ws::format_finish_tx_failed(&e.to_string(), locale),
-                                cx,
-                            )
-                        });
                     }
                 }
                 cx.notify();
@@ -2254,11 +2187,12 @@ impl Render for SqlWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         const EMPTY_RESULTS_HEIGHT: f32 = 96.0;
 
-        let (tokens, locale, run_sc) = {
+        let (tokens, locale, format_sc, run_sc) = {
             let s = self.app_state.read(cx);
             (
                 s.tokens(),
                 s.locale(),
+                s.effective_shortcut_display("sql.format"),
                 s.effective_shortcut_display("sql.execute"),
             )
         };
@@ -2298,7 +2232,10 @@ impl Render for SqlWorkspaceView {
                         IconName::TextAlignStart,
                         (!compact_secondary).then(|| WorkspaceMsg::DockFormat.get(locale).into()),
                     )
-                    .tooltip(WorkspaceMsg::TooltipFormatSql.get(locale))
+                    .tooltip(zql_ui_shell::i18n::shell::format_shortcut_tooltip(
+                        WorkspaceMsg::TooltipFormatSql.get(locale),
+                        &format_sc,
+                    ))
                     .on_click(cx.listener(|this, _, window, cx| this.format_sql(window, cx))),
                 )
                 .child(
@@ -2357,13 +2294,17 @@ impl Render for SqlWorkspaceView {
 
             let st_exec_menu = self.app_state.clone();
             let delim_for_menu = cur_delim.clone();
+            let run_tip = zql_ui_shell::i18n::shell::format_shortcut_tooltip(
+                WorkspaceMsg::TooltipRunSql.get(locale),
+                &run_sc,
+            );
             let run_main_btn = Button::new("sql-tb-run")
                 .primary()
                 .small()
                 .rounded_r_none()
                 .icon(IconName::Play)
                 .disabled(self.running)
-                .tooltip(WorkspaceMsg::TooltipRunSql.get(locale))
+                .tooltip(run_tip)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.trigger_execute(false, window, cx);
                 }))
@@ -2844,7 +2785,7 @@ mod tests {
     fn failed_script_reports_location_success_count_and_rollback() {
         use zql_core::i18n::contains_cjk;
 
-        let statement = |index, status: &str| zql_engine::SqlStatementResult {
+        let statement = |index, status: &str| SqlStatementResult {
             index,
             sql: String::new(),
             start_line: index + 1,
@@ -2939,11 +2880,14 @@ mod tests {
         assert!(!sql_contains_ddl("   ", DbType::Sqlite, None));
     }
 
+    #[cfg(not(target_family = "wasm"))]
     use gpui_kit::{TestAppContext, base::Root, px, size};
+    #[cfg(not(target_family = "wasm"))]
     use zql_core::{ConnectionRequest, DriverMode, Environment};
-    use zql_dialects::DialectRegistry;
+    #[cfg(not(target_family = "wasm"))]
     use zql_store::Store;
 
+    #[cfg(not(target_family = "wasm"))]
     fn sqlite_conn_req(name: &str, jdbc_url: &str, readonly: bool) -> ConnectionRequest {
         ConnectionRequest {
             name: name.into(),
@@ -2963,6 +2907,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn pump_until(
         cx: &mut TestAppContext,
         timeout: std::time::Duration,
@@ -2982,7 +2927,7 @@ mod tests {
 
     #[test]
     fn ui04_script_status_treats_cancelled_neutrally() {
-        let log = [zql_engine::SqlStatementResult {
+        let log = [SqlStatementResult {
             index: 0,
             sql: "SELECT 1".into(),
             start_line: 1,
@@ -3002,6 +2947,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[gpui_kit::test]
     fn p1_4_p1_5_p1_6_ui02_ui03_ui05_ui06_ui07_workspace_execution_tx_and_guards(
         cx: &mut TestAppContext,
@@ -3030,32 +2976,27 @@ mod tests {
         let conn2 = store
             .create_connection(&sqlite_conn_req("db-two-ro", &db2_url, true))
             .unwrap();
-        let engine = Arc::new(EngineHub::new(store, Arc::new(DialectRegistry::default())));
+        let (_services, client) =
+            crate::test_support::client_from_store_with_handle(store, rt.handle().clone());
 
         rt.block_on(async {
-            engine
-                .sql
-                .execute(
-                    &SqlExecuteRequest {
-                        connection_id: conn1.id,
-                        sql: "CREATE TABLE items (id INT PRIMARY KEY, name TEXT);".into(),
-                        ..Default::default()
-                    },
-                    false,
-                )
+            client
+                .sql()
+                .execute(SqlExecuteRequest {
+                    connection_id: conn1.id,
+                    sql: "CREATE TABLE items (id INT PRIMARY KEY, name TEXT);".into(),
+                    ..Default::default()
+                })
                 .await
                 .unwrap();
             for i in 1..=6 {
-                engine
-                    .sql
-                    .execute(
-                        &SqlExecuteRequest {
-                            connection_id: conn1.id,
-                            sql: format!("INSERT INTO items VALUES ({i}, 'row-{i}');"),
-                            ..Default::default()
-                        },
-                        false,
-                    )
+                client
+                    .sql()
+                    .execute(SqlExecuteRequest {
+                        connection_id: conn1.id,
+                        sql: format!("INSERT INTO items VALUES ({i}, 'row-{i}');"),
+                        ..Default::default()
+                    })
                     .await
                     .unwrap();
             }
@@ -3066,7 +3007,7 @@ mod tests {
         let mut state_slot = None;
         let window = cx.open_window(size(px(1280.), px(780.)), |window, cx| {
             let state = cx.new(|_| {
-                let mut s = AppState::new(None);
+                let mut s = AppState::new_noop();
                 s.connections = vec![conn1.clone(), conn2.clone()];
                 s.tabs.push(DocumentTab {
                     id: tab_id.clone(),
@@ -3085,7 +3026,7 @@ mod tests {
                     conn1.id,
                     Some("main".into()),
                     Some("SELECT id, name FROM items ORDER BY id".into()),
-                    engine.clone(),
+                    client.clone(),
                     state.clone(),
                     window,
                     cx,
@@ -3309,6 +3250,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[gpui_kit::test]
     fn p2_13_p06_stale_tx_finish_allows_close_and_exec_clears_and_recovers_server_tx(
         cx: &mut TestAppContext,
@@ -3332,14 +3274,15 @@ mod tests {
         let conn = store
             .create_connection(&sqlite_conn_req("tx-db", &db_url, false))
             .unwrap();
-        let engine = Arc::new(EngineHub::new(store, Arc::new(DialectRegistry::default())));
+        let (_services, client) =
+            crate::test_support::client_from_store_with_handle(store, rt.handle().clone());
 
         // Open a real server-side transaction so we can test P-06 recovery!
         let real_tx = rt
             .block_on(async {
-                engine
-                    .sql
-                    .begin_transaction(conn.id, Some("main".into()), "desktop", None)
+                client
+                    .sql()
+                    .begin_transaction(conn.id, Some("main".into()), None)
                     .await
             })
             .unwrap();
@@ -3349,7 +3292,7 @@ mod tests {
         let mut state_slot = None;
         let window = cx.open_window(size(px(1200.), px(720.)), |window, cx| {
             let state = cx.new(|_| {
-                let mut s = AppState::new(None);
+                let mut s = AppState::new_noop();
                 s.connections = vec![conn.clone()];
                 s.tabs.push(DocumentTab {
                     id: tab_id.clone(),
@@ -3368,7 +3311,7 @@ mod tests {
                     conn.id,
                     Some("main".into()),
                     Some("SELECT 1".into()),
-                    engine.clone(),
+                    client.clone(),
                     state.clone(),
                     window,
                     cx,
@@ -3410,10 +3353,7 @@ mod tests {
 
         // Finish real_tx on server behind the UI's back, then close_confirmed -> P2-13 must close tab despite TransactionNotFound!
         rt.block_on(async {
-            let _ = engine
-                .sql
-                .finish_transaction(&real_tx.id, false, "desktop")
-                .await;
+            let _ = client.sql().rollback_transaction(real_tx.id).await;
         });
 
         cx.update(|cx| {
@@ -3428,6 +3368,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[gpui_kit::test]
     fn p1_dialect_aware_param_modal_and_direct_close_tab_overlay_cleanup(cx: &mut TestAppContext) {
         cx.background_executor.allow_parking();
@@ -3465,7 +3406,8 @@ mod tests {
                 ssh: None,
             })
             .unwrap();
-        let engine = Arc::new(EngineHub::new(store, Arc::new(DialectRegistry::default())));
+        let (_services, client) =
+            crate::test_support::client_from_store_with_handle(store, rt.handle().clone());
 
         let tab_sqlite = DocumentTabId::Sql("ws-param-sqlite".into());
         let tab_mysql = DocumentTabId::Sql("ws-param-mysql".into());
@@ -3475,7 +3417,7 @@ mod tests {
 
         let window = cx.open_window(size(px(1200.), px(720.)), |window, cx| {
             let state = cx.new(|_| {
-                let mut s = AppState::new(None);
+                let mut s = AppState::new_noop();
                 s.connections = vec![sqlite_conn.clone(), mysql_conn.clone()];
                 s.tabs.push(DocumentTab {
                     id: tab_sqlite.clone(),
@@ -3502,7 +3444,7 @@ mod tests {
                     sqlite_conn.id,
                     Some("main".into()),
                     Some("SELECT '\\' AS bs, :id".into()),
-                    engine.clone(),
+                    client.clone(),
                     state.clone(),
                     window,
                     cx,
@@ -3514,7 +3456,7 @@ mod tests {
                     mysql_conn.id,
                     Some("demo".into()),
                     Some("SELECT 1 # :note".into()),
-                    engine.clone(),
+                    client.clone(),
                     state.clone(),
                     window,
                     cx,

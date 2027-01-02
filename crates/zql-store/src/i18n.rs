@@ -311,20 +311,6 @@ pub(crate) fn format_import_rename_uuid(base: &str, id: impl Display, locale: Lo
     }
 }
 
-pub(crate) fn format_unsupported_archive_conflict(other: &str) -> String {
-    match current_locale() {
-        Locale::ZhCn => {
-            format!("不支持的配置归档冲突策略：{other}（仅支持 skip / rename / overwrite）")
-        }
-        Locale::ZhTw => {
-            format!("不支援的設定封存衝突策略：{other}（僅支援 skip / rename / overwrite）")
-        }
-        Locale::En => format!(
-            "Unsupported config archive conflict policy: {other} (supported: skip / rename / overwrite)"
-        ),
-    }
-}
-
 // Audit webhook & verification formatters
 pub(crate) fn format_audit_webhook_invalid_url(err: impl Display) -> String {
     match current_locale() {
@@ -524,7 +510,10 @@ mod tests {
             for s in [
                 format_import_rename("prod-db", 1, Locale::En),
                 format_import_rename("prod-db", 2, Locale::En),
-                format_unsupported_archive_conflict("merge"),
+                "merge"
+                    .parse::<crate::ConfigArchiveConflictStrategy>()
+                    .unwrap_err()
+                    .message,
                 format_audit_webhook_invalid_url("bad"),
                 format_audit_webhook_scheme_rejected("ftp"),
                 format_audit_webhook_ip_blocked("127.0.0.1"),

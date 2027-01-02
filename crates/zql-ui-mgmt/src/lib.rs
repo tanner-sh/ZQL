@@ -16,6 +16,7 @@ pub mod mcp_panel;
 pub mod migration_panel;
 pub mod ops_panels;
 pub mod pool_panel;
+pub mod rbac_panels;
 pub mod runtime;
 mod select_item;
 pub mod settings_panels;
@@ -40,6 +41,7 @@ pub use mcp_panel::{McpClientGuideKind, McpPanelView, build_mcp_client_guide_jso
 pub use migration_panel::{MigrationPanelView, MigrationWizardMode, parse_column_type_overrides};
 pub use ops_panels::{ServerInfoPanelView, SessionsPanelView};
 pub use pool_panel::PoolOverviewPanelView;
+pub use rbac_panels::{PersonalTokensPanelView, RbacSubTab, UsersAccessPanelView};
 pub use settings_panels::{
     AboutSettingsPanelView, AppearanceSettingsPanelView, GeneralSettingsPanelView,
     LanguageSelectItem, ShortcutsSettingsPanelView, SqlFormatSettingsPanelView,
@@ -47,13 +49,11 @@ pub use settings_panels::{
 };
 
 pub use gpui_kit;
+pub use zql_client;
 pub use zql_core;
-pub use zql_engine;
-pub use zql_ops;
-pub use zql_store;
 pub use zql_ui_shell;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use std::path::Path;
 
@@ -89,6 +89,11 @@ mod tests {
             "CONTROL_SM +",
             "ROW_MENU +",
             "ROW_MENU -",
+            "rusqlite::",
+            "reqwest::",
+            "prompt_for_paths",
+            "prompt_for_new_path",
+            "std::time::Instant",
         ];
 
         let mut violations = Vec::new();

@@ -1,6 +1,6 @@
 # GPUI 开发、API 避坑与视觉验收规范
 
-**触发条件：新增或修改 `zql-ui-shell`、`zql-ui-sql`、`zql-ui-table`、`zql-ui-mgmt`、`zql-app` 的视图、主题变量、布局、快捷键、弹窗或交互反馈。** 按根 [AGENTS.md](../../AGENTS.md) 在修改前先读 [PRODUCT.md](../../PRODUCT.md) 与本文；本流程与根指南同等效力，不得降低根红线。
+**触发条件：新增或修改 `zql-ui-shell`、`zql-ui-sql`、`zql-ui-table`、`zql-ui-mgmt`、`zql-ui-workbench`、`zql-web-app`、`zql-app` 的视图、主题变量、布局、快捷键、弹窗或交互反馈。** 按根 [AGENTS.md](../../AGENTS.md) 在修改前先读 [PRODUCT.md](../../PRODUCT.md) 与本文；本流程与根指南同等效力，不得降低根红线。
 
 ---
 
@@ -20,14 +20,14 @@
 | 强调色与状态色 | 默认 `ThemeMode::Light`（中性灰底座 + 清透白浮层）+ 完整支持 `ThemeMode::Dark`（中性深灰浮层）；电光钴蓝主强调 `primary` 用于焦点环、主按钮、选中锚条与匹配高亮；6 类对象图标光谱 `object_table`/`object_view`/`object_matview`/`object_routine`/`object_trigger`/`object_sequence`；11 种数据库驱动品牌色 `ThemeTokens::dialect_accent(DbType)`；五维零撞色环境与安全语义 `PROD`（`danger`）/ `STAGING`（标签派生 `warning`）/ `TEST`（`env_test` 青蓝）/ `DEV`（中性灰 + `success` 在线点）/ `RO`（`readonly_accent` 靛紫） |
 | 宽屏停靠规则 | 视口 `>= 1200px` 时，SQL、表数据、对象详情与可编程对象工作区将主操作同步到 `AppState::header_dock`，由 `HeaderDockView` 渲染在主面板标签行右侧并**隐藏行内重复工具栏**（次要工具统一纯图标 + Tooltip，主操作与危险操作保留图标 + 短文字）；`< 1200px` 时回退显示 `TOOLBAR_HEIGHT = 36px` 单行行内工具栏 |
 | 选中、加载与耗时 | 树、列表与命令面板的选中行统一为 `tokens.selection_bg()`（`primary` 浅底）+ `selection_rail()`（`2px` 竖条，父级须 `.relative()`），**禁止**再叠加描边或阴影；仅选中时才出现的边框必须在常态以透明边框占位，避免 `1px` 抖动；系统设置与 Web 控制台左导航是静态位置列表，选中项仅用 `surface_active` 中性灰底，不加竖条、蓝色图标或加粗；行内/状态栏加载图标统一 `inline_spinner(色值)`，禁止静态 `LoaderCircle`；重新查询与翻页保留旧数据，叠加 `stale_content_overlay`（压暗 + 顶部细进度条 + 屏蔽点击），整页 `PanelLoading` 仅用于首次加载；耗时颜色统一 `elapsed_accent`（`SLOW_QUERY_MS = 1000`，低于为 `success`，达到为 `warning`） |
-| 图标语义 | 格式化 `TextAlignStart`、Schema `Database`、表结构/设计器 `TableProperties`、结构对比 `GitCompare`、驱动 `Package`、手动事务 `Lock`；`Layers` 只表示「对象」集合；新增图标须登记到 `zql-app/src/assets.rs` |
+| 图标语义 | 格式化 `TextAlignStart`、Schema `Database`、表结构/设计器 `TableProperties`、结构对比 `GitCompare`、驱动 `Package`、手动事务 `Lock`；`Layers` 只表示「对象」集合；新增图标须同步登记到 `crates/zql-ui-workbench/src/assets.rs`（桌面 `ZqlExtraIcons` 与 WASM 全离线集合同时受单测扫描守卫） |
 | 按钮与危险操作 | 工具栏/Dock/行内/图标按钮与工具栏输入框统一 `.small()`（`24px`）；表单输入框、下拉框与表单按钮使用默认尺寸（`32px`）；一组操作至多一个 `.primary()`；普通次要动作按钮全产品统一使用无边框中性灰填充 `.secondary()`（`button_secondary = surface_active`），`.outline()` 仅保留用于类输入框的下拉触发器（`DropdownSelect`、`connection_select_trigger`、`HeaderDock` 菜单与列选择器）；破坏性操作使用 `.danger()` 并收进 `…` 菜单底部或二次确认，不与「复制」等常用操作紧邻常驻；手动事务的「回滚 / 提交」只在 SQL 工作区横幅出现一处（Dock、行内工具栏与状态栏不再重复，命令面板保留键盘入口）；提交生产/无 `WHERE` 变更时走带 `3px` 顶部危险警示带的 `TypedConfirmationModal` |
 
 ### 关键场景参照
 
 | 改动对象 | 现有参照 | 可观察验收条件 |
 | --- | --- | --- |
-| 浮层双面板与红绿灯定位 | `crates/zql-app/src/workbench.rs`、`app.rs` | 无通栏标题栏与左侧图标轨；`app_bg` 底座配 `6px` 间距承托侧栏与主面板（`10px` 圆角、`panel_shadow`）；macOS 红绿灯直嵌侧栏首行（`TRAFFIC_LIGHT_X/Y`），侧栏收起后自动在主面板标签行左侧留出安全区与展开按钮（安全区 `82px` 仅 macOS 生效，其他平台取 `SPACE_MD`）；`PROD` 连接激活时主面板显式 `danger` 描边 + 顶部 `2px` 红线 |
+| 浮层双面板与红绿灯定位 | `crates/zql-ui-workbench/src/workbench.rs`、`crates/zql-app/src/app.rs`、`crates/zql-web-app/src/entry.rs` | 无通栏标题栏与左侧图标轨；`app_bg` 底座配 `6px` 间距承托侧栏与主面板（`10px` 圆角、`panel_shadow`）；macOS 桌面红绿灯直嵌侧栏首行（`TRAFFIC_LIGHT_X/Y`），侧栏收起后自动在主面板标签行左侧留出安全区与展开按钮（安全区 `82px` 仅桌面 macOS 生效，非 macOS 与 Web 端由 `traffic_light_safe_width(caps.native_window_controls)` 统一取 `SPACE_MD`）；`PROD` 连接激活时主面板显式 `danger` 描边 + 顶部 `2px` 红线 |
 | 侧栏资源树 | `crates/zql-ui-shell/src/explorer.rs`、`header.rs` | 侧栏首行 `40px` 拖拽区含侧栏开关 + 右侧刷新/`…` 对象树视图选项（展开/折叠、仅看收藏、显示注释、快速跳转，新建 SQL 由主标签栏 `+` 承接，全局工具收口至顶部「工具」菜单与 `⌘K`）；次行 `36px` 为数据库产品矢量图标连接切换器 + 右侧「★ 收藏连接」快捷筛选/一键收藏按钮（切换连接时自动切到连接配置默认 Schema）；过滤框与 Schema 下拉同为 `CONTROL_SM` 高；对象树 `26px` 行高（按需顶部「★ 收藏」分组、无前端截断阈值全量共享目录直出、`uniform_list` 虚拟列表渲染、本地过滤 `<= 2,000` 对象 0ms 即时 / `> 2,000` 对象 80ms 防抖、对象注释默认关闭且开启时按需异步回填 `list_object_remarks`、「表」分组右键新建表/刷新、具体表右键直达重命名/删除表、表节点可展开列树、对象名绝对优先于注释、悬浮式快捷操作栏常态零占位、整行 Tooltip 显示全称与注释），点击具体视图/物化视图/序列/触发器/存储过程/函数时聚焦打开对应单对象视图、`6px` 圆角胶囊选中、对象类型图标点缀色、系统 Schema 以 `text_muted` 弱化 |
 | 轻胶囊标签栏、极简空态与透明状态栏 | `tab_strip.rs`、`status_bar.rs`、`workbench.rs` | `40px` 主面板顶栏（`surface_subtle` 柔和槽底 + 底边发丝线，标签胶囊高 `TAB_PILL_HEIGHT = 28px`、`FONT_MD`，系统设置与独立工作区工具标签直接展示清晰名称）：轻浮起胶囊标签（激活 `surface_raised` + `thumb_shadow` 6px 圆角、`PROD` 红点+红框警示，各 SQL 标签独立维护连接与 Schema，与侧栏解耦）、常驻 `+`、标签列表下拉 `⌄`、空白处可拖拽窗口、宽屏以 `16px` 发丝竖线衔接右侧 `HeaderDockView`；空态居中 `360px` 单列命令 + `zql_brand_emblem` 纯矢量品牌徽章 + 无边框键帽；底部 `28px` 透明无边线状态栏（左侧 `PROD`/`STAGING`/`TEST` 徽标或静默在线绿点 `DEV` + `RO` + 光标 + 方言 + 纯文字事务指示，右侧只读执行 Schema 指示 + 🔔 通知中心 / 🌙☀️ 深浅色切换 / ⚙ 系统设置直达） |
 | 浮层、SQL 结果网格与工作区工具/设置 | `palettes.rs`、`modals.rs`、`result_grid.rs`、`drawer.rs`、`settings_panels.rs`、`connections_panel.rs`、`config_archive_panel.rs` | 所有弹窗、右侧抽屉与底部通知浮层统一经 `window_overlay` 提升至窗口视口顶层（优先级 `OVERLAY_WORKSPACE_PRIORITY < OVERLAY_ROOT_PRIORITY < OVERLAY_CONFIRM_PRIORITY < 100`，带 `125ms` `ease_out_quint` 入场过渡、统一 `guard_overlay_backdrop` 单层关闭守卫与背景 `on_click` 关闭，永不被分栏或标签栏裁切）；命令面板/对象检索宽 `560px`、`radius_lg`、`popover_shadow`（对象检索 `⌘P` 优先当前活动 SQL 页签共享目录、Top-80 缓存、`DropdownSelect::sm()` 类型筛选）；SQL 结果网格与表数据网格统一 `ROW_GRID = 28px`、`1px` 纵向列分隔线、首列常态右对齐等宽行号（悬停/选中平滑显露复选框）、数值列表头随单元格右对齐（`column_values_align_right`）、`NULL` 与布尔值常态为无底色文字（仅暂存修改保留琥珀底色）、底栏统一「左：行数与耗时，右：分页」、无抖动单格聚焦行内编辑（操作收入 `32px` 底栏）；连接管理与运维/数据工具作为独立全宽工作区标签页，系统设置左导航 `184px` 中性灰单层选中、页标题与内容共用 `880px` 居中列左边线，进入时自动收起资源侧栏（离开时恢复，`⌘B` 可随时切换） |
@@ -53,7 +53,7 @@
 ### 1.2 多语言（i18n）开发、热切换与防溢出规范
 
 1. **三语词典 `src/i18n/` 分域自治**：
-   - 每个 UI crate（`zql-ui-shell`、`zql-ui-sql`、`zql-ui-table`、`zql-ui-mgmt`、`zql-app`）在自身 `src/i18n/`（或 `src/i18n.rs`）内使用 `zql_core::define_messages!` 维护分域编译期静态词典，搭配强类型插值与 `zql_core::i18n::en_plural` 复数格式化函数；
+   - 每个 UI crate（`zql-ui-shell`、`zql-ui-sql`、`zql-ui-table`、`zql-ui-mgmt`、`zql-ui-workbench`、`zql-web-app`、`zql-app`）在自身 `src/i18n/`（或 `src/i18n.rs`）内使用 `zql_core::define_messages!` 维护分域编译期静态词典，搭配强类型插值与 `zql_core::i18n::en_plural` 复数格式化函数；
    - **禁止拼接零散动词片段**（必须写成完整三语整句，避免英文语序错位）；繁体统一使用台湾技术术语（資料庫、資料表、欄位、資料列、主鍵、外鍵、索引、連線、查詢、交易、匯出、匯入、預存程序、觸發程序、檢視表、唯讀、正式環境、偏好設定等）；
    - 生产源码禁止残留裸中文（由 `assert_messages_valid`、动态格式化函数英文 `!contains_cjk` 单测及全仓裸中文守卫强制检查）；
    - 所有本地化 `InputState` / `TextareaState` 须按 `app_state.read(cx).locale()` 初始化 placeholder 并订阅 `WorkbenchEvent::LanguageChanged(locale)` 调用 `set_placeholder(..., window, cx)` 热更新；自定义 `SelectItem`、表格委托（`SqlResultTableDelegate` / `EditableTableDelegate`）、`HeaderDock`、编辑器诊断/补全与 `ExplorerWatchFingerprint` / `ExplorerTreeCacheKey` 均须感知 `locale` 变化。上游内置控件经 `gpui_kit::component::set_locale(locale.code())` 同步（`gpui-component 1.0.0` 仅 `zh-TW` 下 `Input.Whole Word` 与 `Table.SortPriority` 两项上游回退英文）。
@@ -64,7 +64,7 @@
    - **统一单层关闭守卫 `guard_overlay_backdrop`（覆盖全部 6 处 `window_overlay`）**：
      - 全仓全部 6 处 `window_overlay` backdrop——① `overlays.rs::ModalShell`、② `overlays.rs::DrawerShell`、③ `status_bar.rs::BackgroundTasksPopoverView`、④ `palettes.rs::ObjectSearchModal`、⑤ `palettes.rs::CommandPaletteModal`、⑥ `modals.rs::TypedConfirmationModal`——均统一接入 `zql_ui_shell::guard_overlay_backdrop`；
      - 守卫通过 `capture_any_mouse_down` 捕获左键按下瞬间的 `GlobalState::is_in_deferred_context(cx)` 快照，并在 `CloseModal` / `"escape"` / backdrop `on_click` 处拦截：保证内层 `Select` / `DropdownSelect` / `PopupMenu` 展开时，首次按 `Esc` 或点击外层遮罩仅收起下拉弹层，再次操作才关闭外层弹窗/抽屉。
-   - **`Esc` 键位优先级分层与全局兜底**：`crates/zql-ui-shell/src/shortcuts.rs` 将全局兜底动作 `view.close_modal`（`CloseModal`）归入 `fallback_bindings`（按 `fallback_bindings` → `preserved` → `shell_bindings` 注册）；同时 `crates/zql-app/src/workbench.rs::close_topmost_modal` 与 `crates/zql-app/src/app.rs` 的全局 `CloseModal` 入口均在首行校验 `if GlobalState::is_in_deferred_context(cx) { return; }`，兜底焦点位于浮层 backdrop 之外时按 `Esc` 也不会误关外层弹窗。
+   - **`Esc` 键位优先级分层与全局兜底**：`crates/zql-ui-shell/src/shortcuts.rs` 将全局兜底动作 `view.close_modal`（`CloseModal`）归入 `fallback_bindings`（按 `fallback_bindings` → `preserved` → `shell_bindings` 注册）；同时 `crates/zql-ui-workbench/src/workbench.rs::close_topmost_modal` 与 `crates/zql-ui-workbench/src/global_shortcuts.rs` 的全局 `CloseModal` 入口均在首行校验 `if GlobalState::is_in_deferred_context(cx) { return; }`，桌面与 Web 兜底焦点位于浮层 backdrop 之外时按 `Esc` 也不会误关外层弹窗。
 3. **严禁中文子串业务逻辑**：
    - 禁止通过展示文案中的中文子串（如 `contains("运行")`、`contains("失败")`、`starts_with("正在")`、中文 `.replace(...)`）推导运行状态、错误分类、徽标语义色或 UI 行为分支；
    - 一律使用显式结构化枚举或机器错误码：`HeaderDock` 使用 `DockBadgeTone` + `set_header_dock_with_tone`，大文件与导出弹窗分别使用 `FileStatusNotice` / `ExportPhase`，断连与 `501` 诊断优先基于 HTTP 状态码与结构化 `ErrorCode` / 原生驱动错误码（如 `ORA-17008`、`08006`）。
@@ -83,9 +83,16 @@
 
 ---
 
-## 2. `gpui-kit 1.1.0`（`gpui 0.3.0`）避坑、统一规范原语与高频 API 备忘
+## 2. `gpui-kit 1.1.0`（`gpui 0.3.0`）跨端避坑、统一规范原语与高频 API 备忘
 
-根 `Cargo.toml` 锁定 `gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter"] }`（含 `runtime_shaders`、诊断状态色与内置 JSON 高亮，无须完整 Xcode；SQL 编辑器统一由纯 Rust `zql_ui_shell::configure_sql_editor` / `SqlHighlightHandle` 提供 11 方言增量高亮，不启用 `tree-sitter-sql`；无头测试用 `features = ["test-support"]`）。
+根 `Cargo.toml` 锁定 `gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }`（跨端纯 Rust 基线；桌面非 `wasm` 目标按需附加 `tree-sitter` 与 `x11`，WASM 严禁启用 `tree-sitter`/`x11`/`web-threads`；SQL 编辑器统一由纯 Rust `zql_ui_shell::configure_sql_editor` / `SqlHighlightHandle` 提供 11 方言增量高亮，不启用 `tree-sitter-sql`；无头测试用 `features = ["test-support"]`）。
+
+### 2.0a 跨端 WASM 铁律（`zql-ui-shell` / `sql` / `table` / `mgmt` / `workbench` / `web-app`）
+
+- **零原生后端与阻塞 I/O**：全部共享 UI crate 生产源码禁止出现 `tokio::`、`std::time::Instant`、`rusqlite::`、`reqwest::`、`zql_store`、`zql_engine`、`zql_ops` 或 `prompt_for_paths`/`prompt_for_new_path`；`std::fs` 在 `wasm32` 目标路径下同样严格禁用（仅 `zql-ui-mgmt` 的桌面本机 IDE MCP 配置文件写入 `mcp_clients.rs` 与系统时区探测 `backup_panel.rs` 保留在 `#[cfg(not(target_family = "wasm"))]` 条件编译内），由各 crate 源码守卫单测与 `cargo clippy -p zql-ui-workbench -p zql-web-app --target wasm32-unknown-unknown -- -D warnings` 强制兜底；统一经 `zql_client::WorkbenchClient`、`PlatformBridge`、`zql_client::time::Instant` 与 `cx.background_executor().timer` 完成异步、定时与文件交互。
+- **Web 字体与 IME 光标追踪**：`WebPlatform` 启动时字体库为空，`zql-web-app` 必须先并行加载 `assets/fonts/{Inter-Regular,NotoSans-Regular,FiraMono-Medium}.ttf` 并经 `cx.text_system().add_fonts(...)` 注册，配合 `CanvasFontFallback::EmojiAndCjk` 与 `patches/gpui_platform_web` 补丁确保拉丁/等宽排版清晰、CJK/Emoji 无缺字且浏览器中文 IME 候选框跟随光标。
+- **Web 浏览器快捷键冲突规避**：`register_keybindings_for_platform(..., is_web: true, cx)` 自动为被浏览器保留的快捷键注册备选组合（如 `alt-,`、`alt-w`、`alt-shift-t`），同时在 `LoginGateView` 激活时静默全部工作区快捷键。
+- **能力探测驱动功能显隐**：凡涉及本机文件系统、目录浏览、本机 IDE MCP 配置文件写入或桌面自更新的控件，统一按 `app_state.capabilities()`（`is_web` / `local_filesystem` / `local_mcp_client_config` / `native_window_controls`）裁剪显隐，不在 Web 端暴露死按钮。
 
 ### 2.0 `zql-ui-shell` 统一规范组件层（跨 UI Crate 强制复用）
 
@@ -94,7 +101,7 @@
 - **图标与工具栏按钮**：统一使用 `zql_icon_button(id, icon)` / `zql_tool_button(id, icon, label)`（基于 `Button::ghost().small().compact()`、`CONTROL_SM = 24px`、统一 `ICON_SM = 14px`、静息 `text_secondary` / 悬停 `text`），禁止裸 `div()` 手写图标按钮。
 - **双轨下拉组件**：值选择/模式切换/筛选统一采用 `zql_ui_shell::select` 导出的双轨下拉原语——轨道 A（表单 `32px` / 可搜索长列表）复用 `PlainSelectItem<T>`、`ToneSelectItem<T>`、`SelectTone` 与 `styled_form_select`（系统设置页复用同一 `SelectState`，触发器采用无边框 `styled_plain_select` + `plain_select_slot`）；轨道 B（紧凑 `24px` / 动态行 / 弹窗）复用无状态声明式 `DropdownSelect`、`DropdownOption`、`DropdownSize`、`DropdownTone`，宽屏 `HeaderDockView` 经 `set_header_dock_with_menus` / `HeaderDockMenuItem` 提供下拉菜单。
 - **分段控件（仅限二级子标签页导航）**：`SegmentedControl`（`SegmentedSize::Sm`/`Md`、`SegmentedTone::Normal`/`Accent`/`Danger`/`SemanticDot`/`Tinted`，内置 keyed `track_focus` + 键盘回车/空格触发与统一 `.on_click()`，旧 `segmented_trough`/`segmented_text_item` 已退役）**仅保留用于二级子标签页导航**，禁止用于值选择或筛选。
-- **单轨顶层浮层壳与统一单层关闭守卫（严禁混用 `gpui-kit Dialog/Sheet`）**：全仓弹窗与抽屉统一坚守单轨 `window_overlay`（`OVERLAY_WORKSPACE_PRIORITY=4 < OVERLAY_ROOT_PRIORITY=6 < OVERLAY_CONFIRM_PRIORITY=9 < POPUP_PRIORITY=100 < TOOLTIP_PRIORITY=200`），使用 `ModalShell` / `DrawerShell`（统一 52px 页头、主体、52px 吸底操作栏、125ms 过渡）；全部 6 处 `window_overlay` backdrop 统一接入 `guard_overlay_backdrop`（由 `zql-ui-shell` 源码守卫测试强制防退化）并配 `zql-app::close_topmost_modal` 的 `GlobalState::is_in_deferred_context` 全局兜底；导出与乐观并发冲突弹窗复用 `render_export_modal` / `render_conflict_modal`。
+- **单轨顶层浮层壳与统一单层关闭守卫（严禁混用 `gpui-kit Dialog/Sheet`）**：全仓弹窗与抽屉统一坚守单轨 `window_overlay`（`OVERLAY_WORKSPACE_PRIORITY=4 < OVERLAY_ROOT_PRIORITY=6 < OVERLAY_CONFIRM_PRIORITY=9 < POPUP_PRIORITY=100 < TOOLTIP_PRIORITY=200`），使用 `ModalShell` / `DrawerShell`（统一 52px 页头、主体、52px 吸底操作栏、125ms 过渡）；全部 6 处 `window_overlay` backdrop 统一接入 `guard_overlay_backdrop`（由 `zql-ui-shell` 源码守卫测试强制防退化）并配 `crates/zql-ui-workbench/src/workbench.rs::close_topmost_modal` 的 `GlobalState::is_in_deferred_context` 全局兜底；导出与乐观并发冲突弹窗复用 `render_export_modal` / `render_conflict_modal`。
 - **卡片、表单、工具栏、表头、分割线、连接选择器与 18px 徽标**：统一使用 `zql_ui_shell` 导出的 `section_group`/`settings_group`/`settings_list`/`setting_row`/`setting_row_with_action`（外部静音分组标题 + 无边框 `10px` 软卡与标准行）、`settings_card`/`section_card`/`form_section`/`group_header`/`modal_header`/`action_bar`/`callout_box`/`callout_row`/`form_row`/`form_cell`/`field_label`/`labeled_field`/`readonly_field_box`/`workspace_toolbar`/`sub_toolbar`/`panel_toolbar`/`table_head_strip`/`metadata_row`/`list_row`/`flat_row`/`diff_line_row`、`hairline_v`/`hairline_h`/`hairline_h_subtle`（基于 `gpui-kit Separator`）、`progress_bar`（基于 `gpui-kit Progress`）、`connection_select_trigger`（实时读主题绘制方言 SVG + 环境徽标），以及严格 `BADGE_HEIGHT = 18px` 的 `tinted_badge`/`neutral_badge`/`mono_code_badge`/`task_kind_badge`。
 - **禁止链式双 `.border_color()` 覆盖**：GPUI 单元素仅存单一 `border_color`，需要淡色外框 + 左侧色轨时必须使用 `.relative()` 外框 + 内部 `.absolute().left_0().top_0().bottom_0().w(px(2.0))` 独立色轨元素。
 

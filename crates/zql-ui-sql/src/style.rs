@@ -40,7 +40,19 @@ pub fn guide_strip(
         if !b.is_empty() {
             row = row.child(div().flex_shrink_0().child(b.to_string()));
         }
-        row = row.child(keycap("⌘↵", false, tokens));
+        let exec_raw =
+            zql_ui_shell::effective_shortcut_raw("sql.execute", &std::collections::BTreeMap::new());
+        let exec_display = zql_ui_shell::format_keystroke_for_display(&exec_raw);
+        let chip_label = if exec_display.is_empty() {
+            if zql_ui_shell::shortcut_display_is_mac() {
+                "⌘↵".to_string()
+            } else {
+                "Ctrl+Enter".to_string()
+            }
+        } else {
+            exec_display
+        };
+        row = row.child(keycap(chip_label, false, tokens));
         let a = after.trim();
         if !a.is_empty() {
             row = row.child(div().min_w_0().truncate().child(a.to_string()));

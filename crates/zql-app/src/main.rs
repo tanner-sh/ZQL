@@ -2,7 +2,6 @@
 #![allow(clippy::result_large_err)]
 
 mod app;
-mod assets;
 mod i18n;
 mod log_filter;
 mod menus;
@@ -11,7 +10,6 @@ mod runtime;
 mod tray;
 mod updates;
 mod visual_script;
-mod workbench;
 
 use runtime::DesktopRuntime;
 use zql_core::i18n::{LanguagePreference, Locale, current_locale, set_default_locale};

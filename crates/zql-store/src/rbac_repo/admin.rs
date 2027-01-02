@@ -2,52 +2,7 @@ use super::*;
 use crate::audit::{NewAuditEvent, append_audit_log_in_tx};
 use crate::i18n::{self, StoreMsg};
 use std::collections::BTreeMap;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UserInput {
-    pub username: String,
-    pub display_name: String,
-    pub role: String,
-    pub enabled: bool,
-    pub password: Option<String>,
-}
-
-impl std::fmt::Debug for UserInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UserInput")
-            .field("username", &self.username)
-            .field("display_name", &self.display_name)
-            .field("role", &self.role)
-            .field("enabled", &self.enabled)
-            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
-            .finish()
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GroupInput {
-    pub name: String,
-    pub description: Option<String>,
-    pub member_user_ids: Vec<i64>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Grant {
-    pub grantee_type: String,
-    pub grantee_id: i64,
-    pub permissions: Vec<ConnectionPermission>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccessPolicy {
-    pub access_mode: String,
-    pub owner_user_id: Option<i64>,
-    pub grants: Vec<Grant>,
-}
+pub use zql_core::dto::store::{AccessPolicy, Grant, GroupInput, UserInput};
 
 fn keep_admin(tx: &rusqlite::Transaction<'_>, id: i64, actor: Option<i64>) -> ZqlResult<()> {
     if actor == Some(id) {

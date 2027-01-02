@@ -419,6 +419,28 @@ crate::define_messages! {
             "Excel 超過單一工作表列數上限。",
             "Excel exceeds the single-worksheet row limit."
         ),
+
+        // Lifted validation & driver artifact messages
+        McpSettingsOutOfRange => (
+            "MCP 限制配置数值超出允许的安全范围。",
+            "MCP 限制設定數值超出允許的安全範圍。",
+            "MCP settings limit values are outside the allowed safety bounds."
+        ),
+        McpMaxOriginsExceeded => (
+            "最多允许配置 100 个 MCP Origin。",
+            "最多允許設定 100 個 MCP Origin。",
+            "At most 100 MCP allowed origins may be configured."
+        ),
+        McpOriginHttpOnly => (
+            "允许来源只支持纯 http/https origin（禁止路径、查询参数、用户信息或通配符）。",
+            "允許來源只支援純 http/https origin（禁止路徑、查詢參數、使用者資訊或萬用字元）。",
+            "Allowed origins must be bare http/https origins without path, query, userinfo, or wildcards."
+        ),
+        DriverVendorLicense => (
+            "厂商许可证",
+            "廠商授權條款",
+            "Vendor License"
+        ),
     }
 }
 
@@ -477,6 +499,28 @@ pub(crate) fn format_unsupported_migration_conflict_mode(other: &str) -> String 
         Locale::ZhCn => format!("不支持的迁移冲突策略：{other}"),
         Locale::ZhTw => format!("不支援的遷移衝突策略：{other}"),
         Locale::En => format!("Unsupported migration conflict policy: {other}"),
+    }
+}
+
+pub(crate) fn format_unsupported_archive_conflict(other: &str) -> String {
+    match current_locale() {
+        Locale::ZhCn => {
+            format!("不支持的配置归档冲突策略：{other}（仅支持 skip / rename / overwrite）")
+        }
+        Locale::ZhTw => {
+            format!("不支援的設定封存衝突策略：{other}（僅支援 skip / rename / overwrite）")
+        }
+        Locale::En => format!(
+            "Unsupported config archive conflict policy: {other} (supported: skip / rename / overwrite)"
+        ),
+    }
+}
+
+pub(crate) fn format_json_import_parse_failed(err: impl std::fmt::Display) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("解析 JSON 导入文件失败：{err}"),
+        Locale::ZhTw => format!("解析 JSON 匯入檔案失敗：{err}"),
+        Locale::En => format!("Failed to parse JSON import file: {err}"),
     }
 }
 
@@ -737,6 +781,7 @@ pub(crate) fn format_join_id_suffix(referrer: &str, col: &str, owner: &str, stem
 }
 
 // SQL export formatters
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) fn format_export_create_dir_failed(err: impl std::fmt::Display) -> String {
     match current_locale() {
         Locale::ZhCn => format!("创建导出目录失败：{err}"),
@@ -745,6 +790,7 @@ pub(crate) fn format_export_create_dir_failed(err: impl std::fmt::Display) -> St
     }
 }
 
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) fn format_export_create_tmp_failed(err: impl std::fmt::Display) -> String {
     match current_locale() {
         Locale::ZhCn => format!("创建导出临时文件失败：{err}"),
@@ -753,6 +799,7 @@ pub(crate) fn format_export_create_tmp_failed(err: impl std::fmt::Display) -> St
     }
 }
 
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) fn format_export_flush_failed(err: impl std::fmt::Display) -> String {
     match current_locale() {
         Locale::ZhCn => format!("刷新导出文件缓冲区失败：{err}"),
@@ -761,6 +808,7 @@ pub(crate) fn format_export_flush_failed(err: impl std::fmt::Display) -> String 
     }
 }
 
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) fn format_export_finalize_tmp_failed(err: impl std::fmt::Display) -> String {
     match current_locale() {
         Locale::ZhCn => format!("落盘导出临时文件失败：{err}"),
@@ -769,6 +817,7 @@ pub(crate) fn format_export_finalize_tmp_failed(err: impl std::fmt::Display) -> 
     }
 }
 
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) fn format_export_rename_failed(err: impl std::fmt::Display) -> String {
     match current_locale() {
         Locale::ZhCn => format!("原子写入导出文件失败：{err}"),

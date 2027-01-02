@@ -5,8 +5,14 @@ use crate::{
 };
 use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
-use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+pub use zql_core::dto::store::{
+    BackupHistoryRecord, BackupTaskRequest, InterruptedRecoveryReport, MigrationArtifactRecord,
+    MigrationItemRecord, MigrationJobRecord, RestoreJobRecord, RestoreUploadRecord,
+    ScheduledQueryConfirmationAnchor, ScheduledQueryRecord, ScheduledQueryRunRecord,
+    SchemaSnapshotCaptureResult, SchemaSnapshotRecord, SchemaSnapshotTargetRecord,
+    StorageProfileRecord, StorageProfileRequest, StorageProfileSecrets,
+};
 use zql_core::i18n::Locale;
 use zql_core::{BackupTask, ErrorCode, ZqlError, ZqlResult};
 
@@ -17,417 +23,6 @@ pub const INTERRUPTED_JOB_RECOVERY_MESSAGE: &str =
 /// 返回当前生效语种下的僵尸任务中断恢复原因。
 pub fn interrupted_job_recovery_message() -> &'static str {
     StoreMsg::InterruptedJobRecovery.text()
-}
-
-/// 异常重启后的僵尸任务恢复统计及关联残留文件路径清单。
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct InterruptedRecoveryReport {
-    pub backup_tasks: usize,
-    pub backup_histories: usize,
-    pub restore_jobs: usize,
-    pub scheduled_query_runs: usize,
-    pub sql_file_executions: usize,
-    pub sql_command_jobs: usize,
-    pub migration_jobs: usize,
-    pub migration_items: usize,
-    /// 总计恢复的任务/执行记录数（`sql_command_jobs` 与 `sql_file_executions` 共享主记录，不重复累加）。
-    pub total_recovered: usize,
-    pub residual_file_paths: Vec<String>,
-}
-
-impl InterruptedRecoveryReport {
-    pub fn has_recovered(&self) -> bool {
-        self.total_recovered > 0
-    }
-}
-
-// ── Storage Profile ──────────────────────────────────────────────────────────
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct StorageProfileRecord {
-    pub id: i64,
-    pub name: String,
-    pub storage_type: String, // SMB | NFS | FTP | SFTP
-    pub host: String,
-    pub port: Option<i32>,
-    pub base_path: Option<String>,
-    pub username: Option<String>,
-    pub has_password: bool,
-    pub smb_share: Option<String>,
-    pub smb_domain: Option<String>,
-    pub nfs_export_path: Option<String>,
-    pub nfs_uid: Option<i32>,
-    pub nfs_gid: Option<i32>,
-    pub nfs_groups: Option<String>,
-    pub ftp_tls_mode: Option<String>,
-    pub sftp_auth_mode: Option<String>,
-    pub has_private_key: bool,
-    pub has_private_key_passphrase: bool,
-    pub server_fingerprint: Option<String>,
-    pub skip_server_verification: bool,
-    pub enabled: bool,
-    pub last_test_status: Option<String>,
-    pub last_test_message: Option<String>,
-    pub last_tested_at: Option<String>,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct StorageProfileRequest {
-    pub name: String,
-    #[serde(alias = "type")]
-    pub storage_type: String,
-    pub host: String,
-    pub port: Option<i32>,
-    pub base_path: Option<String>,
-    pub username: Option<String>,
-    pub password: Option<String>,
-    pub smb_share: Option<String>,
-    pub smb_domain: Option<String>,
-    pub nfs_export_path: Option<String>,
-    pub nfs_uid: Option<i32>,
-    pub nfs_gid: Option<i32>,
-    #[serde(default, deserialize_with = "parse_nfs_groups")]
-    pub nfs_groups: Option<String>,
-    pub ftp_tls_mode: Option<String>,
-    pub sftp_auth_mode: Option<String>,
-    pub private_key: Option<String>,
-    pub private_key_passphrase: Option<String>,
-    pub server_fingerprint: Option<String>,
-    #[serde(default)]
-    pub skip_server_verification: bool,
-    pub enabled: bool,
-}
-
-impl std::fmt::Debug for StorageProfileRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StorageProfileRequest")
-            .field("name", &self.name)
-            .field("storage_type", &self.storage_type)
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field("base_path", &self.base_path)
-            .field("username", &self.username)
-            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
-            .field("smb_share", &self.smb_share)
-            .field("smb_domain", &self.smb_domain)
-            .field("nfs_export_path", &self.nfs_export_path)
-            .field("nfs_uid", &self.nfs_uid)
-            .field("nfs_gid", &self.nfs_gid)
-            .field("nfs_groups", &self.nfs_groups)
-            .field("ftp_tls_mode", &self.ftp_tls_mode)
-            .field("sftp_auth_mode", &self.sftp_auth_mode)
-            .field(
-                "private_key",
-                &self.private_key.as_ref().map(|_| "<redacted>"),
-            )
-            .field(
-                "private_key_passphrase",
-                &self.private_key_passphrase.as_ref().map(|_| "<redacted>"),
-            )
-            .field("server_fingerprint", &self.server_fingerprint)
-            .field("skip_server_verification", &self.skip_server_verification)
-            .field("enabled", &self.enabled)
-            .finish()
-    }
-}
-
-fn parse_nfs_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Groups {
-        Text(String),
-        Ids(Vec<u32>),
-    }
-    Ok(Option::<Groups>::deserialize(d)?.map(|v| match v {
-        Groups::Text(text) => text,
-        Groups::Ids(ids) => ids.iter().map(u32::to_string).collect::<Vec<_>>().join(","),
-    }))
-}
-
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct StorageProfileSecrets {
-    pub password: Option<String>,
-    pub private_key: Option<String>,
-    pub private_key_passphrase: Option<String>,
-}
-
-impl std::fmt::Debug for StorageProfileSecrets {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StorageProfileSecrets")
-            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
-            .field(
-                "private_key",
-                &self.private_key.as_ref().map(|_| "<redacted>"),
-            )
-            .field(
-                "private_key_passphrase",
-                &self.private_key_passphrase.as_ref().map(|_| "<redacted>"),
-            )
-            .finish()
-    }
-}
-
-// ── Backup & Restore ─────────────────────────────────────────────────────────
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct BackupTaskRequest {
-    pub name: String,
-    pub connection_id: i64,
-    pub scope: String,
-    pub schema_name: Option<String>,
-    pub table_name: Option<String>,
-    #[serde(default)]
-    pub table_names: Vec<String>,
-    #[serde(default)]
-    pub backup_method: String,
-    pub tool_path: Option<String>,
-    pub extra_args: Option<String>,
-    pub native_connect_name: Option<String>,
-    pub cron: Option<String>,
-    pub schedule_zone: Option<String>,
-    pub retention_count: Option<i32>,
-    pub storage_profile_id: Option<i64>,
-    pub remote_path: Option<String>,
-    pub enabled: bool,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct BackupHistoryRecord {
-    pub id: i64,
-    pub task_id: i64,
-    pub connection_id: i64,
-    pub status: String,
-    pub message: Option<String>,
-    pub file_path: Option<String>,
-    pub remote_path: Option<String>,
-    pub storage_profile_id: Option<i64>,
-    pub staging_file_path: Option<String>,
-    pub upload_status: Option<String>,
-    pub file_size: Option<i64>,
-    pub checksum_sha256: Option<String>,
-    pub cancel_requested: bool,
-    pub started_at: String,
-    pub finished_at: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct RestoreUploadRecord {
-    pub id: i64,
-    pub original_name: String,
-    pub file_path: String,
-    pub file_size: i64,
-    pub checksum_sha256: String,
-    pub file_format: String,
-    pub source_db_type: Option<String>,
-    pub owner_user_id: Option<i64>,
-    pub created_at: String,
-    pub expires_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct RestoreJobRecord {
-    pub id: i64,
-    pub source_kind: String,
-    pub source_id: i64,
-    pub source_name: String,
-    pub source_file_path: String,
-    pub source_checksum: Option<String>,
-    pub file_format: String,
-    pub source_db_type: Option<String>,
-    pub target_connection_id: i64,
-    pub target_db_type: String,
-    pub conflict_mode: String,
-    pub namespace_mapping: Option<String>,
-    pub status: String,
-    pub phase: Option<String>,
-    pub progress_current: i64,
-    pub progress_total: i64,
-    pub message: Option<String>,
-    pub cancel_requested: bool,
-    pub actor: String,
-    pub started_at: Option<String>,
-    pub finished_at: Option<String>,
-    pub created_at: String,
-}
-
-// ── Schema Snapshots & Scheduled Queries ─────────────────────────────────────
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SchemaSnapshotRecord {
-    pub id: i64,
-    pub connection_id: i64,
-    pub schema_name: String,
-    pub label: Option<String>,
-    pub table_count: i64,
-    pub checksum_sha256: String,
-    pub content: String,
-    pub captured_by: String,
-    pub captured_at: String,
-    pub last_seen_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SchemaSnapshotCaptureResult {
-    pub snapshot: SchemaSnapshotRecord,
-    pub deduplicated: bool,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SchemaSnapshotTargetRecord {
-    pub id: i64,
-    pub connection_id: i64,
-    pub schema_name: String,
-    pub cron: String,
-    pub schedule_zone: String,
-    pub enabled: bool,
-    pub keep_snapshots: i32,
-    pub last_run_at: Option<String>,
-    pub last_status: Option<String>,
-    pub last_message: Option<String>,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ScheduledQueryConfirmationAnchor {
-    pub enabled: bool,
-    pub production_confirmed: bool,
-    pub confirmed_connection_name: Option<String>,
-    pub confirmed_config_fingerprint: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ScheduledQueryRecord {
-    pub id: i64,
-    pub connection_id: i64,
-    pub name: String,
-    pub sql_text: String,
-    pub export_format: String,
-    pub cron: String,
-    pub schedule_zone: String,
-    pub enabled: bool,
-    pub production_confirmed: bool,
-    pub last_run_at: Option<String>,
-    pub last_status: Option<String>,
-    pub last_message: Option<String>,
-    pub last_file: Option<String>,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ScheduledQueryRunRecord {
-    pub id: i64,
-    pub task_id: i64,
-    pub connection_id: i64,
-    pub task_name: String,
-    pub status: String,
-    pub message: Option<String>,
-    pub started_at: String,
-    pub finished_at: Option<String>,
-    pub file_name: Option<String>,
-    pub file_path: Option<String>,
-    pub file_size: Option<i64>,
-}
-
-// ── Migration Engine ─────────────────────────────────────────────────────────
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct MigrationArtifactRecord {
-    pub id: i64,
-    pub name: String,
-    pub file_path: String,
-    pub storage_profile_id: Option<i64>,
-    pub remote_path: Option<String>,
-    pub file_size: i64,
-    pub checksum: String,
-    pub source_db_type: String,
-    pub source_version: Option<String>,
-    pub source_schema: Option<String>,
-    pub format_version: i32,
-    pub table_count: i64,
-    pub total_rows: i64,
-    pub total_bytes: i64,
-    pub manifest_json: String,
-    pub owner_user_id: Option<i64>,
-    pub created_at: String,
-    pub expires_at: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct MigrationJobRecord {
-    pub id: i64,
-    pub mode: String,
-    pub source_kind: String,
-    pub source_connection_id: Option<i64>,
-    pub source_artifact_id: Option<i64>,
-    pub source_db_type: String,
-    pub source_schema: Option<String>,
-    pub target_connection_id: Option<i64>,
-    pub target_db_type: String,
-    pub target_schema: Option<String>,
-    pub output_artifact_id: Option<i64>,
-    pub conflict_mode: String,
-    pub options_json: String,
-    pub assessment_json: Option<String>,
-    pub snapshot_token: Option<String>,
-    pub status: String,
-    pub phase: Option<String>,
-    pub total_items: i64,
-    pub completed_items: i64,
-    pub failed_items: i64,
-    pub total_rows: i64,
-    pub migrated_rows: i64,
-    pub migrated_bytes: i64,
-    pub verify_status: Option<String>,
-    pub verify_report_json: Option<String>,
-    pub actor: String,
-    pub started_at: Option<String>,
-    pub finished_at: Option<String>,
-    pub created_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct MigrationItemRecord {
-    pub id: i64,
-    pub job_id: i64,
-    pub item_kind: String,
-    pub source_name: String,
-    pub target_name: String,
-    pub table_id: Option<String>,
-    pub execution_order: i64,
-    pub status: String,
-    pub source_rows: i64,
-    pub migrated_rows: i64,
-    pub migrated_bytes: i64,
-    pub total_parts: i64,
-    pub completed_parts: i64,
-    pub checkpoint_json: Option<String>,
-    pub ddl_json: Option<String>,
-    pub warnings_json: Option<String>,
-    pub verify_status: Option<String>,
-    pub verify_detail_json: Option<String>,
-    pub error_message: Option<String>,
-    pub started_at: Option<String>,
-    pub finished_at: Option<String>,
 }
 
 impl Store {
@@ -879,6 +474,17 @@ impl Store {
         Ok(())
     }
 
+    /// Delete a non-running backup history entry by its primary key ID.
+    pub fn delete_backup_history_by_id(&self, history_id: i64) -> ZqlResult<()> {
+        self.lock_conn()?
+            .execute(
+                "DELETE FROM backup_history WHERE id = ?1 AND status <> 'RUNNING'",
+                params![history_id],
+            )
+            .map_err(sqlite_err)?;
+        Ok(())
+    }
+
     pub fn delete_backup_task(&self, id: i64) -> ZqlResult<()> {
         let conn = self.lock_conn()?;
         conn.execute("DELETE FROM backup_task WHERE id = ?1", params![id])
@@ -1113,6 +719,63 @@ impl Store {
                     })
                 },
             )
+            .map_err(sqlite_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
+    }
+
+    /// List backup history rows across an explicit set of visible `connection_ids` (including
+    /// history whose parent backup task was later deleted), ordered newest-first with offset paging.
+    pub fn backup_history_for_connections(
+        &self,
+        connection_ids: &[i64],
+        limit: usize,
+        offset: usize,
+    ) -> ZqlResult<Vec<BackupHistoryRecord>> {
+        if connection_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        use rusqlite::types::Value;
+        let conn = self.lock_read_conn()?;
+        let mut placeholders = Vec::with_capacity(connection_ids.len());
+        let mut values = Vec::with_capacity(connection_ids.len() + 2);
+        for (idx, cid) in connection_ids.iter().enumerate() {
+            placeholders.push(format!("?{}", idx + 1));
+            values.push(Value::Integer(*cid));
+        }
+        let p_limit = values.len() + 1;
+        values.push(Value::Integer(clamp_sqlite_limit(limit, 10_001)));
+        let p_offset = values.len() + 1;
+        values.push(Value::Integer(clamp_sqlite_offset(offset)));
+        let sql = format!(
+            "SELECT id, task_id, connection_id, status, message, file_path, remote_path,
+                    storage_profile_id, staging_file_path, upload_status, file_size,
+                    checksum_sha256, cancel_requested, started_at, finished_at
+             FROM backup_history
+             WHERE connection_id IN ({})
+             ORDER BY id DESC LIMIT ?{p_limit} OFFSET ?{p_offset}",
+            placeholders.join(", ")
+        );
+        let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values.iter()), |r| {
+                Ok(BackupHistoryRecord {
+                    id: r.get(0)?,
+                    task_id: r.get(1)?,
+                    connection_id: r.get(2)?,
+                    status: r.get(3)?,
+                    message: r.get(4)?,
+                    file_path: r.get(5)?,
+                    remote_path: r.get(6)?,
+                    storage_profile_id: r.get(7)?,
+                    staging_file_path: r.get(8)?,
+                    upload_status: r.get(9)?,
+                    file_size: r.get(10)?,
+                    checksum_sha256: r.get(11)?,
+                    cancel_requested: int_to_bool(r.get(12)?),
+                    started_at: r.get(13)?,
+                    finished_at: r.get(14)?,
+                })
+            })
             .map_err(sqlite_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
     }
@@ -1652,6 +1315,25 @@ impl Store {
             .map_err(sqlite_err)
     }
 
+    /// List scheduled schema snapshot targets for a connection sorted alphabetically by schema name.
+    pub fn list_snapshot_targets(
+        &self,
+        connection_id: i64,
+    ) -> ZqlResult<Vec<SchemaSnapshotTargetRecord>> {
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, connection_id, schema_name, cron, schedule_zone, enabled, keep_snapshots,
+                        last_run_at, last_status, last_message, created_at, updated_at
+                 FROM schema_snapshot_target WHERE connection_id = ?1 ORDER BY schema_name ASC",
+            )
+            .map_err(sqlite_err)?;
+        stmt.query_map([connection_id], map_snapshot_target)
+            .map_err(sqlite_err)?
+            .collect::<Result<_, _>>()
+            .map_err(sqlite_err)
+    }
+
     /// Return all enabled schema snapshot targets across all connections in a single SQL query
     /// (eliminating periodic scheduler N+1 queries over `list_connections()`).
     pub fn list_enabled_snapshot_targets(&self) -> ZqlResult<Vec<SchemaSnapshotTargetRecord>> {
@@ -1693,6 +1375,18 @@ impl Store {
             .execute(
                 "DELETE FROM schema_snapshot_target WHERE id=?1 AND connection_id=?2",
                 params![id, connection_id],
+            )
+            .map_err(sqlite_err)?;
+        self.bump_schedule_revision();
+        Ok(())
+    }
+
+    /// Delete a scheduled schema snapshot target by primary key ID and bump schedule revision.
+    pub fn delete_snapshot_target_by_id(&self, target_id: i64) -> ZqlResult<()> {
+        self.lock_conn()?
+            .execute(
+                "DELETE FROM schema_snapshot_target WHERE id = ?1",
+                params![target_id],
             )
             .map_err(sqlite_err)?;
         self.bump_schedule_revision();
@@ -2096,6 +1790,75 @@ impl Store {
         })
         .map_err(sqlite_err)?
         .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_err)
+    }
+
+    /// List recent scheduled query runs optionally filtered by `connection_id`, ordered newest first.
+    pub fn list_scheduled_query_runs_for_connection(
+        &self,
+        connection_id: Option<i64>,
+        limit: usize,
+    ) -> ZqlResult<Vec<ScheduledQueryRunRecord>> {
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, task_id, connection_id, task_name, status, message, started_at,
+                        finished_at, file_name, file_path, file_size
+                 FROM scheduled_query_run
+                 WHERE (?1 IS NULL OR connection_id = ?1)
+                 ORDER BY id DESC LIMIT ?2",
+            )
+            .map_err(sqlite_err)?;
+        stmt.query_map(params![connection_id, limit.clamp(1, 1_000) as i64], |r| {
+            Ok(ScheduledQueryRunRecord {
+                id: r.get(0)?,
+                task_id: r.get(1)?,
+                connection_id: r.get(2)?,
+                task_name: r.get(3)?,
+                status: r.get(4)?,
+                message: r.get(5)?,
+                started_at: r.get(6)?,
+                finished_at: r.get(7)?,
+                file_name: r.get(8)?,
+                file_path: r.get(9)?,
+                file_size: r.get(10)?,
+            })
+        })
+        .map_err(sqlite_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_err)
+    }
+
+    /// Fetch a single scheduled query run by exact primary key `id` (unbounded by recent-row limits).
+    pub fn get_scheduled_query_run_by_id(
+        &self,
+        id: i64,
+    ) -> ZqlResult<Option<ScheduledQueryRunRecord>> {
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, task_id, connection_id, task_name, status, message, started_at,
+                        finished_at, file_name, file_path, file_size
+                 FROM scheduled_query_run
+                 WHERE id = ?1",
+            )
+            .map_err(sqlite_err)?;
+        stmt.query_row(params![id], |r| {
+            Ok(ScheduledQueryRunRecord {
+                id: r.get(0)?,
+                task_id: r.get(1)?,
+                connection_id: r.get(2)?,
+                task_name: r.get(3)?,
+                status: r.get(4)?,
+                message: r.get(5)?,
+                started_at: r.get(6)?,
+                finished_at: r.get(7)?,
+                file_name: r.get(8)?,
+                file_path: r.get(9)?,
+                file_size: r.get(10)?,
+            })
+        })
+        .optional()
         .map_err(sqlite_err)
     }
 

@@ -4,169 +4,13 @@ use crate::{
 };
 use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
-use serde::{Deserialize, Serialize};
+pub use zql_core::dto::store::{
+    ActorStat, DEFAULT_MAX_COMPLETED_COMMAND_LOG_JOBS, DEFAULT_MAX_SQL_HISTORY_ROWS, FailedSqlStat,
+    HistoryGroup, HistorySummary, HistoryWindow, NewSqlCommandLog, SqlCommandJobRecord,
+    SqlCommandLogRecord, SqlFileExecutionRecord, SqlHistoryQuery, SqlHistoryRecord,
+    SqlHistoryStats, SqlSnippetRecord, SqlSnippetRequest,
+};
 use zql_core::{ErrorCode, ZqlError, ZqlResult};
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlHistoryRecord {
-    pub id: i64,
-    pub connection_id: i64,
-    pub sql_text: String,
-    pub sql_type: String,
-    pub status: String,
-    pub elapsed_ms: i64,
-    pub error_message: Option<String>,
-    pub actor: String,
-    pub created_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlHistoryQuery {
-    pub connection_id: Option<i64>,
-    pub status: Option<String>,
-    pub actor: Option<String>,
-    pub keyword: Option<String>,
-    pub limit: Option<usize>,
-    pub offset: Option<usize>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ActorStat {
-    pub actor: String,
-    pub count: i64,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct FailedSqlStat {
-    pub sql_text: String,
-    pub fail_count: i64,
-    pub last_error: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlHistoryStats {
-    pub total_count: i64,
-    pub success_count: i64,
-    pub failed_count: i64,
-    pub slowest: Vec<SqlHistoryRecord>,
-    pub most_failed: Vec<FailedSqlStat>,
-    pub top_actors: Vec<ActorStat>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlSnippetRecord {
-    pub id: i64,
-    pub name: String,
-    pub description: Option<String>,
-    pub sql_text: String,
-    pub db_type: Option<String>,
-    pub tags: Option<String>,
-    pub parameters_json: Option<String>,
-    pub visibility: String,
-    pub owner_user_id: Option<i64>,
-    pub use_count: i64,
-    pub last_used_at: Option<String>,
-    pub actor: String,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlSnippetRequest {
-    pub name: String,
-    pub description: Option<String>,
-    pub sql_text: String,
-    pub db_type: Option<String>,
-    pub tags: Option<String>,
-    pub parameters_json: Option<String>,
-    pub visibility: Option<String>,
-    pub owner_user_id: Option<i64>,
-    pub actor: Option<String>,
-}
-
-#[derive(Default, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlFileExecutionRecord {
-    pub id: i64,
-    pub connection_id: i64,
-    pub connection_name: String,
-    pub target_db_type: String,
-    pub file_name: String,
-    pub file_path: String,
-    pub file_size: i64,
-    pub checksum_sha256: String,
-    pub detected_charset: String,
-    pub statement_delimiter: Option<String>,
-    pub transaction_mode: String,
-    pub end_of_file_action: String,
-    pub transaction_control_count: i64,
-    pub opaque_count: i64,
-    pub commit_count: i64,
-    pub rollback_count: i64,
-    pub last_commit_index: Option<i64>,
-    pub transaction_outcome: Option<String>,
-    pub status: String,
-    pub phase: Option<String>,
-    pub processed_bytes: i64,
-    pub statement_total: i64,
-    pub statement_done: i64,
-    pub failed_start_line: Option<i64>,
-    pub failed_end_line: Option<i64>,
-    pub failed_sql: Option<String>,
-    pub compilation_errors: Option<String>,
-    pub message: Option<String>,
-    pub cancel_requested: bool,
-    pub actor: String,
-    pub owner_agent_id: Option<String>,
-    pub started_at: Option<String>,
-    pub finished_at: Option<String>,
-    pub created_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlCommandJobRecord {
-    pub job_id: i64,
-    pub on_error: String,
-    pub failed_count: i64,
-    pub first_failed_index: Option<i64>,
-    pub log_count: i64,
-    pub log_truncated: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct NewSqlCommandLog<'a> {
-    pub kind: &'a str,
-    pub statement_index: Option<i64>,
-    pub start_line: Option<i64>,
-    pub end_line: Option<i64>,
-    pub elapsed_ms: Option<i64>,
-    pub text: &'a str,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlCommandLogRecord {
-    pub job_id: i64,
-    pub seq: i64,
-    pub kind: String,
-    pub statement_index: Option<i64>,
-    pub start_line: Option<i64>,
-    pub end_line: Option<i64>,
-    pub elapsed_ms: Option<i64>,
-    pub text: String,
-    pub created_at: String,
-}
-
-pub const DEFAULT_MAX_SQL_HISTORY_ROWS: usize = 5_000;
-pub const DEFAULT_MAX_COMPLETED_COMMAND_LOG_JOBS: usize = 50;
 
 impl Store {
     // ── SQL History ──────────────────────────────────────────────────────────────
@@ -1237,31 +1081,6 @@ fn map_sql_file_exec_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SqlFileExecu
     })
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HistorySummary {
-    pub total: i64,
-    pub failed: i64,
-    pub average_ms: i64,
-    pub slowest_ms: i64,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HistoryGroup {
-    pub text: String,
-    pub hits: i64,
-    pub average_ms: i64,
-    pub last_seen_at: String,
-}
-
-pub struct HistoryWindow {
-    pub summary: HistorySummary,
-    pub slowest: Vec<SqlHistoryRecord>,
-    pub failures: Vec<HistoryGroup>,
-    pub busiest: Vec<HistoryGroup>,
-}
-
 pub(crate) fn build_sql_history_query_sql(
     query: &SqlHistoryQuery,
 ) -> (String, Vec<rusqlite::types::Value>) {
@@ -1278,11 +1097,21 @@ pub(crate) fn build_sql_history_query_sql(
         let p = push_param(Value::Integer(conn_id));
         clauses.push(format!("connection_id = ?{p}"));
     }
-    if let Some(status) = query.status.as_deref() {
-        let p = push_param(Value::Text(status.to_string()));
+    if let Some(status) = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = push_param(Value::Text(status.to_ascii_uppercase()));
         clauses.push(format!("status = ?{p}"));
     }
-    if let Some(actor) = query.actor.as_deref() {
+    if let Some(actor) = query
+        .actor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let p = push_param(Value::Text(actor.to_string()));
         clauses.push(format!("actor = ?{p}"));
     }
@@ -1321,6 +1150,7 @@ pub(crate) fn build_sql_history_query_sql(
 pub(crate) fn build_history_window_scope(
     connection_id: i64,
     actor: Option<&str>,
+    status: Option<&str>,
     since: &str,
 ) -> (String, Vec<rusqlite::types::Value>) {
     use rusqlite::types::Value;
@@ -1340,13 +1170,16 @@ pub(crate) fn build_history_window_scope(
             "julianday(created_at) >= julianday(?2)"
         }
     };
-    let scope = if let Some(a) = actor {
+    let mut clauses = vec!["connection_id = ?1".to_string(), time_clause.to_string()];
+    if let Some(a) = actor.map(str::trim).filter(|s| !s.is_empty()) {
         values.push(Value::Text(a.to_string()));
-        format!("FROM sql_history WHERE connection_id = ?1 AND {time_clause} AND actor = ?3")
-    } else {
-        format!("FROM sql_history WHERE connection_id = ?1 AND {time_clause}")
-    };
-    (scope, values)
+        clauses.push(format!("actor = ?{}", values.len()));
+    }
+    if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
+        values.push(Value::Text(st.to_ascii_uppercase()));
+        clauses.push(format!("status = ?{}", values.len()));
+    }
+    (format!("FROM sql_history WHERE {}", clauses.join(" AND ")), values)
 }
 
 impl Store {
@@ -1357,8 +1190,19 @@ impl Store {
         actor: Option<&str>,
         since: &str,
     ) -> ZqlResult<HistoryWindow> {
+        self.history_window_filtered(connection_id, actor, None, since)
+    }
+
+    /// Time-window SQL history statistics with optional `actor` and `status` filter pushdown.
+    pub fn history_window_filtered(
+        &self,
+        connection_id: i64,
+        actor: Option<&str>,
+        status: Option<&str>,
+        since: &str,
+    ) -> ZqlResult<HistoryWindow> {
         let conn = self.lock_read_conn()?;
-        let (scope, args) = build_history_window_scope(connection_id, actor, since);
+        let (scope, args) = build_history_window_scope(connection_id, actor, status, since);
         let summary_sql = format!(
             "SELECT COUNT(*), COUNT(*) FILTER (WHERE UPPER(status)='FAILED'),
                 COALESCE(ROUND(AVG(elapsed_ms)),0),

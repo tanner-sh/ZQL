@@ -11,7 +11,7 @@ use crate::runtime::update_weak;
 use crate::select_item::PlainSelectItem;
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions, Render, SharedString,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
@@ -29,12 +29,12 @@ use gpui_kit::{
 };
 use std::collections::HashSet;
 use std::sync::Arc;
+use zql_client::WorkbenchClient;
 use zql_core::i18n::{LanguagePreference, Locale};
 use zql_core::{
     DbType, SqlCommaPosition, SqlFormatOptions, SqlFormatStyle, SqlIndentStyle, SqlKeywordCase,
 };
 use zql_dialects::SqlFormatter;
-use zql_ops::AppServices;
 use zql_ui_shell::{
     ALL_SHORTCUT_DESCRIPTORS, AppState, AppUpdateState, FONT_MD, FONT_SM, FONT_XL, ICON_SM,
     ICON_XS, PanelEmpty, ROW_SETTING, ROW_SETTING_TWO_LINE, SPACE_2XL, SPACE_2XS, SPACE_LG,
@@ -227,8 +227,56 @@ fn build_sql_format_comma_items(locale: Locale) -> Vec<PlainSelectItem<SqlCommaP
         .collect()
 }
 
+/// Resolve desktop `ZQL_HOME` data and logs directories for display/copy without coupling to `zql-store`.
+#[cfg(not(target_family = "wasm"))]
+fn desktop_home_display_dirs() -> (String, String) {
+    use std::path::PathBuf;
+    let root = std::env::var("ZQL_HOME")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            #[cfg(target_os = "macos")]
+            {
+                std::env::var_os("HOME")
+                    .map(|h| {
+                        PathBuf::from(h)
+                            .join("Library")
+                            .join("Application Support")
+                            .join("ZQL")
+                    })
+                    .unwrap_or_else(|| PathBuf::from(".zql"))
+            }
+            #[cfg(target_os = "windows")]
+            {
+                std::env::var_os("LOCALAPPDATA")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(|d| PathBuf::from(d).join("ZQL"))
+                    .unwrap_or_else(|| PathBuf::from(".zql"))
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+                    PathBuf::from(xdg).join("zql")
+                } else {
+                    std::env::var_os("HOME")
+                        .map(|h| PathBuf::from(h).join(".local").join("share").join("zql"))
+                        .unwrap_or_else(|| PathBuf::from(".zql"))
+                }
+            }
+        });
+    let logs = root.join("logs");
+    (root.display().to_string(), logs.display().to_string())
+}
+
+#[cfg(target_family = "wasm")]
+fn desktop_home_display_dirs() -> (String, String) {
+    (String::new(), String::new())
+}
+
 pub struct GeneralSettingsPanelView {
-    services: Arc<AppServices>,
+    _client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     lang_select: Entity<SelectState<SearchableVec<LanguageSelectItem>>>,
     sql_page_size_select: Entity<SelectState<SearchableVec<PlainSelectItem<usize>>>>,
@@ -240,7 +288,7 @@ pub struct GeneralSettingsPanelView {
 
 impl GeneralSettingsPanelView {
     pub fn new(
-        services: Arc<AppServices>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -313,7 +361,7 @@ impl GeneralSettingsPanelView {
             cx.notify();
         });
         Self {
-            services,
+            _client: client,
             app_state,
             lang_select,
             sql_page_size_select,
@@ -369,17 +417,17 @@ impl GeneralSettingsPanelView {
 
 impl Render for GeneralSettingsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, locale, export_dir, has_custom_export) = {
+        let (tokens, locale, export_dir, has_custom_export, local_fs) = {
             let st = self.app_state.read(cx);
             (
                 st.tokens(),
                 st.locale(),
                 st.default_export_dir(),
                 st.last_export_dir.is_some(),
+                st.capabilities().local_filesystem,
             )
         };
-        let data_dir = self.services.store.home().root().display().to_string();
-        let logs_dir = self.services.store.home().logs_dir().display().to_string();
+        let (data_dir, logs_dir) = desktop_home_display_dirs();
         let export_dir_str = export_dir.display().to_string();
         let data_dir_copy = data_dir.clone();
 
@@ -400,22 +448,29 @@ impl Render for GeneralSettingsPanelView {
             .small()
             .label(SettingsMsg::GeneralPickDirBtn.get(locale))
             .on_click(cx.listener(move |this, _, window, cx| {
-                let rx = cx.prompt_for_paths(PathPromptOptions {
-                    files: false,
-                    directories: true,
-                    multiple: false,
-                    prompt: Some(pick_dir_prompt.into()),
-                });
+                let platform = this.app_state.read(cx).platform().clone();
                 let app_state = this.app_state.clone();
                 let weak = cx.entity().downgrade();
                 cx.spawn_in(window, async move |_, cx| {
-                    if let Ok(Ok(Some(paths))) = rx.await
-                        && let Some(first) = paths.into_iter().next()
-                    {
-                        app_state.update(cx, |s, cx| {
-                            s.set_export_dir(Some(first), cx);
-                        });
-                        update_weak(&weak, cx, |_, _, cx| cx.notify());
+                    match platform.pick_directory(pick_dir_prompt).await {
+                        Ok(Some(first)) => {
+                            app_state.update(cx, |s, cx| {
+                                s.set_export_dir(Some(first), cx);
+                            });
+                            update_weak(&weak, cx, |_, _, cx| cx.notify());
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            app_state.update(cx, |s, cx| {
+                                let loc = s.locale();
+                                s.push_error(
+                                    SettingsMsg::GeneralPickDirBtn.get(loc),
+                                    None,
+                                    err.message,
+                                    cx,
+                                );
+                            });
+                        }
                     }
                 })
                 .detach();
@@ -508,46 +563,48 @@ impl Render for GeneralSettingsPanelView {
                         )),
                         &tokens,
                     ))
-                    .child(settings_group(
-                        SettingsMsg::GeneralFilesGroup.get(locale),
-                        None,
-                        settings_list(&tokens)
-                            .child(setting_row_with_action(
-                                SettingsMsg::GeneralExportDirLabel.get(locale),
-                                reset_export_dir,
-                                Some(export_dir_str.into()),
-                                pick_export_dir,
-                                false,
-                                &tokens,
-                            ))
-                            .child(setting_row(
-                                SettingsMsg::GeneralDataDirLabel.get(locale),
-                                Some(SettingsMsg::GeneralDataDirSubtitle.get(locale).into()),
-                                data_dir_controls,
-                                false,
-                                &tokens,
-                            ))
-                            .child(setting_row(
-                                SettingsMsg::GeneralLogsDirLabel.get(locale),
-                                None,
-                                logs_dir_control,
+                    .when(local_fs, |d| {
+                        d.child(settings_group(
+                            SettingsMsg::GeneralFilesGroup.get(locale),
+                            None,
+                            settings_list(&tokens)
+                                .child(setting_row_with_action(
+                                    SettingsMsg::GeneralExportDirLabel.get(locale),
+                                    reset_export_dir,
+                                    Some(export_dir_str.into()),
+                                    pick_export_dir,
+                                    false,
+                                    &tokens,
+                                ))
+                                .child(setting_row(
+                                    SettingsMsg::GeneralDataDirLabel.get(locale),
+                                    Some(SettingsMsg::GeneralDataDirSubtitle.get(locale).into()),
+                                    data_dir_controls,
+                                    false,
+                                    &tokens,
+                                ))
+                                .child(setting_row(
+                                    SettingsMsg::GeneralLogsDirLabel.get(locale),
+                                    None,
+                                    logs_dir_control,
+                                    true,
+                                    &tokens,
+                                )),
+                            &tokens,
+                        ))
+                        .child(settings_group(
+                            SettingsMsg::GeneralCliGroup.get(locale),
+                            None,
+                            settings_list(&tokens).child(setting_row(
+                                SettingsMsg::GeneralCliLabel.get(locale),
+                                Some(SettingsMsg::GeneralCliSubtitle.get(locale).into()),
+                                cli_control,
                                 true,
                                 &tokens,
                             )),
-                        &tokens,
-                    ))
-                    .child(settings_group(
-                        SettingsMsg::GeneralCliGroup.get(locale),
-                        None,
-                        settings_list(&tokens).child(setting_row(
-                            SettingsMsg::GeneralCliLabel.get(locale),
-                            Some(SettingsMsg::GeneralCliSubtitle.get(locale).into()),
-                            cli_control,
-                            true,
                             &tokens,
-                        )),
-                        &tokens,
-                    )),
+                        ))
+                    }),
             )
             .into_any_element()
     }
@@ -1978,16 +2035,22 @@ impl AboutSettingsPanelView {
 
 impl Render for AboutSettingsPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tokens, locale, auto_check_updates, app_update) = {
+        let (tokens, locale, auto_check_updates, app_update, is_web, platform) = {
             let st = self.app_state.read(cx);
             (
                 st.tokens(),
                 st.locale(),
                 st.auto_check_updates,
                 st.app_update.clone(),
+                st.capabilities().is_web,
+                st.platform().clone(),
             )
         };
-        let platform_tag = format!("{} · {}", std::env::consts::OS, std::env::consts::ARCH);
+        let platform_tag = if is_web {
+            format!("web · {}", std::env::consts::ARCH)
+        } else {
+            format!("{} · {}", std::env::consts::OS, std::env::consts::ARCH)
+        };
 
         let brand_hero = settings_list(&tokens).py(px(SPACE_XL)).child(
             div()
@@ -2377,8 +2440,11 @@ impl Render for AboutSettingsPanelView {
                 })
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
-                .on_click(move |_, _, cx| {
-                    cx.open_url(url);
+                .on_click({
+                    let platform = platform.clone();
+                    move |_, _, _| {
+                        platform.open_url(url);
+                    }
                 })
                 .flex()
                 .items_center()
@@ -2431,28 +2497,32 @@ impl Render for AboutSettingsPanelView {
                 centered_content()
                     .gap(px(SPACE_2XL))
                     .child(brand_hero)
-                    .child(section_group(
-                        SettingsMsg::AboutUpdatesGroup.get(locale),
-                        Some(SettingsMsg::AboutUpdatesGroupSub.get(locale).into()),
-                        None,
-                        settings_list(&tokens)
-                            .child(setting_row(
-                                SettingsMsg::AboutAutoCheckLabel.get(locale),
-                                Some(SettingsMsg::AboutAutoCheckSub.get(locale).into()),
-                                auto_update_switch,
-                                false,
-                                &tokens,
-                            ))
-                            .child(setting_row(
-                                SettingsMsg::AboutSoftwareUpdateLabel.get(locale),
-                                Some(update_subtitle.into()),
-                                update_action_control,
-                                update_detail_section.is_none(),
-                                &tokens,
-                            ))
-                            .when_some(update_detail_section, |list, detail| list.child(detail)),
-                        &tokens,
-                    ))
+                    .when(!is_web, |d| {
+                        d.child(section_group(
+                            SettingsMsg::AboutUpdatesGroup.get(locale),
+                            Some(SettingsMsg::AboutUpdatesGroupSub.get(locale).into()),
+                            None,
+                            settings_list(&tokens)
+                                .child(setting_row(
+                                    SettingsMsg::AboutAutoCheckLabel.get(locale),
+                                    Some(SettingsMsg::AboutAutoCheckSub.get(locale).into()),
+                                    auto_update_switch,
+                                    false,
+                                    &tokens,
+                                ))
+                                .child(setting_row(
+                                    SettingsMsg::AboutSoftwareUpdateLabel.get(locale),
+                                    Some(update_subtitle.into()),
+                                    update_action_control,
+                                    update_detail_section.is_none(),
+                                    &tokens,
+                                ))
+                                .when_some(update_detail_section, |list, detail| {
+                                    list.child(detail)
+                                }),
+                            &tokens,
+                        ))
+                    })
                     .child(settings_group(
                         SettingsMsg::AboutLinksGroup.get(locale),
                         None,
@@ -2558,7 +2628,7 @@ mod tests {
 
         // Verify preference transitions match AppState::apply_language_preference semantics
         // regardless of host OS locale (e.g. English CI runners vs Chinese developer machines).
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         let prev_locale = state.locale();
         let (changed, next_loc) = state.apply_language_preference(LanguagePreference::En);
         assert!(changed);

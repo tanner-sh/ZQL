@@ -10,7 +10,6 @@ use crate::i18n::sql::SqlMsg;
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
 use crate::sql::{classify_sql_batch, sanitize_error_for_history};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -37,122 +36,11 @@ const EXPORT_STREAM_BATCH_SIZE: usize = 2_000;
 const EXPORT_WRITER_BUF_BYTES: usize = 256 * 1024;
 static STREAM_EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub const MAX_DATA_COMMIT_CHANGES: usize = 1000;
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct TableDataRequest {
-    pub connection_id: i64,
-    pub schema_name: Option<String>,
-    pub table_name: String,
-    pub page_size: Option<usize>,
-    pub cursor: Option<String>,
-    pub offset: Option<usize>,
-    #[serde(default)]
-    pub query: TableQuery,
-    pub actor: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct RowUpdateChange {
-    pub row_locator: String,
-    /// Original cell values read by UI for optimistic concurrency verification.
-    pub original_values: HashMap<String, CellValue>,
-    /// Modified column values.
-    pub updates: HashMap<String, CellValue>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct RowDeleteChange {
-    pub row_locator: String,
-    pub original_values: HashMap<String, CellValue>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct DataChangeBatch {
-    pub connection_id: i64,
-    pub schema_name: Option<String>,
-    pub table_name: String,
-    #[serde(default)]
-    pub inserts: Vec<HashMap<String, CellValue>>,
-    #[serde(default)]
-    pub updates: Vec<RowUpdateChange>,
-    #[serde(default)]
-    pub deletes: Vec<RowDeleteChange>,
-    pub production_confirmation: Option<String>,
-    pub actor: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct DataPreviewResponse {
-    pub statements: Vec<String>,
-    pub insert_count: usize,
-    pub update_count: usize,
-    pub delete_count: usize,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct DataCommitResponse {
-    pub inserted: usize,
-    pub updated: usize,
-    pub deleted: usize,
-    pub elapsed_ms: u64,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ExportArtifact {
-    pub file_name: String,
-    pub content_type: String,
-    pub bytes: Vec<u8>,
-    pub row_count: usize,
-    pub truncated: bool,
-    pub row_limit: Option<usize>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct TableExportRequest {
-    pub connection_id: i64,
-    pub schema_name: Option<String>,
-    pub table_name: String,
-    pub format: ExportFormat,
-    #[serde(default)]
-    pub query: TableQuery,
-    #[serde(default)]
-    pub csv_bom: bool,
-    pub max_rows: Option<usize>,
-    pub production_confirmation: Option<String>,
-    pub actor: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct QueryExportRequest {
-    pub connection_id: i64,
-    pub schema_name: Option<String>,
-    pub sql: String,
-    pub format: ExportFormat,
-    pub target_table: Option<String>,
-    #[serde(default)]
-    pub csv_bom: bool,
-    pub max_rows: Option<usize>,
-    pub production_confirmation: Option<String>,
-    pub actor: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileExportSummary {
-    pub row_count: usize,
-    pub byte_len: u64,
-    pub truncated: bool,
-    pub row_limit: Option<usize>,
-}
+pub use zql_core::dto::engine::{
+    DataChangeBatch, DataCommitResponse, DataPreviewResponse, ExportArtifact, FileExportSummary,
+    MAX_DATA_COMMIT_CHANGES, QueryExportRequest, RowDeleteChange, RowUpdateChange,
+    TableDataRequest, TableExportRequest, is_generated_column,
+};
 
 pub struct DataEditService {
     store: Arc<Store>,
@@ -2374,27 +2262,6 @@ pub fn is_non_editable_binary_type(type_name: &str) -> bool {
             | "bfile"
             | "rowversion"
     ) || lower.starts_with("long raw")
-}
-
-/// Returns `true` when column metadata indicates a computed / generated column (VIRTUAL or STORED)
-/// that cannot be directly inserted or updated. Explicitly excludes `IDENTITY` and MySQL 8
-/// `DEFAULT_GENERATED` columns which are normal editable columns.
-pub fn is_generated_column(col: &ColumnInfo) -> bool {
-    let Some(extra) = col.extra.as_deref() else {
-        return false;
-    };
-    let upper = extra.trim().to_ascii_uppercase();
-    if upper.contains("IDENTITY") {
-        return false;
-    }
-    upper.contains("VIRTUAL GENERATED")
-        || upper.contains("STORED GENERATED")
-        || upper.contains("PERSISTENT GENERATED")
-        || upper.contains("GENERATED ALWAYS AS STORED")
-        || upper.contains("GENERATED ALWAYS AS VIRTUAL")
-        || upper == "VIRTUAL"
-        || upper == "STORED"
-        || upper.contains("COMPUTED")
 }
 
 fn validate_change_batch(batch: &DataChangeBatch, columns: &[ColumnInfo]) -> ZqlResult<()> {

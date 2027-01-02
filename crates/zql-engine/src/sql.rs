@@ -9,7 +9,6 @@ use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
 use crate::ssh::SshTunnelGuard;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -20,7 +19,7 @@ use uuid::Uuid;
 use zql_core::codec::{RowLocatorCodec, RowLocatorPayload};
 use zql_core::{
     CellValue, CompilationError, DbType, ErrorCode, ExecutionGuard, MultiSqlResult,
-    ScriptEofAction, ScriptTransactionMode, SqlResult, StatementKind, TableQuery, ZqlError,
+    ScriptEofAction, ScriptTransactionMode, SqlResult, StatementKind, ZqlError,
     ZqlResult,
 };
 use zql_dialects::{
@@ -29,127 +28,13 @@ use zql_dialects::{
 };
 use zql_store::{NewAuditEvent, Store};
 
-pub const DEFAULT_SQL_MAX_ROWS: usize = 500;
-pub const HARD_SQL_MAX_ROWS: usize = 10_000;
-pub const DEFAULT_SQL_TIMEOUT_SECS: u64 = 60;
-pub const MAX_SCRIPT_STATEMENTS: usize = 500;
-pub const MANUAL_TX_IDLE_TIMEOUT_SECS: i64 = 300; // 5 minutes
-pub const MANUAL_TX_REAP_INTERVAL_SECS: u64 = 60; // background periodic reaper interval
+pub use zql_core::dto::engine::{
+    DEFAULT_SQL_MAX_ROWS, DEFAULT_SQL_TIMEOUT_SECS, ExplainInsight, ExplainResponse,
+    HARD_SQL_MAX_ROWS, MANUAL_TX_IDLE_TIMEOUT_SECS, MANUAL_TX_REAP_INTERVAL_SECS,
+    MAX_SCRIPT_STATEMENTS, SqlExecuteRequest, SqlPageRequest, SqlScriptRequest, SqlScriptResponse,
+    SqlStatementResult, SqlTransactionInfo, SqlTransactionScriptResponse,
+};
 const MANUAL_TX_ROLLBACK_TIMEOUT_SECS: u64 = 10;
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlExecuteRequest {
-    pub connection_id: i64,
-    pub schema_name: Option<String>,
-    pub sql: String,
-    pub execution_id: Option<String>,
-    pub max_rows: Option<usize>,
-    pub timeout_secs: Option<u64>,
-    pub params: Option<HashMap<String, CellValue>>,
-    pub production_confirmation: Option<String>,
-    #[serde(default)]
-    pub unscoped_mutation_confirmed: bool,
-    pub actor: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlScriptRequest {
-    pub connection_id: i64,
-    pub schema_name: Option<String>,
-    pub script: String,
-    pub delimiter: Option<String>,
-    pub execution_id: Option<String>,
-    pub max_rows: Option<usize>,
-    pub timeout_secs: Option<u64>,
-    #[serde(default)]
-    pub transaction_mode: ScriptTransactionMode,
-    #[serde(default)]
-    pub end_of_file_action: ScriptEofAction,
-    pub production_confirmation: Option<String>,
-    #[serde(default)]
-    pub unscoped_mutation_confirmed: bool,
-    pub actor: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlStatementResult {
-    pub index: usize,
-    pub sql: String,
-    pub start_line: usize,
-    pub end_line: usize,
-    pub status: String,
-    pub result: Option<SqlResult>,
-    pub error: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlScriptResponse {
-    pub status: String,
-    pub elapsed_ms: u64,
-    pub executed_count: usize,
-    pub results: Vec<SqlStatementResult>,
-    pub metadata_changed: bool,
-    pub transaction_outcome: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlPageRequest {
-    pub connection_id: i64,
-    pub schema_name: Option<String>,
-    pub sql: String,
-    pub offset: usize,
-    pub page_size: usize,
-    #[serde(default)]
-    pub query: TableQuery,
-    pub params: Option<HashMap<String, CellValue>>,
-    pub execution_id: Option<String>,
-    pub production_confirmation: Option<String>,
-    pub actor: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ExplainInsight {
-    pub severity: String, // info | warning | danger
-    pub title: String,
-    pub detail: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ExplainResponse {
-    pub result: SqlResult,
-    pub insights: Vec<ExplainInsight>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlTransactionInfo {
-    pub id: String,
-    pub connection_id: i64,
-    pub schema_name: Option<String>,
-    pub actor: String,
-    pub started_at: String,
-    pub last_used_at: String,
-    pub statement_count: usize,
-    pub idle_timeout_seconds: i64,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlTransactionScriptResponse {
-    pub transaction: SqlTransactionInfo,
-    pub status: String,
-    pub elapsed_ms: u64,
-    pub executed_count: usize,
-    pub results: Vec<SqlStatementResult>,
-    pub metadata_changed: bool,
-}
 
 /// Registry tracking active foreground SQL executions for cancellation by `execution_id`.
 #[derive(Default)]

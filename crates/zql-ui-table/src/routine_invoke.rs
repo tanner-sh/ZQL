@@ -10,11 +10,11 @@ use crate::{
             format_warnings_heading,
         },
     },
-    runtime::{ensure_production_confirmation, run_on_tokio, run_on_tokio_result, update_weak},
+    runtime::{copy_text_to_clipboard, ensure_production_confirmation, update_weak},
     style::{accent_sub_tab_pill, constraint_toggle_pill},
 };
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
+    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
     Subscription, Window,
     assets::IconName,
@@ -31,12 +31,11 @@ use gpui_kit::{
 use std::rc::Rc;
 use std::sync::Arc;
 use uuid::Uuid;
+use zql_client::WorkbenchClient;
 use zql_core::{
-    CellValue, DbType, ErrorCode, RoutineParameterMeta, RoutineParameterMode, SchemaObjectKind,
-    SqlResult, StatusKind, WorkspaceStatus, i18n::Locale,
-};
-use zql_engine::{
-    EngineHub, RoutineInvokeRequest, RoutineInvokeResponse, RoutineParamInput, RoutineParamMode,
+    CellValue, DbType, ErrorCode, RoutineInvokeRequest, RoutineInvokeResponse, RoutineParamInput,
+    RoutineParamMode, RoutineParameterMeta, RoutineParameterMode, SchemaObjectKind, SqlResult,
+    StatusKind, WorkspaceStatus, i18n::Locale,
 };
 use zql_ui_shell::{
     AppState, CONTROL_SM, DocumentTab, DocumentTabId, DropdownOption, DropdownSelect, DropdownTone,
@@ -378,7 +377,7 @@ struct ParamRowState {
 /// explicit `NULL` toggles, foreground execution with cancellation, background dispatch to
 /// Command Window, return value, multiple result sets, and `SQLWarning`/`DBMS_OUTPUT` output.
 pub struct RoutineInvokeModal {
-    engine: Arc<EngineHub>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     instance_id: String,
     focus_handle: Option<FocusHandle>,
@@ -387,6 +386,7 @@ pub struct RoutineInvokeModal {
     schema_name: Option<String>,
     kind: SchemaObjectKind,
     routine_name: String,
+    expected_structure_version: Option<String>,
     open: bool,
 
     params: Vec<ParamRowState>,
@@ -404,9 +404,13 @@ pub struct RoutineInvokeModal {
 }
 
 impl RoutineInvokeModal {
-    pub fn new(engine: Arc<EngineHub>, app_state: Entity<AppState>, connection_id: i64) -> Self {
+    pub fn new(
+        client: Arc<dyn WorkbenchClient>,
+        app_state: Entity<AppState>,
+        connection_id: i64,
+    ) -> Self {
         Self {
-            engine,
+            client,
             app_state,
             instance_id: Uuid::new_v4().simple().to_string(),
             focus_handle: None,
@@ -415,6 +419,7 @@ impl RoutineInvokeModal {
             schema_name: None,
             kind: SchemaObjectKind::Procedure,
             routine_name: String::new(),
+            expected_structure_version: None,
             open: false,
             params: Vec::new(),
             params_from_introspection: false,
@@ -507,6 +512,14 @@ impl RoutineInvokeModal {
         }
     }
 
+    pub fn set_expected_structure_version(&mut self, version: Option<String>) {
+        self.expected_structure_version = version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+    }
+
     pub fn open_for(
         &mut self,
         schema_name: Option<String>,
@@ -536,6 +549,8 @@ impl RoutineInvokeModal {
         self.schema_name = schema_name;
         self.kind = kind;
         self.routine_name = routine_name;
+        self.expected_structure_version = (!source_ddl.trim().is_empty())
+            .then(|| zql_core::schema_object_structure_version(source_ddl));
         self.open = true;
         self.running = false;
         self.active_execution_id = None;
@@ -717,7 +732,7 @@ impl RoutineInvokeModal {
             .read(cx)
             .connection_by_id(self.connection_id)
             .cloned();
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let app_state_guard = self.app_state.clone();
         let guard_key = self.running_guard_key();
@@ -725,6 +740,7 @@ impl RoutineInvokeModal {
         let kind = self.kind;
         let schema = self.schema_name.clone();
         let name = self.routine_name.clone();
+        let expected_version = self.expected_structure_version.clone();
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
@@ -751,10 +767,10 @@ impl RoutineInvokeModal {
                 }
             };
 
-            let res = run_on_tokio_result(async move {
-                engine
-                    .routines
-                    .invoke(&RoutineInvokeRequest {
+            let res = client
+                .metadata()
+                .invoke_routine_checked(
+                    RoutineInvokeRequest {
                         connection_id: conn_id,
                         kind,
                         schema_name: schema,
@@ -763,11 +779,11 @@ impl RoutineInvokeModal {
                         execution_id: Some(exec_id),
                         timeout_secs: Some(60),
                         production_confirmation: prod_confirm,
-                        actor: Some("desktop".into()),
-                    })
-                    .await
-            })
-            .await;
+                        actor: None,
+                    },
+                    expected_version,
+                )
+                .await;
 
             // Always release global running guard even if the modal entity was already dropped.
             app_state_guard.update(cx, |s, _| {
@@ -836,12 +852,9 @@ impl RoutineInvokeModal {
         let Some(exec_id) = self.active_execution_id.clone() else {
             return;
         };
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         cx.spawn_in(window, async move |_, _| {
-            let _ = run_on_tokio(async move {
-                let _ = engine.executions.cancel(&exec_id).await;
-            })
-            .await;
+            let _ = client.sql().cancel(exec_id).await;
         })
         .detach();
     }
@@ -1416,7 +1429,7 @@ impl Render for RoutineInvokeModal {
                     Some(RoutineInvokeMsg::BtnCopySql.get(locale).into()),
                 )
                 .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(live_call_sql_copy.clone()));
+                    copy_text_to_clipboard(live_call_sql_copy.clone(), cx);
                 }),
             );
 
@@ -1638,9 +1651,7 @@ impl Render for RoutineInvokeModal {
                                         )
                                         .on_click(
                                             move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    txt.clone(),
-                                                ));
+                                                copy_text_to_clipboard(txt.clone(), cx);
                                             },
                                         ),
                                     )

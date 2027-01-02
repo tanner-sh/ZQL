@@ -3563,7 +3563,7 @@ mod tests {
         );
 
         let (win_scope, win_vals) =
-            sql_dev::build_history_window_scope(conn.id, None, "2020-01-01T00:00:00Z");
+            sql_dev::build_history_window_scope(conn.id, None, None, "2020-01-01T00:00:00Z");
         let win_plan = explain(&format!("SELECT COUNT(*) {win_scope}"), &win_vals);
         assert!(
             win_plan.contains("idx_sql_history_conn_created"),
@@ -3579,6 +3579,24 @@ mod tests {
             .unwrap();
         assert_eq!(win_z.summary.total, 1);
         assert_eq!(win_offset.summary.total, 1);
+        let win_failed = store
+            .history_window_filtered(
+                conn.id,
+                Some("alice"),
+                Some("FAILED"),
+                "2020-01-01T00:00:00Z",
+            )
+            .unwrap();
+        assert_eq!(win_failed.summary.total, 0);
+        let win_ok = store
+            .history_window_filtered(
+                conn.id,
+                Some("alice"),
+                Some("success"),
+                "2020-01-01T00:00:00Z",
+            )
+            .unwrap();
+        assert_eq!(win_ok.summary.total, 1);
 
         let (a_act_sql, a_act_vals) = audit::build_audit_log_query_sql(
             &AuditLogQuery {
@@ -4055,5 +4073,182 @@ mod tests {
         assert!(prefs.explorer_width.is_finite());
         assert!(prefs.sql_split_ratio.is_finite());
         assert!(prefs.editor_font_size.is_finite());
+    }
+
+    #[test]
+    fn sunk_mgmt_store_queries_and_per_user_preferences_isolation() {
+        let dir = std::env::temp_dir().join(format!("zql-sunk-store-{}", uuid::Uuid::new_v4()));
+        let home = AppHome::new(&dir);
+        let store = Store::open_with_crypto(
+            home.clone(),
+            Arc::new(CryptoService::new("sunk-store-test-key")),
+        )
+        .unwrap();
+
+        // 1. connection_has_saved_password (without decrypting)
+        let mut req_no_pw = sample_conn_req("no-pw-db");
+        req_no_pw.password = None;
+        let conn_no_pw = store.create_connection(&req_no_pw).unwrap();
+        let conn_with_pw = store.create_connection(&sample_conn_req("pw-db")).unwrap();
+        assert!(!store.connection_has_saved_password(conn_no_pw.id).unwrap());
+        assert!(store.connection_has_saved_password(conn_with_pw.id).unwrap());
+        assert!(!store.connection_has_saved_password(999_999).unwrap());
+
+        // 2. get_audit_log_by_id exact lookup
+        let ev = store
+            .append_audit_log(&NewAuditEvent {
+                actor: "tester".into(),
+                action: "TEST_LOOKUP".into(),
+                connection_id: Some(conn_with_pw.id),
+                target: Some("conn:1".into()),
+                detail: Some("lookup=ok".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let fetched_ev = store.get_audit_log_by_id(ev.id).unwrap().unwrap();
+        assert_eq!(fetched_ev.id, ev.id);
+        assert_eq!(fetched_ev.action, "TEST_LOOKUP");
+        assert_eq!(fetched_ev.event_hash, ev.event_hash);
+        assert!(store.get_audit_log_by_id(ev.id + 999).unwrap().is_none());
+
+        // 3. list_snapshot_targets (sorted ASC by schema_name) + delete_snapshot_target_by_id
+        let t_z = store
+            .upsert_schema_snapshot_target(conn_with_pw.id, "zeta", "0 1 * * *", "UTC", true, 5)
+            .unwrap();
+        let t_a = store
+            .upsert_schema_snapshot_target(conn_with_pw.id, "alpha", "0 2 * * *", "UTC", true, 5)
+            .unwrap();
+        let sorted = store.list_snapshot_targets(conn_with_pw.id).unwrap();
+        assert_eq!(
+            sorted.iter().map(|t| t.schema_name.as_str()).collect::<Vec<_>>(),
+            vec!["alpha", "zeta"]
+        );
+        store.delete_snapshot_target_by_id(t_a.id).unwrap();
+        let remaining = store.list_snapshot_targets(conn_with_pw.id).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, t_z.id);
+
+        // 4. delete_backup_history_by_id ignores RUNNING rows and deletes finished rows
+        let bt = store
+            .create_backup_task(&BackupTaskRequest {
+                name: "bak".into(),
+                connection_id: conn_with_pw.id,
+                scope: "DATABASE".into(),
+                backup_method: "SQL".into(),
+                enabled: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let running_h = store
+            .insert_backup_history(&BackupHistoryRecord {
+                id: 0,
+                task_id: bt.id,
+                connection_id: conn_with_pw.id,
+                status: "RUNNING".into(),
+                message: None,
+                file_path: None,
+                remote_path: None,
+                storage_profile_id: None,
+                staging_file_path: None,
+                upload_status: None,
+                file_size: None,
+                checksum_sha256: None,
+                cancel_requested: false,
+                started_at: String::new(),
+                finished_at: None,
+            })
+            .unwrap();
+        let ok_h = store
+            .insert_backup_history(&BackupHistoryRecord {
+                id: 0,
+                task_id: bt.id,
+                connection_id: conn_with_pw.id,
+                status: "SUCCESS".into(),
+                message: None,
+                file_path: None,
+                remote_path: None,
+                storage_profile_id: None,
+                staging_file_path: None,
+                upload_status: None,
+                file_size: Some(42),
+                checksum_sha256: None,
+                cancel_requested: false,
+                started_at: String::new(),
+                finished_at: Some("2026-01-01T00:00:00Z".into()),
+            })
+            .unwrap();
+        store.delete_backup_history_by_id(running_h.id).unwrap();
+        assert!(store.get_backup_history(running_h.id).is_ok());
+        store.delete_backup_history_by_id(ok_h.id).unwrap();
+        assert!(store.get_backup_history(ok_h.id).is_err());
+
+        // 5. list_scheduled_query_runs_for_connection
+        let sq1 = store
+            .create_scheduled_query(
+                conn_no_pw.id,
+                "q1",
+                "SELECT 1",
+                "csv",
+                "0 1 * * *",
+                "UTC",
+                false,
+                false,
+            )
+            .unwrap();
+        let sq2 = store
+            .create_scheduled_query(
+                conn_with_pw.id,
+                "q2",
+                "SELECT 2",
+                "csv",
+                "0 2 * * *",
+                "UTC",
+                false,
+                false,
+            )
+            .unwrap();
+        for (sq, status) in [(&sq1, "SUCCESS"), (&sq2, "FAILED")] {
+            store
+                .insert_scheduled_query_run(&ScheduledQueryRunRecord {
+                    id: 0,
+                    task_id: sq.id,
+                    connection_id: sq.connection_id,
+                    task_name: sq.name.clone(),
+                    status: status.into(),
+                    message: None,
+                    started_at: String::new(),
+                    finished_at: Some("2026-01-01T00:00:00Z".into()),
+                    file_name: None,
+                    file_path: None,
+                    file_size: None,
+                })
+                .unwrap();
+        }
+        let all_runs = store
+            .list_scheduled_query_runs_for_connection(None, 10)
+            .unwrap();
+        assert_eq!(all_runs.len(), 2);
+        let c1_runs = store
+            .list_scheduled_query_runs_for_connection(Some(conn_no_pw.id), 10)
+            .unwrap();
+        assert_eq!(c1_runs.len(), 1);
+        assert_eq!(c1_runs[0].task_id, sq1.id);
+
+        // 6. Per-user PreferencesStore isolation
+        let prefs_u1 = PreferencesStore::for_user(&home, 101);
+        let prefs_u2 = PreferencesStore::for_user(&home, 202);
+        assert_ne!(prefs_u1.path(), prefs_u2.path());
+        let p1 = UserPreferences {
+            theme: "dark".into(),
+            language: "zh-TW".into(),
+            ..Default::default()
+        };
+        prefs_u1.save(&p1).unwrap();
+        assert_eq!(prefs_u1.load().unwrap().theme, "dark");
+        assert_eq!(prefs_u1.load().unwrap().language, "zh-TW");
+        assert_eq!(prefs_u2.load().unwrap().theme, "light");
+        assert_eq!(prefs_u2.load().unwrap().language, "system");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

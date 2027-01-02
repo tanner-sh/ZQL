@@ -8,11 +8,13 @@ use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
 use rand::Rng;
 use rusqlite::{Connection, OpenFlags};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
+};
+pub use zql_core::dto::store::{
+    ConfigArchiveHeader, EncryptedConfigArchive, MasterKeyAdoptReport,
 };
 use zql_core::{ErrorCode, ZqlError, ZqlResult};
 
@@ -23,20 +25,6 @@ pub const KEYRING_SERVICE: &str = "ZQL";
 pub const KEYRING_ACCOUNT: &str = "master-key";
 pub const MASTER_KEY_ENV_VAR: &str = "ZQL_MASTER_KEY";
 pub const DISABLE_KEYCHAIN_ENV_VAR: &str = "ZQL_DISABLE_KEYCHAIN";
-
-/// 主密钥离线接管与迁移结果报告（不包含任何原始密钥材料）。
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct MasterKeyAdoptReport {
-    pub target_path: PathBuf,
-    pub key_fingerprint: String,
-    pub db_exists: bool,
-    pub db_verified: bool,
-    pub verified_secrets_count: usize,
-    pub keychain_synced: bool,
-    pub keychain_warning: Option<String>,
-    pub replaced_existing_file: bool,
-}
 
 /// AES-256-GCM + domain-separated HMAC-SHA256 service backed by a 32-byte master key
 /// derived via `SHA-256(master_key_material)`.
@@ -269,9 +257,7 @@ impl CryptoService {
 
     /// Compute lowercase hex SHA-256 digest.
     pub fn sha256_hex(data: &[u8]) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(data);
-        hex_encode(&hasher.finalize())
+        zql_core::sha256_hex(data)
     }
 
     /// 与 [`adopt_master_key`] 相同，允许调用方显式控制是否同步写入 OS Keychain（便于隔离测试）。
@@ -400,24 +386,6 @@ fn keychain_disabled_in_env() -> bool {
 
 /// Encrypted configuration archive (`zql-config-archive` v1) using PBKDF2-HMAC-SHA256 + AES-256-GCM with header AAD.
 pub struct ConfigArchiveCrypto;
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ConfigArchiveHeader {
-    pub format: String,
-    pub version: u32,
-    pub kdf: String,
-    pub iterations: u32,
-    pub salt: String,
-    pub iv: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct EncryptedConfigArchive {
-    pub header: ConfigArchiveHeader,
-    pub ciphertext: String,
-}
 
 impl ConfigArchiveCrypto {
     pub const FORMAT: &'static str = "zql-config-archive";

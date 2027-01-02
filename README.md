@@ -201,7 +201,7 @@ zql repl
 └─────┴─────────┘
 ```
 
-> 如需在无桌面环境下提供浏览器访问，可启动独立 `zql-web` 服务端，其内置三语 Web 控制台完整支持全部 **11 种数据库方言**（含 OceanBase MySQL / Oracle 模式与达梦 DM8），详见 [开发、打包与高级配置指南](docs/development.md)。
+> 如需在无桌面环境下提供浏览器访问，可启动独立 `zql-web` 服务端：默认内置零构建三语 Web 控制台，亦可通过 `./scripts/build_web_ui.sh` 构建与桌面端共享代码的纯 Rust GPUI WebAssembly 工作台（`zql-web --static-dir dist/web`），完整支持全部 **11 种数据库方言**（含 OceanBase MySQL / Oracle 模式与达梦 DM8）及统一权限安全门禁，详见 [开发、打包与高级配置指南](docs/development.md)。
 
 ---
 
@@ -211,13 +211,13 @@ zql repl
 
 前往 [**GitHub Releases**](https://github.com/tanner-sh/ZQL/releases/latest) 下载对应平台的最新版本安装包（均内置 `zql` 命令行工具与通用 JDBC 代理，并附带 `SHA256SUMS.txt` 校验清单）：
 
-- **macOS (Apple Silicon / Intel)**：下载 `ZQL-0.1.1-macos-arm64.dmg`（M 系列）或 `ZQL-0.1.1-macos-x64.dmg`（Intel），双击打开并将 **ZQL.app** 拖入 `Applications` 即可使用。
-- **Windows (x64)**：下载 `ZQL-0.1.1-windows-x64.zip`，解压后直接运行 `zql-app.exe`（同目录附带 `zql.exe`）。
-- **Linux (x64)**：下载 `ZQL-0.1.1-linux-x64.tar.gz`，解压后运行 `./install.sh` 安装至 `~/.local`，或直接运行 `bin/zql-app`（支持 X11 与 Wayland）。
+- **macOS (Apple Silicon / Intel)**：下载 `ZQL-0.1.2-macos-arm64.dmg`（M 系列）或 `ZQL-0.1.2-macos-x64.dmg`（Intel），双击打开并将 **ZQL.app** 拖入 `Applications` 即可使用。
+- **Windows (x64)**：下载 `ZQL-0.1.2-windows-x64.zip`，解压后直接运行 `zql-app.exe`（同目录附带 `zql.exe`）。
+- **Linux (x64)**：下载 `ZQL-0.1.2-linux-x64.tar.gz`，解压后运行 `./install.sh` 安装至 `~/.local`，或直接运行 `bin/zql-app`（支持 X11 与 Wayland）。
 - **内置在线升级**：打开 **「系统设置 → 关于」** 或菜单栏 **「检查更新…」**，应用会自动向 GitHub Releases 检查稳定版更新，支持 `SHA-256` 完整性校验、macOS 一键替换重启与其他平台下载打开安装包。
 
 > [!NOTE]
-> 当前 `v0.1.1` macOS 安装包尚未进行 Apple 开发者公证。首次打开若系统提示无法验证开发者，请在「应用程序」中右键点击 **ZQL.app** 选择 **「打开」**，或在「系统设置 → 隐私与安全性」中允许运行。需要自行编译或自定义打包请参阅 [开发与打包指南](docs/development.md)。
+> 当前 `v0.1.2` macOS 安装包尚未进行 Apple 开发者公证。首次打开若系统提示无法验证开发者，请在「应用程序」中右键点击 **ZQL.app** 选择 **「打开」**，或在「系统设置 → 隐私与安全性」中允许运行。需要自行编译或自定义打包请参阅 [开发与打包指南](docs/development.md)。
 
 ### 1 分钟零配置体验（内置 SQLite）
 

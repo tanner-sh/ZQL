@@ -93,17 +93,16 @@ pub(super) struct ResultFilter {
     value: Option<String>,
 }
 
-pub(super) async fn query_page(
-    state: State<ServerState>,
-    headers: HeaderMap,
-    Json(mut req): Json<HttpSqlRequest>,
-) -> ApiResult<Response> {
+pub(super) fn normalize_sql_page_query(
+    existing: Option<TableQuery>,
+    sort_column: Option<String>,
+    sort_direction: Option<&str>,
+    filters: Option<Vec<ResultFilter>>,
+) -> ApiResult<TableQuery> {
     use zql_core::{FilterOperator as Op, SortDirection, TableFilterRule, TableSortRule};
-    let mut query = req.query.take().unwrap_or_default();
-    if let Some(column) = req.sort_column.take().filter(|s| !s.is_empty()) {
-        let direction = match req
-            .sort_direction
-            .as_deref()
+    let mut query = existing.unwrap_or_default();
+    if let Some(column) = sort_column.filter(|s| !s.is_empty()) {
+        let direction = match sort_direction
             .unwrap_or("ASC")
             .to_ascii_uppercase()
             .as_str()
@@ -114,7 +113,7 @@ pub(super) async fn query_page(
         };
         query.sorts.push(TableSortRule { column, direction });
     }
-    for rule in req.filters.take().unwrap_or_default() {
+    for rule in filters.unwrap_or_default() {
         let operator = match rule.operator.to_ascii_lowercase().as_str() {
             "empty" => Op::IsNull,
             "notempty" => Op::IsNotNull,
@@ -132,6 +131,20 @@ pub(super) async fn query_page(
             values: vec![],
         });
     }
+    Ok(query)
+}
+
+pub(super) async fn query_page(
+    state: State<ServerState>,
+    headers: HeaderMap,
+    Json(mut req): Json<HttpSqlRequest>,
+) -> ApiResult<Response> {
+    let query = normalize_sql_page_query(
+        req.query.take(),
+        req.sort_column.take(),
+        req.sort_direction.as_deref(),
+        req.filters.take(),
+    )?;
     req.query = Some(query);
     post_sql_query(state, headers, Json(req)).await
 }
@@ -141,14 +154,41 @@ pub(super) async fn query_page(
 pub(super) struct HistoryQuery {
     connection_id: i64,
     keyword: Option<String>,
+    status: Option<String>,
+    actor: Option<String>,
     limit: Option<usize>,
+    offset: Option<usize>,
     scope: Option<String>,
     days: Option<u32>,
 }
 
+enum EffectiveHistoryActor {
+    Any,
+    Only(String),
+    EmptyResult,
+}
+
 impl HistoryQuery {
-    fn actor(&self, state: &ServerState, ctx: &AuthContext) -> ApiResult<Option<String>> {
+    fn normalized_status(&self) -> Option<String> {
+        self.status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase)
+    }
+
+    fn effective_actor(
+        &self,
+        state: &ServerState,
+        ctx: &AuthContext,
+    ) -> ApiResult<EffectiveHistoryActor> {
         ctx.require_permissions(&state.services.store, self.connection_id, &[Perm::Query])?;
+        let requested_actor = self
+            .actor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         match self
             .scope
             .as_deref()
@@ -158,9 +198,26 @@ impl HistoryQuery {
         {
             "all" => {
                 ctx.require_admin()?;
-                Ok(None)
+                Ok(match requested_actor {
+                    Some(a) => EffectiveHistoryActor::Only(a),
+                    None => EffectiveHistoryActor::Any,
+                })
             }
-            "mine" => Ok(ctx.user.as_ref().map(|_| ctx.actor.clone())),
+            "mine" => {
+                if ctx.user.is_some() {
+                    if let Some(ref req_actor) = requested_actor
+                        && req_actor != &ctx.actor
+                    {
+                        return Ok(EffectiveHistoryActor::EmptyResult);
+                    }
+                    Ok(EffectiveHistoryActor::Only(ctx.actor.clone()))
+                } else {
+                    Ok(match requested_actor {
+                        Some(a) => EffectiveHistoryActor::Only(a),
+                        None => EffectiveHistoryActor::Any,
+                    })
+                }
+            }
             _ => Err(ZqlError::bad_request(ApiMsg::InvalidHistoryScope.text()).into()),
         }
     }
@@ -179,12 +236,19 @@ pub(super) async fn history(
     Query(q): Query<HistoryQuery>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
+    let actor = match q.effective_actor(&state, &ctx)? {
+        EffectiveHistoryActor::Any => None,
+        EffectiveHistoryActor::Only(a) => Some(a),
+        EffectiveHistoryActor::EmptyResult => return Ok(Json(json!([]))),
+    };
+    let status = q.normalized_status();
     let rows = state.services.store.list_sql_history(&SqlHistoryQuery {
         connection_id: Some(q.connection_id),
-        actor: q.actor(&state, &ctx)?,
+        status,
+        actor,
         keyword: q.keyword,
         limit: q.limit,
-        ..Default::default()
+        offset: q.offset,
     })?;
     Ok(Json(json!(
         rows.iter().map(public_history).collect::<Vec<_>>()
@@ -197,13 +261,33 @@ pub(super) async fn history_stats(
     Query(q): Query<HistoryQuery>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    let actor = q.actor(&state, &ctx)?;
     let days = q.days.unwrap_or(7).clamp(1, 365);
+    let actor = match q.effective_actor(&state, &ctx)? {
+        EffectiveHistoryActor::Any => None,
+        EffectiveHistoryActor::Only(a) => Some(a),
+        EffectiveHistoryActor::EmptyResult => {
+            return Ok(Json(json!({
+                "days": days,
+                "summary": zql_store::HistorySummary {
+                    total: 0,
+                    failed: 0,
+                    average_ms: 0,
+                    slowest_ms: 0,
+                },
+                "slowest": [],
+                "failures": [],
+                "busiest": []
+            })));
+        }
+    };
+    let status = q.normalized_status();
     let since = (Utc::now() - chrono::Duration::days(days.into())).to_rfc3339();
-    let stats = state
-        .services
-        .store
-        .history_window(q.connection_id, actor.as_deref(), &since)?;
+    let stats = state.services.store.history_window_filtered(
+        q.connection_id,
+        actor.as_deref(),
+        status.as_deref(),
+        &since,
+    )?;
     Ok(Json(json!({"days":days,"summary":stats.summary,
         "slowest":stats.slowest.iter().map(public_history).collect::<Vec<_>>(),
         "failures":stats.failures,"busiest":stats.busiest})))
@@ -234,6 +318,7 @@ impl SnippetBody {
         let scope = self
             .visibility
             .unwrap_or_else(|| "PERSONAL".into())
+            .trim()
             .to_ascii_uppercase();
         if !matches!(scope.as_str(), "PERSONAL" | "SHARED")
             || self.sql.trim().is_empty()
@@ -241,6 +326,11 @@ impl SnippetBody {
         {
             return Err(ZqlError::bad_request(ApiMsg::SnippetInvalidFields.text()).into());
         }
+        let store_visibility = if user.is_none() || scope == "SHARED" {
+            "SHARED"
+        } else {
+            "PRIVATE"
+        };
         Ok(SqlSnippetRequest {
             name: self.name,
             description: self.description,
@@ -248,11 +338,7 @@ impl SnippetBody {
             db_type: self.db_type,
             tags: self.tags,
             parameters_json: self.parameters.map(|p| json!(p).to_string()),
-            visibility: Some(if user.is_none() {
-                "SHARED".into()
-            } else {
-                scope
-            }),
+            visibility: Some(store_visibility.into()),
             owner_user_id: user,
             actor: Some(ctx.actor.clone()),
         })
@@ -425,4 +511,109 @@ pub(super) async fn kill_session(
         )
         .await?;
     Ok(Json(json!({"ok":true})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zql_store::{AppUserRecord, Store};
+
+    fn local_ctx(user: AppUserRecord) -> AuthContext {
+        AuthContext {
+            authenticated: true,
+            auth_type: "SESSION".into(),
+            actor: user.username.clone(),
+            user: Some(user),
+            pat: None,
+            session_id: Some("sess-1".into()),
+            csrf_token: Some("csrf-1".into()),
+            store: None,
+        }
+    }
+
+    fn disabled_ctx() -> AuthContext {
+        AuthContext {
+            authenticated: true,
+            auth_type: "DISABLED".into(),
+            actor: "desktop".into(),
+            user: None,
+            pat: None,
+            session_id: None,
+            csrf_token: None,
+            store: None,
+        }
+    }
+
+    fn body_with_visibility(name: &str, visibility: Option<&str>) -> SnippetBody {
+        SnippetBody {
+            name: name.into(),
+            description: None,
+            sql: "SELECT 1".into(),
+            db_type: Some("sqlite".into()),
+            tags: None,
+            parameters: None,
+            visibility: visibility.map(ToOwned::to_owned),
+        }
+    }
+
+    #[test]
+    fn snippet_body_maps_personal_to_store_private_in_local_mode_and_roundtrips() {
+        let store = Store::open_in_memory("snippet-visibility-test-key").unwrap();
+        let alice = store
+            .create_local_user("alice", "Alice", "AlicePass#2026!", "OPERATOR")
+            .unwrap();
+        let bob = store
+            .create_local_user("bob", "Bob", "BobPass#2026!!", "OPERATOR")
+            .unwrap();
+        let alice_ctx = local_ctx(alice.clone());
+
+        // Explicit PERSONAL maps to PRIVATE in store and back to PERSONAL in HTTP response
+        let req_personal = body_with_visibility("my-query", Some("PERSONAL"))
+            .request(&alice_ctx)
+            .map_err(|e| e.0)
+            .unwrap();
+        assert_eq!(req_personal.visibility.as_deref(), Some("PRIVATE"));
+        assert_eq!(req_personal.owner_user_id, Some(alice.id));
+        let saved = store.create_sql_snippet(&req_personal).unwrap();
+        assert_eq!(saved.visibility, "PRIVATE");
+        let resp = snippet_response(&alice_ctx, &saved);
+        assert_eq!(resp["visibility"], "PERSONAL");
+        assert_eq!(resp["editable"], true);
+
+        // Omitted visibility defaults to PERSONAL -> PRIVATE
+        let req_default = body_with_visibility("default-personal", None)
+            .request(&alice_ctx)
+            .map_err(|e| e.0)
+            .unwrap();
+        assert_eq!(req_default.visibility.as_deref(), Some("PRIVATE"));
+
+        // SHARED remains SHARED
+        let req_shared = body_with_visibility("team-query", Some("SHARED"))
+            .request(&alice_ctx)
+            .map_err(|e| e.0)
+            .unwrap();
+        assert_eq!(req_shared.visibility.as_deref(), Some("SHARED"));
+        let shared = store.create_sql_snippet(&req_shared).unwrap();
+        assert_eq!(snippet_response(&alice_ctx, &shared)["visibility"], "SHARED");
+
+        // Another user cannot see Alice's PERSONAL/PRIVATE snippet via store listing
+        let bob_rows = store.list_sql_snippets(Some(bob.id), None).unwrap();
+        assert!(bob_rows.iter().all(|s| s.id != saved.id));
+        assert!(bob_rows.iter().any(|s| s.id == shared.id));
+
+        // Disabled mode (no user) keeps SHARED
+        let req_disabled = body_with_visibility("desktop-query", Some("PERSONAL"))
+            .request(&disabled_ctx())
+            .map_err(|e| e.0)
+            .unwrap();
+        assert_eq!(req_disabled.visibility.as_deref(), Some("SHARED"));
+
+        // Invalid visibility still returns 400 BadRequest
+        let err = body_with_visibility("bad-scope", Some("PUBLIC"))
+            .request(&alice_ctx)
+            .map_err(|e| e.0)
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.code, ErrorCode::BadRequest);
+    }
 }

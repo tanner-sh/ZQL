@@ -97,6 +97,41 @@ pub(super) async fn post_scheduled_query_run(
     Ok(Json(value))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ScheduledQueryRunsFilter {
+    connection_id: Option<i64>,
+    limit: Option<usize>,
+}
+
+pub(super) async fn get_scheduled_query_runs_for_connection(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(query): Query<ScheduledQueryRunsFilter>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, false)?;
+    ctx.require_authenticated()?;
+    if let Some(cid) = query.connection_id {
+        ctx.require_permissions(&state.services.store, cid, &[Perm::Query, Perm::Export])?;
+    }
+    let runs = state
+        .services
+        .store
+        .list_scheduled_query_runs_for_connection(query.connection_id, query.limit.unwrap_or(100))?;
+    let filtered: Vec<Value> = runs
+        .iter()
+        .filter(|run| {
+            ctx.has_permissions(
+                &state.services.store,
+                run.connection_id,
+                &[Perm::Query, Perm::Export],
+            )
+        })
+        .map(public_run)
+        .collect();
+    Ok(Json(json!(filtered)))
+}
+
 pub(super) async fn get_scheduled_query_runs(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -302,17 +337,26 @@ fn exports_for(
     }).collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StreamScope {
+    AllOperations,
+    RestoreOperations,
+    ScheduledExports,
+}
+
 pub(super) fn stream_payload(
     state: &ServerState,
     ctx: &crate::auth::AuthContext,
     snap: zql_ops::ActiveOperationsSnapshot,
     filter: Option<i64>,
-    exports: bool,
+    scope: StreamScope,
 ) -> Value {
-    if exports {
-        json!({"backups":[],"restores":[],"sqlFiles":[],"exports":exports_for(state,ctx,snap,filter)})
-    } else {
-        json!(visible_operations(state, ctx, snap, filter))
+    match scope {
+        StreamScope::ScheduledExports => {
+            json!({"backups":[],"restores":[],"sqlFiles":[],"exports":exports_for(state,ctx,snap,filter)})
+        }
+        StreamScope::RestoreOperations => json!(visible_operations(state, ctx, snap, filter)),
+        StreamScope::AllOperations => json!(visible_general_operations(state, ctx, snap, filter)),
     }
 }
 

@@ -10,10 +10,7 @@ use crate::{
         },
     },
     routine_invoke::{RoutineInvokeModal, extract_routine_params, routine_param_mode_visual},
-    runtime::{
-        ensure_production_confirmation, request_confirmation, run_on_tokio, run_on_tokio_result,
-        update_weak,
-    },
+    runtime::{ensure_production_confirmation, request_confirmation, update_weak},
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
@@ -34,12 +31,13 @@ use gpui_kit::{
 use std::rc::Rc;
 use std::sync::Arc;
 use uuid::Uuid;
+use zql_client::WorkbenchClient;
 use zql_core::{
-    CompilationError, RoutineParameterMeta, RoutineParameterMode, SchemaObjectKind,
-    SchemaObjectOperation, StatusKind, WorkspaceStatus,
+    CapabilityReport, CompilationError, RoutineParameterMeta, RoutineParameterMode,
+    SchemaObjectKind, SchemaObjectLifecycleRequest, SchemaObjectOperation, SchemaObjectSummary,
+    StatusKind, WorkspaceStatus,
     i18n::{Locale, current_locale},
 };
-use zql_engine::{CapabilityReport, EngineHub, SchemaObjectLifecycleRequest, SchemaObjectSummary};
 use zql_ui_shell::{
     AppState, CONTROL_SM, ConfirmationPrompt, DockBadgeTone, DocumentTabId, DropdownOption,
     DropdownSelect, DropdownTone, ErrorBanner, FONT_MD, FONT_SM, FONT_XS, HeaderDockAction,
@@ -120,6 +118,8 @@ enum InspectorSubTab {
 struct LifecyclePreviewModal {
     /// Immutable request snapshot frozen at preview time to prevent TOCTOU (P1-03).
     request: SchemaObjectLifecycleRequest,
+    target_table: Option<String>,
+    expected_structure_version: Option<String>,
     title: String,
     statements: Vec<String>,
     editor: Entity<EditorState>,
@@ -186,7 +186,7 @@ pub fn supported_schema_object_kinds(report: Option<&CapabilityReport>) -> Vec<S
 /// SQL source editor, parameter & dependency inspector, starter DDL templates,
 /// lifecycle SQL preview & execution, Oracle `ALL_ERRORS` diagnostics, and `RoutineInvokeModal`.
 pub struct SchemaObjectManagerView {
-    engine: Arc<EngineHub>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     instance_id: String,
     preview_focus: FocusHandle,
@@ -207,6 +207,8 @@ pub struct SchemaObjectManagerView {
     list_scroll_handle: UniformListScrollHandle,
     selected_name: String,
     selected_status: Option<String>,
+    selected_target_table: Option<String>,
+    loaded_structure_version: Option<String>,
     saved_name: String,
     saved_source: String,
     dirty: bool,
@@ -220,6 +222,7 @@ pub struct SchemaObjectManagerView {
 
     list_revision: u64,
     detail_revision: u64,
+    preview_revision: u64,
     loading_list: bool,
     loading_detail: bool,
     error: Option<String>,
@@ -236,7 +239,7 @@ impl SchemaObjectManagerView {
 
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        engine: Arc<EngineHub>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         connection_id: i64,
         schema_name: Option<String>,
@@ -269,7 +272,7 @@ impl SchemaObjectManagerView {
         });
         let invoke_modal = cx.new(|cx| {
             let mut modal =
-                RoutineInvokeModal::new(engine.clone(), app_state.clone(), connection_id);
+                RoutineInvokeModal::new(client.clone(), app_state.clone(), connection_id);
             modal.ensure_app_state_observed(cx);
             modal
         });
@@ -393,7 +396,7 @@ impl SchemaObjectManagerView {
 
         let single_object_mode = !initial_name.trim().is_empty();
         let mut view = Self {
-            engine,
+            client,
             app_state,
             instance_id: Uuid::new_v4().simple().to_string(),
             preview_focus: cx.focus_handle(),
@@ -410,6 +413,8 @@ impl SchemaObjectManagerView {
             list_scroll_handle: UniformListScrollHandle::new(),
             selected_name: initial_name.clone(),
             selected_status: None,
+            selected_target_table: None,
+            loaded_structure_version: None,
             saved_name: initial_name.clone(),
             saved_source: String::new(),
             dirty: false,
@@ -422,6 +427,7 @@ impl SchemaObjectManagerView {
             sub_tab: InspectorSubTab::Source,
             list_revision: 0,
             detail_revision: 0,
+            preview_revision: 0,
             loading_list: false,
             loading_detail: false,
             error: None,
@@ -629,6 +635,8 @@ impl SchemaObjectManagerView {
             this.active_kind = kind;
             this.selected_name.clear();
             this.selected_status = None;
+            this.selected_target_table = None;
+            this.loaded_structure_version = None;
             this.saved_name.clear();
             this.saved_source.clear();
             this.suppress_dirty_events = true;
@@ -652,14 +660,11 @@ impl SchemaObjectManagerView {
     }
 
     fn load_capabilities_and_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let conn_id = self.connection_id;
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let cap = run_on_tokio(async move { engine.capability_report(conn_id).await.ok() })
-                .await
-                .ok()
-                .flatten();
+            let cap = client.connections().capabilities(conn_id).await.ok();
             update_weak(&weak, cx, |this, window, cx| {
                 this.capabilities = cap;
                 if this.single_object_mode {
@@ -687,7 +692,7 @@ impl SchemaObjectManagerView {
         self.sync_header_dock(cx);
         cx.notify();
 
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let conn_id = self.connection_id;
         let kind = self.active_kind;
         let schema = self.schema_name.clone();
@@ -699,19 +704,18 @@ impl SchemaObjectManagerView {
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                engine
-                    .schema_objects
-                    .list(
-                        conn_id,
-                        kind,
-                        schema.as_deref(),
-                        kw.as_deref(),
-                        status_f.as_deref(),
-                    )
-                    .await
-            })
-            .await;
+            let res = client
+                .metadata()
+                .list_schema_objects(conn_id, schema, Some(kind), kw)
+                .await
+                .map(|mut items| {
+                    if let Some(ref sf) = status_f
+                        && !sf.is_empty()
+                    {
+                        items.retain(|it| it.status.eq_ignore_ascii_case(sf));
+                    }
+                    items
+                });
 
             update_weak(&weak, cx, |this, _, cx| {
                 if !is_list_response_current(this.list_revision, rev, this.active_kind, kind) {
@@ -759,7 +763,7 @@ impl SchemaObjectManagerView {
         self.sync_header_dock(cx);
         cx.notify();
 
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let conn_id = self.connection_id;
         let kind = self.active_kind;
         let schema = self.schema_name.clone();
@@ -768,15 +772,15 @@ impl SchemaObjectManagerView {
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                let detail = engine
-                    .schema_objects
-                    .detail(conn_id, kind, schema.as_deref(), &name)
+            let res = async {
+                let detail = client
+                    .metadata()
+                    .schema_object_detail(conn_id, kind, schema.clone(), name.clone())
                     .await?;
                 let status_opt = if fetch_status {
-                    engine
-                        .schema_objects
-                        .list(conn_id, kind, schema.as_deref(), Some(&name), None)
+                    client
+                        .metadata()
+                        .list_schema_objects(conn_id, schema, Some(kind), Some(name.clone()))
                         .await
                         .ok()
                         .and_then(|items| {
@@ -789,7 +793,7 @@ impl SchemaObjectManagerView {
                     None
                 };
                 Ok::<_, zql_core::ZqlError>((detail, status_opt))
-            })
+            }
             .await;
 
             update_weak(&weak, cx, |this, window, cx| {
@@ -807,6 +811,10 @@ impl SchemaObjectManagerView {
                 this.loading_detail = false;
                 match res {
                     Ok((detail, status_opt)) => {
+                        this.selected_target_table = detail.target_table;
+                        this.loaded_structure_version = Some(
+                            zql_core::schema_object_structure_version(&detail.source),
+                        );
                         this.introspected_params = detail.parameters;
                         this.dependencies = detail.dependencies;
                         this.compilation_errors = detail.compilation_errors;
@@ -845,34 +853,50 @@ impl SchemaObjectManagerView {
                 n
             }
         };
-        match self.engine.schema_objects.template(
-            self.connection_id,
-            self.active_kind,
-            self.schema_name.as_deref(),
-            &name,
-        ) {
-            Ok(tpl) => {
-                self.detail_revision = self.detail_revision.wrapping_add(1);
-                self.loading_detail = false;
-                self.error = None;
-                self.introspected_params.clear();
-                self.compilation_errors.clear();
-                self.selected_status = None;
-                self.suppress_dirty_events = true;
-                self.name_input
-                    .update(cx, |inp, cx| inp.set_value(name.clone(), window, cx));
-                self.selected_name = name;
-                self.source_editor
-                    .update(cx, |ed, cx| ed.set_value(tpl, window, cx));
-                self.suppress_dirty_events = false;
-                self.recompute_dirty(cx);
-                self.sub_tab = InspectorSubTab::Source;
-            }
-            Err(err) => {
-                self.error = Some(err.message);
-            }
-        }
-        cx.notify();
+        self.detail_revision = self.detail_revision.wrapping_add(1);
+        let rev = self.detail_revision;
+        let kind = self.active_kind;
+        let conn_id = self.connection_id;
+        let schema = self.schema_name.clone();
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let res = client
+                .metadata()
+                .schema_object_template(conn_id, kind, schema, name.clone())
+                .await;
+            update_weak(&weak, cx, |this, window, cx| {
+                if this.detail_revision != rev || this.active_kind != kind {
+                    return;
+                }
+                match res {
+                    Ok(tpl) => {
+                        this.loading_detail = false;
+                        this.error = None;
+                        this.selected_target_table = None;
+                        this.loaded_structure_version = None;
+                        this.introspected_params.clear();
+                        this.compilation_errors.clear();
+                        this.selected_status = None;
+                        this.suppress_dirty_events = true;
+                        this.name_input
+                            .update(cx, |inp, cx| inp.set_value(name.clone(), window, cx));
+                        this.selected_name = name;
+                        this.source_editor
+                            .update(cx, |ed, cx| ed.set_value(tpl, window, cx));
+                        this.suppress_dirty_events = false;
+                        this.recompute_dirty(cx);
+                        this.sub_tab = InspectorSubTab::Source;
+                    }
+                    Err(err) => {
+                        this.error = Some(err.message);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn build_lifecycle_request(
@@ -907,44 +931,80 @@ impl SchemaObjectManagerView {
         cx: &mut Context<Self>,
     ) {
         let req = self.build_lifecycle_request(operation, cx);
-        match self
-            .engine
-            .schema_objects
-            .preview_lifecycle(self.connection_id, &req)
-        {
-            Ok(resp) => {
-                let sql = resp.statements.join(";\n");
-                let db_type = self
-                    .app_state
-                    .read(cx)
-                    .connection_by_id(self.connection_id)
-                    .map(|c| c.db_type);
-                let editor = cx.new(|cx| {
-                    zql_ui_shell::configure_sql_editor(EditorState::new(window, cx), db_type)
-                        .line_number(true)
-                        .soft_wrap(true)
-                        .default_value(sql)
-                });
-                self.preview_modal = Some(LifecyclePreviewModal {
-                    request: req,
-                    title: title.into(),
-                    statements: resp.statements,
-                    editor,
-                    executing: false,
-                    error: None,
-                });
-                self.sync_preview_modal_guard(cx);
-                window.focus(&self.preview_focus, cx);
-            }
-            Err(err) => {
-                self.error = Some(err.message);
-            }
-        }
-        cx.notify();
+        let title = title.into();
+        let same_selected = req.name.eq_ignore_ascii_case(&self.selected_name);
+        let target_table = if same_selected {
+            self.selected_target_table.clone()
+        } else {
+            None
+        };
+        let expected_version = if operation != SchemaObjectOperation::Create && same_selected {
+            self.loaded_structure_version.clone()
+        } else {
+            None
+        };
+        self.preview_revision = self.preview_revision.wrapping_add(1);
+        let rev = self.preview_revision;
+        let conn_id = self.connection_id;
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let res = client
+                .metadata()
+                .preview_schema_object_lifecycle_checked(
+                    conn_id,
+                    req.clone(),
+                    target_table.clone(),
+                    expected_version.clone(),
+                )
+                .await;
+            update_weak(&weak, cx, |this, window, cx| {
+                if this.preview_revision != rev {
+                    return;
+                }
+                match res {
+                    Ok(resp) => {
+                        let sql = resp.statements.join(";\n");
+                        let db_type = this
+                            .app_state
+                            .read(cx)
+                            .connection_by_id(this.connection_id)
+                            .map(|c| c.db_type);
+                        let editor = cx.new(|cx| {
+                            zql_ui_shell::configure_sql_editor(
+                                EditorState::new(window, cx),
+                                db_type,
+                            )
+                            .line_number(true)
+                            .soft_wrap(true)
+                            .default_value(sql)
+                        });
+                        this.preview_modal = Some(LifecyclePreviewModal {
+                            request: req,
+                            target_table,
+                            expected_structure_version: expected_version,
+                            title,
+                            statements: resp.statements,
+                            editor,
+                            executing: false,
+                            error: None,
+                        });
+                        this.sync_preview_modal_guard(cx);
+                        window.focus(&this.preview_focus, cx);
+                    }
+                    Err(err) => {
+                        this.error = Some(err.message);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn execute_previewed_operation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (mut req, op_title) = {
+        let (mut req, target_table, expected_version, op_title) = {
             let Some(ref mut modal) = self.preview_modal else {
                 return;
             };
@@ -954,7 +1014,12 @@ impl SchemaObjectManagerView {
             modal.executing = true;
             modal.error = None;
             // Execute the exact frozen request snapshot from preview (eliminates TOCTOU — P1-03).
-            (modal.request.clone(), modal.title.clone())
+            (
+                modal.request.clone(),
+                modal.target_table.clone(),
+                modal.expected_structure_version.clone(),
+                modal.title.clone(),
+            )
         };
         cx.notify();
 
@@ -967,7 +1032,7 @@ impl SchemaObjectManagerView {
             .read(cx)
             .connection_by_id(self.connection_id)
             .cloned();
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let conn_id = self.connection_id;
         let schema = self.schema_name.clone();
@@ -1018,13 +1083,15 @@ impl SchemaObjectManagerView {
             };
             req.production_confirmation = prod_confirm;
 
-            let res = run_on_tokio_result(async move {
-                engine
-                    .schema_objects
-                    .execute_lifecycle(conn_id, &req, "desktop")
-                    .await
-            })
-            .await;
+            let res = client
+                .metadata()
+                .execute_schema_object_lifecycle_checked(
+                    conn_id,
+                    req,
+                    target_table,
+                    expected_version,
+                )
+                .await;
 
             update_weak(&weak, cx, |this, window, cx| {
                 match res {
@@ -1039,6 +1106,8 @@ impl SchemaObjectManagerView {
                         ) {
                             this.saved_name = obj_name.clone();
                             if let Some(ddl) = saved_ddl {
+                                this.loaded_structure_version =
+                                    Some(zql_core::schema_object_structure_version(&ddl));
                                 this.saved_source = ddl;
                             }
                             this.sync_dirty_flag(false, cx);
@@ -1115,8 +1184,16 @@ impl SchemaObjectManagerView {
         let schema = self.schema_name.clone();
         let kind = self.active_kind;
         let introspected = self.introspected_params.clone();
+        let loaded_ver = if name.eq_ignore_ascii_case(&self.selected_name) {
+            self.loaded_structure_version.clone()
+        } else {
+            None
+        };
         self.invoke_modal.update(cx, |m, cx| {
             m.open_for_with_metadata(schema, kind, name, &introspected, &ddl, window, cx);
+            if loaded_ver.is_some() {
+                m.set_expected_structure_version(loaded_ver);
+            }
         });
         cx.notify();
     }

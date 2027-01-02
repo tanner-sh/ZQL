@@ -44,6 +44,9 @@ zql_core::define_messages! {
         TaskInProgress => ("进行中", "進行中", "Running"),
         SwitchToLightTheme => ("切换为浅色模式", "切換為淺色模式", "Switch to Light Mode"),
         SwitchToDarkTheme => ("切换为深色模式", "切換為深色模式", "Switch to Dark Mode"),
+        LogoutTooltip => ("退出登录", "登出", "Sign Out"),
+        AuthRoleAdmin => ("管理员", "管理員", "Admin"),
+        AuthRoleUser => ("用户", "使用者", "User"),
 
         // Notification Center popover
         NotifTitle => ("通知中心", "通知中心", "Notifications"),
@@ -197,5 +200,23 @@ pub fn format_update_available_tooltip(tag: &str, ready_to_install: bool, locale
         (Locale::ZhTw, false) => format!("發現新版本 {tag} — 點擊前往「關於」檢視並升級"),
         (Locale::En, true) => format!("ZQL {tag} is ready to install — click to open About"),
         (Locale::En, false) => format!("Update available: {tag} — click to open About"),
+    }
+}
+
+pub fn format_auth_user_tooltip(user: &str, role: Option<&str>, locale: Locale) -> String {
+    let role_label = role.map(|r| {
+        if r.eq_ignore_ascii_case("ADMIN") {
+            StatusBarMsg::AuthRoleAdmin.get(locale)
+        } else {
+            StatusBarMsg::AuthRoleUser.get(locale)
+        }
+    });
+    match (locale, role_label) {
+        (Locale::ZhCn, Some(r)) => format!("当前账号：{user}（{r}）"),
+        (Locale::ZhCn, None) => format!("当前账号：{user}"),
+        (Locale::ZhTw, Some(r)) => format!("目前帳號：{user}（{r}）"),
+        (Locale::ZhTw, None) => format!("目前帳號：{user}"),
+        (Locale::En, Some(r)) => format!("Signed in as {user} ({r})"),
+        (Locale::En, None) => format!("Signed in as {user}"),
     }
 }

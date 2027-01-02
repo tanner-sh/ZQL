@@ -236,6 +236,29 @@ pub(super) async fn post_backup_run(
     ))
 }
 
+pub(super) async fn post_backup_prune(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    let task = check_task(&state, &ctx, id, true)?;
+    ensure_idle(&state, id)?;
+    let pruned = state.services.ops.backup.prune_task_retention(id).await?;
+    let _ = crate::security::append_audit_with_context(
+        &state.services.store,
+        zql_store::NewAuditEvent {
+            actor: ctx.actor,
+            action: "BACKUP_PRUNE".into(),
+            connection_id: Some(task.connection_id),
+            target: Some(format!("backup:{id}")),
+            detail: Some(format!("pruned={pruned}")),
+            ..Default::default()
+        },
+    );
+    Ok(Json(json!({"ok": true, "pruned": pruned})))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Page {
@@ -324,7 +347,37 @@ pub(super) async fn connection_history(
     Query(q): Query<Page>,
 ) -> ApiResult<Json<Value>> {
     let ctx = resolve_auth_context(&state, &headers, false)?;
-    history_page(&state, q.connection(&state, &ctx)?, None, &q)
+    if let Some(cid) = q.connection_id {
+        ctx.require_permissions(&state.services.store, cid, &[Perm::BackupRestore])?;
+        return history_page(&state, cid, None, &q);
+    }
+    ctx.require_authenticated()?;
+    let is_unscoped_admin = ctx.is_admin()
+        && ctx
+            .pat
+            .as_ref()
+            .is_none_or(|p| p.connection_scope.eq_ignore_ascii_case("ALL"));
+    let rows = if is_unscoped_admin {
+        state
+            .services
+            .store
+            .backup_history_rows(None, None, None, q.size() + 1, q.offset())?
+    } else {
+        let visible_conn_ids: Vec<i64> = state
+            .services
+            .engine
+            .list_connections()?
+            .into_iter()
+            .filter(|c| ctx.has_permissions(&state.services.store, c.id, &[Perm::BackupRestore]))
+            .map(|c| c.id)
+            .collect();
+        state.services.store.backup_history_for_connections(
+            &visible_conn_ids,
+            q.size() + 1,
+            q.offset(),
+        )?
+    };
+    Ok(Json(q.response(rows.iter().map(history_view).collect())))
 }
 
 pub(super) async fn get_backup_history(
@@ -430,6 +483,43 @@ pub(super) async fn delete_history(
             .map_err(|_| ZqlError::internal(ApiMsg::DeleteBackupFileFailed.text()))?;
     }
     state.services.store.delete_backup_history(id, hid)?;
+    Ok(Json(
+        json!({"ok":true,"message":ApiMsg::BackupHistoryDeleted.text()}),
+    ))
+}
+
+pub(super) async fn delete_history_by_id(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(hid): Path<i64>,
+    Query(q): Query<DeleteFile>,
+) -> ApiResult<Json<Value>> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_authenticated()?;
+    let row = state.services.store.get_backup_history(hid)?;
+    ctx.require_permissions(&state.services.store, row.connection_id, &[Perm::BackupRestore])?;
+    if row.status.eq_ignore_ascii_case("RUNNING") {
+        return Err(ZqlError::conflict(
+            ErrorCode::BackupAlreadyRunning,
+            ApiMsg::BackupWaitUntilFinished.text(),
+        )
+        .into());
+    }
+    if state.services.store.get_backup_task(row.task_id).is_ok() {
+        ensure_idle(&state, row.task_id)?;
+    }
+    if q.delete_file {
+        if row.remote_path.is_some() {
+            return Err(
+                ZqlError::bad_request(ApiMsg::RemoteBackupFileManageViaStorage.text()).into(),
+            );
+        }
+        let handle = state.services.ops.backup.materialize(&row).await?;
+        tokio::fs::remove_file(&handle.path)
+            .await
+            .map_err(|_| ZqlError::internal(ApiMsg::DeleteBackupFileFailed.text()))?;
+    }
+    state.services.store.delete_backup_history_by_id(hid)?;
     Ok(Json(
         json!({"ok":true,"message":ApiMsg::BackupHistoryDeleted.text()}),
     ))
@@ -564,45 +654,30 @@ pub(super) fn storage_response(profile: &zql_store::StorageProfileRecord) -> Val
     value
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct StorageProfileTestRequest {
+    #[serde(default)]
+    profile_id: Option<i64>,
+    #[serde(flatten)]
+    base: StorageProfileRequest,
+}
+
 pub(super) async fn test_storage_draft(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Json(req): Json<StorageProfileRequest>,
+    Json(payload): Json<StorageProfileTestRequest>,
 ) -> ApiResult<Json<Value>> {
     resolve_auth_context(&state, &headers, true)?.require_admin()?;
-    let profile = zql_store::StorageProfileRecord {
-        id: 0,
-        name: req.name,
-        storage_type: req.storage_type,
-        host: req.host,
-        port: req.port,
-        base_path: req.base_path,
-        username: req.username,
-        has_password: req.password.is_some(),
-        smb_share: req.smb_share,
-        smb_domain: req.smb_domain,
-        nfs_export_path: req.nfs_export_path,
-        nfs_uid: req.nfs_uid,
-        nfs_gid: req.nfs_gid,
-        nfs_groups: req.nfs_groups,
-        ftp_tls_mode: req.ftp_tls_mode,
-        sftp_auth_mode: req.sftp_auth_mode,
-        has_private_key: req.private_key.is_some(),
-        has_private_key_passphrase: req.private_key_passphrase.is_some(),
-        server_fingerprint: req.server_fingerprint,
-        skip_server_verification: req.skip_server_verification,
-        enabled: true,
-        last_test_status: None,
-        last_test_message: None,
-        last_tested_at: None,
-        created_at: String::new(),
-        updated_at: String::new(),
+    let req = payload.base;
+    let secrets = if let Some(pid) = payload.profile_id {
+        let saved = state.services.store.get_storage_profile(pid)?;
+        let existing = state.services.store.get_storage_profile_secrets(pid)?;
+        zql_ops::resolve_storage_draft_test_secrets(Some((&saved, &existing)), &req)?
+    } else {
+        zql_ops::resolve_storage_draft_test_secrets(None, &req)?
     };
-    let secrets = zql_store::StorageProfileSecrets {
-        password: req.password,
-        private_key: req.private_key,
-        private_key_passphrase: req.private_key_passphrase,
-    };
+    let profile = zql_ops::build_storage_draft_record(payload.profile_id, &req, &secrets);
     let storage = BackupStorageRegistry::for_profile(profile, secrets)?;
     Ok(Json(
         json!({"ok":true,"message":storage.test_connection().await?}),

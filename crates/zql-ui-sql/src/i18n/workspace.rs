@@ -77,9 +77,9 @@ zql_core::define_messages! {
 
         // Tooltips & menus
         TooltipFormatSql => (
-            "格式化 SQL（选中时格式化选区，否则格式化光标所在语句）(⌘⇧F)",
-            "格式化 SQL（選取時格式化選區，否則格式化游標所在陳述式）(⌘⇧F)",
-            "Format SQL (selection or statement at cursor) (⌘⇧F)"
+            "格式化 SQL（选中时格式化选区，否则格式化光标所在语句）",
+            "格式化 SQL（選取時格式化選區，否則格式化游標所在陳述式）",
+            "Format SQL (selection or statement at cursor)"
         ),
         TooltipHistory => (
             "SQL 执行历史与统计",
@@ -109,9 +109,9 @@ zql_core::define_messages! {
             "Rollback Transaction (ROLLBACK)"
         ),
         TooltipRunSql => (
-            "执行选中或光标所在当前语句 (⌘↵)",
-            "執行選取或游標所在目前陳述式 (⌘↵)",
-            "Run selected or current statement (⌘↵)"
+            "执行选中或光标所在当前语句",
+            "執行選取或游標所在目前陳述式",
+            "Run selected or current statement"
         ),
         TooltipRunMenu => (
             "更多执行方式与语句分隔符",

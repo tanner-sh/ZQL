@@ -8,6 +8,8 @@ mod i18n;
 mod infra_fixes;
 #[path = "server_integration/security_web.rs"]
 mod security_web;
+#[path = "server_integration/workbench_prep.rs"]
+mod workbench_prep;
 
 use common::{
     await_restore, ephemeral_loopback, init_tls, login_session, mcp_call, mcp_initialize,

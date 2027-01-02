@@ -644,6 +644,10 @@ impl MigrationConflictMode {
         }
     }
 
+    pub fn as_str(&self) -> &'static str {
+        self.code()
+    }
+
     pub const fn label_for(&self, locale: Locale) -> &'static str {
         match self {
             Self::Fail => CoreMsg::MigrationConflictFail.get(locale),
@@ -656,6 +660,86 @@ impl MigrationConflictMode {
     pub fn label(&self) -> &'static str {
         self.label_for(current_locale())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerMode {
+    Desktop,
+    Web,
+}
+
+impl ServerMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Web => "web",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AuthMode {
+    Disabled,
+    Local,
+}
+
+impl AuthMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "DISABLED",
+            Self::Local => "LOCAL",
+        }
+    }
+}
+
+/// Canonical database-agnostic type family for heterogeneous migration across all 11 dialects.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CanonicalTypeKind {
+    Boolean,
+    TinyInt,
+    SmallInt,
+    Int,
+    BigInt,
+    Float,
+    Double,
+    Decimal,
+    Char,
+    Varchar,
+    Text,
+    Clob,
+    Binary,
+    Varbinary,
+    Blob,
+    Date,
+    Time,
+    DateTime,
+    TimestampTz,
+    Json,
+    Uuid,
+    Xml,
+    Unknown,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaObjectCapability {
+    pub kind: SchemaObjectKind,
+    pub operations: Vec<SchemaObjectOperation>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DialectCapabilities {
+    pub table_browse: bool,
+    pub table_edit: bool,
+    pub table_design: bool,
+    pub explain: bool,
+    pub native_backup_methods: Vec<String>,
+    pub native_restore_methods: Vec<String>,
+    pub schema_objects: Vec<SchemaObjectCapability>,
 }
 
 impl FromStr for MigrationConflictMode {

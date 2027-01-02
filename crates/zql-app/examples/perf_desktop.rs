@@ -1,23 +1,18 @@
 //! 真实窗口的工作台 CPU 基准。用法和测量边界见 docs/reviews/2026-12-22-workbench-performance.md。
 #![allow(clippy::result_large_err)]
 
+#[allow(dead_code)]
 #[path = "../src/i18n.rs"]
 mod i18n;
+#[allow(dead_code)]
 #[path = "../src/log_filter.rs"]
 mod log_filter;
+#[allow(dead_code)]
 #[path = "../src/menus.rs"]
 mod menus;
+#[allow(dead_code)]
 #[path = "../src/runtime.rs"]
 mod runtime;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-#[path = "../src/tray.rs"]
-mod tray;
-#[path = "../src/updates.rs"]
-mod updates;
-#[path = "../src/visual_script.rs"]
-mod visual_script;
-#[path = "../src/workbench.rs"]
-mod workbench;
 
 use gpui_kit::{
     App, AppContext as _, AsyncWindowContext, Bounds, Entity, Keystroke, Window, WindowBounds,
@@ -234,18 +229,40 @@ fn main() {
     let shutdown = rt.shutdown_handle();
     let prefs = PreferencesStore::new(rt.home.preferences_path());
     let services = rt.services.clone();
-    let url = rt.server_base_url.clone();
     let pool = rt.tokio_rt.clone();
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(zql_ui_workbench::ZqlAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            let initial_state = AppState::new(Some(prefs));
+            let client = std::sync::Arc::new(
+                zql_client_local::LocalWorkbenchClient::with_handle(
+                    services.clone(),
+                    pool.handle().clone(),
+                )
+                .with_preferences_store(prefs.clone()),
+            );
+            let platform = std::sync::Arc::new(
+                zql_client_local::DesktopPlatformBridge::new().with_preferences_store(prefs.clone()),
+            );
+            let (loaded_prefs, prefs_load_ok) = match prefs.load() {
+                Ok(p) => (Some(p), true),
+                Err(_) => (None, false),
+            };
+            let mut initial_state = AppState::new_with_prefs_status(
+                client,
+                platform,
+                loaded_prefs,
+                true,
+                prefs_load_ok,
+            );
             let initial_locale = initial_state.locale();
             zql_ui_shell::register_keybindings(cx);
             menus::register_menus(initial_locale, cx);
             zql_ui_shell::sync_gpui_theme(ThemeMode::Light, cx);
-            let state = cx.new(|_| initial_state);
+            let state = cx.new(|cx| {
+                initial_state.attach_preferences_autosave(cx);
+                initial_state
+            });
             let editor = watch::<SqlEditorView>(cx);
             let table = watch::<TableState<EditableTableDelegate>>(cx);
             let results = watch::<TableState<SqlResultTableDelegate>>(cx);
@@ -256,12 +273,9 @@ fn main() {
             };
             let opening = gpui_kit::open_window(options, cx, move |window, cx| {
                 let root = cx.new(|cx| {
-                    workbench::WorkbenchRootView::new(
+                    zql_ui_workbench::WorkbenchRootView::new(
                         state.clone(),
-                        services,
-                        pool,
-                        shutdown.clone(),
-                        url,
+                        std::sync::Arc::new(zql_ui_workbench::NoopHostHooks),
                         window,
                         cx,
                     )

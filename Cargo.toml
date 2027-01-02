@@ -8,16 +8,23 @@ members = [
     "crates/zql-ops",
     "crates/zql-server",
     "crates/zql-cli",
+    "crates/zql-client",
+    "crates/zql-client-local",
     "crates/zql-ui-shell",
     "crates/zql-ui-sql",
     "crates/zql-ui-table",
     "crates/zql-ui-mgmt",
+    "crates/zql-ui-workbench",
+    "crates/zql-web-app",
     "crates/zql-app",
 ]
-exclude = ["patches/tiberius"]
+exclude = [
+    "patches/tiberius",
+    "patches/gpui_platform_web",
+]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -32,13 +39,16 @@ zql-dialects = { path = "crates/zql-dialects" }
 zql-engine = { path = "crates/zql-engine" }
 zql-ops = { path = "crates/zql-ops" }
 zql-server = { path = "crates/zql-server" }
+zql-client = { path = "crates/zql-client" }
+zql-client-local = { path = "crates/zql-client-local" }
 zql-ui-shell = { path = "crates/zql-ui-shell" }
 zql-ui-sql = { path = "crates/zql-ui-sql" }
 zql-ui-table = { path = "crates/zql-ui-table" }
 zql-ui-mgmt = { path = "crates/zql-ui-mgmt" }
+zql-ui-workbench = { path = "crates/zql-ui-workbench" }
 
-# GPUI + UI Components (includes runtime_shaders + StatusColors/JSON support; SQL uses pure-Rust ZqlSqlHighlighter; x11+wayland on Linux)
-gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "tree-sitter", "x11"] }
+# GPUI + UI Components (默认收拢为跨端纯 Rust 特性；桌面端非 wasm 目标按需附加 tree-sitter 与 x11)
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 
 # Async runtime & networking
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs", "process", "signal"] }
@@ -91,21 +101,24 @@ tar = "0.4"
 quick-xml = "0.37"
 csv = "1"
 chrono = { version = "0.4", features = ["serde"] }
+web-time = "1.1"
 jiff = "1.1"
 sys-locale = "0.3.2"
 
 # CLI, utilities, errors, logging
 clap = { version = "4", features = ["derive"] }
 rustyline = "15"
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4", "serde", "js"] }
 base64 = "0.22"
 rand = "0.10"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
-# 统一 tiberius 的 rustls 加密后端至纯 Rust ring，消除 tokio-rustls 默认拉入的 aws-lc-sys
+# 统一 tiberius 的 rustls 加密后端至纯 Rust ring，消除 tokio-rustls 默认拉入的 aws-lc-sys；
+# 同时为 wasm32 平台应用本地 gpui_platform_web IME 增强补丁
 [patch.crates-io]
 tiberius = { path = "patches/tiberius" }
+gpui_platform_web = { path = "patches/gpui_platform_web" }
 
 # 开发与测试配置：为高频密码学（Argon2 / PBKDF2 21万次迭代 / SHA-256 / AES-GCM）与压缩热点依赖开启 O3，
 # 避免 `cargo test` 在 debug 未优化模式下浪费数十秒在密码学与压缩计算上，同时保持本仓 crate 编译速度不变。
@@ -187,6 +200,11 @@ panic = "abort"
 [profile.dist]
 inherits = "release"
 lto = "fat"
+
+# WebAssembly 发行配置：继承 release 分层优化并关闭符号剥离以保留 wasm-bindgen 自定义段（由 wasm-opt 执行最终裁剪）
+[profile.wasm-release]
+inherits = "release"
+strip = false
 
 [profile.release.package.zql-core]
 opt-level = 3

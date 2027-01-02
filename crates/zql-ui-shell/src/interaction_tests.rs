@@ -29,8 +29,9 @@ use std::{
     collections::HashMap,
     rc::Rc,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use zql_client::time::Instant;
 use zql_core::{
     ConnectionProfile, DbType, DriverMode, Environment, SchemaObjectKind, SshTunnelSummary,
 };
@@ -186,7 +187,7 @@ fn merge_page_is_linear_deduplicates_case_insensitively_and_marks_objects_loaded
 
 #[test]
 fn namespace_list_state_never_fabricates_empty_schema_catalog() {
-    let mut state = AppState::new(None);
+    let mut state = AppState::new_noop();
     let mut pg = make_profile(1, "pg-dev", Environment::Dev);
     pg.default_schema = None;
     state.apply_set_connections(vec![pg]);
@@ -236,7 +237,7 @@ fn namespace_list_state_never_fabricates_empty_schema_catalog() {
 
 #[test]
 fn shared_schema_catalogs_store_per_schema_arcs_and_invalidate_precisely() {
-    let mut state = AppState::new(None);
+    let mut state = AppState::new_noop();
     state.apply_set_connections(vec![
         make_profile(1, "pg-1", Environment::Dev),
         make_profile(2, "pg-2", Environment::Test),
@@ -803,7 +804,7 @@ fn header_dock_action_menu_renders_dropdown_and_emits_clicked_item_id(cx: &mut T
     let received = Rc::new(RefCell::new(Vec::<String>::new()));
     let mut state_slot = None;
     let window = cx.open_window(size(px(1400.), px(400.)), |window, cx| {
-        let state = cx.new(|_| AppState::new(None));
+        let state = cx.new(|_| AppState::new_noop());
         let rec = received.clone();
         window
             .subscribe(&state, cx, move |_, ev: &WorkbenchEvent, _, _| {
@@ -889,7 +890,7 @@ fn object_search_prioritizes_active_sql_tab_caches_top80_and_guards_backdrop(
     let mut modal_slot = None;
     let window = cx.open_window(size(px(960.), px(640.)), |window, cx| {
         let state = cx.new(|_| {
-            let mut s = AppState::new(None);
+            let mut s = AppState::new_noop();
             s.apply_set_connections(vec![
                 make_profile(1, "sidebar-conn", Environment::Dev),
                 make_profile(2, "sql-tab-conn", Environment::Test),
@@ -1058,7 +1059,7 @@ fn resource_explorer_renders_3000_tables_unthrottled_and_debounces_large_filter(
     let mut explorer_slot = None;
     let window = cx.open_window(size(px(320.), px(640.)), |window, cx| {
         let state = cx.new(|_| {
-            let mut s = AppState::new(None);
+            let mut s = AppState::new_noop();
             s.apply_set_connections(vec![make_profile(1, "big-pg", Environment::Dev)]);
             s.active_connection_id = Some(1);
             s.explorer_schema = Some("public".into());
@@ -1127,7 +1128,7 @@ fn resource_explorer_filters_immediately_without_debounce_at_or_below_2000_objec
     let mut explorer_slot = None;
     let window = cx.open_window(size(px(320.), px(640.)), |window, cx| {
         let state = cx.new(|_| {
-            let mut s = AppState::new(None);
+            let mut s = AppState::new_noop();
             s.apply_set_connections(vec![make_profile(1, "small-pg", Environment::Dev)]);
             s.active_connection_id = Some(1);
             s.explorer_schema = Some("public".into());
@@ -1168,7 +1169,7 @@ fn resource_explorer_filters_immediately_without_debounce_at_or_below_2000_objec
 
 #[test]
 fn explorer_show_comments_defaults_false_and_apply_schema_object_remarks_marks_loaded() {
-    let mut state = AppState::new(None);
+    let mut state = AppState::new_noop();
     assert!(
         !state.explorer_show_comments,
         "侧栏对象注释默认应关闭以保障首屏快路径"
@@ -1247,7 +1248,7 @@ fn explorer_show_comments_defaults_false_and_apply_schema_object_remarks_marks_l
 #[gpui_kit::test]
 fn set_explorer_show_comments_emits_event_only_on_change(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
-    let state = cx.new(|_| AppState::new(None));
+    let state = cx.new(|_| AppState::new_noop());
     let emitted = std::rc::Rc::new(std::cell::RefCell::new(Vec::<bool>::new()));
     let emitted_cb = emitted.clone();
     let _sub = cx.update(|cx| {
@@ -1274,7 +1275,7 @@ fn set_explorer_show_comments_emits_event_only_on_change(cx: &mut TestAppContext
 #[gpui_kit::test]
 fn header_dock_updates_are_isolated_from_app_state_notifications(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
-    let state = cx.new(|_| AppState::new(None));
+    let state = cx.new(|_| AppState::new_noop());
     let dock_model = cx.update(|cx| state.update(cx, |s, cx| s.ensure_header_dock_entity(cx)));
 
     let app_notifies = std::rc::Rc::new(std::cell::Cell::new(0usize));
@@ -1358,7 +1359,7 @@ fn transient_explorer_width_drag_skips_disk_writes_and_subpixel_noise(cx: &mut T
     cx.update(gpui_kit::init);
     let dir = std::env::temp_dir().join(format!("zql-drag-width-{}", uuid::Uuid::new_v4()));
     let store = zql_store::PreferencesStore::new(dir.join("preferences.json"));
-    let state = cx.new(|_| AppState::new(Some(store.clone())));
+    let state = cx.new(|_| AppState::new_with_desktop_prefs_store(store.clone()));
 
     let notifies = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let notifies_cb = notifies.clone();
@@ -1406,7 +1407,7 @@ fn transient_explorer_width_drag_skips_disk_writes_and_subpixel_noise(cx: &mut T
 fn tab_strip_watch_fingerprint_ignores_initial_sql_and_detects_meta_changes() {
     use crate::tab_strip::TabStripWatchFingerprint;
 
-    let mut state = AppState::new(None);
+    let mut state = AppState::new_noop();
     let tid = DocumentTabId::Sql("sql-fp-1".into());
     state.tabs.push(DocumentTab {
         id: tid.clone(),
@@ -1567,7 +1568,7 @@ fn typed_confirmation_modal_clears_back_to_back_prod_prompt_and_tracks_enter_fee
     let mut state_slot = None;
     let mut modal_slot = None;
     let window = cx.open_window(size(px(900.), px(640.)), |window, cx| {
-        let state = cx.new(|_| AppState::new(None));
+        let state = cx.new(|_| AppState::new_noop());
         let modal = cx.new(|cx| TypedConfirmationModal::new(state.clone(), window, cx));
         state_slot = Some(state);
         modal_slot = Some(modal.clone());
@@ -1577,7 +1578,7 @@ fn typed_confirmation_modal_clears_back_to_back_prod_prompt_and_tracks_enter_fee
     let modal = modal_slot.unwrap();
 
     // Open Prod confirmation #1
-    let (tx1, mut rx1) = tokio::sync::oneshot::channel();
+    let (tx1, mut rx1) = crate::confirmation_oneshot::channel();
     dispatch_and_render(window, cx, |window, cx| {
         window.activate_window();
         state.update(cx, |s, cx| {
@@ -1601,7 +1602,7 @@ fn typed_confirmation_modal_clears_back_to_back_prod_prompt_and_tracks_enter_fee
         assert!(modal.read(cx).submit_attempted_for_test());
         assert!(state.read(cx).pending_confirmation.is_some());
     });
-    assert!(rx1.try_recv().is_err());
+    assert!(rx1.try_recv().unwrap().is_none());
 
     // 2. Typing mismatched text + Enter still rejects
     let confirm_input = cx.update(|cx| modal.read(cx).confirm_input_for_test());
@@ -1616,7 +1617,7 @@ fn typed_confirmation_modal_clears_back_to_back_prod_prompt_and_tracks_enter_fee
 
     // 3. Typing exact name confirms #1 AND opening identical Prod prompt #2 immediately
     // (without any intermediate empty frame) must clear input and validation state!
-    let (tx2, _rx2) = tokio::sync::oneshot::channel();
+    let (tx2, _rx2) = crate::confirmation_oneshot::channel();
     dispatch_and_render(window, cx, |window, cx| {
         confirm_input.update(cx, |inp, cx| inp.set_value("prod-pg", window, cx));
         modal.update(cx, |m, cx| m.trigger_confirm_for_test(window, cx));
@@ -1633,7 +1634,11 @@ fn typed_confirmation_modal_clears_back_to_back_prod_prompt_and_tracks_enter_fee
         });
     });
 
-    let res1 = rx1.try_recv().expect("prompt #1 must resolve").unwrap();
+    let res1 = rx1
+        .try_recv()
+        .expect("prompt #1 must resolve")
+        .flatten()
+        .unwrap();
     assert_eq!(res1.typed_text, "prod-pg");
     cx.update(|cx| {
         assert_eq!(
@@ -1655,7 +1660,7 @@ fn command_palette_arrow_keys_follow_grouped_visual_order(cx: &mut TestAppContex
     let mut palette_slot = None;
     let window = cx.open_window(size(px(900.), px(640.)), |window, cx| {
         let state = cx.new(|_| {
-            let mut s = AppState::new(None);
+            let mut s = AppState::new_noop();
             s.apply_set_connections(vec![make_profile(1, "dev-pg", Environment::Dev)]);
             // Boost a Navigation command so raw `filter_commands` interleaves Navigation and SQL
             s.recent_commands = vec!["view.toggle_theme".into()];
@@ -1714,7 +1719,7 @@ fn diagnostics_pool_section_navigation_clears_header_dock_and_emits_open_managem
     use zql_core::ManagementSection;
 
     cx.update(gpui_kit::init);
-    let state = cx.new(|_| AppState::new(None));
+    let state = cx.new(|_| AppState::new_noop());
     let _dock_model = cx.update(|cx| state.update(cx, |s, cx| s.ensure_header_dock_entity(cx)));
 
     let opened_sections = std::rc::Rc::new(std::cell::RefCell::new(Vec::<ManagementSection>::new()));
@@ -1797,4 +1802,178 @@ fn diagnostics_pool_section_navigation_clears_header_dock_and_emits_open_managem
             ManagementSection::Pool,
         ]
     );
+}
+
+#[gpui_kit::test]
+fn preferences_autosave_debounces_async_client_saves_without_os_threads(cx: &mut TestAppContext) {
+    use std::sync::Mutex;
+    use zql_client::{
+        AdminApi, AuthApi, ClientFuture, ConnectionsApi, EventStreamApi, MetadataApi, OpsApi,
+        PreferencesApi, SqlApi, SystemApi, TableDataApi, WorkbenchClient, box_client_future,
+    };
+    use zql_core::{UserPreferences, ZqlResult};
+
+    struct RecordingPrefsClient {
+        noop: crate::NoopWorkbenchClient,
+        saved: Arc<Mutex<Vec<UserPreferences>>>,
+    }
+
+    impl WorkbenchClient for RecordingPrefsClient {
+        fn auth(&self) -> &dyn AuthApi {
+            &self.noop
+        }
+        fn system(&self) -> &dyn SystemApi {
+            &self.noop
+        }
+        fn connections(&self) -> &dyn ConnectionsApi {
+            &self.noop
+        }
+        fn metadata(&self) -> &dyn MetadataApi {
+            &self.noop
+        }
+        fn sql(&self) -> &dyn SqlApi {
+            &self.noop
+        }
+        fn table_data(&self) -> &dyn TableDataApi {
+            &self.noop
+        }
+        fn ops(&self) -> &dyn OpsApi {
+            &self.noop
+        }
+        fn admin(&self) -> &dyn AdminApi {
+            &self.noop
+        }
+        fn preferences(&self) -> &dyn PreferencesApi {
+            self
+        }
+        fn events(&self) -> &dyn EventStreamApi {
+            &self.noop
+        }
+    }
+
+    impl PreferencesApi for RecordingPrefsClient {
+        fn load(&self) -> ClientFuture<'_, ZqlResult<UserPreferences>> {
+            box_client_future(async { Ok(UserPreferences::default()) })
+        }
+
+        fn save(&self, prefs: UserPreferences) -> ClientFuture<'_, ZqlResult<UserPreferences>> {
+            let saved = self.saved.clone();
+            box_client_future(async move {
+                saved.lock().expect("lock saved prefs").push(prefs.clone());
+                Ok(prefs)
+            })
+        }
+    }
+
+    cx.update(gpui_kit::init);
+    let saved = Arc::new(Mutex::new(Vec::<UserPreferences>::new()));
+    let client: Arc<dyn WorkbenchClient> = Arc::new(RecordingPrefsClient {
+        noop: crate::NoopWorkbenchClient,
+        saved: saved.clone(),
+    });
+    let platform = Arc::new(crate::NoopPlatformBridge::web(zql_core::AuthMode::Disabled));
+    let state = cx.update(|cx| AppState::new_entity(client, platform, None, cx));
+
+    // Rapidly toggle theme and sidebar width multiple times within the 250ms debounce window
+    for step in 0..8 {
+        cx.update(|cx| {
+            state.update(cx, |s, cx| {
+                s.explorer_width = 260.0 + step as f32 * 10.0;
+                s.theme_mode = if step % 2 == 0 {
+                    crate::ThemeMode::Dark
+                } else {
+                    crate::ThemeMode::Light
+                };
+                s.persist_preferences();
+                cx.notify();
+            });
+        });
+        cx.background_executor
+            .advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+
+    // Before 250ms of quiet time, nothing should have been dispatched to the client yet
+    assert_eq!(saved.lock().unwrap().len(), 0);
+
+    // After 250ms of quiet time, exactly ONE coalesced async save lands with the final state
+    cx.background_executor
+        .advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+
+    let writes = saved.lock().unwrap();
+    assert_eq!(
+        writes.len(),
+        1,
+        "rapid preference mutations must coalesce into a single async client save"
+    );
+    assert_eq!(writes[0].explorer_width, 330.0);
+    assert_eq!(writes[0].theme, "light");
+    cx.update(|cx| {
+        assert_eq!(state.read(cx).prefs_write_count(), 1);
+    });
+}
+
+#[gpui_kit::test]
+fn register_keybindings_for_platform_binds_web_safe_alternates_alongside_desktop_defaults(
+    cx: &mut TestAppContext,
+) {
+    use crate::shortcuts::{CloseActiveTab, OpenManagementCenter, ToggleTheme};
+
+    cx.update(gpui_kit::init);
+    cx.update(|cx| {
+        crate::register_keybindings_for_platform(&std::collections::BTreeMap::new(), true, cx);
+    });
+
+    let hits = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let hits_settings = hits.clone();
+    let hits_close = hits.clone();
+    let hits_theme = hits.clone();
+
+    struct ShortcutSink {
+        focus_handle: gpui_kit::FocusHandle,
+        on_settings: Rc<RefCell<Vec<&'static str>>>,
+        on_close: Rc<RefCell<Vec<&'static str>>>,
+        on_theme: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for ShortcutSink {
+        fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let s = self.on_settings.clone();
+            let c = self.on_close.clone();
+            let t = self.on_theme.clone();
+            div()
+                .track_focus(&self.focus_handle)
+                .size_full()
+                .on_action(move |_: &OpenManagementCenter, _, _| s.borrow_mut().push("settings"))
+                .on_action(move |_: &CloseActiveTab, _, _| c.borrow_mut().push("close"))
+                .on_action(move |_: &ToggleTheme, _, _| t.borrow_mut().push("theme"))
+        }
+    }
+
+    let mut focus_slot = None;
+    let window = cx.open_window(size(px(800.), px(600.)), |window, cx| {
+        let fh = cx.focus_handle();
+        focus_slot = Some(fh.clone());
+        let view = cx.new(|_| ShortcutSink {
+            focus_handle: fh,
+            on_settings: hits_settings,
+            on_close: hits_close,
+            on_theme: hits_theme,
+        });
+        Root::new(view, window, cx)
+    });
+    let fh = focus_slot.unwrap();
+    dispatch_and_render(window, cx, |window, cx| {
+        window.activate_window();
+        fh.focus(window, cx);
+    });
+
+    for key in ["alt-,", "alt-w", "alt-shift-t"] {
+        dispatch_and_render(window, cx, |window, cx| {
+            window.press(key, cx);
+        });
+    }
+
+    assert_eq!(*hits.borrow(), vec!["settings", "close", "theme"]);
 }

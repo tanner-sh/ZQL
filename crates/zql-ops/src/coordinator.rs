@@ -1,7 +1,6 @@
 use crate::i18n::coordinator as i18n;
 use crate::i18n::coordinator::CoordMsg;
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -17,64 +16,9 @@ pub const DEFAULT_MIGRATION_WORKERS: usize = 4;
 pub const MAX_MIGRATION_WORKERS: usize = 8;
 const PROGRESS_BROADCAST_INTERVAL: Duration = Duration::from_millis(150);
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum OperationKind {
-    Backup,
-    Restore,
-    SqlFile,
-    CommandWindow,
-    ScheduledQuery,
-    DataTransfer,
-    Migration,
-    DriverInstall,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ActiveOperationItem {
-    pub id: String,
-    pub kind: OperationKind,
-    pub connection_id: Option<i64>,
-    pub title: String,
-    pub status: String,
-    pub phase: Option<String>,
-    pub progress_current: u64,
-    pub progress_total: u64,
-    pub started_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct ActiveOperationsSnapshot {
-    pub total: usize,
-    pub backups: usize,
-    pub restores: usize,
-    pub sql_files: usize,
-    pub scheduled_queries: usize,
-    pub migrations: usize,
-    pub items: Vec<ActiveOperationItem>,
-}
-
-/// Real-time backend events pushed to GPUI desktop UI and SSE clients.
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(tag = "type", content = "payload", rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum BackendEvent {
-    OperationsChanged(ActiveOperationsSnapshot),
-    CommandLogAppended {
-        job_id: i64,
-        statement_index: i64,
-        status: String,
-        message: Option<String>,
-    },
-    MigrationProgress {
-        job_id: i64,
-        phase: String,
-        completed_items: i64,
-        total_items: i64,
-        migrated_rows: i64,
-    },
-}
+pub use zql_core::dto::ops::{
+    ActiveOperationItem, ActiveOperationsSnapshot, BackendEvent, OperationKind,
+};
 
 struct TrackedOp {
     item: ActiveOperationItem,
@@ -241,6 +185,15 @@ impl BackgroundTaskCoordinator {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains_key(id)
+    }
+
+    /// Return metadata for a currently active operation by ID, if present.
+    pub fn get_active_operation(&self, id: &str) -> Option<ActiveOperationItem> {
+        self.active
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(id)
+            .map(|op| op.item.clone())
     }
 
     /// Register a new running operation, acquiring the matching global concurrency semaphore permit
@@ -525,30 +478,6 @@ fn build_snapshot(
         .collect();
     items.sort_by(|a, b| a.started_at.cmp(&b.started_at));
     ActiveOperationsSnapshot::from_items(items)
-}
-
-impl ActiveOperationsSnapshot {
-    pub fn from_items(items: Vec<ActiveOperationItem>) -> Self {
-        let mut snap = ActiveOperationsSnapshot {
-            total: items.len(),
-            ..Default::default()
-        };
-        for it in &items {
-            match it.kind {
-                OperationKind::Backup => snap.backups += 1,
-                OperationKind::Restore => snap.restores += 1,
-                OperationKind::SqlFile
-                | OperationKind::CommandWindow
-                | OperationKind::DataTransfer => snap.sql_files += 1,
-                OperationKind::ScheduledQuery => snap.scheduled_queries += 1,
-                OperationKind::Migration => snap.migrations += 1,
-                // 驱动安装只计入总数和任务列表，保留现有快照字段。
-                OperationKind::DriverInstall => {}
-            }
-        }
-        snap.items = items;
-        snap
-    }
 }
 
 fn is_heavy_connection_op(kind: OperationKind) -> bool {

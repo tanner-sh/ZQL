@@ -60,45 +60,17 @@ pub use sql::{
 };
 pub use ssh::{SshTunnelGuard, SshTunnelManager};
 
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Instant;
+pub use zql_core::dto::engine::{
+    CapabilityReport, ConnectionTestResponse, TestConnectionRequest,
+};
 use zql_core::{
     ConnectionProfile, ConnectionRequest, DbType, DriverComponentState, DriverMode,
-    DriverRuntimeOverview, SshTunnelConfig, ZqlResult,
+    DriverRuntimeOverview, ZqlResult,
 };
-use zql_dialects::{DialectCapabilities, DialectRegistry};
+use zql_dialects::DialectRegistry;
 use zql_store::{ConnectionSecrets, NewAuditEvent, RemotePoolSettings, Store};
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct TestConnectionRequest {
-    pub db_type: DbType,
-    pub jdbc_url: String,
-    pub username: String,
-    pub password: Option<String>,
-    #[serde(default)]
-    pub driver_mode: DriverMode,
-    pub ssh: Option<SshTunnelConfig>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectionTestResponse {
-    pub ok: bool,
-    pub elapsed_ms: u64,
-    pub server_info: Option<DatabaseServerInfo>,
-    pub message: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct CapabilityReport {
-    pub connection_id: i64,
-    pub db_type: DbType,
-    pub capabilities: DialectCapabilities,
-    pub server_info: Option<DatabaseServerInfo>,
-}
 
 /// Unified `Arc`-friendly engine facade consumed by UI crates, `zql-ops`, and `zql-server`.
 pub struct EngineHub {
@@ -340,6 +312,14 @@ impl EngineHub {
         progress: &tokio::sync::watch::Sender<String>,
     ) -> ZqlResult<Vec<DriverComponentState>> {
         drivers::prepare_components(db_type, &self.store.home().drivers_dir(), Some(progress)).await
+    }
+
+    /// 显式安装或复用托管 Java 17 运行时（复用引擎全局安装锁）。
+    pub async fn install_managed_jre(
+        &self,
+        progress: &tokio::sync::watch::Sender<String>,
+    ) -> ZqlResult<DriverComponentState> {
+        drivers::install_managed_jre_locked(&self.store.home().drivers_dir(), Some(progress)).await
     }
 
     /// Import a local JRE/JDK archive (`.tar.gz` / `.tgz` / `.zip`) into ZQL's managed JRE directory.

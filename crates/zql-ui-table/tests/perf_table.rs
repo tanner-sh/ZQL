@@ -1,9 +1,10 @@
 //! 仅测内存中的表格模型，不含数据库请求、GPUI 布局和绘制。
 //! cargo test --locked --release -p zql-ui-table --test perf_table -- --ignored --nocapture --test-threads=1
 
-use std::{hint::black_box, time::Instant};
+use std::hint::black_box;
 use zql_core::{CellRows, CellValue, ColumnInfo};
 use zql_ui_table::StagedEditStore;
+use zql_ui_table::zql_client::time::Instant;
 
 fn measure<S, T>(label: &str, prepare: impl Fn() -> S, run: impl Fn(&mut S) -> T) {
     // 每轮从相同状态开始。准备样本、释放结果和销毁模型不计时。

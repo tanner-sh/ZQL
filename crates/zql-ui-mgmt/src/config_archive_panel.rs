@@ -4,13 +4,12 @@
 
 use crate::i18n::settings::{
     SettingsMsg, format_archive_exported, format_archive_import_summary_text,
-    format_archive_invalid_format, format_archive_read_failed, format_archive_selected_count,
-    format_archive_write_failed,
+    format_archive_invalid_format, format_archive_selected_count,
 };
-use crate::runtime::{request_confirmation, run_on_tokio_result, update_weak};
+use crate::runtime::{read_picked_file_bytes, request_confirmation, update_weak};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathPromptOptions, Render, Styled as _, Subscription, Window,
+    Render, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         Disableable as _, IndexPath, Sizable as _,
@@ -28,19 +27,20 @@ use gpui_kit::{
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use zql_client::{FilePickOptions, PickedFile, SaveOutcome, WorkbenchClient};
 use zql_core::i18n::Locale;
-use zql_core::{StatusKind, WorkspaceStatus};
-use zql_ops::{
-    AppServices, ConfigArchiveConflictStrategy, ConfigArchiveExportOptions,
-    ConfigArchiveImportOptions,
+use zql_core::{
+    ConfigArchiveConflictStrategy, ConfigArchiveExportOptions, ConfigArchiveImportOptions,
+    ConfigArchiveImportSummary, EncryptedConfigArchive, StatusKind, WorkspaceStatus,
 };
-use zql_store::{ConfigArchiveImportSummary, EncryptedConfigArchive};
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, NotificationKind, SPACE_LG, SPACE_SM, SPACE_XL, SelectTone,
     ThemeTokens, ToneSelectItem, WorkbenchEvent, action_bar, centered_content, form_row,
     inline_feedback_banner, labeled_field, labeled_field_with_action, section_group, setting_row,
     settings_card, settings_list, styled_form_select,
 };
+
+const MAX_CONFIG_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// 校验归档加密口令长度（按 Unicode 字符数计，与后端 `zql_store::crypto` 规则一致，至少 12 个字符）。
 pub fn is_archive_passphrase_valid(pass: &str) -> bool {
@@ -77,11 +77,12 @@ pub fn format_archive_import_summary_for(
 
 /// 系统设置「配置与归档」视图（`SettingsSection::ConfigArchive`）。
 pub struct ConfigArchivePanelView {
-    services: Arc<AppServices>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     selected_ids: HashSet<i64>,
     passphrase_input: Entity<InputState>,
     path_input: Entity<InputState>,
+    picked_import_file: Option<PickedFile>,
     include_mcp: bool,
     conflict_strategy: ConfigArchiveConflictStrategy,
     conflict_strategy_select:
@@ -93,17 +94,22 @@ pub struct ConfigArchivePanelView {
 
 impl ConfigArchivePanelView {
     pub fn new(
-        services: Arc<AppServices>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let (initial_locale, default_archive_path) = {
             let st = app_state.read(cx);
-            (
-                st.locale(),
-                st.default_export_dir().join("zql-connections.zql.json"),
-            )
+            let default_path = if st.capabilities().local_filesystem {
+                st.default_export_dir()
+                    .join("zql-connections.zql.json")
+                    .display()
+                    .to_string()
+            } else {
+                String::new()
+            };
+            (st.locale(), default_path)
         };
         let conflict_strategy_select = cx.new(|cx| {
             SelectState::new(
@@ -161,7 +167,7 @@ impl ConfigArchivePanelView {
             },
         );
         Self {
-            services,
+            client,
             app_state,
             selected_ids: HashSet::new(),
             passphrase_input: cx.new(|cx| {
@@ -172,8 +178,9 @@ impl ConfigArchivePanelView {
             path_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(SettingsMsg::ArchivePathPlaceholder.get(initial_locale))
-                    .default_value(default_archive_path.display().to_string())
+                    .default_value(default_archive_path)
             }),
+            picked_import_file: None,
             include_mcp: false,
             conflict_strategy: ConfigArchiveConflictStrategy::Skip,
             conflict_strategy_select,
@@ -183,32 +190,46 @@ impl ConfigArchivePanelView {
         }
     }
 
-    fn refresh_connections_in_state(&self, cx: &mut Context<Self>) {
-        if let Ok(list) = self.services.engine.list_connections() {
-            self.app_state
-                .update(cx, |s, cx| s.set_connections(list, cx));
-        }
+    fn refresh_connections_in_state(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let app_state = self.app_state.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            if let Ok(list) = client.connections().list().await {
+                app_state.update(cx, |s, cx| s.set_connections(list, cx));
+            }
+        })
+        .detach();
     }
 
     fn browse_import_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let locale = self.app_state.read(cx).locale();
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(SettingsMsg::ArchiveBrowsePrompt.get(locale).into()),
-        });
+        let (locale, platform) = {
+            let st = self.app_state.read(cx);
+            (st.locale(), st.platform().clone())
+        };
+        let opts = FilePickOptions::new(SettingsMsg::ArchiveBrowsePrompt.get(locale))
+            .with_extensions(["json"]);
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(first) = paths.into_iter().next()
-            {
-                let p = first.display().to_string();
-                update_weak(&weak, cx, |this, window, cx| {
-                    this.path_input
-                        .update(cx, |i, cx| i.set_value(p, window, cx));
-                    cx.notify();
-                });
+            match platform.pick_file(opts).await {
+                Ok(Some(picked)) => {
+                    let display = match &picked {
+                        PickedFile::LocalPath(p) => p.display().to_string(),
+                        PickedFile::Bytes { file_name, .. } => file_name.clone(),
+                    };
+                    update_weak(&weak, cx, |this, window, cx| {
+                        this.picked_import_file = Some(picked);
+                        this.path_input
+                            .update(cx, |i, cx| i.set_value(display, window, cx));
+                        cx.notify();
+                    });
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    update_weak(&weak, cx, |this, _, cx| {
+                        this.status_msg = Some((false, err.message));
+                        cx.notify();
+                    });
+                }
             }
         })
         .detach();
@@ -229,27 +250,16 @@ impl ConfigArchivePanelView {
             return;
         }
         let cur_path = self.path_input.read(cx).value().trim().to_string();
-        let (default_dir, suggested_name) = if !cur_path.is_empty() {
-            let pb = PathBuf::from(&cur_path);
-            let dir = pb
-                .parent()
-                .filter(|p| p.is_dir())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| self.app_state.read(cx).default_export_dir());
-            let name = pb
+        let suggested_name = if !cur_path.is_empty() {
+            PathBuf::from(&cur_path)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("zql-connections.zql.json")
-                .to_string();
-            (dir, name)
+                .to_string()
         } else {
-            (
-                self.app_state.read(cx).default_export_dir(),
-                "zql-connections.zql.json".to_string(),
-            )
+            "zql-connections.zql.json".to_string()
         };
-        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested_name));
         let ids: Option<Vec<i64>> = if self.selected_ids.is_empty() {
             None
         } else {
@@ -257,62 +267,61 @@ impl ConfigArchivePanelView {
         };
         let include_mcp = self.include_mcp;
 
-        let services = self.services.clone();
+        self.busy = true;
+        self.status_msg = None;
+        cx.notify();
+
+        let client = self.client.clone();
+        let platform = self.app_state.read(cx).platform().clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let Ok(Ok(Some(chosen_path))) = rx.await else {
-                return;
-            };
-            let path = chosen_path.display().to_string();
-            update_weak(&weak, cx, |this, window, cx| {
-                this.path_input
-                    .update(cx, |i, cx| i.set_value(path.clone(), window, cx));
-                this.app_state
-                    .update(cx, |s, cx| s.remember_export_dir(&chosen_path, cx));
-                this.busy = true;
-                this.status_msg = None;
-                cx.notify();
-            });
-            let res = run_on_tokio_result(async move {
+            let res = async move {
                 let opts = ConfigArchiveExportOptions {
                     connection_ids: ids,
                     include_mcp,
-                    actor: Some("desktop".into()),
+                    actor: None,
                 };
-                let archive = services.export_config_archive_with_options(&pass, &opts)?;
+                let archive = client.admin().export_config_archive(pass, opts).await?;
                 let json = serde_json::to_vec_pretty(&archive)
                     .map_err(|e| zql_core::ZqlError::internal(e.to_string()))?;
-                if let Some(parent) = chosen_path.parent() {
-                    tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                        zql_core::ZqlError::internal(format_archive_write_failed(
-                            &e.to_string(),
-                            locale,
-                        ))
-                    })?;
-                }
-                tokio::fs::write(&chosen_path, json).await.map_err(|e| {
-                    zql_core::ZqlError::internal(format_archive_write_failed(
-                        &e.to_string(),
-                        locale,
-                    ))
-                })?;
-                Ok::<_, zql_core::ZqlError>((path, include_mcp))
-            })
+                let outcome = platform
+                    .save_bytes(&suggested_name, "application/json", json)
+                    .await?;
+                Ok::<_, zql_core::ZqlError>((outcome, include_mcp))
+            }
             .await;
 
-            update_weak(&weak, cx, |this, _, cx| {
+            update_weak(&weak, cx, |this, window, cx| {
                 let cur_locale = this.app_state.read(cx).locale();
                 this.busy = false;
                 match res {
-                    Ok((p, with_mcp)) => {
+                    Ok((SaveOutcome::Cancelled, _)) => {}
+                    Ok((SaveOutcome::SavedToPath(chosen_path), with_mcp)) => {
+                        let p = chosen_path.display().to_string();
+                        this.path_input
+                            .update(cx, |i, cx| i.set_value(p.clone(), window, cx));
                         let msg = format_archive_exported(&p, with_mcp, cur_locale);
+                        this.status_msg = Some((true, msg.clone()));
+                        this.app_state.update(cx, |s, cx| {
+                            s.remember_export_dir(&chosen_path, cx);
+                            s.push_notification(
+                                NotificationKind::Success,
+                                SettingsMsg::ArchiveExportNotifTitle.get(cur_locale),
+                                msg,
+                                Some(p),
+                                cx,
+                            );
+                        });
+                    }
+                    Ok((SaveOutcome::TriggeredBrowserDownload { file_name }, with_mcp)) => {
+                        let msg = format_archive_exported(&file_name, with_mcp, cur_locale);
                         this.status_msg = Some((true, msg.clone()));
                         this.app_state.update(cx, |s, cx| {
                             s.push_notification(
                                 NotificationKind::Success,
                                 SettingsMsg::ArchiveExportNotifTitle.get(cur_locale),
                                 msg,
-                                Some(p),
+                                None,
                                 cx,
                             );
                         });
@@ -331,24 +340,41 @@ impl ConfigArchivePanelView {
         if self.busy {
             return;
         }
-        let locale = self.app_state.read(cx).locale();
+        let (locale, local_fs, platform) = {
+            let st = self.app_state.read(cx);
+            (
+                st.locale(),
+                st.capabilities().local_filesystem,
+                st.platform().clone(),
+            )
+        };
         let pass = self.passphrase_input.read(cx).value().to_string();
         let path = self.path_input.read(cx).value().trim().to_string();
-        if !is_archive_passphrase_valid(&pass) || path.is_empty() {
+        let picked = match self.picked_import_file.clone() {
+            Some(PickedFile::Bytes { file_name, bytes }) if file_name == path => {
+                Some(PickedFile::Bytes { file_name, bytes })
+            }
+            Some(PickedFile::LocalPath(p)) if p.display().to_string() == path => {
+                Some(PickedFile::LocalPath(p))
+            }
+            _ if local_fs && !path.is_empty() => Some(PickedFile::LocalPath(PathBuf::from(&path))),
+            _ => None,
+        };
+        let Some(picked_source) = picked.filter(|_| is_archive_passphrase_valid(&pass)) else {
             self.status_msg = Some((
                 false,
                 SettingsMsg::ArchiveImportInvalidInput.get(locale).into(),
             ));
             cx.notify();
             return;
-        }
+        };
         let conflict_strategy = self.conflict_strategy;
         let include_mcp = self.include_mcp;
         self.busy = true;
         self.status_msg = None;
         cx.notify();
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
@@ -372,13 +398,10 @@ impl ConfigArchivePanelView {
                     return;
                 }
             }
-            let res = run_on_tokio_result(async move {
-                let bytes = tokio::fs::read(&path).await.map_err(|e| {
-                    zql_core::ZqlError::bad_request(format_archive_read_failed(
-                        &e.to_string(),
-                        locale,
-                    ))
-                })?;
+            let res = async move {
+                let (_, bytes) =
+                    read_picked_file_bytes(&platform, picked_source, MAX_CONFIG_ARCHIVE_BYTES)
+                        .await?;
                 let archive: EncryptedConfigArchive =
                     serde_json::from_slice(&bytes).map_err(|e| {
                         zql_core::ZqlError::bad_request(format_archive_invalid_format(
@@ -389,20 +412,21 @@ impl ConfigArchivePanelView {
                 let opts = ConfigArchiveImportOptions {
                     conflict_strategy,
                     include_mcp,
-                    actor: Some("desktop".into()),
+                    actor: None,
                 };
-                services
-                    .import_config_archive_with_options(&archive, &pass, &opts)
+                client
+                    .admin()
+                    .import_config_archive(archive, pass, opts)
                     .await
-            })
+            }
             .await;
 
-            update_weak(&weak, cx, |this, _, cx| {
+            update_weak(&weak, cx, |this, window, cx| {
                 let cur_locale = this.app_state.read(cx).locale();
                 this.busy = false;
                 match res {
                     Ok(summary) => {
-                        this.refresh_connections_in_state(cx);
+                        this.refresh_connections_in_state(window, cx);
                         let msg = format_archive_import_summary_for(&summary, cur_locale);
                         this.status_msg = Some((true, msg.clone()));
                         this.app_state.update(cx, |s, cx| {

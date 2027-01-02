@@ -480,6 +480,39 @@ zql_core::define_messages! {
             "Select \"Export Package (.zqlpkg)\" in the wizard to bundle source schema and data for offline import"
         ),
         BtnUseForImport => ("用于导入", "用於匯入", "Use for Import"),
+        BtnUploadArtifact => ("上传 .zqlpkg", "上傳 .zqlpkg", "Upload .zqlpkg"),
+        PromptUploadArtifact => (
+            "选择迁移包 (.zqlpkg)",
+            "選擇遷移套件 (.zqlpkg)",
+            "Select migration package (.zqlpkg)"
+        ),
+        BtnDownloadArtifact => ("下载", "下載", "Download"),
+        BtnDeleteArtifact => ("删除", "刪除", "Delete"),
+        ConfirmDeleteArtifactTitle => (
+            "删除迁移包资产",
+            "刪除遷移套件資產",
+            "Delete Migration Package"
+        ),
+        ConfirmDeleteArtifactDesc => (
+            "删除后将移除该 .zqlpkg 迁移包记录与文件。确认删除？",
+            "刪除後將移除該 .zqlpkg 遷移套件記錄與檔案。確認刪除？",
+            "This removes the .zqlpkg package record and artifact file. Delete this package?"
+        ),
+        StatusArtifactUploaded => (
+            "迁移包已上传就绪",
+            "遷移套件已上傳就緒",
+            "Migration package uploaded"
+        ),
+        StatusArtifactDownloaded => (
+            "迁移包已保存",
+            "遷移套件已儲存",
+            "Migration package saved"
+        ),
+        StatusArtifactDeleted => (
+            "迁移包已删除",
+            "遷移套件已刪除",
+            "Migration package deleted"
+        ),
     }
 }
 

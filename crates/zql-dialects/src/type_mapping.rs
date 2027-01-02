@@ -1,34 +1,6 @@
 use serde::{Deserialize, Serialize};
+pub use zql_core::CanonicalTypeKind;
 use zql_core::DbType;
-
-/// Canonical database-agnostic type family for heterogeneous migration across all 11 dialects.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum CanonicalTypeKind {
-    Boolean,
-    TinyInt,
-    SmallInt,
-    Int,
-    BigInt,
-    Float,
-    Double,
-    Decimal,
-    Char,
-    Varchar,
-    Text,
-    Clob,
-    Binary,
-    Varbinary,
-    Blob,
-    Date,
-    Time,
-    DateTime,
-    TimestampTz,
-    Json,
-    Uuid,
-    Xml,
-    Unknown,
-}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

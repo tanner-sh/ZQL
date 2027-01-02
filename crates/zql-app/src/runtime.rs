@@ -459,6 +459,15 @@ where
 }
 
 impl DesktopShutdownHandle {
+    /// Immediately invalidate all active MCP sessions on the embedded loopback server.
+    pub fn invalidate_mcp_sessions(&self) {
+        if let Ok(guard) = self.server_handle.lock()
+            && let Some(ref handle) = *guard
+        {
+            handle.invalidate_mcp_sessions();
+        }
+    }
+
     pub fn shutdown(&self) {
         self.cron_cancel.cancel();
         let handle = self

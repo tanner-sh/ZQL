@@ -21,9 +21,8 @@ use package::{
     ZqlbCell,
 };
 use rusqlite::params;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -39,8 +38,6 @@ use zql_store::{
     MigrationArtifactRecord, MigrationItemRecord, MigrationJobRecord, NewAuditEvent, Store,
 };
 
-pub const DEFAULT_MIGRATION_CONCURRENCY: usize = 4;
-pub const MAX_MIGRATION_CONCURRENCY: usize = 8;
 pub const MAX_BATCH_ROWS: usize = 1000;
 pub const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
 pub const MIGRATION_READ_CHUNK_SIZE: usize = 10_000;
@@ -52,277 +49,14 @@ pub const ORACLE_INSERT_ALL_MAX_CELL_BYTES: usize = 4_000;
 pub const ORACLE_INSERT_ALL_MAX_RAW_BYTES: usize = 2_000;
 pub const L2_SAMPLE_LIMIT: usize = 100;
 
-/// Conflict handling policy when a target table already exists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum MigrationConflictMode {
-    Fail,
-    Skip,
-    Truncate,
-    Recreate,
-}
-
-impl MigrationConflictMode {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Fail => "FAIL",
-            Self::Skip => "SKIP",
-            Self::Truncate => "TRUNCATE",
-            Self::Recreate => "RECREATE",
-        }
-    }
-}
-
-/// Identifier case normalization policy when translating identifiers across dialects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum IdentifierCasePolicy {
-    #[default]
-    Preserve,
-    Lower,
-    Upper,
-}
-
-impl IdentifierCasePolicy {
-    pub fn apply(&self, ident: &str) -> String {
-        match self {
-            Self::Preserve => ident.to_string(),
-            Self::Lower => ident.to_ascii_lowercase(),
-            Self::Upper => ident.to_ascii_uppercase(),
-        }
-    }
-}
-
-/// Post-migration verification depth.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum VerificationLevel {
-    None,
-    #[default]
-    L1Count,
-    L2Sampled,
-    L3FullHash,
-}
-
-impl VerificationLevel {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::None => "NONE",
-            Self::L1Count => "L1",
-            Self::L2Sampled => "L2",
-            Self::L3FullHash => "L3_FULL_HASH",
-        }
-    }
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn is_false(b: &bool) -> bool {
-    !*b
-}
-
-fn default_migration_concurrency() -> Option<usize> {
-    Some(DEFAULT_MIGRATION_CONCURRENCY)
-}
-
-/// Shared migration options serialized into `migration_job.options_json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MigrationOptions {
-    #[serde(default = "default_migration_concurrency")]
-    pub concurrency: Option<usize>,
-    #[serde(default)]
-    pub identifier_case_policy: IdentifierCasePolicy,
-    /// Optional per-column type override: key `"table.column"` -> target SQL type string.
-    #[serde(default)]
-    pub column_type_overrides: BTreeMap<String, String>,
-    #[serde(default = "default_true")]
-    pub create_indexes: bool,
-    #[serde(default)]
-    pub verification_level: VerificationLevel,
-    #[serde(default)]
-    pub production_confirmed: bool,
-    /// Exact target connection name confirmation for production (PROD) connections.
-    #[serde(default)]
-    #[serde(skip_serializing)]
-    pub production_confirmation: Option<String>,
-    /// Production source confirmation (not persisted in job options JSON).
-    #[serde(default, skip_serializing)]
-    pub source_production_confirmation: Option<String>,
-}
-
-impl Default for MigrationOptions {
-    fn default() -> Self {
-        Self {
-            concurrency: Some(DEFAULT_MIGRATION_CONCURRENCY),
-            identifier_case_policy: IdentifierCasePolicy::Preserve,
-            column_type_overrides: BTreeMap::new(),
-            create_indexes: true,
-            verification_level: VerificationLevel::L1Count,
-            production_confirmed: false,
-            production_confirmation: None,
-            source_production_confirmation: None,
-        }
-    }
-}
-
-impl MigrationOptions {
-    pub fn effective_concurrency(&self) -> usize {
-        self.concurrency
-            .unwrap_or(DEFAULT_MIGRATION_CONCURRENCY)
-            .clamp(1, MAX_MIGRATION_CONCURRENCY)
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MigrationDialectSupport {
-    pub db_type: DbType,
-    pub display_name: String,
-    pub supports_source: bool,
-    pub supports_target: bool,
-    pub supports_artifact: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MigrationAssessRequest {
-    pub source_connection_id: Option<i64>,
-    pub source_artifact_id: Option<i64>,
-    pub source_schema: Option<String>,
-    pub target_connection_id: Option<i64>,
-    pub target_db_type: Option<DbType>,
-    pub target_schema: Option<String>,
-    /// Optional subset of tables; empty = all base tables in source schema.
-    #[serde(default)]
-    pub tables: Vec<String>,
-    #[serde(default)]
-    pub options: MigrationOptions,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TableAssessment {
-    pub source_name: String,
-    pub target_name: String,
-    pub estimated_rows: Option<i64>,
-    pub column_mappings: Vec<ColumnTypeMappingPreview>,
-    pub target_create_ddl: String,
-    pub target_index_ddls: Vec<String>,
-    pub warnings: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub blocking_issues: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ColumnTypeMappingPreview {
-    pub source_column: String,
-    pub target_column: String,
-    pub source_type: String,
-    pub canonical_kind: CanonicalTypeKind,
-    pub target_type: String,
-    pub overridden: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub is_generated: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MigrationAssessment {
-    pub source_db_type: DbType,
-    pub target_db_type: DbType,
-    pub source_schema: Option<String>,
-    pub target_schema: Option<String>,
-    pub execution_order: Vec<String>,
-    pub cyclic_tables: Vec<String>,
-    pub tables: Vec<TableAssessment>,
-    pub program_object_warnings: Vec<String>,
-    pub policy_warnings: Vec<String>,
-    pub ready: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DirectMigrationRequest {
-    pub source_connection_id: i64,
-    pub source_schema: Option<String>,
-    pub target_connection_id: i64,
-    pub target_schema: Option<String>,
-    #[serde(default)]
-    pub tables: Vec<String>,
-    pub conflict_mode: MigrationConflictMode,
-    #[serde(default)]
-    pub options: MigrationOptions,
-    #[serde(default)]
-    pub actor: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExportArtifactRequest {
-    pub source_connection_id: i64,
-    pub source_schema: Option<String>,
-    #[serde(default)]
-    pub tables: Vec<String>,
-    pub artifact_name: Option<String>,
-    pub storage_profile_id: Option<i64>,
-    pub remote_path: Option<String>,
-    #[serde(default)]
-    pub options: MigrationOptions,
-    #[serde(default)]
-    pub actor: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportArtifactRequest {
-    pub artifact_id: i64,
-    pub target_connection_id: i64,
-    pub target_schema: Option<String>,
-    #[serde(default)]
-    pub tables: Vec<String>,
-    pub conflict_mode: MigrationConflictMode,
-    #[serde(default)]
-    pub options: MigrationOptions,
-    #[serde(default)]
-    pub actor: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TableVerificationResult {
-    pub source_name: String,
-    pub target_name: String,
-    pub level: VerificationLevel,
-    pub source_rows: u64,
-    pub target_rows: u64,
-    pub source_digest: Option<String>,
-    pub target_digest: Option<String>,
-    pub passed: bool,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MigrationVerificationReport {
-    pub job_id: i64,
-    pub level: VerificationLevel,
-    pub passed: bool,
-    pub verified_at: String,
-    pub tables: Vec<TableVerificationResult>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MigrationRunSummary {
-    pub job: MigrationJobRecord,
-    pub items: Vec<MigrationItemRecord>,
-    pub artifact: Option<MigrationArtifactRecord>,
-    pub verification: Option<MigrationVerificationReport>,
-}
+pub use zql_core::MigrationConflictMode;
+pub use zql_core::dto::ops::{
+    ColumnTypeMappingPreview, DEFAULT_MIGRATION_CONCURRENCY, DirectMigrationRequest,
+    ExportArtifactRequest, IdentifierCasePolicy, ImportArtifactRequest, MAX_MIGRATION_CONCURRENCY,
+    MigrationAssessRequest, MigrationAssessment, MigrationDialectSupport, MigrationOptions,
+    MigrationRunSummary, MigrationVerificationReport, TableAssessment, TableVerificationResult,
+    VerificationLevel,
+};
 
 /// Core heterogeneous database migration engine.
 pub struct MigrationEngine {

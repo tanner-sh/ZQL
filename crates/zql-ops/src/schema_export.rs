@@ -1,31 +1,11 @@
 use crate::i18n::diff_transfer as i18n;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+pub use zql_core::dto::ops::{SchemaExportItem, SchemaExportResponse};
 use zql_core::ZqlResult;
 use zql_core::schema_export_order::{ExportOrderEdge, ExportOrderNode, order_schema_export};
 use zql_engine::EngineHub;
 use zql_store::{NewAuditEvent, Store};
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct SchemaExportItem {
-    pub order: usize,
-    pub kind: String,
-    pub name: String,
-    pub depends_on: Vec<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct SchemaExportResponse {
-    pub schema_name: Option<String>,
-    pub script: String,
-    pub items: Vec<SchemaExportItem>,
-    pub cycles: Vec<Vec<String>>,
-    pub warnings: Vec<String>,
-    pub failed: usize,
-}
 
 /// Batch DDL exporter ordering tables & views in deterministic topological FK dependency order.
 pub struct SchemaExportService {

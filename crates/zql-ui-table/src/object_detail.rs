@@ -10,13 +10,13 @@ use crate::{
     },
     lifecycle::{TableLifecycleEvent, TableLifecycleMode, TableLifecyclePanel},
     runtime::{
-        ensure_production_confirmation, request_confirmation, run_on_tokio_result, update_weak,
+        copy_text_to_clipboard, ensure_production_confirmation, request_confirmation, update_weak,
     },
     style::accent_sub_tab_pill,
     table_designer::{TableDefinitionEditor, TableDesignerEvent},
 };
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
@@ -31,11 +31,12 @@ use gpui_kit::{
     px,
 };
 use std::sync::Arc;
+use zql_client::WorkbenchClient;
 use zql_core::{
-    DbType, ForeignKeyInfo, ObjectDetail, StatusKind, WorkspaceStatus,
+    DbType, ForeignKeyInfo, MySqlTableProperties, MySqlTablePropertiesChange, ObjectDetail,
+    OracleTableStorage, StatusKind, WorkspaceStatus,
     i18n::{Locale, current_locale},
 };
-use zql_engine::{EngineHub, MySqlTableProperties, MySqlTablePropertiesChange, OracleTableStorage};
 use zql_ui_shell::{
     AppState, CONTROL_SM, ConfirmationPrompt, DockBadgeTone, DocumentTab, DocumentTabId,
     ErrorBanner, FONT_MD, FONT_SM, FONT_XS, HeaderDockAction, HeaderDockState, ICON_SM, PanelEmpty,
@@ -204,7 +205,7 @@ pub fn build_mysql_props_change_checked(
 /// MySQL Table Properties, Inbound/Outbound FK Relations, Syntax-highlighted DDL,
 /// and Visual Table Designer (with dirty `*` marker) + Table Lifecycle drawer.
 pub struct ObjectDetailWorkspaceView {
-    engine: Arc<EngineHub>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     connection_id: i64,
     schema_name: Option<String>,
@@ -231,7 +232,7 @@ pub struct ObjectDetailWorkspaceView {
 
 impl ObjectDetailWorkspaceView {
     pub fn new(
-        engine: Arc<EngineHub>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         connection_id: i64,
         schema_name: Option<String>,
@@ -311,7 +312,7 @@ impl ObjectDetailWorkspaceView {
             },
         );
         let mut view = Self {
-            engine,
+            client,
             app_state,
             connection_id,
             schema_name,
@@ -471,7 +472,7 @@ impl ObjectDetailWorkspaceView {
         self.sync_header_dock(cx);
         cx.notify();
 
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let conn_id = self.connection_id;
         let schema = self.schema_name.clone();
         let name = self.object_name.clone();
@@ -479,14 +480,14 @@ impl ObjectDetailWorkspaceView {
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                let detail = engine
-                    .metadata
-                    .object_detail(conn_id, schema.as_deref(), &name)
+            let res = async {
+                let detail = client
+                    .metadata()
+                    .object_detail(conn_id, schema.clone(), name.clone())
                     .await?;
-                let ddl = engine
-                    .metadata
-                    .object_ddl(conn_id, schema.as_deref(), &name)
+                let ddl = client
+                    .metadata()
+                    .object_ddl(conn_id, schema.clone(), name.clone())
                     .await
                     .unwrap_or_default();
 
@@ -494,17 +495,17 @@ impl ObjectDetailWorkspaceView {
                 let incoming_fks = if !detail.incoming_foreign_keys.is_empty() {
                     detail.incoming_foreign_keys.clone()
                 } else {
-                    engine
-                        .metadata
-                        .incoming_foreign_keys(conn_id, schema.as_deref(), &name)
+                    client
+                        .metadata()
+                        .incoming_foreign_keys(conn_id, schema.clone(), name.clone())
                         .await
                         .unwrap_or_default()
                 };
 
                 let oracle_storage = if db_type.is_oracle_family() {
-                    engine
-                        .metadata
-                        .inspect_oracle_table_storage(conn_id, schema.as_deref(), &name)
+                    client
+                        .metadata()
+                        .oracle_table_storage(conn_id, schema.clone(), name.clone())
                         .await
                         .ok()
                 } else {
@@ -513,9 +514,9 @@ impl ObjectDetailWorkspaceView {
 
                 let mysql_props = if db_type.is_mysql_compatible() {
                     Some(
-                        engine
-                            .metadata
-                            .inspect_mysql_table_properties(conn_id, schema.as_deref(), &name)
+                        client
+                            .metadata()
+                            .mysql_table_properties(conn_id, schema.clone(), name.clone())
                             .await
                             .map_err(|e| e.message),
                     )
@@ -530,7 +531,7 @@ impl ObjectDetailWorkspaceView {
                     oracle_storage,
                     mysql_props,
                 ))
-            })
+            }
             .await;
 
             update_weak(&weak, cx, |this, window, cx| {
@@ -602,7 +603,7 @@ impl ObjectDetailWorkspaceView {
                         } else {
                             let designer = cx.new(|cx| {
                                 TableDefinitionEditor::new(
-                                    this.engine.clone(),
+                                    this.client.clone(),
                                     this.app_state.clone(),
                                     this.connection_id,
                                     db_type,
@@ -766,41 +767,66 @@ impl ObjectDetailWorkspaceView {
             }
             None => return,
         };
-        let locale = self.app_state.read(cx).locale();
-        match self
-            .engine
-            .design
-            .preview_mysql_properties(self.connection_id, &change)
-        {
-            Ok(resp) => {
-                let sql = if resp.statements.is_empty() {
-                    ObjectDetailMsg::MysqlNoChangeComment
-                        .get(locale)
-                        .to_string()
-                } else {
-                    resp.statements.join(";\n") + ";"
-                };
-                let db_type = self
-                    .app_state
-                    .read(cx)
-                    .connection_by_id(self.connection_id)
-                    .map(|c| c.db_type);
-                if let Some(ref mut form) = self.mysql_props {
-                    form.error = None;
-                    form.preview_editor = Some(cx.new(|cx| {
-                        zql_ui_shell::configure_sql_editor(EditorState::new(window, cx), db_type)
-                            .line_number(true)
-                            .default_value(sql)
-                    }));
-                }
-            }
-            Err(err) => {
-                if let Some(ref mut form) = self.mysql_props {
-                    form.error = Some(err.message);
-                }
-            }
+        if let Some(ref mut form) = self.mysql_props {
+            form.busy = true;
+            form.error = None;
         }
         cx.notify();
+
+        let client = self.client.clone();
+        let conn_id = self.connection_id;
+        let rev = self.reload_revision;
+        let weak = cx.entity().downgrade();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let res = client
+                .metadata()
+                .preview_mysql_properties(conn_id, change)
+                .await;
+            update_weak(&weak, cx, |this, window, cx| {
+                if this.reload_revision != rev {
+                    return;
+                }
+                let locale = this.app_state.read(cx).locale();
+                if let Some(ref mut form) = this.mysql_props {
+                    form.busy = false;
+                }
+                match res {
+                    Ok(resp) => {
+                        let sql = if resp.statements.is_empty() {
+                            ObjectDetailMsg::MysqlNoChangeComment
+                                .get(locale)
+                                .to_string()
+                        } else {
+                            resp.statements.join(";\n") + ";"
+                        };
+                        let db_type = this
+                            .app_state
+                            .read(cx)
+                            .connection_by_id(this.connection_id)
+                            .map(|c| c.db_type);
+                        if let Some(ref mut form) = this.mysql_props {
+                            form.error = None;
+                            form.preview_editor = Some(cx.new(|cx| {
+                                zql_ui_shell::configure_sql_editor(
+                                    EditorState::new(window, cx),
+                                    db_type,
+                                )
+                                .line_number(true)
+                                .default_value(sql)
+                            }));
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(ref mut form) = this.mysql_props {
+                            form.error = Some(err.message);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn execute_mysql_props(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -834,7 +860,7 @@ impl ObjectDetailWorkspaceView {
             .read(cx)
             .connection_by_id(self.connection_id)
             .cloned();
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let conn_id = self.connection_id;
         let table = self.object_name.clone();
@@ -863,13 +889,10 @@ impl ObjectDetailWorkspaceView {
             };
             change.production_confirmation = prod_confirm;
 
-            let res = run_on_tokio_result(async move {
-                engine
-                    .design
-                    .execute_mysql_properties(conn_id, &change, "desktop")
-                    .await
-            })
-            .await;
+            let res = client
+                .metadata()
+                .execute_mysql_properties(conn_id, change)
+                .await;
 
             update_weak(&weak, cx, |this, window, cx| {
                 if let Some(ref mut f) = this.mysql_props {
@@ -910,13 +933,23 @@ impl ObjectDetailWorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let loaded_ver = self
+            .detail
+            .as_ref()
+            .map(|d| d.structure_version.clone())
+            .filter(|v| !v.is_empty());
         if let Some(ref panel) = self.lifecycle_panel {
             let name = self.object_name.clone();
-            panel.update(cx, |p, cx| p.open_mode(mode, name, window, cx));
+            panel.update(cx, |p, cx| {
+                p.open_mode(mode, name, window, cx);
+                if loaded_ver.is_some() {
+                    p.set_expected_structure_version(loaded_ver);
+                }
+            });
         } else {
             let panel = cx.new(|cx| {
-                TableLifecyclePanel::new(
-                    self.engine.clone(),
+                let mut p = TableLifecyclePanel::new(
+                    self.client.clone(),
                     self.app_state.clone(),
                     self.connection_id,
                     self.schema_name.clone(),
@@ -924,7 +957,11 @@ impl ObjectDetailWorkspaceView {
                     mode,
                     window,
                     cx,
-                )
+                );
+                if loaded_ver.is_some() {
+                    p.set_expected_structure_version(loaded_ver);
+                }
+                p
             });
             let sub = cx.subscribe_in(
                 &panel,
@@ -2093,9 +2130,7 @@ impl ObjectDetailWorkspaceView {
                                     |this, _, _, cx| {
                                         let loc = this.app_state.read(cx).locale();
                                         let tab_id = this.tab_id();
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            this.ddl_text.clone(),
-                                        ));
+                                        copy_text_to_clipboard(this.ddl_text.clone(), cx);
                                         this.app_state.update(cx, |s, cx| {
                                             s.set_tab_status(
                                                 &tab_id,

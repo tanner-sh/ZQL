@@ -4,12 +4,20 @@ use crate::i18n::{CoreMsg, messages};
 use crate::models::{CellRowSource, CellValue, ResultColumn};
 use crate::xlsx::{escape_xml_1_0_into, write_xlsx, write_xlsx_to_writer};
 use std::collections::HashSet;
+#[cfg(not(target_family = "wasm"))]
 use std::fs::File;
-use std::io::{BufWriter, Seek, Write};
+#[cfg(not(target_family = "wasm"))]
+use std::io::BufWriter;
+use std::io::{Seek, Write};
+#[cfg(not(target_family = "wasm"))]
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(target_family = "wasm"))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_family = "wasm"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(not(target_family = "wasm"))]
 static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Default)]
@@ -172,6 +180,7 @@ pub fn export_result_with_dialect<R: CellRowSource + ?Sized>(
 /// Atomically stream query/table rows in any of the 6 formats directly to `destination` via a
 /// same-directory `.part` temporary file and `BufWriter`, returning the final file size in bytes.
 /// Peak formatter buffer overhead stays O(1) (~64 KiB) even for 100,000-row exports.
+#[cfg(not(target_family = "wasm"))]
 pub fn export_result_to_file<R: CellRowSource + ?Sized>(
     destination: &Path,
     format: ExportFormat,
@@ -183,6 +192,7 @@ pub fn export_result_to_file<R: CellRowSource + ?Sized>(
 }
 
 /// Dialect-aware variant of [`export_result_to_file`].
+#[cfg(not(target_family = "wasm"))]
 pub fn export_result_to_file_with_dialect<R: CellRowSource + ?Sized>(
     destination: &Path,
     format: ExportFormat,
@@ -211,6 +221,7 @@ pub fn export_result_to_file_with_dialect<R: CellRowSource + ?Sized>(
 /// rename, only the temporary `.part` file is removed and any pre-existing `destination` remains
 /// untouched; once rename completes, `Ok(Some(byte_len))` is returned and `destination` is never
 /// deleted.
+#[cfg(not(target_family = "wasm"))]
 pub fn export_result_to_file_with_cancel<R: CellRowSource + ?Sized>(
     destination: &Path,
     format: ExportFormat,
@@ -232,6 +243,7 @@ pub fn export_result_to_file_with_cancel<R: CellRowSource + ?Sized>(
     )
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[allow(clippy::too_many_arguments)]
 fn export_result_to_file_inner<R: CellRowSource + ?Sized, F: FnOnce()>(
     destination: &Path,
@@ -309,7 +321,10 @@ fn is_export_cancelled(cancel: Option<&AtomicBool>, row_idx: usize) -> bool {
     row_idx.is_multiple_of(256) && cancel.is_some_and(|c| c.load(Ordering::SeqCst))
 }
 
-fn write_export_to_writer<W: Write + Seek, R: CellRowSource + ?Sized>(
+/// Stream query/table rows in any of the 6 supported formats into an arbitrary `Write + Seek`
+/// sink (e.g. a file `BufWriter` on native targets or `std::io::Cursor<Vec<u8>>` on WASM).
+/// Returns `Ok(true)` if export completed or `Ok(false)` if interrupted via `cancel`.
+pub fn write_export_to_writer<W: Write + Seek, R: CellRowSource + ?Sized>(
     writer: &mut W,
     format: ExportFormat,
     columns: &[ResultColumn],
@@ -1394,21 +1409,24 @@ mod tests {
         assert_eq!(err.status, 400);
         assert_eq!(err.code, ErrorCode::SqlExportTargetRequired);
 
-        let tmp = std::env::temp_dir().join("zql_test_missing_target.sql");
-        let file_err = export_result_to_file_with_dialect(
-            &tmp,
-            ExportFormat::Sql,
-            &cols,
-            &rows,
-            &ExportOptions {
-                target_table: Some("   ".into()),
-                ..Default::default()
-            },
-            Some(DbType::MySql),
-        )
-        .unwrap_err();
-        assert_eq!(file_err.status, 400);
-        assert_eq!(file_err.code, ErrorCode::SqlExportTargetRequired);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let tmp = std::env::temp_dir().join("zql_test_missing_target.sql");
+            let file_err = export_result_to_file_with_dialect(
+                &tmp,
+                ExportFormat::Sql,
+                &cols,
+                &rows,
+                &ExportOptions {
+                    target_table: Some("   ".into()),
+                    ..Default::default()
+                },
+                Some(DbType::MySql),
+            )
+            .unwrap_err();
+            assert_eq!(file_err.status, 400);
+            assert_eq!(file_err.code, ErrorCode::SqlExportTargetRequired);
+        }
 
         // Dialect target_table quoting, unquoted case folding, already-quoted preservation & injection defense
         assert_eq!(
@@ -1581,27 +1599,82 @@ mod tests {
             buf.clear();
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "zql-xml-exp-{}-{}",
-            std::process::id(),
-            EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file_path = dir.join("out.xml");
-        let len = export_result_to_file(
-            &file_path,
-            ExportFormat::Xml,
-            &cols,
-            &rows,
-            &ExportOptions::default(),
-        )
-        .unwrap();
-        let file_xml = std::fs::read_to_string(&file_path).unwrap();
-        assert_eq!(len as usize, file_xml.len());
-        assert_eq!(file_xml, xml);
-        let _ = std::fs::remove_dir_all(&dir);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "zql-xml-exp-{}-{}",
+                std::process::id(),
+                EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file_path = dir.join("out.xml");
+            let len = export_result_to_file(
+                &file_path,
+                ExportFormat::Xml,
+                &cols,
+                &rows,
+                &ExportOptions::default(),
+            )
+            .unwrap();
+            let file_xml = std::fs::read_to_string(&file_path).unwrap();
+            assert_eq!(len as usize, file_xml.len());
+            assert_eq!(file_xml, xml);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
+    #[test]
+    fn write_export_to_writer_streams_all_formats_in_memory_and_honors_cancel() {
+        let cols = sample_cols();
+        let rows = vec![
+            vec![CellValue::Int(1), CellValue::from("Alice")],
+            vec![CellValue::Int(2), CellValue::Null],
+        ];
+        let opts = ExportOptions {
+            csv_bom: true,
+            target_table: Some("users".into()),
+            sheet_name: Some("Users".into()),
+        };
+
+        for format in [
+            ExportFormat::Csv,
+            ExportFormat::Json,
+            ExportFormat::Sql,
+            ExportFormat::Xml,
+            ExportFormat::Markdown,
+            ExportFormat::Xlsx,
+        ] {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            let completed = write_export_to_writer(
+                &mut cursor,
+                format,
+                &cols,
+                &rows,
+                &opts,
+                Some(DbType::PostgreSql),
+                None,
+            )
+            .unwrap();
+            assert!(completed);
+            assert!(!cursor.into_inner().is_empty(), "empty output for {format:?}");
+        }
+
+        let cancelled = AtomicBool::new(true);
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let completed = write_export_to_writer(
+            &mut cursor,
+            ExportFormat::Csv,
+            &cols,
+            &rows,
+            &opts,
+            None,
+            Some(&cancelled),
+        )
+        .unwrap();
+        assert!(!completed);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn cancellable_overwrite_export_never_loses_both_old_and_new_files() {
         let dir = std::env::temp_dir().join(format!(

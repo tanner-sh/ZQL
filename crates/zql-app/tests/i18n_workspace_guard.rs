@@ -1,7 +1,7 @@
 //! Workspace-wide anti-regression guard for ZQL trilingual (`zh-CN` / `zh-TW` / `en`) i18n.
 //!
 //! Verifies:
-//! 1. All 12 workspace crates under `crates/*/src/**/*.rs` contain zero bare Chinese characters
+//! 1. All 16 workspace crates under `crates/*/src/**/*.rs` contain zero bare Chinese characters
 //!    (CJK ideographs or Chinese fullwidth punctuation) in production code outside `src/i18n/`
 //!    and `src/i18n.rs`, after accurately stripping comments, doc comments, and `#[cfg(test)]`
 //!    items/modules (including multiline and raw strings).
@@ -16,7 +16,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use zql_core::i18n::contains_cjk;
 
-const EXPECTED_WORKSPACE_CRATES: usize = 12;
+const EXPECTED_WORKSPACE_CRATES: usize = 16;
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

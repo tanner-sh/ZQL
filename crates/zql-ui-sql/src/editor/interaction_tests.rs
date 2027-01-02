@@ -6,10 +6,8 @@ use gpui_kit::{
     test::TestWindowExt as _,
 };
 use std::sync::Arc;
-use zql_dialects::DialectRegistry;
-use zql_engine::EngineHub;
-use zql_store::Store;
-use zql_ui_shell::AppState;
+use zql_client::WorkbenchClient;
+use zql_ui_shell::{AppState, NoopWorkbenchClient};
 
 struct EditorWindow {
     window: WindowHandle<Root>,
@@ -22,19 +20,16 @@ impl EditorWindow {
         cx.update(zql_ui_shell::register_keybindings);
         let mut view = None;
         let window = cx.open_window(size(px(880.), px(480.)), |window, cx| {
-            let engine = Arc::new(EngineHub::new(
-                Arc::new(Store::open_in_memory("editor-test").unwrap()),
-                Arc::new(DialectRegistry::default()),
-            ));
+            let client: Arc<dyn WorkbenchClient> = Arc::new(NoopWorkbenchClient);
             let state = cx.new(|_| {
-                let mut state = AppState::new(None);
+                let mut state = AppState::new_noop();
                 state.catalogs.insert(
                     1,
                     Arc::new(sample_catalog("main", &["example_a", "example_b"])),
                 );
                 state
             });
-            let editor = cx.new(|cx| SqlEditorView::new(1, None, engine, state, None, window, cx));
+            let editor = cx.new(|cx| SqlEditorView::new(1, None, client, state, None, window, cx));
             view = Some(editor.clone());
             Root::new(editor, window, cx)
         });
@@ -596,7 +591,7 @@ fn set_connection_switches_pure_rust_highlighter_dialect_and_preserves_status_co
 fn tab_schema_is_isolated_from_sidebar_supports_cross_schema_dot_and_recovers_on_activate(
     cx: &mut TestAppContext,
 ) {
-    use std::time::Instant;
+    use zql_client::time::Instant;
     use zql_ui_shell::DocumentTabId;
 
     cx.update(gpui_kit::init);
@@ -611,11 +606,8 @@ fn tab_schema_is_isolated_from_sidebar_supports_cross_schema_dot_and_recovers_on
     let mut view_slot = None;
     let mut state_slot = None;
     let window = cx.open_window(size(px(880.), px(480.)), |window, cx| {
-        let engine = Arc::new(EngineHub::new(
-            Arc::new(Store::open_in_memory("editor-schema-isolation-test").unwrap()),
-            Arc::new(DialectRegistry::default()),
-        ));
-        let state = cx.new(|_| AppState::new(None));
+        let client: Arc<dyn WorkbenchClient> = Arc::new(NoopWorkbenchClient);
+        let state = cx.new(|_| AppState::new_noop());
         state.update(cx, |s, cx| {
             s.active_connection_id = Some(1);
             s.explorer_schema = Some("s1".into());
@@ -632,7 +624,7 @@ fn tab_schema_is_isolated_from_sidebar_supports_cross_schema_dot_and_recovers_on
             SqlEditorView::new(
                 1,
                 Some("s2".into()),
-                engine,
+                client,
                 state.clone(),
                 None,
                 window,
@@ -723,11 +715,8 @@ fn unset_execution_schema_does_not_drift_to_sidebar_schema(cx: &mut TestAppConte
     let mut view_slot = None;
     let mut state_slot = None;
     let window = cx.open_window(size(px(880.), px(480.)), |window, cx| {
-        let engine = Arc::new(EngineHub::new(
-            Arc::new(Store::open_in_memory("editor-unset-schema-test").unwrap()),
-            Arc::new(DialectRegistry::default()),
-        ));
-        let state = cx.new(|_| AppState::new(None));
+        let client: Arc<dyn WorkbenchClient> = Arc::new(NoopWorkbenchClient);
+        let state = cx.new(|_| AppState::new_noop());
         state.update(cx, |s, cx| {
             s.connections = vec![ConnectionProfile {
                 id: 1,
@@ -757,7 +746,7 @@ fn unset_execution_schema_does_not_drift_to_sidebar_schema(cx: &mut TestAppConte
             s.set_schema_catalog(1, Some("public".into()), Arc::new(public_cat), cx);
         });
         let editor =
-            cx.new(|cx| SqlEditorView::new(1, None, engine, state.clone(), None, window, cx));
+            cx.new(|cx| SqlEditorView::new(1, None, client, state.clone(), None, window, cx));
         view_slot = Some(editor.clone());
         state_slot = Some(state);
         Root::new(editor, window, cx)
@@ -804,11 +793,8 @@ fn unset_schema_with_empty_namespaces_never_adopts_sidebar_catalog(cx: &mut Test
     let mut view_slot = None;
     let mut state_slot = None;
     let window = cx.open_window(size(px(880.), px(480.)), |window, cx| {
-        let engine = Arc::new(EngineHub::new(
-            Arc::new(Store::open_in_memory("editor-unset-empty-ns-test").unwrap()),
-            Arc::new(DialectRegistry::default()),
-        ));
-        let state = cx.new(|_| AppState::new(None));
+        let client: Arc<dyn WorkbenchClient> = Arc::new(NoopWorkbenchClient);
+        let state = cx.new(|_| AppState::new_noop());
         state.update(cx, |s, cx| {
             s.connections = vec![ConnectionProfile {
                 id: 1,
@@ -836,7 +822,7 @@ fn unset_schema_with_empty_namespaces_never_adopts_sidebar_catalog(cx: &mut Test
             s.set_catalog(1, analytics, cx);
         });
         let editor =
-            cx.new(|cx| SqlEditorView::new(1, None, engine, state.clone(), None, window, cx));
+            cx.new(|cx| SqlEditorView::new(1, None, client, state.clone(), None, window, cx));
         view_slot = Some(editor.clone());
         state_slot = Some(state);
         Root::new(editor, window, cx)
@@ -1127,7 +1113,7 @@ fn readonly_sql_editor_rejects_p0_edit_actions_while_allowing_find(cx: &mut Test
 
     let mut ed_slot = None;
     let window = cx.open_window(size(px(800.), px(400.)), |window, cx| {
-        let app_state = cx.new(|_| AppState::new(None));
+        let app_state = cx.new(|_| AppState::new_noop());
         let editor = cx.new(|cx| {
             configure_sql_editor(EditorState::new(window, cx), None)
                 .searchable(true)

@@ -28,15 +28,13 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
+use zql_client::WorkbenchClient;
 use zql_core::i18n::{Locale, current_locale};
 use zql_core::{
-    CellRows, CellValue, DbType, ErrorCode, FilterLogic, FilterOperator, MultiSqlResult,
-    ResultColumn, SortDirection, SqlResult, StatusKind, TableFilterRule, TableQuery, TableSortRule,
-    WorkspaceStatus,
+    CellRows, CellValue, DataChangeBatch, DbType, ErrorCode, ExplainResponse, FilterLogic,
+    FilterOperator, MultiSqlResult, ResultColumn, RowUpdateChange, SortDirection, SqlResult,
+    SqlStatementResult, StatusKind, TableFilterRule, TableQuery, TableSortRule, WorkspaceStatus,
     sql_export::{format_csv, format_json, format_markdown, format_sql_inserts_quoted},
-};
-use zql_engine::{
-    DataChangeBatch, EngineHub, ExplainResponse, RowUpdateChange, SqlStatementResult,
 };
 use zql_ui_shell::{
     AppState, BADGE_HEIGHT, CONTROL_SM, CellViewerRequest, ConfirmationPrompt, ConflictCellDisplay,
@@ -2465,7 +2463,7 @@ pub struct ResultConflictState {
 /// inline cell editing & commit, stale-result Retry banner, and on-demand `ExplainInsightsView`.
 pub struct ResultGridView {
     tab_id: Option<DocumentTabId>,
-    engine: Arc<EngineHub>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     conflict_overlay_key: String,
     preview_overlay_key: String,
@@ -2533,7 +2531,7 @@ pub struct ResultGridView {
 
 impl ResultGridView {
     pub fn new(
-        engine: Arc<EngineHub>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2862,7 +2860,7 @@ impl ResultGridView {
 
         Self {
             tab_id: None,
-            engine,
+            client,
             app_state,
             conflict_overlay_key,
             preview_overlay_key,
@@ -4412,63 +4410,8 @@ impl ResultGridView {
         if pending.is_empty() {
             return None;
         }
-        let db_type = self
-            .app_state
-            .read(cx)
-            .connection_by_id(conn_id)
-            .map(|c| c.db_type)
-            .or_else(|| self.table_state.read(cx).delegate().db_type)
-            .or_else(|| {
-                self.engine
-                    .store
-                    .get_connection(conn_id)
-                    .ok()
-                    .map(|c| c.db_type)
-            });
-        let locator_cols: Vec<zql_core::ColumnInfo> = res
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(ci, col)| zql_core::ColumnInfo {
-                name: col.source_column.clone().unwrap_or_default(),
-                type_name: col.type_name.clone().unwrap_or_default(),
-                column_size: None,
-                decimal_digits: None,
-                nullable: col.nullable,
-                default_value: None,
-                primary_key: res.edit_pk_columns.iter().any(|(_, idx)| *idx == ci),
-                auto_increment: false,
-                remarks: None,
-                extra: None,
-                generated_expression: None,
-            })
-            .collect();
         let resolve_locator = |rix: usize| -> Option<String> {
-            if let Some(Some(loc)) = res.row_locators.get(rix) {
-                return Some(loc.clone());
-            }
-            let row = res.rows.get(rix)?;
-            if let Some(db_type) = db_type {
-                self.engine.data_edit.encode_row_locator_with_types(
-                    db_type,
-                    conn_id,
-                    edit_schema.as_deref(),
-                    &table_name,
-                    &locator_cols,
-                    row,
-                    rix,
-                    res.binary_cells.as_deref(),
-                    &res.edit_pk_columns,
-                )
-            } else {
-                self.engine.data_edit.encode_row_locator(
-                    conn_id,
-                    edit_schema.as_deref(),
-                    &table_name,
-                    row,
-                    &res.edit_pk_columns,
-                )
-            }
+            res.row_locators.get(rix).and_then(|opt| opt.clone())
         };
         let locale = self.app_state.read(cx).locale();
         let mut by_row: HashMap<usize, HashMap<String, CellValue>> = HashMap::new();
@@ -4564,22 +4507,15 @@ impl ResultGridView {
         );
         cx.notify();
 
-        let engine = self.engine.clone();
-        let app_state = self.app_state.clone();
-        let Ok(rt_handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
+        let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let outcome = rt_handle
-                .spawn(async move { engine.data_edit.preview_changes(&batch).await })
-                .await;
+            let outcome = client.table_data().preview_changes(batch).await;
             let _ = this.update(cx, |this, cx| {
                 if this.preview_generation != generation || this.preview_modal.is_none() {
                     return;
                 }
-                let locale = app_state.read(cx).locale();
                 match outcome {
-                    Ok(Ok(resp)) => {
+                    Ok(resp) => {
                         this.preview_modal = Some(ResultCommitPreviewState {
                             statements: resp.statements,
                             update_count: resp.update_count,
@@ -4587,23 +4523,12 @@ impl ResultGridView {
                             error: None,
                         });
                     }
-                    Ok(Err(e)) => {
-                        this.preview_modal = Some(ResultCommitPreviewState {
-                            statements: Vec::new(),
-                            update_count,
-                            loading: false,
-                            error: Some(format!("[{}] {}", e.code, e.message)),
-                        });
-                    }
                     Err(e) => {
                         this.preview_modal = Some(ResultCommitPreviewState {
                             statements: Vec::new(),
                             update_count,
                             loading: false,
-                            error: Some(i18n_grid::format_commit_preview_failed(
-                                &e.to_string(),
-                                locale,
-                            )),
+                            error: Some(format!("[{}] {}", e.code, e.message)),
                         });
                     }
                 }
@@ -4664,22 +4589,19 @@ impl ResultGridView {
             .collect();
         let commit_data_version = self.data_version;
         let commit_result_idx = self.active_result_idx;
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         self.set_preview_modal(None, cx);
         self.set_committing(true, cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let eng_commit = engine.clone();
-            let outcome = tokio::runtime::Handle::current()
-                .spawn(async move { eng_commit.data_edit.commit_changes(&batch).await })
-                .await;
+            let outcome = client.table_data().commit_changes(batch).await;
             let _ = this.update(cx, |this, cx| {
                 this.set_committing(false, cx);
                 cx.notify();
             });
             match outcome {
-                Ok(Ok(resp)) => {
+                Ok(resp) => {
                     let _ = this.update(cx, |this, cx| {
                         this.set_conflict_modal(None, cx);
                         if this.data_version == commit_data_version
@@ -4718,8 +4640,8 @@ impl ResultGridView {
                         cx.notify();
                     });
                 }
-                Ok(Err(e)) if e.code == ErrorCode::ProductionConfirmationRequired => {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
+                Err(e) if e.code == ErrorCode::ProductionConfirmationRequired => {
+                    let (tx, rx) = zql_ui_shell::confirmation_oneshot::channel();
                     let _ = this.update(cx, |_, cx| {
                         let cur_locale = app_state.read(cx).locale();
                         let prompt = ConfirmationPrompt::Production {
@@ -4740,10 +4662,7 @@ impl ResultGridView {
                         });
                     }
                 }
-                Ok(Err(e)) if e.code == ErrorCode::DataEditConflict => {
-                    let eng_probe = engine.clone();
-                    let sc_probe = edit_schema.clone();
-                    let tbl_probe = table_name.clone();
+                Err(e) if e.code == ErrorCode::DataEditConflict => {
                     let detail = e.data_edit_conflict_detail();
                     let target_locator = detail.as_ref().and_then(|d| {
                         d.key_token
@@ -4757,61 +4676,56 @@ impl ResultGridView {
                                     .map(|c| c.locator.clone())
                             })
                     });
-                    let probed = tokio::runtime::Handle::current()
-                        .spawn(async move {
-                            if let Some(ref target_loc) = target_locator
-                                && let Some(pos) = conflict_candidates
-                                    .iter()
-                                    .position(|c| &c.locator == target_loc)
-                            {
-                                let mut cands = conflict_candidates;
-                                let cand = cands.swap_remove(pos);
-                                let latest = eng_probe
-                                    .data_edit
-                                    .fetch_conflict_row(
-                                        conn_id,
-                                        sc_probe.as_deref(),
-                                        &tbl_probe,
-                                        &cand.locator,
-                                        "desktop",
-                                    )
-                                    .await
-                                    .ok()
-                                    .flatten();
-                                return Some((cand.original, cand.mine, latest));
-                            }
-                            let mut fallback = None;
-                            for cand in conflict_candidates {
-                                let latest = eng_probe
-                                    .data_edit
-                                    .fetch_conflict_row(
-                                        conn_id,
-                                        sc_probe.as_deref(),
-                                        &tbl_probe,
-                                        &cand.locator,
-                                        "desktop",
-                                    )
-                                    .await
-                                    .ok()
-                                    .flatten();
-                                let differs = match latest.as_ref() {
-                                    None => true,
-                                    Some(live) => {
-                                        cand.original.iter().any(|(k, v)| live.get(k) != Some(v))
-                                    }
-                                };
-                                if differs {
-                                    return Some((cand.original, cand.mine, latest));
+                    let probed = if let Some(ref target_loc) = target_locator
+                        && let Some(pos) = conflict_candidates
+                            .iter()
+                            .position(|c| &c.locator == target_loc)
+                    {
+                        let mut cands = conflict_candidates;
+                        let cand = cands.swap_remove(pos);
+                        let latest = client
+                            .table_data()
+                            .fetch_conflict_row(
+                                conn_id,
+                                edit_schema.clone(),
+                                table_name.clone(),
+                                cand.locator,
+                            )
+                            .await
+                            .ok()
+                            .flatten();
+                        Some((cand.original, cand.mine, latest))
+                    } else {
+                        let mut fallback = None;
+                        let mut found = None;
+                        for cand in conflict_candidates {
+                            let latest = client
+                                .table_data()
+                                .fetch_conflict_row(
+                                    conn_id,
+                                    edit_schema.clone(),
+                                    table_name.clone(),
+                                    cand.locator,
+                                )
+                                .await
+                                .ok()
+                                .flatten();
+                            let differs = match latest.as_ref() {
+                                None => true,
+                                Some(live) => {
+                                    cand.original.iter().any(|(k, v)| live.get(k) != Some(v))
                                 }
-                                if fallback.is_none() {
-                                    fallback = Some((cand.original, cand.mine, latest));
-                                }
+                            };
+                            if differs {
+                                found = Some((cand.original, cand.mine, latest));
+                                break;
                             }
-                            fallback
-                        })
-                        .await
-                        .ok()
-                        .flatten();
+                            if fallback.is_none() {
+                                fallback = Some((cand.original, cand.mine, latest));
+                            }
+                        }
+                        found.or(fallback)
+                    };
 
                     let _ = this.update(cx, |this, cx| {
                         this.conflict_focused = false;
@@ -4845,18 +4759,9 @@ impl ResultGridView {
                         cx.notify();
                     });
                 }
-                Ok(Err(e)) => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.set_error(format!("[{}] {}", e.code, e.message), cx);
-                    });
-                }
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {
-                        let cur_locale = app_state.read(cx).locale();
-                        this.set_error(
-                            i18n_grid::format_commit_failed(&e.to_string(), cur_locale),
-                            cx,
-                        );
+                        this.set_error(format!("[{}] {}", e.code, e.message), cx);
                     });
                 }
             }
@@ -7168,14 +7073,14 @@ mod multi_result_tests {
         );
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[gpui_kit::test]
     fn p2_4_p2_8_p10_result_grid_caches_stats_guards_committing_previews_sql_and_reloads_safely(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use gpui_kit::{base::Root, px, size, test::TestWindowExt as _};
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use zql_core::{ConnectionRequest, DriverMode, Environment};
-        use zql_dialects::DialectRegistry;
+        use zql_core::{ConnectionRequest, DriverMode, Environment, SqlExecuteRequest};
         use zql_store::Store;
 
         cx.background_executor.allow_parking();
@@ -7212,44 +7117,36 @@ mod multi_result_tests {
                 ssh: None,
             })
             .unwrap();
-        let engine = Arc::new(EngineHub::new(store, Arc::new(DialectRegistry::default())));
+        let (_services, client) =
+            crate::test_support::client_from_store_with_handle(store, rt.handle().clone());
 
         let res = rt.block_on(async {
-            engine
-                .sql
-                .execute(
-                    &zql_engine::SqlExecuteRequest {
-                        connection_id: conn.id,
-                        sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, price REAL);".into(),
-                        ..Default::default()
-                    },
-                    false,
-                )
+            client
+                .sql()
+                .execute(SqlExecuteRequest {
+                    connection_id: conn.id,
+                    sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, price REAL);".into(),
+                    ..Default::default()
+                })
                 .await
                 .unwrap();
-            engine
-                .sql
-                .execute(
-                    &zql_engine::SqlExecuteRequest {
-                        connection_id: conn.id,
-                        sql: "INSERT INTO items VALUES (1, 10.5), (2, 20.0);".into(),
-                        ..Default::default()
-                    },
-                    false,
-                )
+            client
+                .sql()
+                .execute(SqlExecuteRequest {
+                    connection_id: conn.id,
+                    sql: "INSERT INTO items VALUES (1, 10.5), (2, 20.0);".into(),
+                    ..Default::default()
+                })
                 .await
                 .unwrap();
-            engine
-                .sql
-                .execute(
-                    &zql_engine::SqlExecuteRequest {
-                        connection_id: conn.id,
-                        schema_name: Some("main".into()),
-                        sql: "SELECT id, price FROM items ORDER BY id".into(),
-                        ..Default::default()
-                    },
-                    false,
-                )
+            client
+                .sql()
+                .execute(SqlExecuteRequest {
+                    connection_id: conn.id,
+                    schema_name: Some("main".into()),
+                    sql: "SELECT id, price FROM items ORDER BY id".into(),
+                    ..Default::default()
+                })
                 .await
                 .unwrap()
         });
@@ -7263,12 +7160,12 @@ mod multi_result_tests {
         let mut state_slot = None;
         let window = cx.open_window(size(px(1080.), px(640.)), |window, cx| {
             let state = cx.new(|_| {
-                let mut s = AppState::new(None);
+                let mut s = AppState::new_noop();
                 s.connections = vec![conn.clone()];
                 s
             });
             let grid = cx.new(|cx| {
-                let mut g = ResultGridView::new(engine.clone(), state.clone(), window, cx);
+                let mut g = ResultGridView::new(client.clone(), state.clone(), window, cx);
                 g.on_retry = Some(Arc::new(move |_, _| {
                     retry_cb_cnt.fetch_add(1, Ordering::SeqCst);
                 }));
@@ -7408,13 +7305,15 @@ mod multi_result_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[gpui_kit::test]
     fn result_grid_lazy_locator_preserves_sqlite_blob_pk_storage_class(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use gpui_kit::{base::Root, px, size};
-        use zql_core::{ConnectionRequest, DriverMode, Environment};
-        use zql_dialects::DialectRegistry;
+        use zql_core::{
+            ConnectionRequest, DriverMode, Environment, SqlExecuteRequest, SqlScriptRequest,
+        };
         use zql_store::Store;
 
         cx.background_executor.allow_parking();
@@ -7451,62 +7350,50 @@ mod multi_result_tests {
                 ssh: None,
             })
             .unwrap();
-        let engine = Arc::new(EngineHub::new(store, Arc::new(DialectRegistry::default())));
+        let (_services, client) =
+            crate::test_support::client_from_store_with_handle(store, rt.handle().clone());
 
         let (script_resp, text_only_res) = rt.block_on(async {
-            engine
-                .sql
-                .execute(
-                    &zql_engine::SqlExecuteRequest {
-                        connection_id: conn.id,
-                        sql: "CREATE TABLE pk_blob (k BLOB PRIMARY KEY, note TEXT)".into(),
-                        ..Default::default()
-                    },
-                    false,
-                )
+            client
+                .sql()
+                .execute(SqlExecuteRequest {
+                    connection_id: conn.id,
+                    sql: "CREATE TABLE pk_blob (k BLOB PRIMARY KEY, note TEXT)".into(),
+                    ..Default::default()
+                })
                 .await
                 .unwrap();
-            engine
-                .sql
-                .execute(
-                    &zql_engine::SqlExecuteRequest {
-                        connection_id: conn.id,
-                        sql: "INSERT INTO pk_blob VALUES ('0x1234', 'same'), (X'1234', 'same')"
-                            .into(),
-                        ..Default::default()
-                    },
-                    false,
-                )
+            client
+                .sql()
+                .execute(SqlExecuteRequest {
+                    connection_id: conn.id,
+                    sql: "INSERT INTO pk_blob VALUES ('0x1234', 'same'), (X'1234', 'same')".into(),
+                    ..Default::default()
+                })
                 .await
                 .unwrap();
-            engine
-                .sql
-                .execute(
-                    &zql_engine::SqlExecuteRequest {
-                        connection_id: conn.id,
-                        sql: "CREATE TABLE text_pk_blob (k BLOB PRIMARY KEY, note TEXT)".into(),
-                        ..Default::default()
-                    },
-                    false,
-                )
+            client
+                .sql()
+                .execute(SqlExecuteRequest {
+                    connection_id: conn.id,
+                    sql: "CREATE TABLE text_pk_blob (k BLOB PRIMARY KEY, note TEXT)".into(),
+                    ..Default::default()
+                })
                 .await
                 .unwrap();
-            engine
-                .sql
-                .execute(
-                    &zql_engine::SqlExecuteRequest {
-                        connection_id: conn.id,
-                        sql: "INSERT INTO text_pk_blob VALUES ('0x1234', 'only-text')".into(),
-                        ..Default::default()
-                    },
-                    false,
-                )
+            client
+                .sql()
+                .execute(SqlExecuteRequest {
+                    connection_id: conn.id,
+                    sql: "INSERT INTO text_pk_blob VALUES ('0x1234', 'only-text')".into(),
+                    ..Default::default()
+                })
                 .await
                 .unwrap();
 
-            let script = engine
-                .sql
-                .execute_script_lazy(&zql_engine::SqlScriptRequest {
+            let script = client
+                .sql()
+                .execute_script(SqlScriptRequest {
                     connection_id: conn.id,
                     schema_name: Some("main".into()),
                     script: "SELECT k, note FROM pk_blob ORDER BY k;".into(),
@@ -7514,17 +7401,14 @@ mod multi_result_tests {
                 })
                 .await
                 .unwrap();
-            let text_only = engine
-                .sql
-                .execute_multi_lazy(
-                    &zql_engine::SqlExecuteRequest {
-                        connection_id: conn.id,
-                        schema_name: Some("main".into()),
-                        sql: "SELECT k, note FROM text_pk_blob ORDER BY k".into(),
-                        ..Default::default()
-                    },
-                    false,
-                )
+            let text_only = client
+                .sql()
+                .execute_multi(SqlExecuteRequest {
+                    connection_id: conn.id,
+                    schema_name: Some("main".into()),
+                    sql: "SELECT k, note FROM text_pk_blob ORDER BY k".into(),
+                    ..Default::default()
+                })
                 .await
                 .unwrap();
             (script, text_only.primary)
@@ -7533,25 +7417,25 @@ mod multi_result_tests {
         let first_res = script_resp.results[0].result.as_ref().unwrap();
         assert!(first_res.editable);
         assert!(
-            first_res.row_locators.is_empty(),
-            "lazy script execution must defer row_locators"
+            !first_res.row_locators.is_empty(),
+            "backend execution must provide HMAC-signed row_locators"
         );
         assert!(first_res.binary_cells.is_some());
 
         let mut grid_slot = None;
         let window = cx.open_window(size(px(1080.), px(640.)), |window, cx| {
             let state = cx.new(|_| {
-                let mut s = AppState::new(None);
+                let mut s = AppState::new_noop();
                 s.connections = vec![conn.clone()];
                 s
             });
-            let grid = cx.new(|cx| ResultGridView::new(engine.clone(), state, window, cx));
+            let grid = cx.new(|cx| ResultGridView::new(client.clone(), state, window, cx));
             grid_slot = Some(grid.clone());
             Root::new(grid, window, cx)
         });
         let grid = grid_slot.unwrap();
 
-        // 1. Edit row 1 (BLOB X'1234') in lazy script result and commit
+        // 1. Edit row 1 (BLOB X'1234') in script result and commit via WorkbenchClient
         let blob_batch = cx.update(|cx| {
             grid.update(cx, |g, cx| {
                 g.set_script_results(conn.id, Some("main".into()), script_resp.results, cx);
@@ -7559,21 +7443,23 @@ mod multi_result_tests {
                 g.build_pending_change_batch(None, cx).unwrap().batch
             })
         });
-        let committed =
-            rt.block_on(async { engine.data_edit.commit_changes(&blob_batch).await.unwrap() });
+        let committed = rt.block_on(async {
+            client
+                .table_data()
+                .commit_changes(blob_batch)
+                .await
+                .unwrap()
+        });
         assert_eq!(committed.updated, 1);
 
         let rows_after = rt.block_on(async {
-            engine
-                .sql
-                .execute(
-                    &zql_engine::SqlExecuteRequest {
-                        connection_id: conn.id,
-                        sql: "SELECT typeof(k), note FROM pk_blob ORDER BY k".into(),
-                        ..Default::default()
-                    },
-                    true,
-                )
+            client
+                .sql()
+                .execute(SqlExecuteRequest {
+                    connection_id: conn.id,
+                    sql: "SELECT typeof(k), note FROM pk_blob ORDER BY k".into(),
+                    ..Default::default()
+                })
                 .await
                 .unwrap()
                 .rows
@@ -7587,7 +7473,7 @@ mod multi_result_tests {
             ]
         );
 
-        // 2. Edit single TEXT-in-BLOB-PK row in lazy execute_sql result (zero binary cells in page)
+        // 2. Edit single TEXT-in-BLOB-PK row in execute_multi result (zero binary cells in page)
         let text_batch = cx.update(|cx| {
             grid.update(cx, |g, cx| {
                 g.set_single_result(conn.id, Some("main".into()), text_only_res, cx);
@@ -7595,8 +7481,13 @@ mod multi_result_tests {
                 g.build_pending_change_batch(None, cx).unwrap().batch
             })
         });
-        let committed_text =
-            rt.block_on(async { engine.data_edit.commit_changes(&text_batch).await.unwrap() });
+        let committed_text = rt.block_on(async {
+            client
+                .table_data()
+                .commit_changes(text_batch)
+                .await
+                .unwrap()
+        });
         assert_eq!(committed_text.updated, 1);
 
         cx.update_window(window.into(), |_, window, _| {

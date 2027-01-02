@@ -5,7 +5,6 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, Transaction, params};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
@@ -70,59 +69,10 @@ impl AuditChain {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct NewAuditEvent {
-    pub actor: String,
-    pub action: String,
-    pub connection_id: Option<i64>,
-    pub target: Option<String>,
-    pub detail: Option<String>,
-    pub remote_address: Option<String>,
-    pub forwarded_for: Option<String>,
-    pub user_agent: Option<String>,
-    pub request_id: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct AuditLogQuery {
-    pub actor: Option<String>,
-    pub action: Option<String>,
-    pub connection_id: Option<i64>,
-    pub keyword: Option<String>,
-    pub from_ms: Option<i64>,
-    pub to_ms: Option<i64>,
-    pub limit: Option<usize>,
-    pub offset: Option<usize>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum AuditChainStatus {
-    Valid,
-    Partial,
-    Invalid,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AuditChainVerification {
-    pub status: AuditChainStatus,
-    pub checked_count: usize,
-    pub unchained_count: usize,
-    pub first_invalid_id: Option<i64>,
-    pub anchor_hash: Option<String>,
-    pub message: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AuditCsvExport {
-    pub csv_bytes: Vec<u8>,
-    pub row_count: usize,
-    pub capped: bool,
-}
+pub use zql_core::dto::store::{
+    AlertStatus, AuditChainStatus, AuditChainVerification, AuditCsvExport, AuditLogQuery,
+    NewAuditEvent, parse_alert_actions,
+};
 
 pub(crate) fn append_audit_log_in_tx(
     tx: &Transaction<'_>,
@@ -559,6 +509,39 @@ impl Store {
                     StoreMsg::AuditNotFound.text(),
                 )
             })
+    }
+
+    /// Fetch a single audit log entry by exact primary key ID (used when jumping to a tampered
+    /// entry outside the currently loaded page).
+    pub fn get_audit_log_by_id(&self, id: i64) -> ZqlResult<Option<AuditLogEntry>> {
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, actor, action, connection_id, target, detail,
+                        remote_address, forwarded_for, user_agent, request_id,
+                        prev_hash, event_hash, created_at
+                 FROM audit_log WHERE id = ?1",
+            )
+            .map_err(sqlite_err)?;
+        stmt.query_row([id], |r| {
+            Ok(AuditLogEntry {
+                id: r.get(0)?,
+                actor: r.get(1)?,
+                action: r.get(2)?,
+                connection_id: r.get(3)?,
+                target: r.get(4)?,
+                detail: r.get(5)?,
+                remote_address: r.get(6)?,
+                forwarded_for: r.get(7)?,
+                user_agent: r.get(8)?,
+                request_id: r.get(9)?,
+                prev_hash: r.get(10)?,
+                event_hash: r.get(11)?,
+                created_at: r.get(12)?,
+            })
+        })
+        .optional()
+        .map_err(sqlite_err)
     }
 
     pub fn query_audit_logs(&self, query: &AuditLogQuery) -> ZqlResult<Vec<AuditLogEntry>> {
@@ -1251,28 +1234,9 @@ impl AuditWebhookService {
     }
 }
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AlertStatus {
-    pub enabled: bool,
-    pub webhook_configured: bool,
-    pub signed: bool,
-    pub cooldown_seconds: u64,
-    pub actions: Vec<String>,
-}
 pub(crate) struct AlertSettings {
     status: AlertStatus,
     service: Option<AuditWebhookService>,
-}
-pub fn parse_alert_actions(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for part in raw.split(',') {
-        let trimmed = part.trim();
-        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
-            out.push(trimmed.to_string());
-        }
-    }
-    out
 }
 
 impl Store {

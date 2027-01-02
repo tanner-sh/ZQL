@@ -5,9 +5,7 @@ use crate::i18n::ops::{
     format_deadlock_cycle_alert, format_kill_session_action, format_kill_session_desc,
     format_kill_session_title, format_programmable_matrix_header, format_session_killed,
 };
-use crate::runtime::{
-    ensure_production_confirmation, request_confirmation, run_on_tokio_result, update_weak,
-};
+use crate::runtime::{ensure_production_confirmation, request_confirmation, update_weak};
 use gpui_kit::{
     AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     Styled as _, Subscription, UniformListScrollHandle, Window,
@@ -24,14 +22,13 @@ use gpui_kit::{
 };
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
+use zql_client::WorkbenchClient;
+use zql_client::time::Duration;
 use zql_core::blocking_chain::{
     BlockingNode, is_long_running, order_sessions, session_duration_label_for,
 };
 use zql_core::i18n::Locale;
-use zql_core::{DatabaseSession, ManagementSection};
-use zql_engine::{CapabilityReport, SessionOverview};
-use zql_ops::AppServices;
+use zql_core::{CapabilityReport, DatabaseSession, ManagementSection, SessionOverview};
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, DocumentTabId, ErrorBanner, FONT_MD, FONT_SM, MGMT_CONTENT_MAX_W,
     PanelEmpty, PanelLoading, ROW_LIST_TWO_LINE, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
@@ -114,7 +111,7 @@ pub(crate) fn is_sessions_panel_visible(state: &AppState) -> bool {
 // ---------------------------------------------------------------------------
 
 pub struct SessionsPanelView {
-    services: Arc<AppServices>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     last_connection_id: Option<i64>,
     overview: Option<SessionOverview>,
@@ -133,7 +130,7 @@ pub struct SessionsPanelView {
 
 impl SessionsPanelView {
     pub fn new(
-        services: Arc<AppServices>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -149,7 +146,7 @@ impl SessionsPanelView {
             }
         });
         let mut view = Self {
-            services,
+            client,
             app_state,
             last_connection_id: initial_conn_id,
             overview: None,
@@ -232,13 +229,10 @@ impl SessionsPanelView {
         self.error = None;
         cx.notify();
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                services.engine.sessions.inspect_sessions(conn_id).await
-            })
-            .await;
+            let res = client.ops().inspect_sessions(conn_id).await;
             update_weak(&weak, cx, |this, _, cx| {
                 if this.reload_gen != reload_rev {
                     return;
@@ -266,7 +260,7 @@ impl SessionsPanelView {
             };
             (cid, st.connection_by_id(cid).cloned(), st.locale())
         };
-        let services = self.services.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let weak = cx.entity().downgrade();
 
@@ -298,14 +292,10 @@ impl SessionsPanelView {
             };
 
             let sid_exec = session_id.clone();
-            let res = run_on_tokio_result(async move {
-                services
-                    .engine
-                    .sessions
-                    .kill_session(conn_id, &sid_exec, prod_confirm.as_deref(), "desktop")
-                    .await
-            })
-            .await;
+            let res = client
+                .ops()
+                .kill_session(conn_id, sid_exec, prod_confirm)
+                .await;
             update_weak(&weak, cx, |this, window, cx| match res {
                 Ok(_) => {
                     let cur_locale = this.app_state.read(cx).locale();
@@ -812,7 +802,7 @@ impl Render for SessionsPanelView {
 // ---------------------------------------------------------------------------
 
 pub struct ServerInfoPanelView {
-    services: Arc<AppServices>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     last_connection_id: Option<i64>,
     reload_gen: u64,
@@ -824,7 +814,7 @@ pub struct ServerInfoPanelView {
 
 impl ServerInfoPanelView {
     pub fn new(
-        services: Arc<AppServices>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -840,7 +830,7 @@ impl ServerInfoPanelView {
             }
         });
         let mut view = Self {
-            services,
+            client,
             app_state,
             last_connection_id: initial_conn_id,
             reload_gen: 0,
@@ -865,14 +855,10 @@ impl ServerInfoPanelView {
         self.loading = true;
         self.error = None;
         cx.notify();
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res =
-                run_on_tokio_result(
-                    async move { services.engine.capability_report(conn_id).await },
-                )
-                .await;
+            let res = client.connections().capabilities(conn_id).await;
             update_weak(&weak, cx, |this, _, cx| {
                 if this.reload_gen != reload_rev {
                     return;
@@ -1263,7 +1249,7 @@ mod tests {
 
     #[test]
     fn sessions_auto_refresh_polls_only_when_diagnostics_sessions_tab_is_visible() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         assert!(!is_sessions_panel_visible(&state));
 
         state.active_tab_id = Some(DocumentTabId::Tool(WorkspaceToolKind::Diagnostics));

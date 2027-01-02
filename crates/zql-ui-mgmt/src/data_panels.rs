@@ -1,15 +1,10 @@
 use crate::i18n::data::{self as i18n, DataMsg};
-use crate::runtime::{
-    delete_scheduled_query, delete_schema_snapshot, delete_snapshot_target,
-    ensure_production_confirmation, list_scheduled_queries,
-    list_scheduled_query_runs_for_connection, list_snapshot_targets, request_confirmation,
-    run_on_tokio, run_on_tokio_result, update_weak,
-};
+use crate::runtime::{ensure_production_confirmation, request_confirmation, update_weak};
 use crate::select_item::PlainSelectItem;
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, ScrollStrategy, StatefulInteractiveElement as _,
-    Styled as _, Subscription, UniformListScrollHandle, Window,
+    Styled as _, Subscription, Task, UniformListScrollHandle, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, IndexPath, Sizable as _,
@@ -25,22 +20,21 @@ use gpui_kit::{
     px, uniform_list,
 };
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::Arc;
+use zql_client::{
+    ObjectPageQuery, ObjectSearchQuery, SaveOutcome, SnapshotTargetSaveRequest, WorkbenchClient,
+};
+use zql_core::dto::{
+    DataDiffRequest, DataDiffResponse, DataSearchRequest, DataSearchResponse,
+    DataTransferPreparedTask, DataTransferRequest, DataTransferResult, ScheduledQueryCreateRequest,
+    ScheduledQueryRecord, ScheduledQueryRunRecord, SchemaDiffOptions, SchemaDiffRequest,
+    SchemaDiffResponse, SchemaDriftResponse, SchemaExportResponse, SchemaSnapshotRecord,
+    SchemaSnapshotTargetRecord, SqlFileExecutionRecord,
+};
 use zql_core::{
     DbType, ErrorCode, ExportFormat, ImportConflictMode, StatusKind, WorkspaceStatus, i18n::Locale,
-};
-use zql_ops::{
-    AppServices, CancellationToken, DataDiffRequest, DataDiffResponse, DataSearchRequest,
-    DataSearchResponse, DataTransferPreparedTask, DataTransferRequest, DataTransferResult,
-    ScheduledQueryCreateRequest, SchemaDiffOptions, SchemaDiffRequest, SchemaDiffResponse,
-    SchemaDriftResponse, SchemaExportResponse, preview_cron_schedule,
-};
-use zql_store::{
-    ScheduledQueryRecord, ScheduledQueryRunRecord, SchemaSnapshotRecord,
-    SchemaSnapshotTargetRecord, SqlFileExecutionRecord,
 };
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, ConnectionSelectOptions, DropdownOption, DropdownSelect,
@@ -161,7 +155,7 @@ fn send_sql_to_workbench(
 // ---------------------------------------------------------------------------
 
 pub struct SchemaDiffPanelView {
-    services: Arc<AppServices>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     source_conn_id: Option<i64>,
     target_conn_id: Option<i64>,
@@ -177,7 +171,7 @@ pub struct SchemaDiffPanelView {
 
 impl SchemaDiffPanelView {
     pub fn new(
-        services: Arc<AppServices>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -212,7 +206,7 @@ impl SchemaDiffPanelView {
             },
         );
         Self {
-            services,
+            client,
             app_state,
             source_conn_id: active,
             target_conn_id: active,
@@ -259,17 +253,10 @@ impl SchemaDiffPanelView {
         self.error = None;
         cx.notify();
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                services
-                    .ops
-                    .schema_diff
-                    .compare_with_options(&req, &options)
-                    .await
-            })
-            .await;
+            let res = client.ops().compare_schema_diff(req, options).await;
             update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
                 match res {
@@ -758,7 +745,7 @@ pub fn infer_default_snapshot_schema(state: &AppState) -> String {
 }
 
 pub struct SchemaSnapshotsPanelView {
-    services: Arc<AppServices>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     schema_input: Entity<InputState>,
     label_input: Entity<InputState>,
@@ -767,6 +754,7 @@ pub struct SchemaSnapshotsPanelView {
     keep_input: Entity<InputState>,
     last_connection_id: Option<i64>,
     last_auto_schema: String,
+    reload_revision: u64,
     snapshots: Vec<SchemaSnapshotRecord>,
     targets: Vec<SchemaSnapshotTargetRecord>,
     compare_baseline_id: Option<i64>,
@@ -780,7 +768,7 @@ pub struct SchemaSnapshotsPanelView {
 
 impl SchemaSnapshotsPanelView {
     pub fn new(
-        services: Arc<AppServices>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -812,7 +800,7 @@ impl SchemaSnapshotsPanelView {
                     this.compare_baseline_id = None;
                     this.compare_target_id = None;
                     this.drift = None;
-                    this.reload(cx);
+                    this.reload(window, cx);
                     return;
                 }
             }
@@ -843,7 +831,7 @@ impl SchemaSnapshotsPanelView {
             },
         );
         let mut view = Self {
-            services,
+            client,
             app_state,
             schema_input: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -871,6 +859,7 @@ impl SchemaSnapshotsPanelView {
             }),
             last_connection_id,
             last_auto_schema: default_sc,
+            reload_revision: 0,
             snapshots: Vec::new(),
             targets: Vec::new(),
             compare_baseline_id: None,
@@ -881,22 +870,42 @@ impl SchemaSnapshotsPanelView {
             status_msg: None,
             _subscriptions: vec![app_state_sub, lang_sub],
         };
-        view.reload(cx);
+        view.reload(window, cx);
         view
     }
 
-    pub fn reload(&mut self, cx: &mut Context<Self>) {
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(cid) = self.app_state.read(cx).active_connection_id else {
+            self.snapshots.clear();
+            self.targets.clear();
+            cx.notify();
             return;
         };
-        self.snapshots = self
-            .services
-            .ops
-            .snapshots
-            .timeline(cid, None, 100)
-            .unwrap_or_default();
-        self.targets = list_snapshot_targets(&self.services.store, cid).unwrap_or_default();
-        cx.notify();
+        self.reload_revision = self.reload_revision.wrapping_add(1);
+        let rev = self.reload_revision;
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let snapshots = client
+                .ops()
+                .list_schema_snapshots(cid, None, 100)
+                .await
+                .unwrap_or_default();
+            let targets = client
+                .ops()
+                .list_snapshot_targets(cid)
+                .await
+                .unwrap_or_default();
+            update_weak(&weak, cx, |this, _, cx| {
+                if this.reload_revision != rev {
+                    return;
+                }
+                this.snapshots = snapshots;
+                this.targets = targets;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -912,22 +921,19 @@ impl SchemaSnapshotsPanelView {
         self.status_msg = None;
         cx.notify();
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                services
-                    .ops
-                    .snapshots
-                    .capture(cid, &schema, label.as_deref(), "desktop")
-                    .await
-            })
-            .await;
-            update_weak(&weak, cx, |this, _, cx| {
+            let res = client
+                .ops()
+                .capture_schema_snapshot(cid, schema, label)
+                .await;
+            update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
                 let locale = this.app_state.read(cx).locale();
                 match res {
-                    Ok((cap, _)) => {
+                    Ok(outcome) => {
+                        let cap = outcome.result;
                         this.status_msg = Some((
                             true,
                             if cap.deduplicated {
@@ -940,7 +946,7 @@ impl SchemaSnapshotsPanelView {
                                 )
                             },
                         ));
-                        this.reload(cx);
+                        this.reload(window, cx);
                     }
                     Err(err) => this.status_msg = Some((false, err.message)),
                 }
@@ -950,7 +956,7 @@ impl SchemaSnapshotsPanelView {
         .detach();
     }
 
-    fn save_target(&mut self, cx: &mut Context<Self>) {
+    fn save_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (cid_opt, locale) = {
             let st = self.app_state.read(cx);
             (st.active_connection_id, st.locale())
@@ -977,57 +983,90 @@ impl SchemaSnapshotsPanelView {
                 return;
             }
         };
-        match self
-            .services
-            .ops
-            .snapshots
-            .save_target(cid, &schema, &cron, &tz, true, keep, "desktop")
-        {
-            Ok(_) => {
-                self.status_msg = Some((
-                    true,
-                    i18n::format_snapshot_target_saved(&schema, &cron, &tz, locale),
-                ));
-                self.reload(cx);
-            }
-            Err(err) => {
-                self.status_msg = Some((false, err.message));
-                cx.notify();
-            }
-        }
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+        let schema_msg = schema.clone();
+        let cron_msg = cron.clone();
+        let tz_msg = tz.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = client
+                .ops()
+                .save_snapshot_target(SnapshotTargetSaveRequest {
+                    connection_id: cid,
+                    schema_name: schema,
+                    cron,
+                    schedule_zone: tz,
+                    enabled: true,
+                    keep_snapshots: keep,
+                })
+                .await;
+            update_weak(&weak, cx, |this, window, cx| {
+                let loc = this.app_state.read(cx).locale();
+                match res {
+                    Ok(_) => {
+                        this.status_msg = Some((
+                            true,
+                            i18n::format_snapshot_target_saved(
+                                &schema_msg,
+                                &cron_msg,
+                                &tz_msg,
+                                loc,
+                            ),
+                        ));
+                        this.reload(window, cx);
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn toggle_target_enabled(
         &mut self,
-        target: &SchemaSnapshotTargetRecord,
+        target: SchemaSnapshotTargetRecord,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let locale = self.app_state.read(cx).locale();
-        match self.services.ops.snapshots.save_target(
-            target.connection_id,
-            &target.schema_name,
-            &target.cron,
-            &target.schedule_zone,
-            !target.enabled,
-            target.keep_snapshots,
-            "desktop",
-        ) {
-            Ok(updated) => {
-                self.status_msg = Some((
-                    true,
-                    i18n::format_snapshot_target_toggled(
-                        updated.enabled,
-                        &updated.schema_name,
-                        locale,
-                    ),
-                ));
-                self.reload(cx);
-            }
-            Err(err) => {
-                self.status_msg = Some((false, err.message));
-                cx.notify();
-            }
-        }
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = client
+                .ops()
+                .save_snapshot_target(SnapshotTargetSaveRequest {
+                    connection_id: target.connection_id,
+                    schema_name: target.schema_name,
+                    cron: target.cron,
+                    schedule_zone: target.schedule_zone,
+                    enabled: !target.enabled,
+                    keep_snapshots: target.keep_snapshots,
+                })
+                .await;
+            update_weak(&weak, cx, |this, window, cx| {
+                let loc = this.app_state.read(cx).locale();
+                match res {
+                    Ok(updated) => {
+                        this.status_msg = Some((
+                            true,
+                            i18n::format_snapshot_target_toggled(
+                                updated.enabled,
+                                &updated.schema_name,
+                                loc,
+                            ),
+                        ));
+                        this.reload(window, cx);
+                    }
+                    Err(err) => {
+                        this.status_msg = Some((false, err.message));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn edit_target(
@@ -1064,6 +1103,7 @@ impl SchemaSnapshotsPanelView {
     ) {
         let locale = self.app_state.read(cx).locale();
         let app_state = self.app_state.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let confirmed = request_confirmation(
@@ -1082,15 +1122,16 @@ impl SchemaSnapshotsPanelView {
             if confirmed.is_none() {
                 return;
             }
-            update_weak(&weak, cx, |this, _, cx| {
+            let res = client.ops().delete_snapshot_target(target_id).await;
+            update_weak(&weak, cx, |this, window, cx| {
                 let loc = this.app_state.read(cx).locale();
-                match delete_snapshot_target(&this.services.store, target_id) {
+                match res {
                     Ok(_) => {
                         this.status_msg = Some((
                             true,
                             i18n::format_snapshot_target_deleted(&schema_name, loc),
                         ));
-                        this.reload(cx);
+                        this.reload(window, cx);
                     }
                     Err(err) => {
                         this.status_msg = Some((false, err.message));
@@ -1105,6 +1146,7 @@ impl SchemaSnapshotsPanelView {
     fn delete_snapshot(&mut self, sid: i64, window: &mut Window, cx: &mut Context<Self>) {
         let locale = self.app_state.read(cx).locale();
         let app_state = self.app_state.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let confirmed = request_confirmation(
@@ -1125,9 +1167,10 @@ impl SchemaSnapshotsPanelView {
             if confirmed.is_none() {
                 return;
             }
-            update_weak(&weak, cx, |this, _, cx| {
+            let res = client.ops().delete_schema_snapshot(sid).await;
+            update_weak(&weak, cx, |this, window, cx| {
                 let loc = this.app_state.read(cx).locale();
-                match delete_schema_snapshot(&this.services.store, sid) {
+                match res {
                     Ok(_) => {
                         if this.compare_baseline_id == Some(sid) {
                             this.compare_baseline_id = None;
@@ -1136,7 +1179,7 @@ impl SchemaSnapshotsPanelView {
                             this.compare_target_id = None;
                         }
                         this.status_msg = Some((true, i18n::format_snapshot_deleted(sid, loc)));
-                        this.reload(cx);
+                        this.reload(window, cx);
                     }
                     Err(err) => {
                         this.status_msg = Some((false, err.message));
@@ -1162,17 +1205,13 @@ impl SchemaSnapshotsPanelView {
         self.drift = None;
         self.drift_target_id = target_id;
         cx.notify();
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                services
-                    .ops
-                    .snapshots
-                    .drift_to(cid, baseline_id, target_id, "desktop")
-                    .await
-            })
-            .await;
+            let res = client
+                .ops()
+                .check_schema_drift(cid, baseline_id, target_id)
+                .await;
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
                 match res {
@@ -1285,8 +1324,8 @@ impl Render for SchemaSnapshotsPanelView {
                                                     .small()
                                                     .icon(IconName::RefreshCw)
                                                     .label(DataMsg::BtnRefresh.get(locale))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.reload(cx);
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.reload(window, cx);
                                                     })),
                                             )
                                             .child(
@@ -1334,8 +1373,8 @@ impl Render for SchemaSnapshotsPanelView {
                                         .small()
                                         .icon(IconName::Clock)
                                         .label(DataMsg::SnapshotsBtnSaveTarget.get(locale))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.save_target(cx);
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.save_target(window, cx);
                                         }))
                                         .into_any_element(),
                                 ),
@@ -1467,11 +1506,12 @@ impl Render for SchemaSnapshotsPanelView {
                                                                                 },
                                                                             )
                                                                             .on_click(
-                                                                                move |_, _, cx| {
+                                                                                move |_, window, cx| {
+                                                                                    let t_toggle = t1.clone();
                                                                                     e1.update(
                                                                                         cx,
                                                                                         |this, cx| {
-                                                                                            this.toggle_target_enabled(&t1, cx);
+                                                                                            this.toggle_target_enabled(t_toggle, window, cx);
                                                                                         },
                                                                                     );
                                                                                 },
@@ -1843,7 +1883,7 @@ impl Render for SchemaSnapshotsPanelView {
 // ---------------------------------------------------------------------------
 
 pub struct DataDiffPanelView {
-    services: Arc<AppServices>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     source_conn_id: Option<i64>,
     target_conn_id: Option<i64>,
@@ -1865,7 +1905,7 @@ pub struct DataDiffPanelView {
 
 impl DataDiffPanelView {
     pub fn new(
-        services: Arc<AppServices>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1914,7 +1954,7 @@ impl DataDiffPanelView {
             },
         );
         Self {
-            services,
+            client,
             app_state,
             source_conn_id: active,
             target_conn_id: active,
@@ -1996,12 +2036,10 @@ impl DataDiffPanelView {
         self.error = None;
         cx.notify();
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res =
-                run_on_tokio_result(async move { services.ops.data_diff.compare_data(&req).await })
-                    .await;
+            let res = client.ops().compare_data_diff(req).await;
             update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
                 match res {
@@ -2795,7 +2833,7 @@ const STANDARD_EXPORT_OBJECT_TYPES: &[&str] = &[
 ];
 
 pub struct SchemaExportPanelView {
-    services: Arc<AppServices>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     schema_input: Entity<InputState>,
     search_input: Entity<InputState>,
@@ -2867,7 +2905,7 @@ impl SchemaExportPanelView {
     }
 
     pub fn new(
-        services: Arc<AppServices>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2945,7 +2983,7 @@ impl SchemaExportPanelView {
             },
         );
         let mut view = Self {
-            services,
+            client,
             app_state,
             schema_input: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -2984,24 +3022,30 @@ impl SchemaExportPanelView {
         self.search_truncated = false;
         self.search_total_matched = 0;
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                services
-                    .engine
-                    .metadata
-                    .list_all_objects(cid, sc.as_deref())
-                    .await
-            })
-            .await;
+            let res = client
+                .metadata()
+                .objects_page(
+                    cid,
+                    ObjectPageQuery {
+                        schema_name: sc,
+                        object_type: None,
+                        keyword: None,
+                        page: 0,
+                        page_size: 5000,
+                    },
+                )
+                .await;
             update_weak(&weak, cx, |this, window, cx| {
                 if this.candidates_revision != rev {
                     return;
                 }
                 match res {
-                    Ok(objs) => {
-                        this.candidates = objs
+                    Ok(page) => {
+                        this.candidates = page
+                            .items
                             .into_iter()
                             .map(|o| (o.name, o.object_type.to_ascii_uppercase()))
                             .collect();
@@ -3029,17 +3073,20 @@ impl SchemaExportPanelView {
         let sc = trimmed_opt_schema(&self.schema_input.read(cx).value());
         self.candidates_revision = self.candidates_revision.wrapping_add(1);
         let rev = self.candidates_revision;
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                services
-                    .engine
-                    .metadata
-                    .search_objects_with_truncation(cid, sc.as_deref(), &kw, 200)
-                    .await
-            })
-            .await;
+            let res = client
+                .metadata()
+                .search_objects(
+                    cid,
+                    ObjectSearchQuery {
+                        schema_name: sc,
+                        keyword: kw,
+                        limit: 200,
+                    },
+                )
+                .await;
             update_weak(&weak, cx, |this, window, cx| {
                 if this.candidates_revision != rev {
                     return;
@@ -3080,17 +3127,10 @@ impl SchemaExportPanelView {
         self.status_msg = None;
         cx.notify();
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                services
-                    .ops
-                    .schema_export
-                    .export_schema_ddl(cid, sc.as_deref(), sel.as_deref(), "desktop")
-                    .await
-            })
-            .await;
+            let res = client.metadata().export_schema_ddl(cid, sc, sel).await;
             update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
                 let locale = this.app_state.read(cx).locale();
@@ -3253,43 +3293,20 @@ impl Render for SchemaExportPanelView {
                                                         } else {
                                                             format!("{sc_name}-schema.sql")
                                                         };
-                                                        let default_dir =
-                                                            this.app_state
-                                                                .read(cx)
-                                                                .default_export_dir();
-                                                        let rx = cx.prompt_for_new_path(
-                                                            &default_dir,
-                                                            Some(&suggested),
-                                                        );
+                                                        let platform = this
+                                                            .app_state
+                                                            .read(cx)
+                                                            .platform()
+                                                            .clone();
                                                         let weak = cx.entity().downgrade();
                                                         cx.spawn_in(window, async move |_, cx| {
-                                                            let Ok(Ok(Some(path))) = rx.await
-                                                            else {
-                                                                return;
-                                                            };
-                                                            let res = run_on_tokio_result(async move {
-                                                                if let Some(parent) = path.parent()
-                                                                {
-                                                                    tokio::fs::create_dir_all(
-                                                                        parent,
-                                                                    )
-                                                                    .await
-                                                                    .map_err(|e| {
-                                                                        zql_core::ZqlError::internal(
-                                                                            e.to_string(),
-                                                                        )
-                                                                    })?;
-                                                                }
-                                                                tokio::fs::write(&path, data)
-                                                                    .await
-                                                                    .map_err(|e| {
-                                                                        zql_core::ZqlError::internal(
-                                                                            e.to_string(),
-                                                                        )
-                                                                    })?;
-                                                                Ok(path)
-                                                            })
-                                                            .await;
+                                                            let res = platform
+                                                                .save_bytes(
+                                                                    &suggested,
+                                                                    "application/sql",
+                                                                    data.into_bytes(),
+                                                                )
+                                                                .await;
                                                             update_weak(
                                                                 &weak,
                                                                 cx,
@@ -3299,7 +3316,7 @@ impl Render for SchemaExportPanelView {
                                                                         .read(cx)
                                                                         .locale();
                                                                     match res {
-                                                                        Ok(p) => {
+                                                                        Ok(SaveOutcome::SavedToPath(p)) => {
                                                                             let ps = p.display().to_string();
                                                                             let msg = i18n::format_saved_to_path(&ps, loc);
                                                                             this.status_msg = Some((true, msg.clone()));
@@ -3314,6 +3331,20 @@ impl Render for SchemaExportPanelView {
                                                                                 );
                                                                             });
                                                                         }
+                                                                        Ok(SaveOutcome::TriggeredBrowserDownload { file_name }) => {
+                                                                            let msg = i18n::format_saved_to_path(&file_name, loc);
+                                                                            this.status_msg = Some((true, msg.clone()));
+                                                                            this.app_state.update(cx, |s, cx| {
+                                                                                s.push_notification(
+                                                                                    zql_ui_shell::NotificationKind::Success,
+                                                                                    DataMsg::SchemaExportNotifTitle.get(loc),
+                                                                                    msg,
+                                                                                    None,
+                                                                                    cx,
+                                                                                );
+                                                                            });
+                                                                        }
+                                                                        Ok(SaveOutcome::Cancelled) => {}
                                                                         Err(e) => {
                                                                             this.status_msg = Some((
                                                                                 false,
@@ -3595,9 +3626,10 @@ impl Render for SchemaExportPanelView {
 // ---------------------------------------------------------------------------
 
 pub struct ScheduledExportsPanelView {
-    services: Arc<AppServices>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     last_connection_id: Option<i64>,
+    reload_revision: u64,
     editing_task_id: Option<i64>,
     task_enabled: bool,
     name_input: Entity<InputState>,
@@ -3624,7 +3656,7 @@ impl ScheduledExportsPanelView {
     }
 
     pub fn new(
-        services: Arc<AppServices>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3633,11 +3665,11 @@ impl ScheduledExportsPanelView {
             let st = app_state.read(cx);
             (st.active_connection_id, st.locale())
         };
-        let app_state_sub = cx.observe(&app_state, |this, state, cx| {
+        let app_state_sub = cx.observe_in(&app_state, window, |this, state, window, cx| {
             let cid = state.read(cx).active_connection_id;
             if cid != this.last_connection_id {
                 this.last_connection_id = cid;
-                this.reload(cx);
+                this.reload(window, cx);
             } else {
                 cx.notify();
             }
@@ -3714,9 +3746,10 @@ impl ScheduledExportsPanelView {
         );
 
         let mut view = Self {
-            services,
+            client,
             app_state,
             last_connection_id: initial_conn_id,
+            reload_revision: 0,
             editing_task_id: None,
             task_enabled: true,
             name_input: cx.new(|cx| {
@@ -3748,33 +3781,64 @@ impl ScheduledExportsPanelView {
             status_msg: None,
             _subscriptions: vec![app_state_sub, lang_sub, format_sub, tz_sub],
         };
-        view.reload(cx);
+        view.reload(window, cx);
         view
     }
 
-    pub fn reload(&mut self, cx: &mut Context<Self>) {
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cid = self.app_state.read(cx).active_connection_id;
-        self.tasks = list_scheduled_queries(&self.services.store, cid).unwrap_or_default();
-        self.runs = list_scheduled_query_runs_for_connection(&self.services.store, cid, 50)
-            .unwrap_or_default();
-        cx.notify();
+        self.reload_revision = self.reload_revision.wrapping_add(1);
+        let rev = self.reload_revision;
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let tasks = client
+                .ops()
+                .list_scheduled_queries(cid)
+                .await
+                .unwrap_or_default();
+            let runs = client
+                .ops()
+                .list_scheduled_query_runs(cid, None, 50)
+                .await
+                .unwrap_or_default();
+            update_weak(&weak, cx, |this, _, cx| {
+                if this.reload_revision != rev {
+                    return;
+                }
+                this.tasks = tasks;
+                this.runs = runs;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    fn preview_cron(&mut self, cx: &mut Context<Self>) {
-        let locale = self.app_state.read(cx).locale();
+    fn preview_cron(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cron = self.cron_input.read(cx).value().trim().to_string();
         let tz = self.tz_input.read(cx).value().trim().to_string();
-        match preview_cron_schedule(&cron, (!tz.is_empty()).then_some(tz.as_str()), 5) {
-            Ok(runs) => {
-                self.cron_preview = runs;
-                self.status_msg = Some((true, DataMsg::ScheduledCronValidMsg.get(locale).into()));
-            }
-            Err(e) => {
-                self.cron_preview.clear();
-                self.status_msg = Some((false, e.message));
-            }
-        }
-        cx.notify();
+        let zone = (!tz.is_empty()).then_some(tz);
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = client.ops().preview_cron(cron, zone, 5).await;
+            update_weak(&weak, cx, |this, _, cx| {
+                let locale = this.app_state.read(cx).locale();
+                match res {
+                    Ok(resp) => {
+                        this.cron_preview = resp.next_runs;
+                        this.status_msg =
+                            Some((true, DataMsg::ScheduledCronValidMsg.get(locale).into()));
+                    }
+                    Err(e) => {
+                        this.cron_preview.clear();
+                        this.status_msg = Some((false, e.message));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn begin_edit_task(
@@ -3835,8 +3899,7 @@ impl ScheduledExportsPanelView {
             )
         };
         let next_enabled = !task.enabled;
-        let fmt = ExportFormat::from_str(&task.export_format).unwrap_or(ExportFormat::Csv);
-        let services = self.services.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
@@ -3852,25 +3915,11 @@ impl ScheduledExportsPanelView {
                 Ok(c) => c,
                 Err(_) => return,
             };
-            let tid = task.id;
-            let res = run_on_tokio_result(async move {
-                services.ops.scheduled_query.save(
-                    Some(tid),
-                    &ScheduledQueryCreateRequest {
-                        connection_id: task.connection_id,
-                        name: task.name,
-                        sql_text: task.sql_text,
-                        export_format: fmt,
-                        cron: task.cron,
-                        schedule_zone: Some(task.schedule_zone),
-                        enabled: next_enabled,
-                        production_confirmation: prod_confirm,
-                        actor: Some("desktop".into()),
-                    },
-                )
-            })
-            .await;
-            update_weak(&weak, cx, |this, _, cx| {
+            let res = client
+                .ops()
+                .toggle_scheduled_query(task.id, next_enabled, prod_confirm)
+                .await;
+            update_weak(&weak, cx, |this, window, cx| {
                 let loc = this.app_state.read(cx).locale();
                 match res {
                     Ok(rec) => {
@@ -3878,7 +3927,7 @@ impl ScheduledExportsPanelView {
                             true,
                             i18n::format_scheduled_export_toggled(rec.enabled, &rec.name, loc),
                         ));
-                        this.reload(cx);
+                        this.reload(window, cx);
                     }
                     Err(err) => this.status_msg = Some((false, err.message)),
                 }
@@ -3911,20 +3960,26 @@ impl ScheduledExportsPanelView {
             cx.notify();
             return;
         }
-        if let Err(e) = preview_cron_schedule(&cron, Some(&tz), 1) {
-            self.status_msg = Some((false, e.message));
-            cx.notify();
-            return;
-        }
         let profile = self.app_state.read(cx).connection_by_id(cid).cloned();
         let format = self.format;
         let editing_id = self.editing_task_id;
         let enabled = self.task_enabled;
-        let services = self.services.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
+            if let Err(e) = client
+                .ops()
+                .preview_cron(cron.clone(), Some(tz.clone()), 1)
+                .await
+            {
+                update_weak(&weak, cx, |this, _, cx| {
+                    this.status_msg = Some((false, e.message));
+                    cx.notify();
+                });
+                return;
+            }
             let prod_confirm = match ensure_production_confirmation(
                 app_state,
                 profile,
@@ -3938,23 +3993,22 @@ impl ScheduledExportsPanelView {
                 Err(_) => return,
             };
 
-            let res = run_on_tokio_result(async move {
-                services.ops.scheduled_query.save(
-                    editing_id,
-                    &ScheduledQueryCreateRequest {
-                        connection_id: cid,
-                        name,
-                        sql_text,
-                        export_format: format,
-                        cron,
-                        schedule_zone: Some(tz),
-                        enabled,
-                        production_confirmation: prod_confirm,
-                        actor: Some("desktop".into()),
-                    },
-                )
-            })
-            .await;
+            let req = ScheduledQueryCreateRequest {
+                connection_id: cid,
+                name,
+                sql_text,
+                export_format: format,
+                cron,
+                schedule_zone: Some(tz),
+                enabled,
+                production_confirmation: prod_confirm,
+                actor: None,
+            };
+            let res = if let Some(id) = editing_id {
+                client.ops().update_scheduled_query(id, req).await
+            } else {
+                client.ops().create_scheduled_query(req).await
+            };
 
             update_weak(&weak, cx, |this, window, cx| {
                 let loc = this.app_state.read(cx).locale();
@@ -3969,7 +4023,7 @@ impl ScheduledExportsPanelView {
                             ),
                         ));
                         this.reset_form(window, cx);
-                        this.reload(cx);
+                        this.reload(window, cx);
                     }
                     Err(err) => this.status_msg = Some((false, err.message)),
                 }
@@ -3988,6 +4042,7 @@ impl ScheduledExportsPanelView {
     ) {
         let locale = self.app_state.read(cx).locale();
         let app_state = self.app_state.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let confirmed = request_confirmation(
@@ -4004,16 +4059,17 @@ impl ScheduledExportsPanelView {
             if confirmed.is_none() {
                 return;
             }
+            let res = client.ops().delete_scheduled_query(task_id).await;
             update_weak(&weak, cx, |this, window, cx| {
                 let loc = this.app_state.read(cx).locale();
-                match delete_scheduled_query(&this.services.store, task_id) {
+                match res {
                     Ok(_) => {
                         if this.editing_task_id == Some(task_id) {
                             this.reset_form(window, cx);
                         }
                         this.status_msg =
                             Some((true, i18n::format_scheduled_deleted(&task_name, loc)));
-                        this.reload(cx);
+                        this.reload(window, cx);
                     }
                     Err(err) => {
                         this.status_msg = Some((false, err.message));
@@ -4031,14 +4087,11 @@ impl ScheduledExportsPanelView {
         }
         self.busy = true;
         cx.notify();
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                services.ops.scheduled_query.run_now(&task, "desktop").await
-            })
-            .await;
-            update_weak(&weak, cx, |this, _, cx| {
+            let res = client.ops().run_scheduled_query(task.id, None).await;
+            update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
                 let loc = this.app_state.read(cx).locale();
                 match res {
@@ -4051,7 +4104,7 @@ impl ScheduledExportsPanelView {
                                 loc,
                             ),
                         ));
-                        this.reload(cx);
+                        this.reload(window, cx);
                     }
                     Err(err) => this.status_msg = Some((false, err.message)),
                 }
@@ -4141,8 +4194,8 @@ impl Render for ScheduledExportsPanelView {
                                                         DataMsg::ScheduledBtnCronPreview
                                                             .get(locale),
                                                     )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.preview_cron(cx);
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.preview_cron(window, cx);
                                                     })),
                                             )
                                             .child(
@@ -4458,15 +4511,19 @@ impl Render for ScheduledExportsPanelView {
                                     &tokens,
                                 ))
                                 .children(self.runs.iter().take(15).map(|r| {
+                                    let run_id = r.id;
                                     let fp = r.file_path.clone().unwrap_or_default();
-                                    let has_file = !fp.is_empty();
+                                    let has_file = !fp.is_empty()
+                                        || r.file_name.as_deref().is_some_and(|n| !n.is_empty());
+                                    let can_local_fs = self
+                                        .app_state
+                                        .read(cx)
+                                        .platform()
+                                        .capabilities()
+                                        .local_filesystem;
                                     let fp_copy = fp.clone();
                                     let fp_open = fp.clone();
-                                    let fp_save = fp.clone();
-                                    let fname_save = r
-                                        .file_name
-                                        .clone()
-                                        .unwrap_or_else(|| "scheduled-export.dat".into());
+                                    let has_local_open = can_local_fs && !fp.is_empty();
                                     flat_row(&tokens)
                                         .child(
                                             div()
@@ -4513,9 +4570,9 @@ impl Render for ScheduledExportsPanelView {
                                                 .items_center()
                                                 .gap(px(SPACE_XS))
                                                 .flex_shrink_0()
-                                                .when(has_file, |d2| {
+                                                .when(has_local_open, |d2| {
                                                     d2.child(
-                                                        Button::new(("sqr-open", r.id as usize))
+                                                        Button::new(("sqr-open", run_id as usize))
                                                             .secondary()
                                                             .small()
                                                             .icon(IconName::ExternalLink)
@@ -4523,14 +4580,19 @@ impl Render for ScheduledExportsPanelView {
                                                                 DataMsg::ScheduledBtnOpenFile
                                                                     .get(locale),
                                                             )
-                                                            .on_click(move |_, _, cx| {
-                                                                cx.open_with_system(&PathBuf::from(
-                                                                    &fp_open,
-                                                                ));
-                                                            }),
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.app_state
+                                                                        .read(cx)
+                                                                        .platform()
+                                                                        .open_with_system(&fp_open);
+                                                                },
+                                                            )),
                                                     )
-                                                    .child(
-                                                        Button::new(("sqr-save", r.id as usize))
+                                                })
+                                                .when(has_file, |d2| {
+                                                    d2.child(
+                                                        Button::new(("sqr-save", run_id as usize))
                                                             .ghost()
                                                             .small()
                                                             .icon(IconName::Download)
@@ -4540,42 +4602,33 @@ impl Render for ScheduledExportsPanelView {
                                                             )
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
-                                                                    let src =
-                                                                        PathBuf::from(&fp_save);
-                                                                    let default_dir = this
+                                                                    let client =
+                                                                        this.client.clone();
+                                                                    let platform = this
                                                                         .app_state
                                                                         .read(cx)
-                                                                        .default_export_dir();
-                                                                    let rx =
-                                                                        cx.prompt_for_new_path(
-                                                                            &default_dir,
-                                                                            Some(&fname_save),
-                                                                        );
+                                                                        .platform()
+                                                                        .clone();
                                                                     let weak =
                                                                         cx.entity().downgrade();
                                                                     cx.spawn_in(
                                                                         window,
                                                                         async move |_, cx| {
-                                                                            let Ok(Ok(Some(dst))) =
-                                                                                rx.await
-                                                                            else {
-                                                                                return;
-                                                                            };
-                                                                            let res = run_on_tokio_result(
-                                                                                async move {
-                                                                                    tokio::fs::copy(
-                                                                                        &src, &dst,
+                                                                            let downloaded = client
+                                                                                .ops()
+                                                                                .download_scheduled_query_run(run_id)
+                                                                                .await;
+                                                                            let res = match downloaded
+                                                                            {
+                                                                                Ok(file) => platform
+                                                                                    .save_bytes(
+                                                                                        &file.file_name,
+                                                                                        &file.content_type,
+                                                                                        file.bytes,
                                                                                     )
-                                                                                    .await
-                                                                                    .map(|_| dst)
-                                                                                    .map_err(|e| {
-                                                                                        zql_core::ZqlError::internal(
-                                                                                            e.to_string(),
-                                                                                        )
-                                                                                    })
-                                                                                },
-                                                                            )
-                                                                            .await;
+                                                                                    .await,
+                                                                                Err(e) => Err(e),
+                                                                            };
                                                                             update_weak(
                                                                                 &weak,
                                                                                 cx,
@@ -4585,7 +4638,7 @@ impl Render for ScheduledExportsPanelView {
                                                                                         .read(cx)
                                                                                         .locale();
                                                                                     match res {
-                                                                                        Ok(p) => {
+                                                                                        Ok(SaveOutcome::SavedToPath(p)) => {
                                                                                             let ps = p.display().to_string();
                                                                                             let msg = i18n::format_downloaded_to_path(&ps, loc);
                                                                                             this.status_msg = Some((true, msg.clone()));
@@ -4600,6 +4653,20 @@ impl Render for ScheduledExportsPanelView {
                                                                                                 );
                                                                                             });
                                                                                         }
+                                                                                        Ok(SaveOutcome::TriggeredBrowserDownload { file_name }) => {
+                                                                                            let msg = i18n::format_downloaded_to_path(&file_name, loc);
+                                                                                            this.status_msg = Some((true, msg.clone()));
+                                                                                            this.app_state.update(cx, |s, cx| {
+                                                                                                s.push_notification(
+                                                                                                    zql_ui_shell::NotificationKind::Success,
+                                                                                                    DataMsg::ScheduledDownloadNotifTitle.get(loc),
+                                                                                                    msg,
+                                                                                                    None,
+                                                                                                    cx,
+                                                                                                );
+                                                                                            });
+                                                                                        }
+                                                                                        Ok(SaveOutcome::Cancelled) => {}
                                                                                         Err(e) => {
                                                                                             this.status_msg = Some((
                                                                                                 false,
@@ -4650,7 +4717,7 @@ impl Render for ScheduledExportsPanelView {
 // ---------------------------------------------------------------------------
 
 pub struct DataTransferPanelView {
-    services: Arc<AppServices>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     source_conn_id: Option<i64>,
     target_conn_id: Option<i64>,
@@ -4679,7 +4746,7 @@ pub struct DataTransferPanelView {
 
 impl DataTransferPanelView {
     pub fn new(
-        services: Arc<AppServices>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4783,7 +4850,7 @@ impl DataTransferPanelView {
             },
         );
         let mut view = Self {
-            services,
+            client,
             app_state,
             source_conn_id: active,
             target_conn_id: active,
@@ -4847,40 +4914,41 @@ impl DataTransferPanelView {
             self.dst_meta_revision = self.dst_meta_revision.wrapping_add(1);
             self.dst_meta_revision
         };
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
-                let schemas = services
-                    .engine
-                    .metadata
-                    .list_namespaces(conn_id)
-                    .await
-                    .unwrap_or_default();
-                let eff_sc = schema
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| schemas.first().cloned());
-                let objs = services
-                    .engine
-                    .metadata
-                    .list_all_objects(conn_id, eff_sc.as_deref())
-                    .await
-                    .unwrap_or_default();
-                let tables = objs
-                    .into_iter()
-                    .filter(|o| {
-                        o.object_type.eq_ignore_ascii_case("TABLE")
-                            || o.object_type.eq_ignore_ascii_case("VIEW")
-                    })
-                    .map(|o| o.name)
-                    .collect::<Vec<_>>();
-                (schemas, tables)
-            })
-            .await;
+            let schemas = client
+                .metadata()
+                .namespaces(conn_id)
+                .await
+                .unwrap_or_default();
+            let eff_sc = schema
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| schemas.first().cloned());
+            let objs = client
+                .metadata()
+                .objects_page(
+                    conn_id,
+                    ObjectPageQuery {
+                        schema_name: eff_sc,
+                        object_type: None,
+                        keyword: None,
+                        page: 0,
+                        page_size: 5000,
+                    },
+                )
+                .await
+                .map(|p| p.items)
+                .unwrap_or_default();
+            let tables = objs
+                .into_iter()
+                .filter(|o| {
+                    o.object_type.eq_ignore_ascii_case("TABLE")
+                        || o.object_type.eq_ignore_ascii_case("VIEW")
+                })
+                .map(|o| o.name)
+                .collect::<Vec<_>>();
             update_weak(&weak, cx, |this, _, cx| {
-                let Ok((schemas, tables)) = res else {
-                    return;
-                };
                 if is_source
                     && this.source_conn_id == Some(conn_id)
                     && this.src_meta_revision == rev
@@ -4967,7 +5035,7 @@ impl DataTransferPanelView {
         self.result = None;
         cx.notify();
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let weak = cx.entity().downgrade();
         let dst_table = req.target_table.clone();
@@ -5012,10 +5080,7 @@ impl DataTransferPanelView {
             req.source_production_confirmation = src_prod_confirm;
             req.target_production_confirmation = dst_prod_confirm;
 
-            let res = run_on_tokio_result(async move {
-                services.ops.data_transfer.prepare_transfer(&req).await
-            })
-            .await;
+            let res = client.ops().prepare_data_transfer(req).await;
 
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
@@ -5069,7 +5134,7 @@ impl DataTransferPanelView {
         self.execution_result = None;
         cx.notify();
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let weak = cx.entity().downgrade();
 
@@ -5096,16 +5161,10 @@ impl DataTransferPanelView {
                 }
             };
 
-            let svc_first = services.clone();
-            let prod_first = prod_confirm.clone();
-            let first_res = run_on_tokio_result(async move {
-                svc_first
-                    .ops
-                    .sql_file
-                    .execute_existing(exec_id, prod_first.as_deref(), false, Some("desktop"))
-                    .await
-            })
-            .await;
+            let first_res = client
+                .sql()
+                .start_file_execution(exec_id, prod_confirm.clone(), false)
+                .await;
 
             let res = match first_res {
                 Err(err) if err.code == ErrorCode::UnscopedMutationConfirmationRequired => {
@@ -5123,19 +5182,10 @@ impl DataTransferPanelView {
                     )
                     .await;
                     if confirmed.is_some() {
-                        run_on_tokio_result(async move {
-                            services
-                                .ops
-                                .sql_file
-                                .execute_existing(
-                                    exec_id,
-                                    prod_confirm.as_deref(),
-                                    true,
-                                    Some("desktop"),
-                                )
-                                .await
-                        })
-                        .await
+                        client
+                            .sql()
+                            .start_file_execution(exec_id, prod_confirm, true)
+                            .await
                     } else {
                         update_weak(&weak, cx, |this, _, cx| {
                             this.busy = false;
@@ -5209,7 +5259,7 @@ impl DataTransferPanelView {
         self.result = None;
         cx.notify();
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let weak = cx.entity().downgrade();
 
@@ -5253,9 +5303,7 @@ impl DataTransferPanelView {
             req.source_production_confirmation = src_prod_confirm;
             req.target_production_confirmation = dst_prod_confirm;
 
-            let res =
-                run_on_tokio_result(async move { services.ops.data_transfer.transfer(&req).await })
-                    .await;
+            let res = client.ops().execute_data_transfer(req).await;
 
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
@@ -5938,7 +5986,7 @@ impl Render for DataTransferPanelView {
 // ---------------------------------------------------------------------------
 
 pub struct DataSearchPanelView {
-    services: Arc<AppServices>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     selected_connection_id: Option<i64>,
     selected_schema: Option<String>,
@@ -5952,7 +6000,8 @@ pub struct DataSearchPanelView {
     max_tables_input: Entity<InputState>,
     max_rows_input: Entity<InputState>,
     time_budget_input: Entity<InputState>,
-    cancel_token: Option<CancellationToken>,
+    search_task: Option<Task<()>>,
+    search_generation: u64,
     response: Option<DataSearchResponse>,
     hits_scroll_handle: UniformListScrollHandle,
     busy: bool,
@@ -6032,7 +6081,7 @@ impl DataSearchPanelView {
     }
 
     pub fn new(
-        services: Arc<AppServices>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -6137,7 +6186,7 @@ impl DataSearchPanelView {
         );
 
         let mut view = Self {
-            services,
+            client,
             app_state,
             selected_connection_id: initial_cid,
             selected_schema: initial_schema,
@@ -6157,7 +6206,8 @@ impl DataSearchPanelView {
             time_budget_input: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(DataMsg::PlaceholderUnlimited.get(locale))
             }),
-            cancel_token: None,
+            search_task: None,
+            search_generation: 0,
             response: None,
             hits_scroll_handle: UniformListScrollHandle::new(),
             busy: false,
@@ -6209,18 +6259,10 @@ impl DataSearchPanelView {
         let rev = self.schema_load_revision;
         self.schemas_loading = true;
         cx.notify();
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move {
-                services
-                    .engine
-                    .metadata
-                    .list_namespaces(cid)
-                    .await
-                    .unwrap_or_default()
-            })
-            .await;
+            let res = client.metadata().namespaces(cid).await;
             update_weak(&weak, cx, |this, window, cx| {
                 if this.selected_connection_id == Some(cid) && this.schema_load_revision == rev {
                     this.schemas_loading = false;
@@ -6245,8 +6287,10 @@ impl DataSearchPanelView {
     }
 
     fn stop_search(&mut self, cx: &mut Context<Self>) {
-        if let Some(token) = &self.cancel_token {
-            token.cancel();
+        if self.busy || self.search_task.is_some() {
+            self.search_generation = self.search_generation.wrapping_add(1);
+            self.search_task.take();
+            self.busy = false;
             let locale = self.app_state.read(cx).locale();
             self.app_state.update(cx, |s, cx| {
                 s.set_status(
@@ -6320,21 +6364,21 @@ impl DataSearchPanelView {
             .clone()
             .filter(|v| !v.trim().is_empty());
         let profile = self.app_state.read(cx).connection_by_id(cid).cloned();
-        let cancel_token = CancellationToken::new();
+        self.search_generation = self.search_generation.wrapping_add(1);
+        let search_gen = self.search_generation;
 
         self.busy = true;
         self.error = None;
         self.response = None;
         self.last_search_connection_id = Some(cid);
         self.last_search_schema = schema.clone();
-        self.cancel_token = Some(cancel_token.clone());
         cx.notify();
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let weak = cx.entity().downgrade();
 
-        cx.spawn_in(window, async move |_, cx| {
+        let task = cx.spawn_in(window, async move |_, cx| {
             let prod_confirm = match ensure_production_confirmation(
                 app_state,
                 profile,
@@ -6347,39 +6391,39 @@ impl DataSearchPanelView {
                 Ok(c) => c,
                 Err(_) => {
                     update_weak(&weak, cx, |this, _, cx| {
-                        this.busy = false;
-                        this.cancel_token = None;
-                        cx.notify();
+                        if this.search_generation == search_gen {
+                            this.busy = false;
+                            this.search_task = None;
+                            cx.notify();
+                        }
                     });
                     return;
                 }
             };
 
-            let res = run_on_tokio_result(async move {
-                services
-                    .ops
-                    .data_search
-                    .search_with_cancel(
-                        &DataSearchRequest {
-                            connection_id: cid,
-                            schema_name: schema,
-                            keyword,
-                            max_tables,
-                            max_rows_per_table: max_rows,
-                            time_budget_secs: time_budget,
-                            production_confirmation: prod_confirm,
-                            actor: Some("desktop".into()),
-                        },
-                        false,
-                        cancel_token,
-                    )
-                    .await
-            })
-            .await;
+            let res = client
+                .ops()
+                .search_data(
+                    DataSearchRequest {
+                        connection_id: cid,
+                        schema_name: schema,
+                        keyword,
+                        max_tables,
+                        max_rows_per_table: max_rows,
+                        time_budget_secs: time_budget,
+                        production_confirmation: prod_confirm,
+                        actor: None,
+                    },
+                    false,
+                )
+                .await;
 
             update_weak(&weak, cx, |this, _, cx| {
+                if this.search_generation != search_gen {
+                    return;
+                }
                 this.busy = false;
-                this.cancel_token = None;
+                this.search_task = None;
                 let loc = this.app_state.read(cx).locale();
                 match res {
                     Ok(resp) => {
@@ -6407,8 +6451,8 @@ impl DataSearchPanelView {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        });
+        self.search_task = Some(task);
     }
 }
 
@@ -6842,7 +6886,7 @@ mod tests {
 
     #[test]
     fn f12_infers_default_snapshot_schema_without_hardcoding_public() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         state.connections = vec![
             conn(1, DbType::Sqlite, None),
             conn(2, DbType::SqlServer, None),

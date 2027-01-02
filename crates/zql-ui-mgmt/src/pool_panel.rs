@@ -7,10 +7,7 @@ use crate::i18n::ops::{
     format_pool_size_updated, format_pool_waiting_count,
 };
 use crate::i18n::settings::SettingsMsg;
-use crate::runtime::{
-    ensure_production_confirmation, request_confirmation, run_on_tokio, run_on_tokio_result,
-    update_weak,
-};
+use crate::runtime::{ensure_production_confirmation, request_confirmation, update_weak};
 use chrono::{DateTime, Local, Utc};
 use gpui_kit::{
     Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
@@ -30,11 +27,10 @@ use gpui_kit::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use zql_client::WorkbenchClient;
+use zql_client::time::Duration;
 use zql_core::i18n::Locale;
-use zql_core::{Environment, ManagementSection};
-use zql_engine::{ConnectionPoolOverview, ConnectionPoolStats};
-use zql_ops::AppServices;
+use zql_core::{ConnectionPoolOverview, ConnectionPoolStats, Environment, ManagementSection};
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, DockBadgeTone, DocumentTabId, DropdownOption, DropdownSelect,
     ErrorBanner, FONT_MD, FONT_SM, FONT_XL, HeaderDockAction, HeaderDockMenuItem, HeaderDockState,
@@ -211,7 +207,7 @@ pub(crate) fn is_pool_panel_visible(state: &AppState) -> bool {
 // ---------------------------------------------------------------------------
 
 pub struct PoolOverviewPanelView {
-    services: Arc<AppServices>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     overview: Option<ConnectionPoolOverview>,
     filter: PoolFilter,
@@ -229,7 +225,7 @@ pub struct PoolOverviewPanelView {
 
 impl PoolOverviewPanelView {
     pub fn new(
-        services: Arc<AppServices>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -276,7 +272,7 @@ impl PoolOverviewPanelView {
             },
         );
         let mut view = Self {
-            services,
+            client,
             app_state,
             overview: None,
             filter: PoolFilter::All,
@@ -413,10 +409,10 @@ impl PoolOverviewPanelView {
         self.sync_header_dock(cx);
         cx.notify();
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio(async move { services.engine.pool_overview().await }).await;
+            let res = client.connections().pool_overview().await;
             update_weak(&weak, cx, |this, _, cx| {
                 if this.reload_gen != reload_rev {
                     return;
@@ -454,16 +450,13 @@ impl PoolOverviewPanelView {
         self.status_msg = None;
         cx.notify();
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                services
-                    .engine
-                    .update_pool_settings(clamped as i32, "desktop")
-                    .await
-            })
-            .await;
+            let res = client
+                .connections()
+                .update_pool_settings(clamped as i32)
+                .await;
             update_weak(&weak, cx, |this, window, cx| {
                 this.updating_settings = false;
                 let locale = this.app_state.read(cx).locale();
@@ -493,19 +486,23 @@ impl PoolOverviewPanelView {
         self.status_msg = None;
         cx.notify();
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res =
-                run_on_tokio(async move { services.engine.reap_idle_resources().await }).await;
+            let res = client.connections().reap_idle_pools().await;
             update_weak(&weak, cx, |this, window, cx| {
                 this.reaping = false;
                 let locale = this.app_state.read(cx).locale();
                 match res {
-                    Ok((sessions, pools, agents)) => {
+                    Ok(report) => {
                         this.status_msg = Some((
                             true,
-                            format_pool_reaped_summary(sessions, pools, agents, locale),
+                            format_pool_reaped_summary(
+                                report.reaped_sessions,
+                                report.reaped_pools,
+                                report.reaped_agents,
+                                locale,
+                            ),
                         ));
                         this.reload(window, cx);
                     }
@@ -533,7 +530,7 @@ impl PoolOverviewPanelView {
             let st = self.app_state.read(cx);
             (st.connection_by_id(connection_id).cloned(), st.locale())
         };
-        let services = self.services.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let weak = cx.entity().downgrade();
 
@@ -583,22 +580,16 @@ impl PoolOverviewPanelView {
                 return;
             }
 
-            let res = run_on_tokio_result(async move {
-                services
-                    .engine
-                    .close_pool_checked(connection_id, "desktop")
-                    .await
-            })
-            .await;
+            let res = client.connections().evict_pool(connection_id).await;
 
             update_weak(&weak, cx, |this, window, cx| {
                 this.closing_conn_id = None;
                 let cur_locale = this.app_state.read(cx).locale();
                 match res {
-                    Ok(evicted) => {
+                    Ok(()) => {
                         this.status_msg = Some((
                             true,
-                            format_pool_evicted_ok(&connection_name, evicted, cur_locale),
+                            format_pool_evicted_ok(&connection_name, true, cur_locale),
                         ));
                         this.reload(window, cx);
                     }
@@ -1424,7 +1415,7 @@ mod tests {
 
     #[test]
     fn pool_visibility_guard_matches_only_diagnostics_pool_subtab() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         assert!(!is_pool_panel_visible(&state));
 
         state.active_tab_id = Some(DocumentTabId::Tool(WorkspaceToolKind::Diagnostics));

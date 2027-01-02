@@ -8,7 +8,6 @@ use crate::i18n::drivers::{
 };
 use crate::ssh::{SshTunnelGuard, SshTunnelManager};
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -35,29 +34,7 @@ struct IdleSession {
     returned_at: Instant,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectionPoolStats {
-    pub connection_id: i64,
-    pub connection_name: String,
-    pub db_type: DbType,
-    pub active: usize,
-    pub idle: usize,
-    pub total: usize,
-    pub waiting: usize,
-    pub max_pool_size: usize,
-    pub ssh_active: bool,
-    pub last_used_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectionPoolOverview {
-    pub max_pools: usize,
-    pub active_pools: usize,
-    pub maximum_pool_size: usize,
-    pub pools: Vec<ConnectionPoolStats>,
-}
+pub use zql_core::dto::engine::{ConnectionPoolOverview, ConnectionPoolStats};
 
 struct PoolEntry {
     profile: ConnectionProfile,

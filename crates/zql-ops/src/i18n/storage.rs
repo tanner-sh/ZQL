@@ -255,6 +255,21 @@ zql_core::define_messages! {
             "SMB 下載長度不符。",
             "SMB download length mismatch."
         ),
+        DraftTestReenterDbPassword => (
+            "修改连接地址、数据库类型、驱动模式、用户名或 SSH 通道后，请重新输入数据库密码再测试。",
+            "修改連線位址、資料庫類型、驅動模式、使用者名稱或 SSH 通道後，請重新輸入資料庫密碼再測試。",
+            "Re-enter the database password before testing after changing target endpoint, database type, driver mode, username, or SSH tunnel."
+        ),
+        DraftTestReenterSshSecret => (
+            "修改目标数据库连接或 SSH 跳板机地址、端口、用户名、认证方式或主机指纹校验后，请重新输入 SSH 凭据再测试。",
+            "修改目標資料庫連線或 SSH 跳板機位址、連接埠、使用者名稱、認證方式或主機指紋驗證後，請重新輸入 SSH 憑證再測試。",
+            "Re-enter SSH credentials before testing after changing target database endpoint or SSH host, port, username, auth mode, or host-key verification."
+        ),
+        StorageDraftReenterSecret => (
+            "修改存储类型、主机、端口、账号、共享/导出目标、认证/TLS 模式或主机指纹后，请重新输入存储凭据再测试。",
+            "修改儲存類型、主機、連接埠、帳號、共用/匯出目標、認證/TLS 模式或主機指紋後，請重新輸入儲存憑證再測試。",
+            "Re-enter storage credentials before testing after changing storage type, host, port, username, share/export target, auth/TLS mode, or host verification."
+        ),
     }
 }
 

@@ -1,13 +1,11 @@
 use crate::i18n::governance::{
-    GovernanceMsg, format_audit_csv_exported, format_audit_csv_exported_capped,
-    format_audit_entry_meta, format_audit_invalid_entry_missing, format_audit_jump_invalid,
-    format_audit_loaded_invalid_entry, format_audit_page_range, format_audit_record_count,
-    format_audit_target, format_audit_verify_summary, format_webhook_client_init_failed,
-    format_webhook_ping_non_success, format_webhook_ping_ok, format_webhook_post_failed,
-    format_webhook_serialize_failed,
+    GovernanceMsg, format_alert_status_detail, format_audit_csv_exported,
+    format_audit_csv_exported_capped, format_audit_entry_meta, format_audit_invalid_entry_missing,
+    format_audit_jump_invalid, format_audit_loaded_invalid_entry, format_audit_page_range,
+    format_audit_record_count, format_audit_target, format_audit_verify_summary,
 };
-use crate::runtime::{get_audit_log_by_id, run_on_tokio_result, update_weak};
-use chrono::{NaiveDate, Utc};
+use crate::runtime::update_weak;
+use chrono::NaiveDate;
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, ScrollStrategy, StatefulInteractiveElement as _, Styled as _,
@@ -25,15 +23,17 @@ use gpui_kit::{
 };
 use std::ops::Range;
 use std::sync::Arc;
+use zql_client::{SaveOutcome, WorkbenchClient};
 use zql_core::i18n::Locale;
-use zql_core::{AuditLogEntry, audit_action_meta_for};
-use zql_ops::AppServices;
-use zql_store::{AuditChainStatus, AuditChainVerification, AuditLogQuery, AuditWebhookService};
+use zql_core::{
+    AlertStatus, AuditChainStatus, AuditChainVerification, AuditLogEntry, AuditLogQuery,
+    audit_action_meta_for,
+};
 use zql_ui_shell::{
     AppState, FONT_MD, FONT_SM, ICON_SM, PanelEmpty, ROW_LIST_TWO_LINE, SPACE_LG, SPACE_MD,
     SPACE_SM, SPACE_XS, ThemeTokens, WorkbenchEvent, callout_box, callout_row, control_well_bg,
-    inline_feedback_banner, labeled_field, list_row, mono_code_badge, neutral_badge, panel_toolbar,
-    section_card, settings_card, subtle_card, tinted_badge,
+    inline_feedback_banner, list_row, mono_code_badge, neutral_badge, panel_toolbar, section_card,
+    settings_card, subtle_card, tinted_badge,
 };
 
 const AUDIT_PAGE_SIZE: usize = 200;
@@ -175,7 +175,7 @@ fn audit_channel_badge(entry: &AuditLogEntry, tokens: &ThemeTokens) -> gpui_kit:
 // ---------------------------------------------------------------------------
 
 pub struct AuditLogPanelView {
-    services: Arc<AppServices>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     actor_input: Entity<InputState>,
     action_input: Entity<InputState>,
@@ -184,14 +184,14 @@ pub struct AuditLogPanelView {
     from_date_input: Entity<InputState>,
     to_date_input: Entity<InputState>,
 
-    // Webhook config & ping
-    webhook_open: bool,
-    webhook_url_input: Entity<InputState>,
-    webhook_secret_input: Entity<InputState>,
+    // Server-managed alert channel status & test trigger (SSRF-safe)
+    alert_panel_open: bool,
+    alert_status: Option<AlertStatus>,
 
     entries: Vec<AuditLogEntry>,
     page_offset: usize,
     has_more: bool,
+    query_gen: u64,
     audit_scroll_handle: UniformListScrollHandle,
     selected_entry: Option<AuditLogEntry>,
     verification: Option<AuditChainVerification>,
@@ -202,7 +202,7 @@ pub struct AuditLogPanelView {
 
 impl AuditLogPanelView {
     pub fn new(
-        services: Arc<AppServices>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -257,20 +257,6 @@ impl AuditLogPanelView {
                             cx,
                         );
                     });
-                    this.webhook_url_input.update(cx, |input, cx| {
-                        input.set_placeholder(
-                            GovernanceMsg::AuditWebhookUrlPlaceholder.get(locale),
-                            window,
-                            cx,
-                        );
-                    });
-                    this.webhook_secret_input.update(cx, |input, cx| {
-                        input.set_placeholder(
-                            GovernanceMsg::AuditWebhookSecretPlaceholder.get(locale),
-                            window,
-                            cx,
-                        );
-                    });
                     cx.notify();
                 }
             },
@@ -310,17 +296,17 @@ impl AuditLogPanelView {
             &to_date_input,
         ] {
             subs.push(
-                cx.subscribe_in(inp, window, |this, _, ev: &InputEvent, _, cx| {
+                cx.subscribe_in(inp, window, |this, _, ev: &InputEvent, window, cx| {
                     if matches!(ev, InputEvent::PressEnter { .. }) && !this.busy {
                         this.page_offset = 0;
-                        this.query(cx);
+                        this.query(window, cx);
                     }
                 }),
             );
         }
 
         let mut view = Self {
-            services,
+            client,
             app_state,
             actor_input,
             action_input,
@@ -328,19 +314,12 @@ impl AuditLogPanelView {
             keyword_input,
             from_date_input,
             to_date_input,
-            webhook_open: false,
-            webhook_url_input: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(GovernanceMsg::AuditWebhookUrlPlaceholder.get(locale))
-            }),
-            webhook_secret_input: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(GovernanceMsg::AuditWebhookSecretPlaceholder.get(locale))
-                    .masked(true)
-            }),
+            alert_panel_open: false,
+            alert_status: None,
             entries: Vec::new(),
             page_offset: 0,
             has_more: false,
+            query_gen: 0,
             audit_scroll_handle: UniformListScrollHandle::new(),
             selected_entry: None,
             verification: None,
@@ -348,7 +327,8 @@ impl AuditLogPanelView {
             status_msg: None,
             _subs: subs,
         };
-        view.query(cx);
+        view.query(window, cx);
+        view.load_alert_status(window, cx);
         view
     }
 
@@ -385,10 +365,7 @@ impl AuditLogPanelView {
         })
     }
 
-    pub fn query(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
+    pub fn query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let q = match self.build_query(cx, Some(AUDIT_PAGE_SIZE + 1), Some(self.page_offset)) {
             Ok(q) => q,
             Err(msg) => {
@@ -397,24 +374,55 @@ impl AuditLogPanelView {
                 return;
             }
         };
+        self.query_gen = self.query_gen.wrapping_add(1);
+        let query_gen = self.query_gen;
+        self.busy = true;
         self.status_msg = None;
-        match self.services.store.query_audit_logs(&q) {
-            Ok(mut list) => {
-                self.has_more = list.len() > AUDIT_PAGE_SIZE;
-                if self.has_more {
-                    list.truncate(AUDIT_PAGE_SIZE);
-                }
-                self.entries = list;
-                self.audit_scroll_handle
-                    .scroll_to_item(0, ScrollStrategy::Top);
-            }
-            Err(e) => self.status_msg = Some((false, e.message)),
-        }
         cx.notify();
+
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = client.admin().query_audit_logs(q).await;
+            update_weak(&weak, cx, |this, _, cx| {
+                if this.query_gen != query_gen {
+                    return;
+                }
+                this.busy = false;
+                match res {
+                    Ok(mut list) => {
+                        this.has_more = list.len() > AUDIT_PAGE_SIZE;
+                        if this.has_more {
+                            list.truncate(AUDIT_PAGE_SIZE);
+                        }
+                        this.entries = list;
+                        this.audit_scroll_handle
+                            .scroll_to_item(0, ScrollStrategy::Top);
+                    }
+                    Err(e) => this.status_msg = Some((false, e.message)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    fn jump_to_audit_entry(&mut self, bad_id: i64, cx: &mut Context<Self>) {
-        let locale = self.app_state.read(cx).locale();
+    fn load_alert_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = client.admin().audit_alert_status().await;
+            update_weak(&weak, cx, |this, _, cx| {
+                if let Ok(status) = res {
+                    this.alert_status = Some(status);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn jump_to_audit_entry(&mut self, bad_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((idx, found)) = self
             .entries
             .iter()
@@ -427,19 +435,30 @@ impl AuditLogPanelView {
             cx.notify();
             return;
         }
-        match get_audit_log_by_id(&self.services.store, bad_id) {
-            Ok(Some(entry)) => {
-                self.selected_entry = Some(entry);
-                self.status_msg = Some((true, format_audit_loaded_invalid_entry(bad_id, locale)));
-            }
-            Ok(None) => {
-                self.status_msg = Some((false, format_audit_invalid_entry_missing(bad_id, locale)));
-            }
-            Err(e) => {
-                self.status_msg = Some((false, e.message));
-            }
-        }
-        cx.notify();
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let res = client.admin().get_audit_entry(bad_id).await;
+            update_weak(&weak, cx, |this, _, cx| {
+                let locale = this.app_state.read(cx).locale();
+                match res {
+                    Ok(entry) => {
+                        this.selected_entry = Some(entry);
+                        this.status_msg =
+                            Some((true, format_audit_loaded_invalid_entry(bad_id, locale)));
+                    }
+                    Err(e) if e.status == 404 => {
+                        this.status_msg =
+                            Some((false, format_audit_invalid_entry_missing(bad_id, locale)));
+                    }
+                    Err(e) => {
+                        this.status_msg = Some((false, e.message));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn verify_chain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -449,10 +468,10 @@ impl AuditLogPanelView {
         self.busy = true;
         self.status_msg = None;
         cx.notify();
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move { services.store.verify_audit_chain() }).await;
+            let res = client.admin().verify_audit_chain(None).await;
             update_weak(&weak, cx, |this, _, cx| {
                 this.busy = false;
                 match res {
@@ -467,88 +486,27 @@ impl AuditLogPanelView {
         .detach();
     }
 
-    fn test_webhook_ping(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn trigger_test_alert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
-        let locale = self.app_state.read(cx).locale();
-        let url = self.webhook_url_input.read(cx).value().trim().to_string();
-        if url.is_empty() {
-            self.status_msg = Some((
-                false,
-                GovernanceMsg::AuditWebhookUrlRequired.get(locale).into(),
-            ));
-            cx.notify();
-            return;
-        }
-        let secret = {
-            let s = self
-                .webhook_secret_input
-                .read(cx)
-                .value()
-                .trim()
-                .to_string();
-            if s.is_empty() { None } else { Some(s) }
-        };
         self.busy = true;
         self.status_msg = None;
         cx.notify();
 
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                let payload = serde_json::json!({
-                    "event": "WEBHOOK_TEST_PING",
-                    "actor": "desktop",
-                    "target": "audit:webhook",
-                    "detail": "ZQL audit webhook ping",
-                    "timestamp": Utc::now().to_rfc3339(),
-                });
-                let body = serde_json::to_vec(&payload).map_err(|e| {
-                    zql_core::ZqlError::internal(format_webhook_serialize_failed(
-                        &e.to_string(),
-                        locale,
-                    ))
-                })?;
-                let client = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(std::time::Duration::from_secs(8))
-                    .build()
-                    .map_err(|e| {
-                        zql_core::ZqlError::internal(format_webhook_client_init_failed(
-                            &e.to_string(),
-                            locale,
-                        ))
-                    })?;
-                let mut req = client
-                    .post(&url)
-                    .header("Content-Type", "application/json")
-                    .header("User-Agent", "ZQL-AuditWebhook/1.0");
-                if let Some(ref sec) = secret {
-                    let sig = AuditWebhookService::sign_payload(sec, &body);
-                    req = req.header("X-ZQL-Signature", sig);
-                }
-                let resp = req.body(body).send().await.map_err(|e| {
-                    zql_core::ZqlError::internal(format_webhook_post_failed(
-                        &e.without_url().to_string(),
-                        locale,
-                    ))
-                })?;
-                let status = resp.status();
-                if status.is_success() {
-                    Ok(format_webhook_ping_ok(status.as_u16(), locale))
-                } else {
-                    Err(zql_core::ZqlError::internal(
-                        format_webhook_ping_non_success(status.as_u16(), locale),
-                    ))
-                }
-            })
-            .await;
-
-            update_weak(&weak, cx, |this, _, cx| {
+            let res = client.admin().test_audit_alert().await;
+            update_weak(&weak, cx, |this, window, cx| {
+                let locale = this.app_state.read(cx).locale();
                 this.busy = false;
                 match res {
-                    Ok(msg) => this.status_msg = Some((true, msg)),
+                    Ok(()) => {
+                        this.status_msg =
+                            Some((true, GovernanceMsg::AuditAlertTestSent.get(locale).into()));
+                        this.load_alert_status(window, cx);
+                    }
                     Err(err) => this.status_msg = Some((false, err.message)),
                 }
                 cx.notify();
@@ -569,37 +527,32 @@ impl AuditLogPanelView {
                 return;
             }
         };
-        let default_dir = self.app_state.read(cx).default_export_dir();
-        let rx = cx.prompt_for_new_path(&default_dir, Some("zql-audit-log.csv"));
-        let services = self.services.clone();
+        self.busy = true;
+        self.status_msg = None;
+        cx.notify();
+
+        let client = self.client.clone();
+        let platform = self.app_state.read(cx).platform().clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let Ok(Ok(Some(path))) = rx.await else {
-                return;
-            };
-            update_weak(&weak, cx, |this, _, cx| {
-                this.busy = true;
-                this.status_msg = None;
-                cx.notify();
-            });
-            let res = run_on_tokio_result(async move {
-                let exported = services.store.export_audit_csv(&q)?;
-                if let Some(parent) = path.parent() {
-                    tokio::fs::create_dir_all(parent)
-                        .await
-                        .map_err(|e| zql_core::ZqlError::internal(e.to_string()))?;
-                }
-                tokio::fs::write(&path, &exported.csv_bytes)
-                    .await
-                    .map_err(|e| zql_core::ZqlError::internal(e.to_string()))?;
-                Ok::<_, zql_core::ZqlError>((path, exported.row_count, exported.capped))
-            })
+            let res = async move {
+                let exported = client.admin().export_audit_csv(q).await?;
+                let outcome = platform
+                    .save_bytes(
+                        "zql-audit-log.csv",
+                        "text/csv;charset=utf-8",
+                        exported.csv_bytes,
+                    )
+                    .await?;
+                Ok::<_, zql_core::ZqlError>((outcome, exported.row_count, exported.capped))
+            }
             .await;
             update_weak(&weak, cx, |this, _, cx| {
                 let locale = this.app_state.read(cx).locale();
                 this.busy = false;
                 match res {
-                    Ok((p, row_count, capped)) => {
+                    Ok((SaveOutcome::Cancelled, _, _)) => {}
+                    Ok((SaveOutcome::SavedToPath(p), row_count, capped)) => {
                         let path_str = p.display().to_string();
                         let msg = if capped {
                             format_audit_csv_exported_capped(&path_str, row_count, locale)
@@ -618,6 +571,27 @@ impl AuditLogPanelView {
                                 GovernanceMsg::AuditExportNotifTitle.get(locale),
                                 msg,
                                 Some(path_str),
+                                cx,
+                            );
+                        });
+                    }
+                    Ok((SaveOutcome::TriggeredBrowserDownload { file_name }, row_count, capped)) => {
+                        let msg = if capped {
+                            format_audit_csv_exported_capped(&file_name, row_count, locale)
+                        } else {
+                            format_audit_csv_exported(&file_name, locale)
+                        };
+                        this.status_msg = Some((!capped, msg.clone()));
+                        this.app_state.update(cx, |s, cx| {
+                            s.push_notification(
+                                if capped {
+                                    zql_ui_shell::NotificationKind::Warning
+                                } else {
+                                    zql_ui_shell::NotificationKind::Success
+                                },
+                                GovernanceMsg::AuditExportNotifTitle.get(locale),
+                                msg,
+                                None,
                                 cx,
                             );
                         });
@@ -681,10 +655,10 @@ impl Render for AuditLogPanelView {
                                             .icon(IconName::ChevronLeft)
                                             .label(GovernanceMsg::AuditPrevPageButton.get(locale))
                                             .disabled(self.busy || self.page_offset == 0)
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.page_offset =
                                                     this.page_offset.saturating_sub(AUDIT_PAGE_SIZE);
-                                                this.query(cx);
+                                                this.query(window, cx);
                                             })),
                                     )
                                     .child(
@@ -694,10 +668,10 @@ impl Render for AuditLogPanelView {
                                             .icon(IconName::ChevronRight)
                                             .label(GovernanceMsg::AuditNextPageButton.get(locale))
                                             .disabled(self.busy || !self.has_more)
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.page_offset =
                                                     this.page_offset.saturating_add(AUDIT_PAGE_SIZE);
-                                                this.query(cx);
+                                                this.query(window, cx);
                                             })),
                                     )
                                     .child(
@@ -727,13 +701,16 @@ impl Render for AuditLogPanelView {
                                     .child(
                                         Button::new("audit-webhook-toggle")
                                             .small()
-                                            .when(self.webhook_open, |b| b.secondary())
-                                            .when(!self.webhook_open, |b| b.ghost())
+                                            .when(self.alert_panel_open, |b| b.secondary())
+                                            .when(!self.alert_panel_open, |b| b.ghost())
                                             .label(
                                                 GovernanceMsg::AuditWebhookToggleButton.get(locale),
                                             )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.webhook_open = !this.webhook_open;
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.alert_panel_open = !this.alert_panel_open;
+                                                if this.alert_panel_open {
+                                                    this.load_alert_status(window, cx);
+                                                }
                                                 cx.notify();
                                             })),
                                     )
@@ -758,9 +735,9 @@ impl Render for AuditLogPanelView {
                                             .icon(IconName::Search)
                                             .label(GovernanceMsg::AuditSearchButton.get(locale))
                                             .disabled(self.busy)
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.page_offset = 0;
-                                                this.query(cx);
+                                                this.query(window, cx);
                                             })),
                                     ),
                             ),
@@ -816,7 +793,8 @@ impl Render for AuditLogPanelView {
                                     .child(Input::new(&self.to_date_input).small().cleanable(true)),
                             ),
                     )
-                    .when(self.webhook_open, |d| {
+                    .when(self.alert_panel_open, |d| {
+                        let st = self.alert_status.clone();
                         d.child(
                             div()
                                 .w_full()
@@ -831,42 +809,118 @@ impl Render for AuditLogPanelView {
                                 .child(callout_row(
                                     IconName::Info,
                                     tokens.primary,
-                                    GovernanceMsg::AuditWebhookTestOnlyNotice.get(locale),
+                                    GovernanceMsg::AuditAlertServerManagedNotice.get(locale),
                                 ))
                                 .child(
                                     div()
                                         .w_full()
                                         .min_w_0()
                                         .flex()
-                                        .items_end()
+                                        .items_center()
+                                        .justify_between()
                                         .gap(px(SPACE_MD))
-                                        .child(labeled_field(
-                                            GovernanceMsg::AuditWebhookUrlLabel.get(locale),
-                                            Input::new(&self.webhook_url_input).into_any_element(),
-                                            None,
-                                            &tokens,
-                                        ))
-                                        .child(div().w(px(236.0)).flex_shrink_0().child(
-                                            labeled_field(
-                                                GovernanceMsg::AuditWebhookSecretLabel.get(locale),
-                                                Input::new(&self.webhook_secret_input)
-                                                    .mask_toggle()
-                                                    .into_any_element(),
-                                                None,
-                                                &tokens,
-                                            ),
-                                        ))
+                                        .flex_wrap()
                                         .child(
-                                            Button::new("audit-webhook-ping")
-                                                .secondary()
-                                                .label(
-                                                    GovernanceMsg::AuditWebhookSendPingButton
-                                                        .get(locale),
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(SPACE_SM))
+                                                .flex_wrap()
+                                                .min_w_0()
+                                                .when_some(st, |row, info| {
+                                                    row.child(if info.enabled {
+                                                        tinted_badge(
+                                                            GovernanceMsg::AuditAlertEnabledBadge
+                                                                .get(locale),
+                                                            tokens.success,
+                                                            &tokens,
+                                                        )
+                                                    } else {
+                                                        neutral_badge(
+                                                            GovernanceMsg::AuditAlertDisabledBadge
+                                                                .get(locale),
+                                                            &tokens,
+                                                        )
+                                                    })
+                                                    .child(if info.webhook_configured {
+                                                        tinted_badge(
+                                                            GovernanceMsg::AuditAlertWebhookConfigured
+                                                                .get(locale),
+                                                            tokens.primary,
+                                                            &tokens,
+                                                        )
+                                                    } else {
+                                                        neutral_badge(
+                                                            GovernanceMsg::AuditAlertWebhookMissing
+                                                                .get(locale),
+                                                            &tokens,
+                                                        )
+                                                    })
+                                                    .child(if info.signed {
+                                                        tinted_badge(
+                                                            GovernanceMsg::AuditAlertSignedBadge
+                                                                .get(locale),
+                                                            tokens.success,
+                                                            &tokens,
+                                                        )
+                                                    } else {
+                                                        neutral_badge(
+                                                            GovernanceMsg::AuditAlertUnsignedBadge
+                                                                .get(locale),
+                                                            &tokens,
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(FONT_SM))
+                                                            .text_color(ThemeTokens::color(
+                                                                tokens.text_secondary,
+                                                            ))
+                                                            .child(format_alert_status_detail(
+                                                                info.cooldown_seconds,
+                                                                &info.actions,
+                                                                locale,
+                                                            )),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(SPACE_XS))
+                                                .flex_shrink_0()
+                                                .child(
+                                                    Button::new("audit-alert-refresh")
+                                                        .ghost()
+                                                        .small()
+                                                        .icon(IconName::RefreshCw)
+                                                        .label(
+                                                            GovernanceMsg::AuditAlertRefreshButton
+                                                                .get(locale),
+                                                        )
+                                                        .disabled(self.busy)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.load_alert_status(window, cx);
+                                                            },
+                                                        )),
                                                 )
-                                                .loading(self.busy)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.test_webhook_ping(window, cx);
-                                                })),
+                                                .child(
+                                                    Button::new("audit-alert-test")
+                                                        .secondary()
+                                                        .small()
+                                                        .label(
+                                                            GovernanceMsg::AuditAlertSendTestButton
+                                                                .get(locale),
+                                                        )
+                                                        .loading(self.busy)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.trigger_test_alert(window, cx);
+                                                            },
+                                                        )),
+                                                ),
                                         ),
                                 ),
                         )
@@ -952,8 +1006,8 @@ impl Render for AuditLogPanelView {
                                             .danger()
                                             .small()
                                             .label(format_audit_jump_invalid(bad_id, locale))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.jump_to_audit_entry(bad_id, cx);
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.jump_to_audit_entry(bad_id, window, cx);
                                             })),
                                     )
                                 }),

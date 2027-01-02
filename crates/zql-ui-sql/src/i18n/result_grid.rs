@@ -442,31 +442,45 @@ pub fn format_copy_btn_label(fmt_short: &str, locale: Locale) -> String {
     }
 }
 
+fn copy_shortcut_label() -> &'static str {
+    if zql_ui_shell::shortcut_display_is_mac() {
+        "⌘C"
+    } else {
+        "Ctrl+C"
+    }
+}
+
 pub fn format_copy_tip_rows(fmt_menu: &str, count: usize, locale: Locale) -> String {
+    let copy_key = copy_shortcut_label();
     match locale {
         Locale::ZhCn => {
-            format!("默认复制格式：{fmt_menu}（当前已勾选 {count} 行，按 ⌘C 立即复制）")
+            format!("默认复制格式：{fmt_menu}（当前已勾选 {count} 行，按 {copy_key} 立即复制）")
         }
         Locale::ZhTw => {
-            format!("預設複製格式：{fmt_menu}（目前已勾選 {count} 列，按 ⌘C 立即複製）")
+            format!("預設複製格式：{fmt_menu}（目前已勾選 {count} 列，按 {copy_key} 立即複製）")
         }
         Locale::En => format!(
-            "Default copy format: {fmt_menu} ({count} {} selected; press ⌘C to copy)",
+            "Default copy format: {fmt_menu} ({count} {} selected; press {copy_key} to copy)",
             en_plural(count, "row", "rows"),
         ),
     }
 }
 
 pub fn format_copy_tip_range(fmt_menu: &str, r_cnt: usize, c_cnt: usize, locale: Locale) -> String {
+    let copy_key = copy_shortcut_label();
     match locale {
         Locale::ZhCn => {
-            format!("默认复制格式：{fmt_menu}（当前已选 {r_cnt} 行 × {c_cnt} 列，按 ⌘C 立即复制）")
+            format!(
+                "默认复制格式：{fmt_menu}（当前已选 {r_cnt} 行 × {c_cnt} 列，按 {copy_key} 立即复制）"
+            )
         }
         Locale::ZhTw => {
-            format!("預設複製格式：{fmt_menu}（目前已選 {r_cnt} 列 × {c_cnt} 欄，按 ⌘C 立即複製）")
+            format!(
+                "預設複製格式：{fmt_menu}（目前已選 {r_cnt} 列 × {c_cnt} 欄，按 {copy_key} 立即複製）"
+            )
         }
         Locale::En => format!(
-            "Default copy format: {fmt_menu} ({r_cnt} {} × {c_cnt} {} selected; press ⌘C to copy)",
+            "Default copy format: {fmt_menu} ({r_cnt} {} × {c_cnt} {} selected; press {copy_key} to copy)",
             en_plural(r_cnt, "row", "rows"),
             en_plural(c_cnt, "col", "cols"),
         ),
@@ -474,18 +488,20 @@ pub fn format_copy_tip_range(fmt_menu: &str, r_cnt: usize, c_cnt: usize, locale:
 }
 
 pub fn format_copy_tip_default(fmt_menu: &str, locale: Locale) -> String {
+    let copy_key = copy_shortcut_label();
     match locale {
-        Locale::ZhCn => format!("切换 ⌘C 默认复制格式（当前：{fmt_menu}）"),
-        Locale::ZhTw => format!("切換 ⌘C 預設複製格式（目前：{fmt_menu}）"),
-        Locale::En => format!("Switch default ⌘C copy format (current: {fmt_menu})"),
+        Locale::ZhCn => format!("切换 {copy_key} 默认复制格式（当前：{fmt_menu}）"),
+        Locale::ZhTw => format!("切換 {copy_key} 預設複製格式（目前：{fmt_menu}）"),
+        Locale::En => format!("Switch default {copy_key} copy format (current: {fmt_menu})"),
     }
 }
 
 pub fn format_copy_now_menu_item(fmt_short: &str, locale: Locale) -> String {
+    let copy_key = copy_shortcut_label();
     match locale {
-        Locale::ZhCn => format!("立即复制当前选区 ({fmt_short})  ⌘C"),
-        Locale::ZhTw => format!("立即複製目前選取 ({fmt_short})  ⌘C"),
-        Locale::En => format!("Copy Selection Now ({fmt_short})  ⌘C"),
+        Locale::ZhCn => format!("立即复制当前选区 ({fmt_short})  {copy_key}"),
+        Locale::ZhTw => format!("立即複製目前選取 ({fmt_short})  {copy_key}"),
+        Locale::En => format!("Copy Selection Now ({fmt_short})  {copy_key}"),
     }
 }
 

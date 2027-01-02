@@ -59,8 +59,7 @@ pub(crate) fn grouped_display_commands(
     (groups, visual_flat)
 }
 use zql_core::i18n::Locale;
-use zql_core::{ManagementSection, SchemaObjectKind};
-use zql_store::ObjectRef;
+use zql_core::{AuthMode, ManagementSection, ObjectRef, SchemaObjectKind};
 
 const PALETTE_WIDTH: f32 = 560.0;
 const PALETTE_INPUT_HEIGHT: f32 = 40.0;
@@ -114,7 +113,7 @@ fn palette_command_accent(id: &str, tokens: &ThemeTokens) -> u32 {
         tokens.object_sequence
     } else if id.starts_with("sql.") {
         tokens.primary
-    } else if id == "view.error_center" {
+    } else if id == "view.error_center" || id == "auth.logout" {
         tokens.danger
     } else if id.starts_with("mgmt.mcp") || id.starts_with("mgmt.audit") {
         tokens.object_routine
@@ -530,6 +529,8 @@ fn icon_for_palette_command(id: &str) -> IconName {
         IconName::ShieldCheck
     } else if id.starts_with("mgmt.sessions") || id.starts_with("mgmt.pool") {
         IconName::Activity
+    } else if id == "auth.logout" {
+        IconName::LogOut
     } else if id.starts_with("mgmt.") {
         IconName::SlidersHorizontal
     } else {
@@ -633,6 +634,17 @@ impl CommandPaletteModal {
                 disabled_reason: None,
             });
         }
+        // Append session logout entry when authentication is active
+        if state.auth_state.auth_mode != AuthMode::Disabled && !state.auth_state.needs_login {
+            cmds.push(PaletteCommand {
+                id: "auth.logout".into(),
+                title: PaletteMsg::CmdAuthLogout.get(locale).into(),
+                section: PaletteMsg::SecAccount.get(locale).into(),
+                keywords: Some(palette_command_keywords("auth.logout").into()),
+                hint: None,
+                disabled_reason: None,
+            });
+        }
         cmds
     }
 
@@ -704,6 +716,9 @@ impl CommandPaletteModal {
                 "view.reopen_closed_tab" => {
                     s.reopen_closed_tab(0, cx);
                     cx.emit(WorkbenchEvent::RestoreFocus);
+                }
+                "auth.logout" => {
+                    cx.emit(WorkbenchEvent::RequestLogout);
                 }
                 other => {
                     if let Some(section) = management_section_for_command(other) {

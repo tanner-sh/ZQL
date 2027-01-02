@@ -136,6 +136,7 @@ pub struct ServerHandle {
     addr: SocketAddr,
     base_url: String,
     shutdown_token: CancellationToken,
+    mcp_sessions: Arc<auth::McpSessionStore>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<JoinHandle<()>>,
     endpoint_guard: EndpointFileGuard,
@@ -160,6 +161,11 @@ impl ServerHandle {
 
     pub fn shutdown_token(&self) -> CancellationToken {
         self.shutdown_token.clone()
+    }
+
+    /// Immediately invalidate all active MCP sessions on this embedded server instance.
+    pub fn invalidate_mcp_sessions(&self) {
+        self.mcp_sessions.invalidate(None);
     }
 
     /// Gracefully stop the HTTP server, close active SSE streams, and remove `cli-endpoint.json`,
@@ -287,6 +293,7 @@ impl ZqlServer {
         services.store.configure_alerts_from_env();
 
         let shutdown_token = state.shutdown_token.clone();
+        let mcp_sessions_for_handle = state.mcp_sessions.clone();
         let sessions_for_prune = state.sessions.clone();
         let mcp_sessions_for_prune = state.mcp_sessions.clone();
         let tx_connections_for_prune = state.tx_connections.clone();
@@ -344,6 +351,7 @@ impl ZqlServer {
             addr: local_addr,
             base_url,
             shutdown_token,
+            mcp_sessions: mcp_sessions_for_handle,
             shutdown_tx: Some(shutdown_tx),
             join_handle: Some(join_handle),
             endpoint_guard,

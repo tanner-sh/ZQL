@@ -336,6 +336,9 @@ mod tests {
         assert_trilingual_formatter("api_routine_sum", || {
             api::format_routine_succeeded_summary("calc_total", 12)
         });
+        assert_trilingual_formatter("api_drv_install_title", || {
+            api::format_driver_install_jdbc_title("Oracle")
+        });
 
         // web formatters
         assert_trilingual_formatter("web_env", || {

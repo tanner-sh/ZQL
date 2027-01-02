@@ -12,8 +12,9 @@ use crate::i18n::{
         format_update_row_col_validation_err, format_validation_banner,
     },
 };
+use crate::runtime::copy_text_to_clipboard;
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, ScrollEvent,
     SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName,
@@ -33,15 +34,12 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use uuid::Uuid;
 use zql_core::{
-    CellRows, CellValue, ColumnInfo, DbType, FilterLogic, FilterOperator, ForeignKeyInfo,
-    ResultColumn, SortDirection, TableFilterRule, TablePage, TableQuery, TableSortRule, ZqlError,
-    ZqlResult,
+    CellRows, CellValue, ColumnInfo, DataChangeBatch, DbType, FilterLogic, FilterOperator,
+    ForeignKeyInfo, ResultColumn, RowDeleteChange, RowUpdateChange, SortDirection,
+    TableFilterRule, TablePage, TableQuery, TableSortRule, ZqlError, ZqlResult,
     i18n::{Locale, current_locale},
+    is_generated_column, json_raw_value_to_cell,
     sql_export::format_sql_inserts_quoted,
-};
-use zql_engine::{
-    DataChangeBatch, RowDeleteChange, RowUpdateChange, data_edit::is_generated_column,
-    import::json_raw_value_to_cell,
 };
 use zql_ui_shell::{
     AppState, BADGE_HEIGHT, ConflictCellDisplay, ConflictColumnRow, ConflictModalSpec, FONT_GRID,
@@ -3215,7 +3213,7 @@ impl TableDelegate for EditableTableDelegate {
                     PopupMenuItem::new(EditableTableMsg::MenuCopyCell.get(locale))
                         .icon(IconName::Copy)
                         .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(val_copy.clone()));
+                            copy_text_to_clipboard(val_copy.clone(), cx);
                             let _ = p_copy.update(cx, |_, cx| {
                                 cx.emit(EditableTableEvent::StatusNotice(
                                     EditableTableMsg::NoticeCopiedCell.get(locale).into(),
@@ -3227,7 +3225,7 @@ impl TableDelegate for EditableTableDelegate {
                     PopupMenuItem::new(EditableTableMsg::MenuCopyRowText.get(locale))
                         .icon(IconName::FileText)
                         .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(row_text.clone()));
+                            copy_text_to_clipboard(row_text.clone(), cx);
                             let _ = p_row_txt.update(cx, |_, cx| {
                                 cx.emit(EditableTableEvent::StatusNotice(
                                     EditableTableMsg::NoticeCopiedRowText.get(locale).into(),
@@ -3239,7 +3237,7 @@ impl TableDelegate for EditableTableDelegate {
                     PopupMenuItem::new(EditableTableMsg::MenuCopyRowPipe.get(locale))
                         .icon(IconName::Copy)
                         .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(row_pipe.clone()));
+                            copy_text_to_clipboard(row_pipe.clone(), cx);
                             let _ = p_row_pipe.update(cx, |_, cx| {
                                 cx.emit(EditableTableEvent::StatusNotice(
                                     EditableTableMsg::NoticeCopiedRowPipe.get(locale).into(),
@@ -3251,7 +3249,7 @@ impl TableDelegate for EditableTableDelegate {
                     PopupMenuItem::new(EditableTableMsg::MenuCopyRowInsert.get(locale))
                         .icon(IconName::Code)
                         .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(row_insert.clone()));
+                            copy_text_to_clipboard(row_insert.clone(), cx);
                             let _ = p_row_ins.update(cx, |_, cx| {
                                 cx.emit(EditableTableEvent::StatusNotice(
                                     EditableTableMsg::NoticeCopiedRowInsert.get(locale).into(),

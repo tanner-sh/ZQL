@@ -20,7 +20,7 @@ use crate::{
     theme::{
         CONTROL_SM, FONT_MD, FONT_SM, FONT_XS, ICON_SM, ICON_XS, ROW_LIST, ROW_TREE,
         SIDEBAR_CONN_ROW_HEIGHT, SIDEBAR_HEAD_HEIGHT, SPACE_2XL, SPACE_2XS, SPACE_LG, SPACE_MD,
-        SPACE_SM, SPACE_XS, TRAFFIC_LIGHT_SAFE_WIDTH, ThemeMode, ThemeTokens, active_mono_font,
+        SPACE_SM, SPACE_XS, ThemeMode, ThemeTokens, active_mono_font, traffic_light_safe_width,
     },
 };
 use gpui_kit::{
@@ -43,8 +43,7 @@ use gpui_kit::{
 use std::{cell::Cell, collections::HashSet, ops::Range, rc::Rc, sync::Arc, time::Duration};
 use zql_core::i18n::Locale;
 use zql_core::sql_export::quote_sql_identifier_for_db;
-use zql_core::{DbType, ManagementSection, SchemaObjectKind};
-use zql_store::ObjectRef;
+use zql_core::{DbType, ManagementSection, ObjectRef, SchemaObjectKind};
 
 /// Build a dialect-valid preview `SELECT` statement with properly quoted schema/table
 /// identifiers and row-limit clause for the given [`DbType`].
@@ -470,8 +469,8 @@ impl ResourceExplorerView {
         let lang_sub = cx.subscribe_in(
             &app_state,
             window,
-            |this, _, ev: &WorkbenchEvent, window, cx| {
-                if let WorkbenchEvent::LanguageChanged(locale) = ev {
+            |this, app_state, ev: &WorkbenchEvent, window, cx| match ev {
+                WorkbenchEvent::LanguageChanged(locale) => {
                     this.search_input.update(cx, |input, cx| {
                         input.set_placeholder(
                             ExplorerMsg::FilterPlaceholder.get(*locale),
@@ -481,6 +480,23 @@ impl ResourceExplorerView {
                     });
                     cx.notify();
                 }
+                WorkbenchEvent::AuthStateChanged
+                    if app_state.read(cx).auth_state.needs_login =>
+                {
+                    this.filter_debounce_seq = this.filter_debounce_seq.wrapping_add(1);
+                    this.filter_debounce_task = None;
+                    this.debounced_keyword.clear();
+                    this.favorites_only = false;
+                    this.expanded_tables.clear();
+                    this.cached_tree_key = None;
+                    this.cached_rows.clear();
+                    this.local_tree_version = this.local_tree_version.wrapping_add(1);
+                    this.search_input.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                    });
+                    cx.notify();
+                }
+                _ => {}
             },
         );
         let initial_watch = Self::compute_watch_fingerprint(app_state.read(cx));
@@ -700,6 +716,7 @@ impl ResourceExplorerView {
             show_comments,
             obj_search_sc,
             toggle_sidebar_sc,
+            native_window_controls,
         ) = {
             let s = self.app_state.read(cx);
             (
@@ -709,6 +726,7 @@ impl ResourceExplorerView {
                 s.explorer_show_comments,
                 s.effective_shortcut_display("view.object_search"),
                 s.effective_shortcut_display("view.toggle_explorer"),
+                s.capabilities().native_window_controls,
             )
         };
         let has_conn = active_conn_id.is_some();
@@ -818,7 +836,7 @@ impl ResourceExplorerView {
             .w_full()
             .h(px(SIDEBAR_HEAD_HEIGHT))
             .flex_shrink_0()
-            .pl(px(TRAFFIC_LIGHT_SAFE_WIDTH))
+            .pl(px(traffic_light_safe_width(native_window_controls)))
             .pr(px(SPACE_MD))
             .flex()
             .items_center()
@@ -2700,7 +2718,7 @@ mod filter_bar_responsive_tests {
 
     #[test]
     fn watch_fingerprint_tracks_filter_bar_stack_threshold_crossings() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         state.explorer_schema = Some("APP_BILLING".into());
         state.explorer_width = 200.0;
         let fp_narrow = ResourceExplorerView::compute_watch_fingerprint(&state);

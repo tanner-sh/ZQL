@@ -3,7 +3,6 @@ use crate::i18n::coordinator as i18n;
 use crate::i18n::coordinator::CoordMsg;
 use crate::timezone::parse_timezone;
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -15,30 +14,7 @@ use zql_store::{NewAuditEvent, ScheduledQueryRecord, ScheduledQueryRunRecord, St
 
 pub const DEFAULT_KEEP_EXPORT_FILES: usize = 30;
 
-fn default_format() -> ExportFormat {
-    ExportFormat::Csv
-}
-
-fn deserialize_format<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ExportFormat, D::Error> {
-    let value = Option::<String>::deserialize(d)?.unwrap_or_else(|| "csv".into());
-    ExportFormat::from_str(&value).map_err(serde::de::Error::custom)
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ScheduledQueryCreateRequest {
-    pub connection_id: i64,
-    pub name: String,
-    #[serde(alias = "sql")]
-    pub sql_text: String,
-    #[serde(default = "default_format", deserialize_with = "deserialize_format")]
-    pub export_format: ExportFormat,
-    pub cron: String,
-    pub schedule_zone: Option<String>,
-    pub enabled: bool,
-    pub production_confirmation: Option<String>,
-    pub actor: Option<String>,
-}
+pub use zql_core::dto::ops::ScheduledQueryCreateRequest;
 
 pub struct ScheduledQueryService {
     store: Arc<Store>,

@@ -14,11 +14,12 @@ use gpui_kit::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use zql_client::WorkbenchClient;
+use zql_client::time::Instant;
 use zql_core::i18n::Locale;
-use zql_core::{CompilationError, ErrorCode, StatusKind, WorkspaceStatus};
+use zql_core::{CompilationError, ErrorCode, SqlExecuteRequest, StatusKind, WorkspaceStatus};
 use zql_dialects::SqlSplitter;
-use zql_engine::{EngineHub, SqlExecuteRequest};
 use zql_ui_shell::{
     AppState, BREADCRUMB_HEIGHT, ConfirmationPrompt, DockBadgeTone, DocumentTabId, DropdownOption,
     DropdownSelect, FONT_SM, HeaderDockAction, HeaderDockMenuItem, HeaderDockState, ICON_SM,
@@ -59,7 +60,7 @@ pub struct ConsoleLogEntry {
 /// live statement-by-statement streaming log, line-jump (`located_line`), compilation errors, and cancel.
 pub struct CommandConsoleView {
     tab_id: DocumentTabId,
-    engine: Arc<EngineHub>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     connection_id: i64,
     schema_name: Option<String>,
@@ -86,7 +87,7 @@ impl CommandConsoleView {
         connection_id: i64,
         schema_name: Option<String>,
         initial_sql: Option<String>,
-        engine: Arc<EngineHub>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -161,7 +162,7 @@ impl CommandConsoleView {
         let obs = cx.observe(&app_state, |_, _, cx| cx.notify());
         let view = Self {
             tab_id,
-            engine,
+            client,
             app_state,
             connection_id,
             schema_name,
@@ -374,7 +375,7 @@ impl CommandConsoleView {
         self.sync_header_dock(cx);
         cx.notify();
 
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let tid_for_drop = self.tab_id.clone();
         let conn_id = self.connection_id;
@@ -418,7 +419,6 @@ impl CommandConsoleView {
                     });
 
                     let t0 = Instant::now();
-                    let eng = engine.clone();
                     let req = SqlExecuteRequest {
                         connection_id: conn_id,
                         schema_name: schema.clone(),
@@ -429,12 +429,10 @@ impl CommandConsoleView {
                         params: None,
                         production_confirmation: prod_confirm.clone(),
                         unscoped_mutation_confirmed: stmt_unscoped_confirmed,
-                        actor: Some("desktop-command".to_string()),
+                        actor: None,
                     };
 
-                    let res = tokio::runtime::Handle::current()
-                        .spawn(async move { eng.sql.execute(&req, false).await })
-                        .await;
+                    let res = client.sql().execute(req).await;
                     let elapsed_ms = t0.elapsed().as_millis() as u64;
                     let preview: String = span
                         .sql
@@ -447,7 +445,7 @@ impl CommandConsoleView {
 
                     let cur_locale = app_state.read_with(cx, |s, _| s.locale());
                     match res {
-                        Ok(Ok(sql_res)) => {
+                        Ok(sql_res) => {
                             ok_count += 1;
                             if crate::workspace::sql_contains_ddl(&span.sql, db_type, None) {
                                 let sc_inv = schema.clone();
@@ -481,11 +479,11 @@ impl CommandConsoleView {
                                 compilation_errors: sql_res.compilation_errors,
                             });
                         }
-                        Ok(Err(err)) if err.code == ErrorCode::SqlCancelled => {
+                        Err(err) if err.code == ErrorCode::SqlCancelled => {
                             cancelled = true;
                             break None;
                         }
-                        Ok(Err(err))
+                        Err(err)
                             if err.code == ErrorCode::ProductionConfirmationRequired
                                 || err.code == ErrorCode::UnscopedMutationConfirmationRequired =>
                         {
@@ -511,7 +509,7 @@ impl CommandConsoleView {
                                     },
                                 }
                             };
-                            let (tx, rx) = tokio::sync::oneshot::channel();
+                            let (tx, rx) = zql_ui_shell::confirmation_oneshot::channel();
                             let still_current = this
                                 .update(cx, |this, cx| {
                                     if this.run_id != current_run_id {
@@ -552,7 +550,7 @@ impl CommandConsoleView {
                                 compilation_errors: Vec::new(),
                             });
                         }
-                        Ok(Err(err)) => {
+                        Err(err) => {
                             fail_count += 1;
                             break Some(ConsoleLogEntry {
                                 seq: idx + 1,
@@ -561,22 +559,6 @@ impl CommandConsoleView {
                                 elapsed_ms,
                                 ok: false,
                                 summary: format!("[{}] {}", err.code, err.message),
-                                sql_preview: preview,
-                                compilation_errors: Vec::new(),
-                            });
-                        }
-                        Err(e) => {
-                            fail_count += 1;
-                            break Some(ConsoleLogEntry {
-                                seq: idx + 1,
-                                start_line: abs_start_line,
-                                end_line: abs_end_line,
-                                elapsed_ms,
-                                ok: false,
-                                summary: i18n_console::format_task_exception(
-                                    &e.to_string(),
-                                    cur_locale,
-                                ),
                                 sql_preview: preview,
                                 compilation_errors: Vec::new(),
                             });
@@ -676,19 +658,20 @@ impl CommandConsoleView {
             .and_then(|mut g| g.take())
             .or_else(|| self.active_exec_id.take());
         self.active_exec_id = None;
-        if let Some(eid) = stmt_id
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            let engine = self.engine.clone();
-            handle.spawn(async move {
+        if let Some(eid) = stmt_id {
+            let client = self.client.clone();
+            cx.spawn(async move |_, cx| {
                 // Retry briefly in case the user clicked cancel before the driver registered `eid`.
                 for _ in 0..10 {
-                    if engine.sql.cancel(&eid).await {
+                    if client.sql().cancel(eid.clone()).await.unwrap_or(false) {
                         break;
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(30))
+                        .await;
                 }
-            });
+            })
+            .detach();
         }
         let tid = self.tab_id.clone();
         self.app_state.update(cx, |s, cx| {
@@ -1340,11 +1323,10 @@ impl Render for CommandConsoleView {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
     use gpui_kit::{TestAppContext, base::Root, px, size, test::TestWindowExt as _};
-    use zql_dialects::DialectRegistry;
     use zql_store::Store;
 
     #[gpui_kit::test]
@@ -1354,17 +1336,14 @@ mod tests {
         cx.update(gpui_kit::init);
         cx.update(zql_ui_shell::register_keybindings);
 
-        let engine = Arc::new(EngineHub::new(
-            Arc::new(Store::open_in_memory("cmd-console-on-error-test").unwrap()),
-            Arc::new(DialectRegistry::default()),
-        ));
+        let client: Arc<dyn WorkbenchClient> = Arc::new(zql_ui_shell::NoopWorkbenchClient);
         let tab_id = DocumentTabId::CommandWindow("cmd-policy-sync".into());
         let mut cmd_slot = None;
         let mut state_slot = None;
 
         let window = cx.open_window(size(px(960.), px(620.)), |window, cx| {
             let state = cx.new(|_| {
-                let mut s = AppState::new(None);
+                let mut s = AppState::new_noop();
                 s.active_tab_id = Some(tab_id.clone());
                 s
             });
@@ -1374,7 +1353,7 @@ mod tests {
                     1,
                     Some("main".into()),
                     Some("SELECT 1;".into()),
-                    engine.clone(),
+                    client.clone(),
                     state.clone(),
                     window,
                     cx,
@@ -1492,7 +1471,8 @@ mod tests {
                 ssh: None,
             })
             .unwrap();
-        let engine = Arc::new(EngineHub::new(store, Arc::new(DialectRegistry::default())));
+        let (_services, client) =
+            crate::test_support::client_from_store_with_handle(store, rt.handle().clone());
 
         let tab_id = DocumentTabId::CommandWindow("cmd-p1-7".into());
         let invalidated: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1502,7 +1482,7 @@ mod tests {
 
         let window = cx.open_window(size(px(1200.), px(700.)), |window, cx| {
             let state = cx.new(|_| {
-                let mut s = AppState::new(None);
+                let mut s = AppState::new_noop();
                 s.connections = vec![conn.clone()];
                 s.tabs.push(zql_ui_shell::DocumentTab {
                     id: tab_id.clone(),
@@ -1528,7 +1508,7 @@ mod tests {
                     conn.id,
                     Some("main".into()),
                     Some("SELECT 1;\nCREATE TABLE console_ddl_tbl (id INT);".into()),
-                    engine.clone(),
+                    client.clone(),
                     state.clone(),
                     window,
                     cx,

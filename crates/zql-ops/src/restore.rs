@@ -9,7 +9,6 @@ use crate::native_tools::{
 use crate::sql_file::{StreamingSqlFileReader, compute_file_checksum_and_charset};
 use crate::storage::BackupStorageRegistry;
 use chrono::{Duration, Utc};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
@@ -27,52 +26,9 @@ use zql_store::{BackupHistoryRecord, NewAuditEvent, RestoreJobRecord, RestoreUpl
 pub const RESTORE_CACHE_DIR_NAME: &str = ".restore-cache";
 pub const RESTORE_CACHE_TTL_SECS: u64 = 1800;
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct RestorePreflightResponse {
-    pub valid: bool,
-    pub plan_token: String,
-    pub file_format: String,
-    pub source_db_type: Option<String>,
-    pub target_db_type: String,
-    pub statement_count: usize,
-    pub ddl_commits_implicitly: bool,
-    pub warnings: Vec<String>,
-    #[serde(default)]
-    pub target_tables: Vec<String>,
-    #[serde(default)]
-    pub conflicting_tables: Vec<String>,
-    #[serde(default)]
-    pub requires_native_tool: bool,
-    #[serde(default)]
-    pub native_tool: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct RestoreStartRequest {
-    pub source_kind: String, // UPLOAD | BACKUP_HISTORY
-    pub source_id: i64,
-    pub source_name: String,
-    pub source_file_path: String,
-    pub target_connection_id: i64,
-    pub conflict_mode: String,
-    pub namespace_mapping: Option<String>,
-    pub production_confirmation: Option<String>,
-    pub actor: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct RestoreNativeOptions {
-    pub file_format: Option<String>,
-    pub tool_path: Option<String>,
-    pub extra_args: Option<String>,
-    pub native_connect_name: Option<String>,
-    pub schema_name: Option<String>,
-    #[serde(default)]
-    pub use_native_tool: bool,
-}
+pub use zql_core::dto::ops::{
+    RestoreNativeOptions, RestorePreflightResponse, RestoreStartRequest, detect_restore_file_format,
+};
 
 pub struct RestoreService {
     store: Arc<Store>,
@@ -1323,29 +1279,6 @@ pub(crate) async fn finalize_restore_transaction(
         }
     }
     Ok(())
-}
-
-pub fn detect_restore_file_format(path: &Path, explicit_format: Option<&str>) -> String {
-    if let Some(fmt) = explicit_format.map(str::trim).filter(|s| !s.is_empty()) {
-        return match fmt.to_ascii_uppercase().as_str() {
-            "PG_DUMP" | "PG_CUSTOM" | "CUSTOM" | "DUMP" => "PG_DUMP".into(),
-            "ORACLE_DMP" | "ORACLE_IMP" | "DMP" => "ORACLE_DMP".into(),
-            "MYSQL" | "MYSQL_SQL" => "MYSQL".into(),
-            _ => "SQL".into(),
-        };
-    }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if ext == "dump" || file_starts_with(path, b"PGDMP") {
-        return "PG_DUMP".into();
-    }
-    if ext == "dmp" {
-        return "ORACLE_DMP".into();
-    }
-    "SQL".into()
 }
 
 fn file_starts_with(path: &Path, magic: &[u8]) -> bool {

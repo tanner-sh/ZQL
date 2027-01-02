@@ -26,25 +26,7 @@ use zql_core::{
 };
 use zql_dialects::SqlSplitter;
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct DatabaseServerInfo {
-    pub db_type: DbType,
-    pub product_name: String,
-    pub product_version: String,
-    pub driver_name: String,
-    pub current_namespace: Option<String>,
-    pub current_user: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct RawObjectSummary {
-    pub schema_name: Option<String>,
-    pub name: String,
-    pub object_type: String,
-    pub remarks: Option<String>,
-}
+pub use zql_core::dto::engine::{DatabaseServerInfo, RawObjectSummary};
 
 /// Typed query/update parameter supporting native binary byte binding alongside [`CellValue`].
 #[derive(Clone, Debug, PartialEq)]
@@ -1162,6 +1144,49 @@ pub(crate) async fn prepare_components(
     progress: Option<&tokio::sync::watch::Sender<String>>,
 ) -> ZqlResult<Vec<DriverComponentState>> {
     prepare_components_inner(db_type, root, progress, false).await
+}
+
+/// 独立安装或复用托管 Java 17 运行时，复用 `COMPONENT_INSTALL_LOCK` 与受控 HTTPS 下载源。
+pub(crate) async fn install_managed_jre_locked(
+    root: &std::path::Path,
+    progress: Option<&tokio::sync::watch::Sender<String>>,
+) -> ZqlResult<DriverComponentState> {
+    use crate::i18n::drivers::{DriverMsg, format_create_download_client_failed};
+    use zql_core::{DriverComponentKind, DriverComponentStatus, ErrorCode};
+    let _guard = COMPONENT_INSTALL_LOCK.lock().await;
+    if let Some(existing) = registry::find_java_bin(root) {
+        return Ok(DriverComponentState {
+            component_id: "managed-jre-17".into(),
+            version: registry::probe_java_version(&existing),
+            kind: DriverComponentKind::ManagedJre,
+            status: DriverComponentStatus::Ready,
+            path: Some(existing.display().to_string()),
+            sha256: None,
+            detail: Some(DriverMsg::InstalledPrivateJavaRuntime.text().into()),
+        });
+    }
+    install_component_rustls_provider();
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|err| {
+            ZqlError::new(
+                502,
+                ErrorCode::ArtifactFileMissing,
+                format_create_download_client_failed(err),
+            )
+        })?;
+    let java = components::ensure_jre_with_progress(&client, root, progress).await?;
+    Ok(DriverComponentState {
+        component_id: "managed-jre-17".into(),
+        version: registry::probe_java_version(&java),
+        kind: DriverComponentKind::ManagedJre,
+        status: DriverComponentStatus::Ready,
+        path: Some(java.display().to_string()),
+        sha256: None,
+        detail: Some(DriverMsg::InstalledPrivateJavaRuntime.text().into()),
+    })
 }
 
 pub(crate) async fn import_jre_archive_locked(

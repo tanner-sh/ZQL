@@ -1,213 +1,63 @@
 use crate::i18n::{
     ShellMsg, explorer::format_table_structure_tab_title, shell::format_sql_tab_title,
 };
+use crate::noop_client::{NoopPlatformBridge, NoopWorkbenchClient};
 use crate::shortcuts::{
     effective_shortcut_raw, format_keystroke_for_display, normalize_binding_str,
-    register_keybindings_with_overrides, shortcut_descriptor,
+    register_keybindings_for_platform, shortcut_descriptor,
 };
 use crate::theme::{FONT_MONO, ThemeMode, ThemeTokens, sync_gpui_theme_with_source};
 use chrono::Utc;
-use gpui_kit::{Context, EventEmitter};
-use std::cell::RefCell;
+use futures::channel::oneshot;
+use gpui_kit::{AppContext as _, Context, Entity, EventEmitter, Subscription};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use zql_client::{PlatformBridge, PlatformCapabilities, WorkbenchClient};
 use zql_core::i18n::{LanguagePreference, Locale, current_locale, set_default_locale};
 use zql_core::{
-    ConnectionProfile, DbType, ManagementSection, SchemaObjectKind, SqlFormatOptions, StatusKind,
-    WorkspaceStatus,
-};
-use zql_store::{
-    MAX_RECENT_COMMANDS, MAX_RECENT_OBJECTS, ObjectRef, PreferencesStore, SqlSessionTab,
-    UserPreferences,
+    AuthMode, AuthStatus, ConnectionProfile, DbType, MAX_RECENT_COMMANDS, MAX_RECENT_OBJECTS,
+    MAX_RECENTLY_CLOSED_TABS, ManagementSection, ObjectRef, SchemaObjectKind, SqlFormatOptions,
+    SqlSessionTab, StatusKind, UserPreferences, WhoAmI, WorkspaceStatus,
+    default_sql_page_size, normalize_result_copy_format,
 };
 
-/// 偏好文件后台防抖写入时间窗：将连续状态更新（切标签、改设置、松手持久化等）合并为一次原子写盘。
+/// 偏好文件后台防抖写入时间窗：通过 GPUI `cx.spawn` + 定时器将连续状态更新合并为一次异步保存。
 const PREFS_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
 
-struct PrefsSaverState {
-    pending: Option<UserPreferences>,
-    deadline: Option<Instant>,
-    scheduled_gen: u64,
-    flushed_gen: u64,
-    flush_requested: bool,
-    shutdown: bool,
-    write_count: u64,
+/// Web / Desktop 统一认证状态：决定根视图是否展示登录态及当前登录主体。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthState {
+    pub auth_mode: AuthMode,
+    pub whoami: Option<WhoAmI>,
+    pub needs_login: bool,
 }
 
-struct PrefsSaverShared {
-    state: Mutex<PrefsSaverState>,
-    wake_worker: Condvar,
-    flushed: Condvar,
-}
-
-/// 单通道后台防抖偏好写入器：UI 主线程仅投递内存快照，后台低频线程按 250ms 合并后原子落盘，
-/// 并在 `flush_sync` 与 `Drop` 时保证待写快照同步落盘不丢失。
-struct PrefsSaver {
-    store: PreferencesStore,
-    shared: Arc<PrefsSaverShared>,
-    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
-}
-
-impl PrefsSaver {
-    fn new(store: PreferencesStore) -> Self {
+impl AuthState {
+    pub fn from_capabilities(caps: PlatformCapabilities) -> Self {
         Self {
-            store,
-            shared: Arc::new(PrefsSaverShared {
-                state: Mutex::new(PrefsSaverState {
-                    pending: None,
-                    deadline: None,
-                    scheduled_gen: 0,
-                    flushed_gen: 0,
-                    flush_requested: false,
-                    shutdown: false,
-                    write_count: 0,
-                }),
-                wake_worker: Condvar::new(),
-                flushed: Condvar::new(),
-            }),
-            worker: Mutex::new(None),
+            auth_mode: caps.auth_mode,
+            whoami: None,
+            needs_login: caps.auth_mode != AuthMode::Disabled,
         }
     }
 
-    fn ensure_worker_started(&self) {
-        let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_some() {
-            return;
-        }
-        let shared = Arc::clone(&self.shared);
-        let store = self.store.clone();
-        if let Ok(handle) = std::thread::Builder::new()
-            .name("zql-prefs-saver".to_string())
-            .spawn(move || Self::worker_loop(shared, store))
-        {
-            *slot = Some(handle);
-        }
+    pub fn apply_status(&mut self, status: &AuthStatus) {
+        self.auth_mode = status.auth_mode;
+        self.needs_login = status.auth_mode != AuthMode::Disabled && !status.authenticated;
     }
 
-    fn worker_loop(shared: Arc<PrefsSaverShared>, store: PreferencesStore) {
-        let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            while guard.pending.is_none() && !guard.shutdown {
-                guard = shared
-                    .wake_worker
-                    .wait(guard)
-                    .unwrap_or_else(|e| e.into_inner());
-            }
-            if guard.pending.is_some()
-                && !guard.flush_requested
-                && !guard.shutdown
-                && let Some(deadline) = guard.deadline
-            {
-                let now = Instant::now();
-                if deadline > now {
-                    let (next_guard, _) = shared
-                        .wake_worker
-                        .wait_timeout(guard, deadline - now)
-                        .unwrap_or_else(|e| e.into_inner());
-                    guard = next_guard;
-                    continue;
-                }
-            }
-            if let Some(snapshot) = guard.pending.take() {
-                let target_gen = guard.scheduled_gen;
-                guard.deadline = None;
-                guard.flush_requested = false;
-                drop(guard);
-
-                let _ = store.save(&snapshot);
-
-                guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.flushed_gen = guard.flushed_gen.max(target_gen);
-                guard.write_count = guard.write_count.saturating_add(1);
-                shared.flushed.notify_all();
-                continue;
-            }
-            if guard.shutdown {
-                break;
-            }
-        }
+    pub fn apply_whoami(&mut self, whoami: WhoAmI) {
+        self.needs_login = self.auth_mode != AuthMode::Disabled && !whoami.authenticated;
+        self.whoami = Some(whoami);
     }
 
-    fn schedule(&self, prefs: UserPreferences) {
-        self.ensure_worker_started();
-        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.pending = Some(prefs);
-        guard.deadline = Some(Instant::now() + PREFS_SAVE_DEBOUNCE);
-        guard.scheduled_gen = guard.scheduled_gen.saturating_add(1);
-        self.shared.wake_worker.notify_one();
-    }
-
-    fn has_pending(&self) -> bool {
-        let guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.pending.is_some() || guard.flushed_gen < guard.scheduled_gen
-    }
-
-    fn flush_sync(&self, latest: Option<UserPreferences>) {
-        let has_worker = self
-            .worker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some();
-        if !has_worker {
-            if let Some(snapshot) = latest
-                && self.store.save(&snapshot).is_ok()
-            {
-                let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.scheduled_gen = guard.scheduled_gen.saturating_add(1);
-                guard.flushed_gen = guard.scheduled_gen;
-                guard.write_count = guard.write_count.saturating_add(1);
-            }
-            return;
-        }
-
-        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(snapshot) = latest {
-            guard.pending = Some(snapshot);
-            guard.scheduled_gen = guard.scheduled_gen.saturating_add(1);
-        }
-        let target_gen = guard.scheduled_gen;
-        if guard.flushed_gen >= target_gen && guard.pending.is_none() {
-            return;
-        }
-        guard.flush_requested = true;
-        guard.deadline = None;
-        self.shared.wake_worker.notify_one();
-        while guard.flushed_gen < target_gen && !guard.shutdown {
-            guard = self
-                .shared
-                .flushed
-                .wait(guard)
-                .unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    #[cfg(test)]
-    fn write_count(&self) -> u64 {
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .write_count
-    }
-}
-
-impl Drop for PrefsSaver {
-    fn drop(&mut self) {
-        let handle = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(handle) = handle {
-            {
-                let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.shutdown = true;
-                guard.flush_requested = true;
-                guard.deadline = None;
-                self.shared.wake_worker.notify_one();
-            }
-            let _ = handle.join();
-        }
+    pub fn mark_logged_out(&mut self) {
+        self.whoami = None;
+        self.needs_login = self.auth_mode != AuthMode::Disabled;
     }
 }
 
@@ -1108,6 +958,8 @@ impl PendingConfirmation {
 /// Events emitted by `AppState` and shell views for `zql-app` and sibling UI crates.
 #[derive(Debug)]
 pub enum WorkbenchEvent {
+    AuthStateChanged,
+    RequestLogout,
     SelectConnection(i64),
     SelectExplorerSchema {
         connection_id: i64,
@@ -1416,46 +1268,63 @@ pub struct AppState {
     /// Optional pre-selected `(connection_id, schema)` forwarded into `DataSearchPanelView`.
     pub pending_data_search_target: Option<(i64, Option<String>)>,
 
-    prefs_store: Option<PreferencesStore>,
+    /// Unified cross-platform backend client (`LocalWorkbenchClient` on Desktop, `HttpWorkbenchClient` on Web).
+    client: Arc<dyn WorkbenchClient>,
+    /// Unified cross-platform OS / browser capability bridge.
+    platform: Arc<dyn PlatformBridge>,
+    /// Current authentication mode and active user identity (used to gate Web login flow).
+    pub auth_state: AuthState,
+
+    prefs_persist_enabled: bool,
     prefs_load_ok: bool,
     prefs_cache: RefCell<UserPreferences>,
-    prefs_saver: Option<PrefsSaver>,
-    session_save_pending: std::cell::Cell<bool>,
+    prefs_dirty: Cell<bool>,
+    prefs_scheduled_gen: Cell<u64>,
+    prefs_flushed_gen: Cell<u64>,
+    prefs_task_gen: Cell<u64>,
+    prefs_write_count: Cell<u64>,
+    prefs_save_task: Option<gpui_kit::Task<()>>,
+    prefs_autosave_sub: Option<Subscription>,
+    session_save_pending: Cell<bool>,
     session_save_task: Option<gpui_kit::Task<()>>,
 }
 
 impl EventEmitter<WorkbenchEvent> for AppState {}
 
 impl AppState {
-    pub fn new(prefs_store: Option<PreferencesStore>) -> Self {
-        Self::new_with_preloaded_prefs(prefs_store, None)
-    }
-
-    /// 使用可选的启动期已预读取 [`UserPreferences`] 构建 [`AppState`]，避免冷启动阶段重复读取
-    /// `preferences.json`。当 `preloaded` 为 `None` 时自动从 `prefs_store` 加载一次并缓存于内存。
-    pub fn new_with_preloaded_prefs(
-        prefs_store: Option<PreferencesStore>,
+    /// Construct [`AppState`] wired to a real [`WorkbenchClient`] and [`PlatformBridge`].
+    pub fn new(
+        client: Arc<dyn WorkbenchClient>,
+        platform: Arc<dyn PlatformBridge>,
         preloaded: Option<UserPreferences>,
     ) -> Self {
-        let (prefs, prefs_load_ok) = match preloaded {
-            Some(p) => (p, true),
-            None => match prefs_store.as_ref() {
-                Some(s) => match s.load() {
-                    Ok(p) => (p, true),
-                    Err(_) => (UserPreferences::default(), false),
-                },
-                None => (UserPreferences::default(), false),
-            },
-        };
+        Self::new_with_prefs_status(client, platform, preloaded, true, true)
+    }
+
+    /// Construct [`AppState`] with explicit persistence & preload status (used when startup disk
+    /// load failed so corrupted preference files are never overwritten by defaults).
+    pub fn new_with_prefs_status(
+        client: Arc<dyn WorkbenchClient>,
+        platform: Arc<dyn PlatformBridge>,
+        preloaded: Option<UserPreferences>,
+        prefs_persist_enabled: bool,
+        prefs_load_ok: bool,
+    ) -> Self {
+        let mut prefs = preloaded.unwrap_or_default();
+        prefs.normalize();
         let cached_prefs = prefs.clone();
-        let prefs_saver = prefs_store.as_ref().map(|s| PrefsSaver::new(s.clone()));
+        let caps = platform.capabilities();
+        let auth_state = AuthState::from_capabilities(caps);
 
         let theme_mode = ThemeMode::from_pref(&prefs.theme);
         let theme_follow_system = prefs.theme.trim().eq_ignore_ascii_case("system");
         let favorite_connection_ids = prefs.favorite_connection_ids.iter().copied().collect();
-        let system_locale = Locale::resolve_system_tags(sys_locale::get_locales());
+        let system_locale = Locale::resolve_system_tags(platform.system_locales());
         let lang_pref = prefs.language_preference();
+        #[cfg(not(target_family = "wasm"))]
         let env_lang = std::env::var("ZQL_LANG").ok();
+        #[cfg(target_family = "wasm")]
+        let env_lang: Option<String> = None;
         let locale = resolve_startup_locale(env_lang.as_deref(), lang_pref, system_locale);
         sync_runtime_locale(locale);
 
@@ -1511,7 +1380,7 @@ impl AppState {
             favorite_connection_ids,
             explorer_collapsed: prefs.explorer_collapsed,
             explorer_width: prefs.explorer_width.clamp(200.0, 560.0),
-            explorer_width_dirty: std::cell::Cell::new(false),
+            explorer_width_dirty: Cell::new(false),
             explorer_schema: None,
             explorer_show_comments: false,
             catalogs: HashMap::new(),
@@ -1570,14 +1439,11 @@ impl AppState {
             auto_check_updates: prefs.auto_check_updates,
             app_update: AppUpdateState::Idle,
             sql_page_size: if prefs.sql_page_size == 0 {
-                zql_store::preferences::default_sql_page_size()
+                default_sql_page_size()
             } else {
                 prefs.sql_page_size.clamp(1, 10_000)
             },
-            result_copy_format: zql_store::preferences::normalize_result_copy_format(
-                &prefs.result_copy_format,
-            )
-            .to_string(),
+            result_copy_format: normalize_result_copy_format(&prefs.result_copy_format).to_string(),
             sql_format: prefs.sql_format,
             custom_shortcuts: prefs.custom_shortcuts,
             tool_sections: HashMap::new(),
@@ -1592,13 +1458,275 @@ impl AppState {
             running_tab_guards: HashMap::new(),
             running_global_guards: HashSet::new(),
             pending_data_search_target: None,
-            prefs_store,
+            client,
+            platform,
+            auth_state,
+            prefs_persist_enabled,
             prefs_load_ok,
             prefs_cache: RefCell::new(cached_prefs),
-            prefs_saver,
-            session_save_pending: std::cell::Cell::new(false),
+            prefs_dirty: Cell::new(false),
+            prefs_scheduled_gen: Cell::new(0),
+            prefs_flushed_gen: Cell::new(0),
+            prefs_task_gen: Cell::new(0),
+            prefs_write_count: Cell::new(0),
+            prefs_save_task: None,
+            prefs_autosave_sub: None,
+            session_save_pending: Cell::new(false),
             session_save_task: None,
         }
+    }
+
+    /// Lightweight headless constructor backed by [`NoopWorkbenchClient`] and [`NoopPlatformBridge`],
+    /// suitable for unit tests and offline UI previews.
+    pub fn new_noop() -> Self {
+        Self::new_with_prefs_status(
+            Arc::new(NoopWorkbenchClient),
+            Arc::new(NoopPlatformBridge::desktop()),
+            None,
+            false,
+            false,
+        )
+    }
+
+    /// Headless constructor with custom [`PlatformBridge`] (e.g. Web capabilities or locale overrides).
+    pub fn new_noop_with_platform(
+        platform: Arc<dyn PlatformBridge>,
+        preloaded: Option<UserPreferences>,
+    ) -> Self {
+        let has_preloaded = preloaded.is_some();
+        Self::new_with_prefs_status(
+            Arc::new(NoopWorkbenchClient),
+            platform,
+            preloaded,
+            false,
+            has_preloaded,
+        )
+    }
+
+    /// Create an `Entity<AppState>` with 250ms debounced GPUI preference autosave automatically attached.
+    pub fn new_entity(
+        client: Arc<dyn WorkbenchClient>,
+        platform: Arc<dyn PlatformBridge>,
+        preloaded: Option<UserPreferences>,
+        cx: &mut gpui_kit::App,
+    ) -> Entity<Self> {
+        cx.new(|cx| {
+            let mut state = Self::new(client, platform, preloaded);
+            state.attach_preferences_autosave(cx);
+            state
+        })
+    }
+
+    /// Attach a `cx.observe_self` observer that schedules 250ms debounced async preference saves
+    /// via `client.preferences().save(snapshot)` whenever `AppState` mutates preferences.
+    pub fn attach_preferences_autosave(&mut self, cx: &mut Context<Self>) {
+        if self.prefs_autosave_sub.is_some() {
+            return;
+        }
+        let sub = cx.observe_self(|state, cx| {
+            state.schedule_preferences_save(cx);
+        });
+        self.prefs_autosave_sub = Some(sub);
+    }
+
+    pub fn client(&self) -> &Arc<dyn WorkbenchClient> {
+        &self.client
+    }
+
+    pub fn platform(&self) -> &Arc<dyn PlatformBridge> {
+        &self.platform
+    }
+
+    pub fn capabilities(&self) -> PlatformCapabilities {
+        self.platform.capabilities()
+    }
+
+    pub fn auth_state(&self) -> &AuthState {
+        &self.auth_state
+    }
+
+    pub fn apply_auth_status(&mut self, status: &AuthStatus, cx: &mut Context<Self>) {
+        self.auth_state.apply_status(status);
+        cx.emit(WorkbenchEvent::AuthStateChanged);
+        cx.notify();
+    }
+
+    pub fn apply_whoami(&mut self, whoami: WhoAmI, cx: &mut Context<Self>) {
+        self.auth_state.apply_whoami(whoami);
+        cx.emit(WorkbenchEvent::AuthStateChanged);
+        cx.notify();
+    }
+
+    pub fn mark_logged_out(&mut self, cx: &mut Context<Self>) {
+        self.auth_state.mark_logged_out();
+        cx.emit(WorkbenchEvent::AuthStateChanged);
+        cx.notify();
+    }
+
+    /// Apply preferences fetched asynchronously from the remote server after Web authentication,
+    /// keeping theme, locale, shortcuts, favorites, and persisted tabs synchronized without
+    /// writing back a redundant roundtrip save.
+    pub fn apply_remote_preferences(&mut self, mut prefs: UserPreferences, cx: &mut Context<Self>) {
+        prefs.normalize();
+        self.prefs_cache.replace(prefs.clone());
+        self.prefs_load_ok = true;
+
+        let next_follow_system = prefs.theme.trim().eq_ignore_ascii_case("system");
+        let next_mode = ThemeMode::from_pref(&prefs.theme);
+        if self.theme_follow_system != next_follow_system || self.theme_mode != next_mode {
+            self.theme_follow_system = next_follow_system;
+            self.theme_mode = next_mode;
+        }
+        let lang_pref = prefs.language_preference();
+        self.editor_font_family = prefs.editor_font_family;
+        self.editor_font_size = prefs.editor_font_size.clamp(12.0, 20.0);
+        self.apply_gpui_theme(cx);
+
+        let (_, locale_changed) = self.apply_language_preference(lang_pref);
+        // `apply_language_preference` marks prefs dirty; reset since we just loaded from server.
+        self.prefs_dirty.set(false);
+        if let Some(next_locale) = locale_changed {
+            cx.emit(WorkbenchEvent::LanguageChanged(next_locale));
+        }
+
+        self.favorite_connection_ids = prefs.favorite_connection_ids.iter().copied().collect();
+        self.favorite_objects = prefs.favorite_objects;
+        self.recent_objects = prefs.recent_objects;
+        self.recent_commands = prefs.recent_commands;
+        self.favorites_revision = self.favorites_revision.wrapping_add(1);
+        self.explorer_collapsed = prefs.explorer_collapsed;
+        self.explorer_width = prefs.explorer_width.clamp(200.0, 560.0);
+        self.sql_page_size = if prefs.sql_page_size == 0 {
+            default_sql_page_size()
+        } else {
+            prefs.sql_page_size.clamp(1, 10_000)
+        };
+        self.result_copy_format = normalize_result_copy_format(&prefs.result_copy_format).to_string();
+        self.sql_format = prefs.sql_format;
+        if self.custom_shortcuts != prefs.custom_shortcuts {
+            self.custom_shortcuts = prefs.custom_shortcuts;
+            self.custom_shortcuts_revision = self.custom_shortcuts_revision.wrapping_add(1);
+            crate::shortcuts::register_keybindings_with_overrides(&self.custom_shortcuts, cx);
+            cx.emit(WorkbenchEvent::KeybindingsChanged);
+        }
+        if self.active_connection_id.is_none() {
+            self.active_connection_id = prefs.selected_connection_id;
+        }
+        if self.tabs.is_empty() && !prefs.sql_session_tabs.is_empty() {
+            for st in &prefs.sql_session_tabs {
+                if let Some(cid) = st.connection_id {
+                    let id = decode_persisted_session_tab_id(&st.id);
+                    if st.pinned {
+                        self.pinned_tab_ids.insert(id.clone());
+                    }
+                    self.saved_sql_baselines.insert(id.clone(), st.sql.clone());
+                    self.tabs.push(DocumentTab {
+                        id,
+                        title: st.title.clone(),
+                        connection_id: cid,
+                        execution_schema: st.schema_name.clone(),
+                        dirty: false,
+                        initial_sql: Some(Arc::from(st.sql.as_str())),
+                    });
+                }
+            }
+            self.active_tab_id = prefs
+                .active_sql_tab_id
+                .as_deref()
+                .map(decode_persisted_session_tab_id)
+                .filter(|id| self.tabs.iter().any(|t| &t.id == id))
+                .or_else(|| self.tabs.first().map(|t| t.id.clone()));
+            self.next_sql_tab_seq = self.tabs.len() + 1;
+        }
+        cx.notify();
+    }
+
+    /// Clear all user-scoped in-memory session state (connections, favorites, recents, catalogs,
+    /// tabs, overlays, tasks, pending preference autosaves) and transition into `needs_login = true`
+    /// when signing out or handling HTTP 401 expiry.
+    pub fn reset_session_for_logout(&mut self, cx: &mut Context<Self>) {
+        self.pending_new_connection = false;
+        self.connections.clear();
+        self.active_connection_id = None;
+        self.favorite_connection_ids.clear();
+        self.favorite_objects.clear();
+        self.recent_objects.clear();
+        self.recent_commands.clear();
+        self.favorites_revision = self.favorites_revision.wrapping_add(1);
+        self.explorer_schema = None;
+        self.catalogs.clear();
+        self.schema_catalogs.clear();
+        self.namespaces.clear();
+        self.explorer_table_columns.clear();
+        self.connections_revision = self.connections_revision.wrapping_add(1);
+        self.namespaces_revision = self.namespaces_revision.wrapping_add(1);
+        self.catalog_revision_counter = self.catalog_revision_counter.wrapping_add(1);
+        self.explorer_columns_revision = self.explorer_columns_revision.wrapping_add(1);
+
+        self.tabs.clear();
+        self.active_tab_id = None;
+        self.pinned_tab_ids.clear();
+        self.closed_tabs.clear();
+        self.saved_sql_baselines.clear();
+        self.next_sql_tab_seq = 1;
+        self.tab_statuses.clear();
+        self.status = WorkspaceStatus {
+            kind: StatusKind::Info,
+            text: ShellMsg::StatusReady.get(self.locale).to_string(),
+            detail: None,
+        };
+        self.editor_cursor = None;
+        self.active_tx_badge = None;
+        self.header_dock = HeaderDockState::default();
+        self.header_dock_menus.clear();
+        self.header_dock_revision = self.header_dock_revision.wrapping_add(1);
+        self.active_operations = ActiveOperations::default();
+        self.error_logs.clear();
+        self.notifications.clear();
+        self.unread_notifications = 0;
+        self.last_export_dir = None;
+        self.tool_sections.clear();
+        self.management_sidebar_restore = None;
+        self.command_palette_open = false;
+        self.object_search_open = false;
+        self.bg_tasks_open = false;
+        self.cell_viewer = None;
+        if let Some(pending) = self.pending_confirmation.take() {
+            pending.resolve(None);
+        }
+        self.management_open = false;
+        self.active_local_overlays.clear();
+        self.running_tab_guards.clear();
+        self.running_global_guards.clear();
+        self.pending_data_search_target = None;
+
+        // Cancel pending debounced saves and disable autosave until the next authenticated
+        // session fetches remote preferences (`apply_remote_preferences` re-enables `prefs_load_ok`).
+        self.prefs_save_task = None;
+        self.session_save_task = None;
+        self.prefs_dirty.set(false);
+        self.session_save_pending.set(false);
+        self.explorer_width_dirty.set(false);
+        self.prefs_load_ok = false;
+        self.prefs_cache.replace(UserPreferences::default());
+
+        self.mark_logged_out(cx);
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn new_with_desktop_prefs_store(store: zql_store::PreferencesStore) -> Self {
+        let (preloaded, load_ok) = match store.load() {
+            Ok(p) => (Some(p), true),
+            Err(_) => (None, false),
+        };
+        let bridge = zql_client_local::DesktopPlatformBridge::new().with_preferences_store(store);
+        Self::new_with_prefs_status(
+            Arc::new(NoopWorkbenchClient),
+            Arc::new(bridge),
+            preloaded,
+            true,
+            load_ok,
+        )
     }
 
     pub fn tokens(&self) -> ThemeTokens {
@@ -2745,7 +2873,7 @@ impl AppState {
 
     pub fn set_result_copy_format(&mut self, format: impl Into<String>, cx: &mut Context<Self>) {
         let raw = format.into();
-        let normalized = zql_store::preferences::normalize_result_copy_format(&raw);
+        let normalized = normalize_result_copy_format(&raw);
         if self.result_copy_format != normalized {
             self.result_copy_format = normalized.to_string();
             self.persist_preferences();
@@ -2791,7 +2919,7 @@ impl AppState {
         } else {
             self.custom_shortcuts.insert(id.to_string(), norm);
         }
-        register_keybindings_with_overrides(&self.custom_shortcuts, cx);
+        register_keybindings_for_platform(&self.custom_shortcuts, self.capabilities().is_web, cx);
         self.custom_shortcuts_revision = self.custom_shortcuts_revision.wrapping_add(1);
         self.persist_preferences();
         cx.emit(WorkbenchEvent::KeybindingsChanged);
@@ -2800,7 +2928,7 @@ impl AppState {
 
     pub fn reset_custom_shortcut(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.custom_shortcuts.remove(id).is_some() {
-            register_keybindings_with_overrides(&self.custom_shortcuts, cx);
+            register_keybindings_for_platform(&self.custom_shortcuts, self.capabilities().is_web, cx);
             self.custom_shortcuts_revision = self.custom_shortcuts_revision.wrapping_add(1);
             self.persist_preferences();
             cx.emit(WorkbenchEvent::KeybindingsChanged);
@@ -2811,7 +2939,7 @@ impl AppState {
     pub fn reset_all_custom_shortcuts(&mut self, cx: &mut Context<Self>) {
         if !self.custom_shortcuts.is_empty() {
             self.custom_shortcuts.clear();
-            register_keybindings_with_overrides(&self.custom_shortcuts, cx);
+            register_keybindings_for_platform(&self.custom_shortcuts, self.capabilities().is_web, cx);
             self.custom_shortcuts_revision = self.custom_shortcuts_revision.wrapping_add(1);
             self.persist_preferences();
             cx.emit(WorkbenchEvent::KeybindingsChanged);
@@ -3392,12 +3520,15 @@ impl AppState {
         let (changed, dirty_flipped) = self.record_sql_buffer_with_dirty(id, sql);
         if changed {
             // 替换任务会取消上一个计时器，所有编辑器共享同一次后台防抖会话写入（不阻塞 UI 主线程）。
-            if self.prefs_store.is_some() {
+            if self.prefs_persist_enabled {
                 self.session_save_task = Some(cx.spawn(async move |state, cx| {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(350))
                         .await;
-                    let _ = state.update(cx, |state, _| state.persist_sql_session_async());
+                    let _ = state.update(cx, |state, cx| {
+                        state.persist_sql_session_async();
+                        state.schedule_preferences_save(cx);
+                    });
                 }));
             }
             if dirty_flipped {
@@ -3470,12 +3601,7 @@ impl AppState {
 
     /// 同步刷盘 SQL 会话及任何待落盘的后台偏好快照（供窗口隐藏/关闭/退出与 `Drop` 使用）。
     pub fn flush_sql_session(&self) {
-        if self.session_save_pending.get()
-            || self
-                .prefs_saver
-                .as_ref()
-                .is_some_and(PrefsSaver::has_pending)
-        {
+        if self.session_save_pending.get() || self.prefs_dirty.get() {
             self.flush_preferences_sync();
         }
     }
@@ -3762,20 +3888,28 @@ impl AppState {
     /// Resolve the initial directory for interactive "Save As" export dialogs:
     /// last remembered user export directory (if it still exists) -> `~/Downloads` -> OS temp dir.
     pub fn default_export_dir(&self) -> PathBuf {
-        if let Some(ref saved) = self.last_export_dir
-            && saved.is_dir()
+        #[cfg(target_family = "wasm")]
         {
-            return saved.clone();
+            self.last_export_dir.clone().unwrap_or_default()
         }
-        std::env::var("HOME")
-            .map(|h| PathBuf::from(h).join("Downloads"))
-            .ok()
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| {
-                std::env::var("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| std::env::temp_dir())
-            })
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if let Some(ref saved) = self.last_export_dir
+                && saved.is_dir()
+            {
+                return saved.clone();
+            }
+            let home_dir = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            home_dir
+                .as_ref()
+                .map(|h| h.join("Downloads"))
+                .filter(|p| p.is_dir())
+                .or(home_dir)
+                .unwrap_or_else(std::env::temp_dir)
+        }
     }
 
     /// Remember the parent directory of the user's chosen export file path across sessions.
@@ -4209,7 +4343,7 @@ impl AppState {
     /// 将当前 `AppState` 字段同步更新到内存偏好快照并返回待写入副本。
     /// 若初始加载偏好文件失败（例如磁盘 JSON 损坏），返回 `None` 以免默认值覆盖原文件。
     fn build_preferences_snapshot(&self) -> Option<UserPreferences> {
-        if !self.prefs_load_ok || self.prefs_store.is_none() {
+        if !self.prefs_load_ok || !self.prefs_persist_enabled {
             return None;
         }
         let mut prefs = self.prefs_cache.borrow_mut();
@@ -4270,48 +4404,105 @@ impl AppState {
                     pinned: false,
                 })
             })
-            .take(zql_store::preferences::MAX_RECENTLY_CLOSED_TABS)
+            .take(MAX_RECENTLY_CLOSED_TABS)
             .collect();
         Some(prefs.clone())
     }
 
-    /// 非阻塞调度偏好持久化：仅更新内存快照并投递给 250ms 后台防抖写入线程，不在 UI 主线程同步读写磁盘。
+    /// 非阻塞标记偏好脏状态并刷新内存快照；若已挂载 GPUI autosave，将在 250ms 防抖后通过
+    /// `client.preferences().save(snapshot)` 异步持久化（跨桌面与 Web 零 OS 线程）。
     pub fn persist_preferences(&self) {
-        let Some(ref saver) = self.prefs_saver else {
+        if !self.prefs_persist_enabled || !self.prefs_load_ok {
             return;
-        };
-        let Some(snapshot) = self.build_preferences_snapshot() else {
+        }
+        if self.build_preferences_snapshot().is_none() {
             return;
-        };
-        saver.schedule(snapshot);
+        }
+        self.prefs_scheduled_gen
+            .set(self.prefs_scheduled_gen.get().saturating_add(1));
+        self.prefs_dirty.set(true);
         self.session_save_pending.set(false);
         self.explorer_width_dirty.set(false);
     }
 
-    /// 同步原子落盘最新偏好快照（阻塞至后台写入线程完成），用于应用退出、窗口关闭/隐藏与确定性测试。
+    /// 在 GPUI 上下文中触发/重置 250ms 防抖异步偏好保存任务（每次新变更自动取消旧定时器）。
+    pub fn schedule_preferences_save(&mut self, cx: &mut Context<Self>) {
+        if !self.prefs_persist_enabled || !self.prefs_load_ok || !self.prefs_dirty.get() {
+            return;
+        }
+        let target_gen = self.prefs_scheduled_gen.get();
+        if self.prefs_flushed_gen.get() >= target_gen || self.prefs_task_gen.get() == target_gen {
+            return;
+        }
+        self.prefs_task_gen.set(target_gen);
+        let client = self.client.clone();
+        self.prefs_save_task = Some(cx.spawn(async move |state, cx| {
+            cx.background_executor().timer(PREFS_SAVE_DEBOUNCE).await;
+            let snapshot = state
+                .read_with(cx, |s, _| {
+                    if s.prefs_flushed_gen.get() >= target_gen {
+                        None
+                    } else {
+                        s.build_preferences_snapshot()
+                    }
+                })
+                .ok()
+                .flatten();
+            if let Some(snapshot) = snapshot
+                && client.preferences().save(snapshot).await.is_ok()
+            {
+                let _ = state.update(cx, |s, _| {
+                    s.prefs_flushed_gen
+                        .set(s.prefs_flushed_gen.get().max(target_gen));
+                    if s.prefs_flushed_gen.get() >= s.prefs_scheduled_gen.get() {
+                        s.prefs_dirty.set(false);
+                    }
+                    s.prefs_write_count
+                        .set(s.prefs_write_count.get().saturating_add(1));
+                });
+            }
+        }));
+    }
+
+    /// 同步原子落盘最新偏好快照：桌面端委托 `PlatformBridge::flush_preferences_sync` 保退出零丢失，
+    /// Web 端无同步本地落盘能力，保留脏标记以防吞掉尚未发出的防抖异步保存。
     pub fn flush_preferences_sync(&self) {
-        let Some(ref saver) = self.prefs_saver else {
+        if !self.prefs_persist_enabled || !self.prefs_load_ok {
+            return;
+        }
+        if !self.platform.capabilities().local_filesystem {
+            return;
+        }
+        if !self.prefs_dirty.get()
+            && !self.session_save_pending.get()
+            && !self.explorer_width_dirty.get()
+        {
+            return;
+        }
+        let Some(snapshot) = self.build_preferences_snapshot() else {
             return;
         };
-        let snapshot = self.build_preferences_snapshot();
-        saver.flush_sync(snapshot);
-        self.session_save_pending.set(false);
-        self.explorer_width_dirty.set(false);
+        if self.platform.flush_preferences_sync(&snapshot).is_ok() {
+            let next_gen = self.prefs_scheduled_gen.get().saturating_add(1);
+            self.prefs_scheduled_gen.set(next_gen);
+            self.prefs_flushed_gen.set(next_gen);
+            self.prefs_dirty.set(false);
+            self.session_save_pending.set(false);
+            self.explorer_width_dirty.set(false);
+            self.prefs_write_count
+                .set(self.prefs_write_count.get().saturating_add(1));
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn prefs_write_count(&self) -> u64 {
-        self.prefs_saver
-            .as_ref()
-            .map(PrefsSaver::write_count)
-            .unwrap_or(0)
+        self.prefs_write_count.get()
     }
 }
 
 impl Drop for AppState {
     fn drop(&mut self) {
-        if self.explorer_width_dirty.get() {
-            self.explorer_width_dirty.set(false);
+        if self.prefs_dirty.get() || self.explorer_width_dirty.get() {
             self.flush_preferences_sync();
         } else {
             self.flush_sql_session();
@@ -4319,9 +4510,10 @@ impl Drop for AppState {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod session_tests {
     use super::*;
+    use zql_store::PreferencesStore;
 
     #[test]
     fn edits_are_coalesced_and_latest_text_survives_immediate_exit() {
@@ -4339,7 +4531,7 @@ mod session_tests {
         });
         store.save(&prefs).unwrap();
         {
-            let mut state = AppState::new(Some(store.clone()));
+            let mut state = AppState::new_with_desktop_prefs_store(store.clone());
             assert!(!state.record_sql_buffer(&id, "SELECT 1".into()));
             assert!(!state.tabs[0].dirty);
             for n in 2..=100 {
@@ -4352,7 +4544,7 @@ mod session_tests {
             assert!(state.record_sql_buffer(&id, "SELECT '你好';\n-- 未保存".into()));
             assert!(state.tabs[0].dirty);
         }
-        let reloaded = AppState::new(Some(store.clone()));
+        let reloaded = AppState::new_with_desktop_prefs_store(store.clone());
         assert_eq!(reloaded.active_tab_id, Some(id));
         assert_eq!(
             reloaded.tabs[0].initial_sql.as_deref(),
@@ -4366,7 +4558,7 @@ mod session_tests {
     fn explicit_notifications_increment_unread_while_default_prefs_roundtrip() {
         let dir = std::env::temp_dir().join(format!("zql-prefs-{}", uuid::Uuid::new_v4()));
         let store = PreferencesStore::new(dir.join("preferences.json"));
-        let mut state = AppState::new(Some(store.clone()));
+        let mut state = AppState::new_with_desktop_prefs_store(store.clone());
         assert_eq!(state.sql_page_size, 500);
         assert_eq!(state.result_copy_format, "tsv");
         assert_eq!(state.unread_notifications, 0);
@@ -4387,7 +4579,7 @@ mod session_tests {
         assert_eq!(state.notifications.len(), 1);
         assert_eq!(state.unread_notifications, 1);
 
-        let reloaded = AppState::new(Some(store));
+        let reloaded = AppState::new_with_desktop_prefs_store(store);
         assert_eq!(reloaded.sql_page_size, 200);
         assert_eq!(reloaded.result_copy_format, "insert");
         assert_eq!(reloaded.sql_format, SqlFormatOptions::plsql_river());
@@ -4398,13 +4590,13 @@ mod session_tests {
     fn rapid_persist_preferences_coalesces_into_single_background_write_and_flushes_cleanly() {
         let dir = std::env::temp_dir().join(format!("zql-prefs-coalesce-{}", uuid::Uuid::new_v4()));
         let store = PreferencesStore::new(dir.join("preferences.json"));
-        let mut state = AppState::new(Some(store.clone()));
+        let mut state = AppState::new_with_desktop_prefs_store(store.clone());
 
         for w in 220..270 {
             state.explorer_width = w as f32;
             state.persist_preferences();
         }
-        // 在 250ms 防抖窗口内连续投递 50 次，合并刷盘后只需极少数（1 次）磁盘写
+        // 在 250ms 防抖窗口内连续投递 50 次，合并刷盘后只需 1 次磁盘写
         state.flush_preferences_sync();
         assert_eq!(state.prefs_write_count(), 1);
         assert_eq!(store.load().unwrap().explorer_width, 269.0);
@@ -4413,7 +4605,7 @@ mod session_tests {
 
     #[test]
     fn schema_catalog_arc_is_shared_between_schema_catalogs_and_active_catalogs() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         state.active_connection_id = Some(1);
         let cat = SchemaCatalog {
             active_schema: Some("public".into()),
@@ -4428,5 +4620,76 @@ mod session_tests {
             Arc::ptr_eq(&shared, active),
             "AppState::catalogs must share Arc<SchemaCatalog> with schema_catalogs without deep clone"
         );
+    }
+
+    #[gpui_kit::test]
+    fn reset_session_for_logout_clears_user_scoped_state_and_web_flush_keeps_dirty(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let web_bridge = Arc::new(NoopPlatformBridge::web(AuthMode::Local));
+        let state = cx.new(|_| {
+            AppState::new_with_prefs_status(
+                Arc::new(NoopWorkbenchClient),
+                web_bridge,
+                None,
+                true,
+                true,
+            )
+        });
+
+        state.update(cx, |s, cx| {
+            s.favorite_connection_ids.insert(7);
+            s.favorite_objects.push(ObjectRef {
+                connection_id: 7,
+                schema_name: Some("public".into()),
+                object_name: "orders".into(),
+                object_type: "TABLE".into(),
+            });
+            s.recent_objects.push(ObjectRef {
+                connection_id: 7,
+                schema_name: Some("public".into()),
+                object_name: "users".into(),
+                object_type: "TABLE".into(),
+            });
+            s.recent_commands.push("sql.execute".into());
+            s.next_sql_tab_seq = 9;
+            s.status = WorkspaceStatus {
+                kind: StatusKind::Success,
+                text: "200 rows".into(),
+                detail: None,
+            };
+            s.sql_page_size = 250;
+            s.persist_preferences();
+            assert!(s.prefs_dirty.get());
+
+            // Web bridge has no local filesystem: sync flush must NOT clear `prefs_dirty`.
+            s.flush_preferences_sync();
+            assert!(
+                s.prefs_dirty.get(),
+                "Web flush_preferences_sync must keep prefs_dirty so debounced PUT /api/preferences is not dropped"
+            );
+            assert_eq!(s.prefs_write_count(), 0);
+
+            // Logout must wipe all user-scoped state and disable prefs writes until next remote load.
+            s.reset_session_for_logout(cx);
+            assert!(s.favorite_connection_ids.is_empty());
+            assert!(s.favorite_objects.is_empty());
+            assert!(s.recent_objects.is_empty());
+            assert!(s.recent_commands.is_empty());
+            assert_eq!(s.next_sql_tab_seq, 1);
+            assert_eq!(s.status.kind, StatusKind::Info);
+            assert!(!s.prefs_dirty.get());
+            assert!(!s.prefs_load_ok);
+            assert!(s.prefs_save_task.is_none());
+            assert!(s.auth_state.needs_login);
+
+            // Theme/locale tweaks on login screen after logout must not re-dirty remote prefs.
+            s.toggle_theme(cx);
+            assert!(
+                !s.prefs_dirty.get(),
+                "post-logout UI tweaks must not schedule unauthenticated PUT /api/preferences"
+            );
+        });
     }
 }

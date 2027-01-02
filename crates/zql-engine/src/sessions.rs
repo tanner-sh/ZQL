@@ -12,18 +12,11 @@ use zql_core::{
 };
 
 const MAX_SESSION_SQL_CHARS: usize = 4000;
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+pub use zql_core::dto::engine::SessionOverview;
 use zql_dialects::DialectRegistry;
 use zql_store::{NewAuditEvent, Store};
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionOverview {
-    pub page: DatabaseSessionPage,
-    pub blocking: BlockingAnalysis,
-}
 
 pub struct DatabaseSessionService {
     store: Arc<Store>,

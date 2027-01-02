@@ -3,7 +3,6 @@ use crate::diff::is_binary_or_lob;
 use crate::i18n::diff_transfer as i18n;
 use crate::i18n::diff_transfer::DiffTransferMsg;
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
@@ -22,50 +21,7 @@ pub const TRANSFER_STREAM_PAGE_SIZE: usize = 1_000;
 const ORACLE_TRANSFER_INSERT_ALL_MAX_ROWS: usize = 50;
 const ORACLE_TRANSFER_INSERT_ALL_MAX_CELL_BYTES: usize = 4_000;
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct DataTransferRequest {
-    pub source_connection_id: i64,
-    pub source_schema: Option<String>,
-    /// Either `source_table` OR `source_sql` (read-only SELECT).
-    pub source_table: Option<String>,
-    pub source_sql: Option<String>,
-    pub target_connection_id: i64,
-    pub target_schema: Option<String>,
-    pub target_table: String,
-    #[serde(default)]
-    pub conflict_mode: ImportConflictMode,
-    pub source_production_confirmation: Option<String>,
-    pub target_production_confirmation: Option<String>,
-    pub actor: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct DataTransferResult {
-    pub rows_transferred: usize,
-    #[serde(default)]
-    pub rows_read: usize,
-    #[serde(default)]
-    pub rows_skipped: usize,
-    #[serde(default)]
-    pub count_exact: bool,
-    pub matched_columns: Vec<String>,
-    pub skipped_source_columns: Vec<String>,
-    pub elapsed_ms: u64,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct DataTransferPreparedTask {
-    pub execution: SqlFileExecutionRecord,
-    pub rows_staged: usize,
-    pub matched_columns: Vec<String>,
-    pub skipped_source_columns: Vec<String>,
-    pub file_path: String,
-    pub file_size: i64,
-    pub elapsed_ms: u64,
-}
+pub use zql_core::dto::ops::{DataTransferPreparedTask, DataTransferRequest, DataTransferResult};
 
 /// Cross-connection streaming data transfer supporting both:
 /// - Two-stage streaming SQL file mode (`prepare_transfer` -> staged `SqlFileExecution` task

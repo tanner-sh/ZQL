@@ -1,27 +1,8 @@
-use serde::{Deserialize, Serialize};
 use zql_core::{
     CellValue, DbType, ImportConflictMode, NamespaceKind, ObjectDetail, SchemaObjectKind,
     SchemaObjectOperation, TableDesignRequest, ZqlResult,
 };
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SchemaObjectCapability {
-    pub kind: SchemaObjectKind,
-    pub operations: Vec<SchemaObjectOperation>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct DialectCapabilities {
-    pub table_browse: bool,
-    pub table_edit: bool,
-    pub table_design: bool,
-    pub explain: bool,
-    pub native_backup_methods: Vec<String>,
-    pub native_restore_methods: Vec<String>,
-    pub schema_objects: Vec<SchemaObjectCapability>,
-}
+pub use zql_core::{DialectCapabilities, SchemaObjectCapability};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportConflictStyle {

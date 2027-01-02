@@ -654,6 +654,7 @@ pub fn build_cors_layer(
         HeaderName::from_static(REQUEST_ID_HEADER),
         HeaderName::from_static("x-audit-export-rows"),
         HeaderName::from_static("x-audit-export-capped"),
+        HeaderName::from_static("x-export-row-count"),
         HeaderName::from_static("x-export-truncated"),
         HeaderName::from_static("x-export-row-limit"),
         HeaderName::from_static("mcp-session-id"),

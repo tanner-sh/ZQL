@@ -8,7 +8,6 @@ use crate::i18n::ops::{
 };
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -22,40 +21,9 @@ use zql_dialects::{
 };
 use zql_store::{NewAuditEvent, Store};
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum ImportFormat {
-    Csv,
-    Json,
-    Xlsx,
-    Sql,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportRequest {
-    pub connection_id: i64,
-    pub schema_name: Option<String>,
-    pub table_name: String,
-    pub format: ImportFormat,
-    #[serde(default)]
-    pub conflict_mode: ImportConflictMode,
-    pub payload: Vec<u8>,
-    pub production_confirmation: Option<String>,
-    pub actor: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportResult {
-    pub statements_executed: usize,
-    pub rows_imported: usize,
-    #[serde(default)]
-    pub rows_read: usize,
-    #[serde(default)]
-    pub rows_skipped: usize,
-    pub generated_script_preview: Vec<String>,
-}
+pub use zql_core::dto::engine::{
+    ImportFormat, ImportRequest, ImportResult, compact_validated_json, json_raw_value_to_cell,
+};
 
 pub struct DataImportService {
     store: Arc<Store>,
@@ -755,75 +723,6 @@ fn parse_csv_rows(bytes: &[u8]) -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)>
         rows.push(row);
     }
     Ok((headers, rows))
-}
-
-/// Compact an already-validated JSON document by removing insignificant whitespace outside
-/// strings while preserving every numeric literal (including integers exceeding `u64::MAX`) verbatim.
-pub fn compact_validated_json(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    for ch in raw.chars() {
-        if in_string {
-            out.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => {
-                in_string = true;
-                out.push(ch);
-            }
-            ' ' | '\t' | '\r' | '\n' => {}
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-/// Convert a validated raw JSON token into [`CellValue`] without losing precision on integers
-/// exceeding `i64::MAX` (e.g. `u64::MAX` / arbitrary-length integers stay exact decimal text,
-/// including inside nested JSON objects/arrays).
-pub fn json_raw_value_to_cell(raw: &serde_json::value::RawValue) -> ZqlResult<CellValue> {
-    let s = raw.get().trim();
-    if s == "null" {
-        return Ok(CellValue::Null);
-    }
-    if s == "true" {
-        return Ok(CellValue::Bool(true));
-    }
-    if s == "false" {
-        return Ok(CellValue::Bool(false));
-    }
-    if s.starts_with('"') {
-        let decoded: String = serde_json::from_str(s)
-            .map_err(|e| ZqlError::bad_request(format_json_import_parse_failed(e)))?;
-        return Ok(CellValue::from(decoded));
-    }
-    if s.starts_with('{') || s.starts_with('[') {
-        let validated: Box<serde_json::value::RawValue> = serde_json::from_str(s)
-            .map_err(|e| ZqlError::bad_request(format_json_import_parse_failed(e)))?;
-        return Ok(CellValue::from(compact_validated_json(validated.get())));
-    }
-    // JSON number: parse signed i64 first; preserve unsigned u64 / out-of-range integers as exact
-    // decimal text rather than lossy IEEE-754 f64; only convert decimals/exponents to f64.
-    if let Ok(i) = s.parse::<i64>() {
-        Ok(CellValue::Int(i))
-    } else if !s.contains(['.', 'e', 'E']) {
-        Ok(CellValue::from(s))
-    } else if let Ok(f) = s.parse::<f64>()
-        && f.is_finite()
-    {
-        Ok(CellValue::Float(f))
-    } else {
-        Ok(CellValue::from(s))
-    }
 }
 
 fn parse_json_rows(bytes: &[u8]) -> ZqlResult<(Vec<String>, Vec<Vec<CellValue>>)> {

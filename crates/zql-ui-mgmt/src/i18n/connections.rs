@@ -469,6 +469,11 @@ zql_core::define_messages! {
             "缺少內建 JDBC 代理，請重新安裝 ZQL。",
             "Missing bundled JDBC agent. Please reinstall ZQL."
         ),
+        ErrUnrecognizedDriverJar => (
+            "无法识别该 JDBC 驱动 JAR 所属的数据库类型，请确认文件名符合官方驱动规范。",
+            "無法辨識該 JDBC 驅動 JAR 所屬的資料庫類型，請確認檔名符合官方驅動規範。",
+            "Unable to recognize the database type for this JDBC driver JAR. Verify the file name matches an official driver artifact."
+        ),
 
         // Feedback banner & top toolbars
         PillDriverDiagnostic => (

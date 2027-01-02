@@ -295,3 +295,31 @@ pub(super) async fn delete_snapshot_target(
     state.services.store.delete_snapshot_target(id, cid)?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+pub(super) async fn delete_schema_snapshot(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    let ctx = resolve_auth_context(&state, &headers, true)?;
+    ctx.require_authenticated()?;
+    let snap = state.services.store.get_schema_snapshot(id)?;
+    ctx.require_permissions(
+        &state.services.store,
+        snap.connection_id,
+        &[Perm::ViewMetadata],
+    )?;
+    state.services.store.delete_schema_snapshot(id)?;
+    let _ = crate::security::append_audit_with_context(
+        &state.services.store,
+        zql_store::NewAuditEvent {
+            actor: ctx.actor,
+            action: "SCHEMA_SNAPSHOT_DELETE".into(),
+            connection_id: Some(snap.connection_id),
+            target: Some(format!("schema_snapshot:{id}")),
+            detail: Some(format!("schema={}, snapshotId={id}", snap.schema_name)),
+            ..Default::default()
+        },
+    );
+    Ok(StatusCode::NO_CONTENT)
+}

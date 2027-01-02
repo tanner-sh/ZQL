@@ -11,10 +11,10 @@ zql-store.workspace = true
 zql-engine.workspace = true
 zql-ops.workspace = true
 zql-server = { workspace = true, default-features = false }
+zql-client.workspace = true
+zql-client-local.workspace = true
 zql-ui-shell.workspace = true
-zql-ui-sql.workspace = true
-zql-ui-table.workspace = true
-zql-ui-mgmt.workspace = true
+zql-ui-workbench.workspace = true
 gpui-kit.workspace = true
 rustls.workspace = true
 tokio.workspace = true
@@ -26,8 +26,15 @@ uuid.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
-rusqlite.workspace = true
 sha2.workspace = true
+
+[dev-dependencies]
+zql-ui-sql.workspace = true
+zql-ui-table.workspace = true
+rusqlite.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+gpui-kit = { workspace = true, features = ["tree-sitter", "x11"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tray-icon = { version = "0.27", default-features = false }

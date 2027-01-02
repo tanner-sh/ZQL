@@ -3,18 +3,15 @@ use crate::i18n::connections::{
     format_connection_deleted, format_connection_saved, format_copied_dir_path,
     format_delete_connection_description, format_delete_connection_title, format_driver_jar_list,
     format_driver_missing_companions, format_driver_missing_primary, format_edit_connection_header,
-    format_imported_jdbc_driver, format_imported_jre_runtime, format_install_jdbc_driver_task,
-    format_native_builtin_pill, is_driver_or_501_diagnostic_message,
+    format_imported_jdbc_driver, format_imported_jre_runtime, format_native_builtin_pill,
+    is_driver_or_501_diagnostic_message,
 };
-use crate::runtime::{
-    connection_has_saved_password, request_confirmation, run_blocking_on_tokio, run_on_tokio,
-    run_on_tokio_result, update_weak,
-};
+use crate::runtime::{read_picked_file_bytes, request_confirmation, update_weak};
 use crate::select_item::PlainSelectItem;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _,
@@ -34,17 +31,20 @@ use gpui_kit::{
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
+use zql_client::{FilePickOptions, FileSource, PickedFile, WorkbenchClient};
+use zql_core::driver_artifacts::{
+    companion_maven_artifacts, default_maven_artifact, matches_companion_jdbc_jar,
+    matches_companion_jdbc_jar_name, matches_jdbc_jar, matches_jdbc_jar_name,
+};
+use zql_core::dto::TestConnectionRequest;
 use zql_core::i18n::{Locale, current_locale};
 use zql_core::{
     ConnectionProfile, ConnectionRequest, DbType, DriverMode, DriverRuntimeOverview, Environment,
-    ErrorCode, JavaRuntimeSource, PASSWORD_MASK, SshAuthMode, SshTunnelConfig, ZqlError, ZqlResult,
+    ErrorCode, JavaRuntimeSource, PASSWORD_MASK, SshAuthMode, SshTunnelConfig, ZqlError,
 };
-use zql_engine::TestConnectionRequest;
-use zql_engine::drivers::components::{
-    companion_maven_artifacts, default_maven_artifact, import_local_driver,
-};
-use zql_engine::drivers::registry::{matches_companion_jdbc_jar, matches_jdbc_jar};
-use zql_ops::AppServices;
+#[cfg(all(test, not(target_family = "wasm")))]
+use zql_core::ZqlResult;
+#[cfg(all(test, not(target_family = "wasm")))]
 use zql_store::ConnectionSecrets;
 use zql_ui_shell::{
     AppState, CONTROL_MD, CONTROL_SM, ConfirmationPrompt, FONT_LG, FONT_MD, FONT_SM, ICON_LG,
@@ -322,6 +322,7 @@ pub fn connection_ssh_target_changed(
             != norm_opt_trimmed(draft_ssh.server_fingerprint.as_deref())
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
 fn ssh_tunnel_changed_for_db(
     saved: &ConnectionProfile,
     draft_ssh: Option<&SshTunnelConfig>,
@@ -335,6 +336,7 @@ fn ssh_tunnel_changed_for_db(
 /// Safely resolve masked credentials for testing an edited connection draft.
 /// Rejects backfilling decrypted secrets from the store whenever the target DB endpoint,
 /// SSH tunnel routing, or SSH host-key verification policy changed relative to `saved` (`P1-06`).
+#[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) fn resolve_draft_test_credentials(
     saved: &ConnectionProfile,
     secrets: &ConnectionSecrets,
@@ -831,10 +833,22 @@ struct ConnectionFormSnapshot {
     ssh_fingerprint: String,
 }
 
+/// Detect the target database dialect from a local JDBC driver or companion JAR filename.
+fn detect_driver_db_type_from_jar_name(file_name: &str) -> Option<DbType> {
+    DbType::ALL.iter().copied().find(|&db| {
+        if matches_jdbc_jar_name(db, file_name) {
+            return true;
+        }
+        companion_maven_artifacts(db)
+            .iter()
+            .any(|c| matches_companion_jdbc_jar_name(db, &c.artifact_id, file_name))
+    })
+}
+
 /// Connections CRUD + SSH Tunnel editor + Tiered Driver Runtime panel.
 /// (Encrypted config archive export/import lives under System Settings -> 配置与归档.)
 pub struct ConnectionsPanelView {
-    services: Arc<AppServices>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     sub_tab: ConnPanelTab,
     driver_overview: Option<DriverRuntimeOverview>,
@@ -917,7 +931,7 @@ pub struct ConnectionsPanelView {
 
 impl ConnectionsPanelView {
     pub fn new(
-        services: Arc<AppServices>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1193,7 +1207,7 @@ impl ConnectionsPanelView {
         });
 
         let mut view = Self {
-            services,
+            client,
             app_state,
             sub_tab: ConnPanelTab::List,
             driver_overview: None,
@@ -1710,18 +1724,27 @@ impl ConnectionsPanelView {
         cx.notify();
     }
 
-    fn refresh_connections_in_state(&self, cx: &mut Context<Self>) {
-        if let Ok(list) = self.services.engine.list_connections() {
-            self.app_state
-                .update(cx, |s, cx| s.set_connections(list, cx));
-        }
+    fn refresh_connections_in_state(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(list) = client.connections().list().await else {
+                return;
+            };
+            update_weak(&weak, cx, |this, _, cx| {
+                this.app_state
+                    .update(cx, |s, cx| s.set_connections(list, cx));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn refresh_pool_status(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let engine = self.services.engine.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let Ok(ov) = run_on_tokio(async move { engine.pool_overview().await }).await else {
+            let Ok(ov) = client.connections().pool_overview().await else {
                 return;
             };
             let ids: HashSet<i64> = ov.pools.into_iter().map(|p| p.connection_id).collect();
@@ -1754,10 +1777,10 @@ impl ConnectionsPanelView {
             return;
         }
         self.driver_refreshing = true;
-        let engine = self.services.engine.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_blocking_on_tokio(move || engine.driver_overview()).await;
+            let res = client.system().driver_overview().await;
             update_weak(&weak, cx, |this, _, cx| {
                 this.driver_refreshing = false;
                 match res {
@@ -1778,55 +1801,54 @@ impl ConnectionsPanelView {
         let locale = self.app_state.read(cx).locale();
         self.driver_feedback = None;
         self.driver_errors.remove(&db);
-        let (tx, mut rx) = tokio::sync::watch::channel(
-            ConnectionsMsg::DriverCheckingComponents
-                .get(locale)
-                .to_owned(),
-        );
-        self.driver_install = Some((db, rx.borrow().clone()));
+        let initial_phase = ConnectionsMsg::DriverCheckingComponents
+            .get(locale)
+            .to_owned();
+        self.driver_install = Some((db, initial_phase));
         cx.notify();
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
-        let job = crate::runtime::tokio_handle().spawn(async move {
-            let guard = services
-                .ops
-                .coordinator
-                .register_guarded(
-                    format!("driver-{}", db.code()),
-                    zql_ops::OperationKind::DriverInstall,
-                    None,
-                    format_install_jdbc_driver_task(db.label_for(locale), locale),
-                    0,
-                )
-                .await?;
-            let cancel = guard.cancel_token();
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(zql_core::ZqlError::bad_request(
-                    ConnectionsMsg::DriverInstallCancelled.get(locale),
-                )),
-                result = services.engine.install_jdbc_driver(db, &tx) => result.map(|_| ()),
-            }
-        });
         cx.spawn_in(window, async move |_, cx| {
-            while rx.changed().await.is_ok() {
-                let phase = rx.borrow_and_update().clone();
-                update_weak(&weak, cx, |this, _, cx| {
-                    this.driver_install = Some((db, phase));
-                    cx.notify();
-                });
+            let handle = match client
+                .system()
+                .install_driver(Some(db), Some("jdbc".to_string()))
+                .await
+            {
+                Ok(h) => h,
+                Err(err) => {
+                    update_weak(&weak, cx, |this, window, cx| {
+                        this.driver_install = None;
+                        this.driver_errors.insert(db, err.message);
+                        this.refresh_driver_overview(window, cx);
+                    });
+                    return;
+                }
+            };
+            let op_id = handle.operation_id;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(350))
+                    .await;
+                let snap = match client.ops().active_operations(None).await {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                if let Some(op) = snap.items.into_iter().find(|it| it.id == op_id) {
+                    let phase = op
+                        .phase
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(op.title);
+                    update_weak(&weak, cx, |this, _, cx| {
+                        this.driver_install = Some((db, phase));
+                        cx.notify();
+                    });
+                } else {
+                    break;
+                }
             }
-            let result = job.await.unwrap_or_else(|_| {
-                Err(zql_core::ZqlError::internal(
-                    ConnectionsMsg::DriverInstallInterrupted.get(locale),
-                ))
-            });
             update_weak(&weak, cx, |this, window, cx| {
                 this.driver_install = None;
-                if let Err(err) = result {
-                    this.driver_errors.insert(db, err.message);
-                }
                 this.refresh_driver_overview(window, cx);
             });
         })
@@ -1841,37 +1863,40 @@ impl ConnectionsPanelView {
         self.driver_importing = true;
         self.driver_feedback = None;
         cx.notify();
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(ConnectionsMsg::SelectJdbcDriverJarPrompt.get(locale).into()),
-        });
-        let root = self.services.store.home().drivers_dir();
-        let engine = self.services.engine.clone();
+        let platform = self.app_state.read(cx).platform().clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let result = match paths.await {
-                Ok(Ok(Some(paths))) if !paths.is_empty() => {
-                    let jar_path = paths[0].clone();
-                    let imported =
-                        run_blocking_on_tokio(move || import_local_driver(&jar_path, &root))
-                            .await
-                            .and_then(|r| r);
-                    if imported.is_ok() {
-                        // Proactively refresh the EngineHub DriverSummaryCache after import.
-                        let _ =
-                            run_on_tokio_result(
-                                async move { engine.driver_runtime_summary().await },
-                            )
-                            .await;
+            let picked = platform
+                .pick_file(
+                    FilePickOptions::new(ConnectionsMsg::SelectJdbcDriverJarPrompt.get(locale))
+                        .with_extensions(["jar"]),
+                )
+                .await;
+            let result = match picked {
+                Ok(Some(file)) => {
+                    let file_name = FileSource::from(file.clone()).file_name();
+                    match detect_driver_db_type_from_jar_name(&file_name) {
+                        Some(db) => {
+                            const MAX_JAR_BYTES: u64 = 128 * 1024 * 1024;
+                            match read_picked_file_bytes(&platform, file, MAX_JAR_BYTES).await {
+                                Ok((name, bytes)) => Some(
+                                    client
+                                        .system()
+                                        .import_driver_jar(db, name, bytes, None)
+                                        .await
+                                        .map(|_| db),
+                                ),
+                                Err(err) => Some(Err(err)),
+                            }
+                        }
+                        None => Some(Err(ZqlError::bad_request(
+                            ConnectionsMsg::ErrUnrecognizedDriverJar.get(locale),
+                        ))),
                     }
-                    Some(imported)
                 }
-                Ok(Ok(_)) => None,
-                _ => Some(Err(zql_core::ZqlError::internal(
-                    ConnectionsMsg::FilePickerUnavailable.get(locale),
-                ))),
+                Ok(None) => None,
+                Err(err) => Some(Err(err)),
             };
             update_weak(&weak, cx, |this, window, cx| {
                 let cur_locale = this.app_state.read(cx).locale();
@@ -1907,117 +1932,81 @@ impl ConnectionsPanelView {
         self.driver_importing = true;
         self.driver_feedback = None;
         cx.notify();
-        let prompt = match kind {
-            JreImportKind::Archive => ConnectionsMsg::SelectJreArchivePrompt.get(locale),
-            JreImportKind::Directory => ConnectionsMsg::SelectJreDirectoryPrompt.get(locale),
-        };
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: matches!(kind, JreImportKind::Archive),
-            directories: matches!(kind, JreImportKind::Directory),
-            multiple: false,
-            prompt: Some(prompt.into()),
-        });
-        let services = self.services.clone();
+        let platform = self.app_state.read(cx).platform().clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let selected = match paths.await {
-                Ok(Ok(Some(paths))) if !paths.is_empty() => Ok(Some(paths[0].clone())),
-                Ok(Ok(_)) => Ok(None),
-                _ => Err(ZqlError::internal(
-                    ConnectionsMsg::FilePickerUnavailable.get(locale),
-                )),
-            };
-            let source_path = match selected {
-                Ok(Some(path)) => path,
-                Ok(None) => {
-                    update_weak(&weak, cx, |this, _, cx| {
-                        this.driver_importing = false;
-                        cx.notify();
-                    });
-                    return;
-                }
-                Err(err) => {
-                    update_weak(&weak, cx, |this, _, cx| {
-                        this.driver_importing = false;
-                        this.driver_feedback = Some((false, err.message));
-                        cx.notify();
-                    });
-                    return;
-                }
-            };
-
-            let (tx, mut rx) = tokio::sync::watch::channel(
-                ConnectionsMsg::JreImportingChecking.get(locale).to_owned(),
-            );
-            update_weak(&weak, cx, |this, _, cx| {
-                this.driver_importing = false;
-                this.jre_import_phase = Some(rx.borrow().clone());
-                cx.notify();
-            });
-
-            let job_services = services.clone();
-            let job = crate::runtime::tokio_handle().spawn(zql_ops::i18n::with_locale_async(
-                locale,
-                async move {
-                    let guard = job_services
-                        .ops
-                        .coordinator
-                        .register_guarded(
-                            "driver-jre-import".to_string(),
-                            zql_ops::OperationKind::DriverInstall,
-                            None,
-                            ConnectionsMsg::JreImportTaskTitle.get(locale).to_string(),
-                            0,
+            let result = match kind {
+                JreImportKind::Archive => {
+                    let picked = platform
+                        .pick_file(
+                            FilePickOptions::new(
+                                ConnectionsMsg::SelectJreArchivePrompt.get(locale),
+                            )
+                            .with_extensions(["tar.gz", "tgz", "zip", "gz"]),
                         )
-                        .await?;
-                    let cancel = guard.cancel_token();
-                    let imported = match kind {
-                        JreImportKind::Archive => {
-                            job_services
-                                .engine
-                                .import_jre_archive(source_path, None, Some(tx), Some(cancel))
-                                .await?
+                        .await;
+                    match picked {
+                        Ok(Some(file)) => {
+                            update_weak(&weak, cx, |this, _, cx| {
+                                this.driver_importing = false;
+                                this.jre_import_phase = Some(
+                                    ConnectionsMsg::JreImportingChecking.get(locale).to_owned(),
+                                );
+                                cx.notify();
+                            });
+                            const MAX_JRE_BYTES: u64 = 512 * 1024 * 1024;
+                            match read_picked_file_bytes(&platform, file, MAX_JRE_BYTES).await {
+                                Ok((name, bytes)) => Some(
+                                    client.system().import_jre_archive(name, bytes, None).await,
+                                ),
+                                Err(err) => Some(Err(err)),
+                            }
                         }
-                        JreImportKind::Directory => {
-                            job_services
-                                .engine
-                                .import_jre_directory(source_path, Some(tx), Some(cancel))
-                                .await?
+                        Ok(None) => None,
+                        Err(err) => Some(Err(err)),
+                    }
+                }
+                JreImportKind::Directory => {
+                    let picked = platform
+                        .pick_directory(ConnectionsMsg::SelectJreDirectoryPrompt.get(locale))
+                        .await;
+                    match picked {
+                        Ok(Some(dir)) => {
+                            update_weak(&weak, cx, |this, _, cx| {
+                                this.driver_importing = false;
+                                this.jre_import_phase = Some(
+                                    ConnectionsMsg::JreImportingChecking.get(locale).to_owned(),
+                                );
+                                cx.notify();
+                            });
+                            Some(client.system().import_jre_directory(dir).await)
                         }
-                    };
-                    let _ = job_services.engine.driver_runtime_summary().await;
-                    Ok::<_, ZqlError>(imported)
-                },
-            ));
-
-            while rx.changed().await.is_ok() {
-                let phase = rx.borrow_and_update().clone();
-                update_weak(&weak, cx, |this, _, cx| {
-                    this.jre_import_phase = Some(phase);
-                    cx.notify();
-                });
-            }
-            let result = job.await.unwrap_or_else(|_| {
-                Err(ZqlError::internal(
-                    ConnectionsMsg::DriverInstallInterrupted.get(locale),
-                ))
-            });
+                        Ok(None) => None,
+                        Err(err) => Some(Err(err)),
+                    }
+                }
+            };
             update_weak(&weak, cx, |this, window, cx| {
                 let cur_locale = this.app_state.read(cx).locale();
+                this.driver_importing = false;
                 this.jre_import_phase = None;
                 match result {
-                    Ok(state) => {
+                    Some(Ok(overview)) => {
                         this.driver_errors.clear();
+                        let version = overview.java_version.clone();
+                        this.driver_overview = Some(overview);
                         this.driver_feedback = Some((
                             true,
-                            format_imported_jre_runtime(state.version.as_deref(), cur_locale),
+                            format_imported_jre_runtime(version.as_deref(), cur_locale),
                         ));
                     }
-                    Err(err) => {
+                    Some(Err(err)) => {
                         this.driver_feedback = Some((false, err.message));
+                        this.refresh_driver_overview(window, cx);
                     }
+                    None => {}
                 }
-                this.refresh_driver_overview(window, cx);
                 cx.notify();
             });
         })
@@ -2178,15 +2167,44 @@ impl ConnectionsPanelView {
 
         self.username_input
             .update(cx, |i, cx| i.set_value(conn.username.clone(), window, cx));
-        // Only fill PASSWORD_MASK when a DB password is actually stored (never for passwordless SQLite).
-        let has_db_password =
-            !as_clone && connection_has_saved_password(&self.services.store, conn.id);
-        self.has_saved_db_password = has_db_password;
+        // Fetch whether a DB password is stored asynchronously via `ConnectionDetail`.
+        self.has_saved_db_password = false;
         self.clear_db_password = false;
         self.password_input.update(cx, |i, cx| {
             i.set_masked(true, window, cx);
-            i.set_value(if has_db_password { PASSWORD_MASK } else { "" }, window, cx);
+            i.set_value("", window, cx);
         });
+        if !as_clone {
+            let client = self.client.clone();
+            let conn_id = conn.id;
+            let expected_gen = self.form_generation;
+            let weak = cx.entity().downgrade();
+            cx.spawn_in(window, async move |_, cx| {
+                let Ok(detail) = client.connections().get(conn_id).await else {
+                    return;
+                };
+                if !detail.has_saved_password {
+                    return;
+                }
+                update_weak(&weak, cx, |this, window, cx| {
+                    if this.form_generation != expected_gen || this.editing_id != Some(conn_id) {
+                        return;
+                    }
+                    this.has_saved_db_password = true;
+                    if !this.clear_db_password && this.password_input.read(cx).value().is_empty() {
+                        this.password_input.update(cx, |i, cx| {
+                            i.set_masked(true, window, cx);
+                            i.set_value(PASSWORD_MASK, window, cx);
+                        });
+                        if let Some(ref mut base) = this.form_baseline {
+                            base.password = PASSWORD_MASK.to_string();
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         self.group_input.update(cx, |i, cx| {
             i.set_value(conn.group_name.clone().unwrap_or_default(), window, cx);
         });
@@ -2394,31 +2412,33 @@ impl ConnectionsPanelView {
         self.status_msg = None;
         cx.notify();
 
-        let services = self.services.clone();
+        let client = self.client.clone();
         let editing_id = self.editing_id;
         let expected_gen = self.form_generation;
         let locale = self.app_state.read(cx).locale();
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
+            let res: Result<(ConnectionProfile, bool), ZqlError> = async {
                 let profile = if let Some(id) = editing_id {
-                    if services.has_active_tasks_for_connection(id).await {
+                    if client.connections().has_active_tasks(id).await? {
                         return Err(ZqlError::conflict(
                             ErrorCode::ConnectionBackgroundBusy,
                             ConnectionsMsg::ErrConnectionHasActiveTasks.get(locale),
                         ));
                     }
-                    services
-                        .engine
-                        .update_connection_checked(id, &req, "desktop")
-                        .await?
+                    client.connections().update(id, req).await?
                 } else {
-                    services.engine.create_connection(&req, "desktop")?
+                    client.connections().create(req).await?
                 };
-                let has_db_password = connection_has_saved_password(&services.store, profile.id);
+                let has_db_password = client
+                    .connections()
+                    .get(profile.id)
+                    .await
+                    .map(|d| d.has_saved_password)
+                    .unwrap_or(false);
                 Ok((profile, has_db_password))
-            })
+            }
             .await;
 
             update_weak(&weak, cx, |this, window, cx| {
@@ -2426,7 +2446,7 @@ impl ConnectionsPanelView {
                 this.busy = false;
                 match res {
                     Ok((profile, has_db_password)) => {
-                        this.refresh_connections_in_state(cx);
+                        this.refresh_connections_in_state(window, cx);
                         // Guard against cross-connection clobbering if the form switched while saving.
                         if this.form_generation == expected_gen {
                             this.editing_id = Some(profile.id);
@@ -2468,49 +2488,44 @@ impl ConnectionsPanelView {
         };
         let editing_id = self.editing_id;
         let expected_gen = self.form_generation;
-        let locale = self.app_state.read(cx).locale();
         self.busy = true;
         self.status_msg = None;
         cx.notify();
 
-        let services = self.services.clone();
+        if editing_id.is_none() {
+            if req.password.as_deref() == Some("") {
+                req.password = None;
+            }
+            if let Some(ref mut ssh) = req.ssh {
+                if ssh.password.as_deref() == Some("") {
+                    ssh.password = None;
+                }
+                if ssh.private_key.as_deref() == Some("") {
+                    ssh.private_key = None;
+                }
+                if ssh.passphrase.as_deref() == Some("") {
+                    ssh.passphrase = None;
+                }
+            }
+        }
+
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                // Only resolve untouched PASSWORD_MASK secrets when target host/URL/username did NOT change.
-                if let Some(id) = editing_id {
-                    let saved = services.store.get_connection(id)?;
-                    let secrets = services.store.get_connection_secrets(id)?;
-                    resolve_draft_test_credentials(&saved, &secrets, &mut req, locale)?;
-                } else {
-                    if req.password.as_deref() == Some("") {
-                        req.password = None;
-                    }
-                    if let Some(ref mut ssh) = req.ssh {
-                        if ssh.password.as_deref() == Some("") {
-                            ssh.password = None;
-                        }
-                        if ssh.private_key.as_deref() == Some("") {
-                            ssh.private_key = None;
-                        }
-                        if ssh.passphrase.as_deref() == Some("") {
-                            ssh.passphrase = None;
-                        }
-                    }
-                }
-                Ok(services
-                    .engine
-                    .test_draft_connection(&TestConnectionRequest {
+            let res = client
+                .connections()
+                .test_draft(
+                    TestConnectionRequest {
                         db_type: req.db_type,
                         jdbc_url: req.jdbc_url,
                         username: req.username,
                         password: req.password,
                         driver_mode: req.driver_mode,
                         ssh: req.ssh,
-                    })
-                    .await)
-            })
-            .await;
+                    },
+                    editing_id,
+                )
+                .await;
             update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
                 if this.form_generation == expected_gen {
@@ -2540,12 +2555,10 @@ impl ConnectionsPanelView {
         self.status_msg = None;
         self.last_test_elapsed_ms = None;
         cx.notify();
-        let services = self.services.clone();
+        let client = self.client.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            let res =
-                run_on_tokio_result(async move { services.engine.test_saved_connection(id).await })
-                    .await;
+            let res = client.connections().test_saved(id).await;
             update_weak(&weak, cx, |this, window, cx| {
                 this.busy = false;
                 match res {
@@ -2576,7 +2589,7 @@ impl ConnectionsPanelView {
             return;
         }
         let locale = self.app_state.read(cx).locale();
-        let services = self.services.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let weak = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
@@ -2593,17 +2606,14 @@ impl ConnectionsPanelView {
             if confirmed.is_none() {
                 return;
             }
-            let res = run_on_tokio_result(async move {
-                services.engine.delete_connection(id, true, "desktop").await
-            })
-            .await;
+            let res = client.connections().delete(id).await;
             update_weak(&weak, cx, |this, window, cx| match res {
                 Ok(_) => {
                     let cur_locale = this.app_state.read(cx).locale();
                     if this.editing_id == Some(id) {
                         this.start_new_connection(window, cx);
                     }
-                    this.refresh_connections_in_state(cx);
+                    this.refresh_connections_in_state(window, cx);
                     this.status_msg = Some((true, format_connection_deleted(&name, cur_locale)));
                     cx.notify();
                 }
@@ -3057,8 +3067,8 @@ impl ConnectionsPanelView {
                     .child(
                         zql_icon_button("conn-refresh-list", IconName::RefreshCw)
                             .tooltip(ConnectionsMsg::TooltipRefreshList.get(locale))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_connections_in_state(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.refresh_connections_in_state(window, cx);
                                 cx.notify();
                             })),
                     ),
@@ -3154,6 +3164,12 @@ impl ConnectionsPanelView {
         );
 
         // 2. Connection section: [Host | Port] + [Database / File Path | Default Schema] + URL
+        let can_local_fs = self
+            .app_state
+            .read(cx)
+            .platform()
+            .capabilities()
+            .local_filesystem;
         let db_field_control: AnyElement = if self.db_type == DbType::Sqlite {
             div()
                 .w_full()
@@ -3167,43 +3183,43 @@ impl ConnectionsPanelView {
                         .min_w_0()
                         .child(Input::new(&self.db_name_input)),
                 )
-                .child(
-                    Button::new("cf-browse-sqlite")
-                        .secondary()
-                        .icon(IconName::FolderOpen)
-                        .label(ConnectionsMsg::BtnBrowse.get(locale))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let cur_locale = this.app_state.read(cx).locale();
-                            let rx = cx.prompt_for_paths(PathPromptOptions {
-                                files: true,
-                                directories: false,
-                                multiple: false,
-                                prompt: Some(
-                                    ConnectionsMsg::SelectSqliteFilePrompt
-                                        .get(cur_locale)
-                                        .into(),
-                                ),
-                            });
-                            let weak = cx.entity().downgrade();
-                            cx.spawn_in(window, async move |_, cx| {
-                                if let Ok(Ok(Some(paths))) = rx.await
-                                    && let Some(first) = paths.into_iter().next()
-                                {
-                                    let p = first.to_string_lossy().to_string();
-                                    update_weak(&weak, cx, |this, window, cx| {
-                                        this.last_synced_db = p.clone();
-                                        this.db_name_input.update(cx, |i, cx| {
-                                            i.set_value(p, window, cx);
+                .when(can_local_fs, |d| {
+                    d.child(
+                        Button::new("cf-browse-sqlite")
+                            .secondary()
+                            .icon(IconName::FolderOpen)
+                            .label(ConnectionsMsg::BtnBrowse.get(locale))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let cur_locale = this.app_state.read(cx).locale();
+                                let platform = this.app_state.read(cx).platform().clone();
+                                let weak = cx.entity().downgrade();
+                                cx.spawn_in(window, async move |_, cx| {
+                                    if let Ok(Some(PickedFile::LocalPath(first))) = platform
+                                        .pick_file(
+                                            FilePickOptions::new(
+                                                ConnectionsMsg::SelectSqliteFilePrompt
+                                                    .get(cur_locale),
+                                            )
+                                            .with_extensions(["db", "sqlite", "sqlite3"]),
+                                        )
+                                        .await
+                                    {
+                                        let p = first.to_string_lossy().to_string();
+                                        update_weak(&weak, cx, |this, window, cx| {
+                                            this.last_synced_db = p.clone();
+                                            this.db_name_input.update(cx, |i, cx| {
+                                                i.set_value(p, window, cx);
+                                            });
+                                            if !this.manual_url {
+                                                this.sync_url_from_structured_fields(window, cx);
+                                            }
                                         });
-                                        if !this.manual_url {
-                                            this.sync_url_from_structured_fields(window, cx);
-                                        }
-                                    });
-                                }
-                            })
-                            .detach();
-                        })),
-                )
+                                    }
+                                })
+                                .detach();
+                            })),
+                    )
+                })
                 .into_any_element()
         } else {
             Input::new(&self.db_name_input).into_any_element()
@@ -4091,11 +4107,13 @@ impl ConnectionsPanelView {
                         .ghost()
                         .small()
                         .label(ConnectionsMsg::BtnCancel.get(locale))
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            let coordinator = this.services.ops.coordinator.clone();
-                            crate::runtime::tokio_handle().spawn(async move {
-                                coordinator.cancel(&format!("driver-{}", db.code())).await;
-                            });
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let client = this.client.clone();
+                            let op_id = format!("driver-{}", db.code());
+                            cx.spawn_in(window, async move |_, _| {
+                                let _ = client.ops().cancel_operation(op_id).await;
+                            })
+                            .detach();
                         })),
                 );
             } else if ready {
@@ -4170,6 +4188,12 @@ impl ConnectionsPanelView {
             None => neutral_badge(ConnectionsMsg::PillJreNotInstalled.get(locale), tokens),
         };
         let env_overridden = ov.java_source == Some(JavaRuntimeSource::EnvVar);
+        let can_local_fs = self
+            .app_state
+            .read(cx)
+            .platform()
+            .capabilities()
+            .local_filesystem;
         let jre_phase = self.jre_import_phase.clone();
         let jre_actions = if jre_phase.is_some() {
             div().flex_shrink_0().child(
@@ -4177,11 +4201,15 @@ impl ConnectionsPanelView {
                     .ghost()
                     .small()
                     .label(ConnectionsMsg::BtnCancel.get(locale))
-                    .on_click(cx.listener(|this, _, _, _| {
-                        let coordinator = this.services.ops.coordinator.clone();
-                        crate::runtime::tokio_handle().spawn(async move {
-                            coordinator.cancel("driver-jre-import").await;
-                        });
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let client = this.client.clone();
+                        cx.spawn_in(window, async move |_, _| {
+                            let _ = client
+                                .ops()
+                                .cancel_operation("driver-jre-import".to_string())
+                                .await;
+                        })
+                        .detach();
                     })),
             )
         } else {
@@ -4202,17 +4230,19 @@ impl ConnectionsPanelView {
                             this.import_driver_jre(JreImportKind::Archive, window, cx);
                         })),
                 )
-                .child(
-                    Button::new("drv-import-jre-dir")
-                        .secondary()
-                        .small()
-                        .icon(IconName::FolderOpen)
-                        .label(ConnectionsMsg::BtnImportJreDirectory.get(locale))
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.import_driver_jre(JreImportKind::Directory, window, cx);
-                        })),
-                )
+                .when(can_local_fs, |d| {
+                    d.child(
+                        Button::new("drv-import-jre-dir")
+                            .secondary()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .label(ConnectionsMsg::BtnImportJreDirectory.get(locale))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.import_driver_jre(JreImportKind::Directory, window, cx);
+                            })),
+                    )
+                })
         };
 
         let mut env_card = settings_card(tokens)
@@ -4571,7 +4601,7 @@ impl ConnectionsPanelView {
                                 zql_icon_button("conn-md-refresh", IconName::RefreshCw)
                                     .tooltip(ConnectionsMsg::TooltipRefreshListAndPool.get(locale))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.refresh_connections_in_state(cx);
+                                        this.refresh_connections_in_state(window, cx);
                                         this.refresh_pool_status(window, cx);
                                         cx.notify();
                                     })),
@@ -5422,6 +5452,7 @@ mod tests {
         ));
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn resolve_draft_test_credentials_blocks_exfiltration_when_target_changes() {
         let saved = ConnectionProfile {

@@ -13,18 +13,17 @@ use gpui_kit::{
     div, px,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use zql_client::{ExportOutcome, ExportTarget, SaveOutcome, WorkbenchClient};
 use zql_core::i18n::Locale;
 use zql_core::{
-    CellValue, ErrorCode, ExportFormat, SqlResult, StatusKind, WorkspaceStatus,
-    sql_export::{ExportOptions, export_result_to_file_with_cancel},
+    CellValue, ErrorCode, ExportFormat, QueryExportRequest, SqlResult, StatusKind, WorkspaceStatus,
+    sql_export::{ExportOptions, export_result_with_dialect},
 };
-use zql_engine::{EngineHub, QueryExportRequest, SqlExecutionRegistry};
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, ExportBoolToggleCallback, ExportConfirmCallback, ExportModalSpec,
     FONT_MD, FONT_SM, NotificationKind, OverlayCloseCallback, SPACE_LG, SPACE_SM, ThemeTokens,
@@ -143,6 +142,17 @@ impl SearchableListItem for ScopeSelectItem {
     }
 }
 
+fn format_mime(fmt: ExportFormat) -> &'static str {
+    match fmt {
+        ExportFormat::Csv => "text/csv;charset=utf-8",
+        ExportFormat::Json => "application/json;charset=utf-8",
+        ExportFormat::Sql => "application/sql;charset=utf-8",
+        ExportFormat::Xml => "application/xml;charset=utf-8",
+        ExportFormat::Markdown => "text/markdown;charset=utf-8",
+        ExportFormat::Xlsx => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    }
+}
+
 fn validate_complete_export_for(
     truncated: bool,
     row_limit: Option<usize>,
@@ -250,7 +260,7 @@ pub struct SqlExportContext {
 /// 6-format SQL Result Export modal (CSV + BOM, JSON, SQL INSERT, XML, Markdown, XLSX)
 /// supporting selected rows, current loaded batch, and full re-query export.
 pub struct SqlExportModal {
-    engine: Arc<EngineHub>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     overlay_key: String,
     focus_handle: FocusHandle,
@@ -271,7 +281,6 @@ pub struct SqlExportModal {
     prompting_path: bool,
     cancelling: bool,
     export_generation: u64,
-    cancel_registry: Arc<SqlExecutionRegistry>,
     active_cancel_id: Option<String>,
     active_batch_cancel: Option<Arc<AtomicBool>>,
     _subscriptions: Vec<Subscription>,
@@ -279,7 +288,7 @@ pub struct SqlExportModal {
 
 impl SqlExportModal {
     pub fn new(
-        engine: Arc<EngineHub>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -359,7 +368,7 @@ impl SqlExportModal {
         );
         let obs = cx.observe(&app_state, |_, _, cx| cx.notify());
         Self {
-            engine,
+            client,
             app_state,
             overlay_key,
             focus_handle: cx.focus_handle(),
@@ -380,7 +389,6 @@ impl SqlExportModal {
             prompting_path: false,
             cancelling: false,
             export_generation: 0,
-            cancel_registry: Arc::new(SqlExecutionRegistry::default()),
             active_cancel_id: None,
             active_batch_cancel: None,
             _subscriptions: vec![sub_format, sub_scope, lang_sub, obs],
@@ -491,13 +499,13 @@ impl SqlExportModal {
         if let Some(ref flag) = self.active_batch_cancel {
             flag.store(true, Ordering::SeqCst);
         }
-        if let Some(cancel_id) = self.active_cancel_id.clone()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            let registry = self.cancel_registry.clone();
-            handle.spawn(async move {
-                let _ = registry.cancel(&cancel_id).await;
-            });
+        if let Some(cancel_id) = self.active_cancel_id.clone() {
+            let client = self.client.clone();
+            cx.spawn(async move |_, _| {
+                let _ = client.sql().cancel(cancel_id.clone()).await;
+                let _ = client.ops().cancel_operation(cancel_id).await;
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -530,7 +538,6 @@ impl SqlExportModal {
         } else {
             (!raw_table.is_empty()).then_some(raw_table)
         };
-        let default_dir = self.app_state.read(cx).default_export_dir();
         let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S");
         let ext = format_ext(format);
         let stem = self
@@ -542,204 +549,239 @@ impl SqlExportModal {
             .unwrap_or("sql_export");
         let suggested = format!("{stem}_{stamp}.{ext}");
 
-        self.prompting_path = true;
         self.export_generation = self.export_generation.wrapping_add(1);
         let generation = self.export_generation;
-        cx.notify();
 
-        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
-        cx.spawn_in(window, async move |this, cx| {
-            let outcome = rx.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.export_generation != generation {
-                    return;
-                }
-                this.prompting_path = false;
-                if let Ok(Ok(Some(file_path))) = outcome {
-                    this.app_state
-                        .update(cx, |s, cx| s.remember_export_dir(&file_path, cx));
-                    this.write_export_to_path(
-                        format,
-                        scope,
-                        csv_bom,
-                        target_table,
-                        file_path,
-                        generation,
-                        cx,
-                    );
-                } else {
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        match scope {
+            SqlExportScope::SelectedRows | SqlExportScope::LoadedBatch => {
+                self.export_batch_via_platform(
+                    format,
+                    scope,
+                    csv_bom,
+                    target_table,
+                    suggested,
+                    generation,
+                    cx,
+                );
+            }
+            SqlExportScope::FullQuery => {
+                self.prompting_path = true;
+                cx.notify();
+                let platform = self.app_state.read(cx).platform().clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    let outcome = platform.choose_export_target(&suggested).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.export_generation != generation {
+                            return;
+                        }
+                        this.prompting_path = false;
+                        match outcome {
+                            Ok(Some(target)) => {
+                                if let ExportTarget::LocalFile(ref file_path) = target {
+                                    this.app_state
+                                        .update(cx, |s, cx| s.remember_export_dir(file_path, cx));
+                                }
+                                this.export_full_query(
+                                    format,
+                                    csv_bom,
+                                    target_table,
+                                    target,
+                                    None,
+                                    generation,
+                                    cx,
+                                );
+                            }
+                            Ok(None) => {
+                                cx.notify();
+                            }
+                            Err(e) => {
+                                let cur_locale = this.app_state.read(cx).locale();
+                                this.phase = ExportPhase::Error(
+                                    i18n_export::format_export_failed(&e.message, cur_locale),
+                                );
+                                cx.notify();
+                            }
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn write_export_to_path(
+    fn export_batch_via_platform(
         &mut self,
         format: ExportFormat,
         scope: SqlExportScope,
         csv_bom: bool,
         target_table: Option<String>,
-        file_path: PathBuf,
+        suggested_name: String,
         generation: u64,
         cx: &mut Context<Self>,
     ) {
-        match scope {
-            SqlExportScope::SelectedRows | SqlExportScope::LoadedBatch => {
-                let Some(res) = self.loaded_result.clone() else {
-                    return;
-                };
-                let locale = self.app_state.read(cx).locale();
-                let selected_override =
-                    if scope == SqlExportScope::SelectedRows && !self.selected_rows.is_empty() {
-                        Some(self.selected_rows.clone())
-                    } else {
-                        None
-                    };
-                let is_truncated = if let Some(ref selected) = selected_override {
-                    result_has_truncated_cells(selected.as_slice(), &res.warnings)
-                } else {
-                    result_has_truncated_cells(&res.rows, &res.warnings)
-                };
-                if format == ExportFormat::Sql && is_truncated {
-                    self.phase = ExportPhase::Error(
-                        ExportMsg::SqlTruncatedCellsBlocked.get(locale).to_string(),
-                    );
-                    cx.notify();
-                    return;
-                }
-                let db_type = self
-                    .app_state
-                    .read(cx)
-                    .connection_by_id(self.connection_id)
-                    .map(|c| c.db_type);
-                let row_count = selected_override
-                    .as_ref()
-                    .map_or(res.rows.len(), Vec::len);
-                let opts = ExportOptions {
-                    target_table,
-                    csv_bom,
-                    sheet_name: Some("Results".to_string()),
-                };
-                let cancel_flag = Arc::new(AtomicBool::new(false));
-                self.active_batch_cancel = Some(cancel_flag.clone());
-                self.active_cancel_id = None;
-                self.cancelling = false;
-                self.phase =
-                    ExportPhase::Running(ExportMsg::RunningBatchExport.get(locale).to_string());
-                cx.notify();
-
-                let app_state = self.app_state.clone();
-                cx.spawn(async move |this, cx| {
-                    let target_path = file_path.clone();
-                    let flag_bg = cancel_flag.clone();
-                    let result = tokio::runtime::Handle::current()
-                        .spawn_blocking(move || {
-                            zql_core::i18n::with_locale(locale, || {
-                                if flag_bg.load(Ordering::SeqCst) {
-                                    return Ok(None);
-                                }
-                                if let Some(parent) = target_path.parent() {
-                                    let _ = std::fs::create_dir_all(parent);
-                                }
-                                // 取消决策统一在 `.part` 重命名发布前完成：若中途取消仅删除本次 `.part`
-                                // 临时文件并保留既有目标文件；一旦发布成功即返回 `Some(bytes)` 且绝不再删除目标路径。
-                                if let Some(ref selected) = selected_override {
-                                    export_result_to_file_with_cancel(
-                                        &target_path,
-                                        format,
-                                        &res.columns,
-                                        selected.as_slice(),
-                                        &opts,
-                                        db_type,
-                                        &flag_bg,
-                                    )
-                                } else {
-                                    export_result_to_file_with_cancel(
-                                        &target_path,
-                                        format,
-                                        &res.columns,
-                                        &res.rows,
-                                        &opts,
-                                        db_type,
-                                        &flag_bg,
-                                    )
-                                }
-                            })
-                        })
-                        .await;
-
-                    let _ = this.update(cx, |this, cx| {
-                        if this.export_generation != generation {
-                            return;
-                        }
-                        this.active_batch_cancel = None;
-                        this.cancelling = false;
-                        let cur_locale = app_state.read(cx).locale();
-                        match result {
-                            Ok(Ok(Some(byte_len))) => {
-                                let path_str = file_path.display().to_string();
-                                let msg = i18n_export::format_exported_rows(
-                                    row_count, byte_len, &path_str, cur_locale,
-                                );
-                                this.phase = ExportPhase::Success(msg.clone());
-                                app_state.update(cx, |s, cx| {
-                                    s.push_notification(
-                                        NotificationKind::Success,
-                                        ExportMsg::NotifExportTitle.get(cur_locale),
-                                        msg,
-                                        Some(path_str),
-                                        cx,
-                                    );
-                                });
-                            }
-                            Ok(Ok(None)) => {
-                                let msg = ExportMsg::ExportCancelled.get(cur_locale).to_string();
-                                this.phase = ExportPhase::Idle;
-                                app_state.update(cx, |s, cx| {
-                                    s.set_status(
-                                        WorkspaceStatus {
-                                            kind: StatusKind::Info,
-                                            text: msg,
-                                            detail: None,
-                                        },
-                                        cx,
-                                    );
-                                });
-                            }
-                            Ok(Err(e)) => {
-                                this.phase = ExportPhase::Error(i18n_export::format_export_failed(
-                                    &e.message, cur_locale,
-                                ));
-                            }
-                            Err(e) => {
-                                this.phase = ExportPhase::Error(
-                                    i18n_export::format_task_exception(&e.to_string(), cur_locale),
-                                );
-                            }
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
-            }
-            SqlExportScope::FullQuery => {
-                if let Some(parent) = file_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                self.export_full_query(
-                    format,
-                    csv_bom,
-                    target_table,
-                    file_path,
-                    None,
-                    generation,
-                    cx,
-                );
-            }
+        let Some(res) = self.loaded_result.clone() else {
+            return;
+        };
+        let locale = self.app_state.read(cx).locale();
+        let selected_override =
+            if scope == SqlExportScope::SelectedRows && !self.selected_rows.is_empty() {
+                Some(self.selected_rows.clone())
+            } else {
+                None
+            };
+        let is_truncated = if let Some(ref selected) = selected_override {
+            result_has_truncated_cells(selected.as_slice(), &res.warnings)
+        } else {
+            result_has_truncated_cells(&res.rows, &res.warnings)
+        };
+        if format == ExportFormat::Sql && is_truncated {
+            self.phase =
+                ExportPhase::Error(ExportMsg::SqlTruncatedCellsBlocked.get(locale).to_string());
+            cx.notify();
+            return;
         }
+        let db_type = self
+            .app_state
+            .read(cx)
+            .connection_by_id(self.connection_id)
+            .map(|c| c.db_type);
+        let row_count = selected_override
+            .as_ref()
+            .map_or(res.rows.len(), Vec::len);
+        let opts = ExportOptions {
+            target_table,
+            csv_bom,
+            sheet_name: Some("Results".to_string()),
+        };
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.active_batch_cancel = Some(cancel_flag.clone());
+        self.active_cancel_id = None;
+        self.cancelling = false;
+        self.phase = ExportPhase::Running(ExportMsg::RunningBatchExport.get(locale).to_string());
+        cx.notify();
+
+        let app_state = self.app_state.clone();
+        let platform = app_state.read(cx).platform().clone();
+        cx.spawn(async move |this, cx| {
+            let flag_bg = cancel_flag.clone();
+            let encoded = cx
+                .background_executor()
+                .spawn(async move {
+                    zql_core::i18n::with_locale(locale, || {
+                        if flag_bg.load(Ordering::SeqCst) {
+                            return Ok(None);
+                        }
+                        let bytes = if let Some(ref selected) = selected_override {
+                            export_result_with_dialect(
+                                format,
+                                &res.columns,
+                                selected.as_slice(),
+                                &opts,
+                                db_type,
+                            )?
+                        } else {
+                            export_result_with_dialect(
+                                format,
+                                &res.columns,
+                                &res.rows,
+                                &opts,
+                                db_type,
+                            )?
+                        };
+                        if flag_bg.load(Ordering::SeqCst) {
+                            return Ok(None);
+                        }
+                        Ok::<_, zql_core::ZqlError>(Some(bytes))
+                    })
+                })
+                .await;
+
+            let save_outcome = match encoded {
+                Ok(Some(bytes)) => {
+                    let byte_len = bytes.len();
+                    match platform
+                        .save_bytes(&suggested_name, format_mime(format), bytes)
+                        .await
+                    {
+                        Ok(outcome) => Ok(Some((outcome, byte_len))),
+                        Err(e) => Err(e),
+                    }
+                }
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            };
+
+            let _ = this.update(cx, |this, cx| {
+                if this.export_generation != generation {
+                    return;
+                }
+                this.active_batch_cancel = None;
+                this.cancelling = false;
+                let cur_locale = app_state.read(cx).locale();
+                match save_outcome {
+                    Ok(Some((SaveOutcome::SavedToPath(path), byte_len))) => {
+                        app_state.update(cx, |s, cx| s.remember_export_dir(&path, cx));
+                        let path_str = path.display().to_string();
+                        let msg = i18n_export::format_exported_rows(
+                            row_count,
+                            byte_len as u64,
+                            &path_str,
+                            cur_locale,
+                        );
+                        this.phase = ExportPhase::Success(msg.clone());
+                        app_state.update(cx, |s, cx| {
+                            s.push_notification(
+                                NotificationKind::Success,
+                                ExportMsg::NotifExportTitle.get(cur_locale),
+                                msg,
+                                Some(path_str),
+                                cx,
+                            );
+                        });
+                    }
+                    Ok(Some((SaveOutcome::TriggeredBrowserDownload { file_name }, byte_len))) => {
+                        let msg = i18n_export::format_exported_rows(
+                            row_count,
+                            byte_len as u64,
+                            &file_name,
+                            cur_locale,
+                        );
+                        this.phase = ExportPhase::Success(msg.clone());
+                        app_state.update(cx, |s, cx| {
+                            s.push_notification(
+                                NotificationKind::Success,
+                                ExportMsg::NotifExportTitle.get(cur_locale),
+                                msg,
+                                None,
+                                cx,
+                            );
+                        });
+                    }
+                    Ok(Some((SaveOutcome::Cancelled, _))) | Ok(None) => {
+                        let msg = ExportMsg::ExportCancelled.get(cur_locale).to_string();
+                        this.phase = ExportPhase::Idle;
+                        app_state.update(cx, |s, cx| {
+                            s.set_status(
+                                WorkspaceStatus {
+                                    kind: StatusKind::Info,
+                                    text: msg,
+                                    detail: None,
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                    Err(e) => {
+                        this.phase = ExportPhase::Error(i18n_export::format_export_failed(
+                            &e.message, cur_locale,
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -748,23 +790,22 @@ impl SqlExportModal {
         format: ExportFormat,
         csv_bom: bool,
         target_table: Option<String>,
-        file_path: PathBuf,
+        target: ExportTarget,
         prod_confirm: Option<String>,
         generation: u64,
         cx: &mut Context<Self>,
     ) {
         let locale = self.app_state.read(cx).locale();
         let cancel_id = format!("sql-export-{}", uuid::Uuid::new_v4().simple());
-        let cancel_guard = self.cancel_registry.register_guard(cancel_id.clone());
-        let cancel_token = cancel_guard.cancel_token();
-        self.active_cancel_id = Some(cancel_id);
+        self.active_cancel_id = Some(cancel_id.clone());
         self.active_batch_cancel = None;
         self.cancelling = false;
         self.phase = ExportPhase::Running(ExportMsg::RunningFullExport.get(locale).to_string());
         cx.notify();
 
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
+        let platform = app_state.read(cx).platform().clone();
         let conn_id = self.connection_id;
         let conn_name = app_state
             .read(cx)
@@ -781,27 +822,16 @@ impl SqlExportModal {
             target_table: target_table.clone(),
             max_rows: Some(FULL_EXPORT_LIMIT),
             production_confirmation: prod_confirm,
-            actor: Some("desktop".to_string()),
+            actor: None,
         };
+        let target_for_retry = target.clone();
         cx.spawn(async move |this, cx| {
-            let target_path = file_path.clone();
-            let result = tokio::runtime::Handle::current()
-                .spawn(async move {
-                    let _guard = cancel_guard;
-                    engine
-                        .data_edit
-                        .export_query_to_file_with_params(
-                            &req,
-                            params_snapshot.as_ref(),
-                            &target_path,
-                            true,
-                            cancel_token,
-                        )
-                        .await
-                })
+            let result = client
+                .sql()
+                .export_query_cancellable(req, params_snapshot, target, Some(cancel_id))
                 .await;
             match result {
-                Ok(Ok(summary)) => {
+                Ok(ExportOutcome::SavedToFile { path, summary }) => {
                     let _ = this.update(cx, |this, cx| {
                         if this.export_generation != generation {
                             return;
@@ -826,7 +856,7 @@ impl SqlExportModal {
                                 );
                             });
                         } else {
-                            let path_str = file_path.display().to_string();
+                            let path_str = path.display().to_string();
                             let msg = i18n_export::format_full_export_done(
                                 summary.row_count,
                                 &path_str,
@@ -846,8 +876,91 @@ impl SqlExportModal {
                         cx.notify();
                     });
                 }
-                Ok(Err(e)) if e.code == ErrorCode::ProductionConfirmationRequired => {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
+                Ok(ExportOutcome::Artifact(artifact)) => {
+                    let cur_locale = app_state.read_with(cx, |s, _| s.locale());
+                    if let Err(msg) = validate_complete_export_for(
+                        artifact.truncated,
+                        artifact.row_limit,
+                        cur_locale,
+                    ) {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.export_generation != generation {
+                                return;
+                            }
+                            this.active_cancel_id = None;
+                            this.cancelling = false;
+                            this.phase = ExportPhase::Error(msg.clone());
+                            app_state.update(cx, |s, cx| {
+                                s.set_status(
+                                    WorkspaceStatus {
+                                        kind: StatusKind::Error,
+                                        text: msg,
+                                        detail: None,
+                                    },
+                                    cx,
+                                );
+                            });
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    let row_count = artifact.row_count;
+                    let save_res = platform
+                        .save_bytes(&artifact.file_name, &artifact.content_type, artifact.bytes)
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.export_generation != generation {
+                            return;
+                        }
+                        this.active_cancel_id = None;
+                        this.cancelling = false;
+                        let cur_locale = app_state.read(cx).locale();
+                        match save_res {
+                            Ok(SaveOutcome::SavedToPath(path)) => {
+                                let path_str = path.display().to_string();
+                                let msg = i18n_export::format_full_export_done(
+                                    row_count, &path_str, cur_locale,
+                                );
+                                this.phase = ExportPhase::Success(msg.clone());
+                                app_state.update(cx, |s, cx| {
+                                    s.push_notification(
+                                        NotificationKind::Success,
+                                        ExportMsg::NotifFullExportTitle.get(cur_locale),
+                                        msg,
+                                        Some(path_str),
+                                        cx,
+                                    );
+                                });
+                            }
+                            Ok(SaveOutcome::TriggeredBrowserDownload { file_name }) => {
+                                let msg = i18n_export::format_full_export_done(
+                                    row_count, &file_name, cur_locale,
+                                );
+                                this.phase = ExportPhase::Success(msg.clone());
+                                app_state.update(cx, |s, cx| {
+                                    s.push_notification(
+                                        NotificationKind::Success,
+                                        ExportMsg::NotifFullExportTitle.get(cur_locale),
+                                        msg,
+                                        None,
+                                        cx,
+                                    );
+                                });
+                            }
+                            Ok(SaveOutcome::Cancelled) => {
+                                this.phase = ExportPhase::Idle;
+                            }
+                            Err(e) => {
+                                this.phase = ExportPhase::Error(
+                                    i18n_export::format_export_failed(&e.message, cur_locale),
+                                );
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+                Err(e) if e.code == ErrorCode::ProductionConfirmationRequired => {
+                    let (tx, rx) = zql_ui_shell::confirmation_oneshot::channel();
                     let still_current = this
                         .update(cx, |this, cx| {
                             if this.export_generation != generation {
@@ -886,7 +999,7 @@ impl SqlExportModal {
                                 format,
                                 csv_bom,
                                 target_table,
-                                file_path,
+                                target_for_retry,
                                 Some(confirmed.typed_text),
                                 generation,
                                 cx,
@@ -904,7 +1017,7 @@ impl SqlExportModal {
                         });
                     }
                 }
-                Ok(Err(e)) if e.code == ErrorCode::SqlCancelled => {
+                Err(e) if e.code == ErrorCode::SqlCancelled => {
                     let _ = this.update(cx, |this, cx| {
                         if this.export_generation != generation {
                             return;
@@ -927,7 +1040,7 @@ impl SqlExportModal {
                         cx.notify();
                     });
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     let _ = this.update(cx, |this, cx| {
                         if this.export_generation != generation {
                             return;
@@ -941,21 +1054,6 @@ impl SqlExportModal {
                                 &e.message,
                                 cur_locale,
                             ));
-                        cx.notify();
-                    });
-                }
-                Err(e) => {
-                    let _ = this.update(cx, |this, cx| {
-                        if this.export_generation != generation {
-                            return;
-                        }
-                        this.active_cancel_id = None;
-                        this.cancelling = false;
-                        let cur_locale = app_state.read(cx).locale();
-                        this.phase = ExportPhase::Error(i18n_export::format_task_exception(
-                            &e.to_string(),
-                            cur_locale,
-                        ));
                         cx.notify();
                     });
                 }
@@ -1245,13 +1343,18 @@ mod tests {
         ));
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[gpui_kit::test]
     fn p1_8_p2_15_p09_ui11_export_modal_resets_table_blocks_truncated_sql_and_exports_with_params(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use gpui_kit::{base::Root, px, size};
-        use zql_core::{ConnectionRequest, DriverMode, Environment, ResultColumn};
-        use zql_dialects::DialectRegistry;
+        use std::sync::Mutex;
+        use zql_client::box_client_future;
+        use zql_client_local::{DesktopPlatformBridge, DesktopPlatformHooks};
+        use zql_core::{
+            ConnectionRequest, DriverMode, Environment, ResultColumn, SqlExecuteRequest,
+        };
         use zql_store::Store;
 
         cx.background_executor.allow_parking();
@@ -1308,46 +1411,52 @@ mod tests {
                 ssh: None,
             })
             .unwrap();
-        let engine = Arc::new(EngineHub::new(store, Arc::new(DialectRegistry::default())));
+        let (_services, client) =
+            crate::test_support::client_from_store_with_handle(store, rt.handle().clone());
 
         rt.block_on(async {
-            engine
-                .sql
-                .execute(
-                    &zql_engine::SqlExecuteRequest {
-                        connection_id: conn.id,
-                        sql: "CREATE TABLE orders (id INT, label TEXT);".into(),
-                        ..Default::default()
-                    },
-                    false,
-                )
+            client
+                .sql()
+                .execute(SqlExecuteRequest {
+                    connection_id: conn.id,
+                    sql: "CREATE TABLE orders (id INT, label TEXT);".into(),
+                    ..Default::default()
+                })
                 .await
                 .unwrap();
             for (id, label) in [(1, "alpha"), (2, "beta"), (3, "gamma")] {
-                engine
-                    .sql
-                    .execute(
-                        &zql_engine::SqlExecuteRequest {
-                            connection_id: conn.id,
-                            sql: format!("INSERT INTO orders VALUES ({id}, '{label}');"),
-                            ..Default::default()
-                        },
-                        false,
-                    )
+                client
+                    .sql()
+                    .execute(SqlExecuteRequest {
+                        connection_id: conn.id,
+                        sql: format!("INSERT INTO orders VALUES ({id}, '{label}');"),
+                        ..Default::default()
+                    })
                     .await
                     .unwrap();
             }
         });
 
+        let scripted_save_path: Arc<Mutex<Option<std::path::PathBuf>>> =
+            Arc::new(Mutex::new(None));
+        let path_hook_slot = scripted_save_path.clone();
+        let platform = Arc::new(DesktopPlatformBridge::new().with_hooks(DesktopPlatformHooks {
+            choose_save_path: Some(Arc::new(move |_| {
+                let next = path_hook_slot.lock().unwrap().clone();
+                box_client_future(async move { Ok(next) })
+            })),
+            ..Default::default()
+        }));
+
         let mut modal_slot = None;
         let mut state_slot = None;
         let window = cx.open_window(size(px(960.), px(640.)), |window, cx| {
             let state = cx.new(|_| {
-                let mut s = AppState::new(None);
+                let mut s = AppState::new_noop_with_platform(platform.clone(), None);
                 s.connections = vec![conn.clone(), pg_conn.clone()];
                 s
             });
-            let modal = cx.new(|cx| SqlExportModal::new(engine.clone(), state.clone(), window, cx));
+            let modal = cx.new(|cx| SqlExportModal::new(client.clone(), state.clone(), window, cx));
             modal_slot = Some(modal.clone());
             state_slot = Some(state);
             Root::new(modal, window, cx)
@@ -1449,6 +1558,7 @@ mod tests {
             Some("docs".into()),
         );
         let blocked_sql_path = dir.join("blocked.sql");
+        *scripted_save_path.lock().unwrap() = Some(blocked_sql_path.clone());
         cx.update_window(window.into(), |_, window, cx| {
             modal.update(cx, |m, cx| {
                 m.open_for(
@@ -1464,12 +1574,12 @@ mod tests {
                     cx,
                 );
                 let g = m.export_generation;
-                m.write_export_to_path(
+                m.export_batch_via_platform(
                     ExportFormat::Sql,
                     SqlExportScope::LoadedBatch,
                     false,
                     Some("docs".into()),
-                    blocked_sql_path.clone(),
+                    "blocked.sql".into(),
                     g,
                     cx,
                 );
@@ -1484,6 +1594,7 @@ mod tests {
 
         // 3. P1-8 + UI-11: LoadedBatch writes dialect-quoted PostgreSQL INSERT off the UI thread
         let pg_sql_path = dir.join("pg_batch.sql");
+        *scripted_save_path.lock().unwrap() = Some(pg_sql_path.clone());
         cx.update_window(window.into(), |_, window, cx| {
             modal.update(cx, |m, cx| {
                 m.open_for(
@@ -1499,12 +1610,12 @@ mod tests {
                     cx,
                 );
                 let g = m.export_generation;
-                m.write_export_to_path(
+                m.export_batch_via_platform(
                     ExportFormat::Sql,
                     SqlExportScope::LoadedBatch,
                     false,
                     Some("public.orders".into()),
-                    pg_sql_path.clone(),
+                    "pg_batch.sql".into(),
                     g,
                     cx,
                 );
@@ -1527,7 +1638,7 @@ mod tests {
             "batch export must quote identifiers using target db dialect, got: {written_sql}"
         );
 
-        // 4. P-09: FullQuery export forwards `:min_id` parameter via export_query_to_file_with_params
+        // 4. P-09: FullQuery export forwards `:min_id` parameter via SqlApi::export_query
         let param_csv_path = dir.join("params_full.csv");
         let mut params = HashMap::new();
         params.insert("min_id".to_string(), CellValue::Int(2));
@@ -1546,12 +1657,12 @@ mod tests {
                     cx,
                 );
                 let g = m.export_generation;
-                m.write_export_to_path(
+                m.export_full_query(
                     ExportFormat::Csv,
-                    SqlExportScope::FullQuery,
                     false,
                     None,
-                    param_csv_path.clone(),
+                    ExportTarget::LocalFile(param_csv_path.clone()),
+                    None,
                     g,
                     cx,
                 );

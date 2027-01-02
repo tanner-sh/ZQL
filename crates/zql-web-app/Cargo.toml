@@ -1,0 +1,35 @@
+[package]
+name = "zql-web-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+zql-core = { workspace = true }
+zql-ui-shell = { workspace = true }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+zql-client = { workspace = true }
+zql-ui-workbench = { workspace = true }
+gpui-kit = { workspace = true }
+wasm-bindgen = "0.2.132"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlElement",
+    "CssStyleDeclaration",
+    "Performance",
+    "console",
+] }
+log = "0.4"
+console_error_panic_hook = "0.1.7"

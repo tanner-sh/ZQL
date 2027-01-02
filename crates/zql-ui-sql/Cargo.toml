@@ -10,18 +10,25 @@ doctest = false
 
 [dependencies]
 zql-core.workspace = true
-zql-store.workspace = true
 zql-dialects.workspace = true
-zql-engine.workspace = true
+zql-client.workspace = true
 zql-ui-shell.workspace = true
 gpui-kit.workspace = true
-tokio.workspace = true
+futures.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 
-[dev-dependencies]
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+gpui-kit = { workspace = true, features = ["tree-sitter", "x11"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+zql-client-local.workspace = true
+zql-store.workspace = true
+zql-engine.workspace = true
+zql-ops.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

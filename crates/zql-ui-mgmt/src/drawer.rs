@@ -7,11 +7,13 @@ use crate::{
         SchemaDiffPanelView, SchemaExportPanelView, SchemaSnapshotsPanelView,
     },
     governance_panels::AuditLogPanelView,
+    i18n::governance::GovernanceMsg,
     i18n::settings::{SettingsMsg, format_drawer_needs_conn_title},
     mcp_panel::McpPanelView,
     migration_panel::MigrationPanelView,
     ops_panels::{ServerInfoPanelView, SessionsPanelView},
     pool_panel::PoolOverviewPanelView,
+    rbac_panels::{PersonalTokensPanelView, RbacSubTab, UsersAccessPanelView},
     settings_panels::{
         AboutSettingsPanelView, AppearanceSettingsPanelView, GeneralSettingsPanelView,
         ShortcutsSettingsPanelView, SqlFormatSettingsPanelView,
@@ -32,9 +34,9 @@ use gpui_kit::{
     px,
 };
 use std::sync::Arc;
+use zql_client::WorkbenchClient;
 use zql_core::i18n::Locale;
-use zql_core::{Environment, ManagementSection};
-use zql_ops::AppServices;
+use zql_core::{AuthMode, Environment, ManagementSection};
 use zql_ui_shell::{
     AppState, CONTROL_MD, FONT_MD, FONT_SM, FONT_XL, ICON_LG, ICON_MD, MGMT_CONTENT_MAX_W,
     PAGE_HEADER_HEIGHT, PanelEmpty, SPACE_2XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
@@ -126,12 +128,44 @@ fn section_manages_own_padding(section: ManagementSection) -> bool {
     )
 }
 
+/// Additional Web / Team-mode settings tabs surfaced in the left rail when authentication is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebSettingsTab {
+    PersonalTokens,
+    UsersAccess,
+}
+
+impl WebSettingsTab {
+    fn icon(self) -> IconName {
+        match self {
+            Self::PersonalTokens => IconName::Key,
+            Self::UsersAccess => IconName::Users,
+        }
+    }
+
+    fn label_for(self, locale: Locale) -> &'static str {
+        match self {
+            Self::PersonalTokens => GovernanceMsg::PatTitle.get(locale),
+            Self::UsersAccess => GovernanceMsg::RbacTitle.get(locale),
+        }
+    }
+
+    fn subtitle_for(self, locale: Locale) -> &'static str {
+        match self {
+            Self::PersonalTokens => GovernanceMsg::PatSubtitle.get(locale),
+            Self::UsersAccess => GovernanceMsg::RbacSubtitle.get(locale),
+        }
+    }
+}
+
 /// System Settings workspace hosting the 7 settings categories:
-/// 【通用】【外观】【格式化】【MCP Server】【配置与归档】【快捷键】【关于】.
+/// 【通用】【外观】【格式化】【MCP Server】【配置与归档】【快捷键】【关于】,
+/// plus Web/Team-mode 【个人访问令牌 (PAT)】 and 【用户与权限】 tabs when authentication is active.
 pub struct ManagementDrawerView {
-    services: Arc<AppServices>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     focus_handle: FocusHandle,
+    web_tab_override: Option<WebSettingsTab>,
 
     general_panel: Option<Entity<GeneralSettingsPanelView>>,
     appearance_panel: Option<Entity<AppearanceSettingsPanelView>>,
@@ -140,21 +174,24 @@ pub struct ManagementDrawerView {
     config_archive_panel: Option<Entity<ConfigArchivePanelView>>,
     shortcuts_panel: Option<Entity<ShortcutsSettingsPanelView>>,
     about_panel: Option<Entity<AboutSettingsPanelView>>,
+    pat_panel: Option<Entity<PersonalTokensPanelView>>,
+    users_access_panel: Option<Entity<UsersAccessPanelView>>,
     _app_state_sub: Subscription,
 }
 
 impl ManagementDrawerView {
     pub fn new(
-        services: Arc<AppServices>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let _app_state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
         Self {
-            services,
+            client,
             app_state,
             focus_handle: cx.focus_handle(),
+            web_tab_override: None,
             general_panel: None,
             appearance_panel: None,
             sql_format_panel: None,
@@ -162,13 +199,22 @@ impl ManagementDrawerView {
             config_archive_panel: None,
             shortcuts_panel: None,
             about_panel: None,
+            pat_panel: None,
+            users_access_panel: None,
             _app_state_sub,
         }
     }
 
-    fn select_settings_section(&self, section: SettingsSection, cx: &mut Context<Self>) {
+    fn select_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        self.web_tab_override = None;
         self.app_state
             .update(cx, |s, cx| s.open_settings(Some(section), cx));
+        cx.notify();
+    }
+
+    fn select_web_tab(&mut self, tab: WebSettingsTab, cx: &mut Context<Self>) {
+        self.web_tab_override = Some(tab);
+        cx.notify();
     }
 
     fn render_active_panel(
@@ -177,13 +223,39 @@ impl ManagementDrawerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let services = self.services.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
+        if let Some(web_tab) = self.web_tab_override {
+            return match web_tab {
+                WebSettingsTab::PersonalTokens => self
+                    .pat_panel
+                    .get_or_insert_with(|| {
+                        cx.new(|cx| PersonalTokensPanelView::new(client, app_state, window, cx))
+                    })
+                    .clone()
+                    .into_any_element(),
+                WebSettingsTab::UsersAccess => self
+                    .users_access_panel
+                    .get_or_insert_with(|| {
+                        cx.new(|cx| {
+                            UsersAccessPanelView::new(
+                                client,
+                                app_state,
+                                RbacSubTab::Users,
+                                window,
+                                cx,
+                            )
+                        })
+                    })
+                    .clone()
+                    .into_any_element(),
+            };
+        }
         match section {
             SettingsSection::General => self
                 .general_panel
                 .get_or_insert_with(|| {
-                    cx.new(|cx| GeneralSettingsPanelView::new(services, app_state, window, cx))
+                    cx.new(|cx| GeneralSettingsPanelView::new(client, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
@@ -204,14 +276,14 @@ impl ManagementDrawerView {
             SettingsSection::Mcp => self
                 .mcp_panel
                 .get_or_insert_with(|| {
-                    cx.new(|cx| McpPanelView::new(services, app_state, window, cx))
+                    cx.new(|cx| McpPanelView::new(client, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
             SettingsSection::ConfigArchive => self
                 .config_archive_panel
                 .get_or_insert_with(|| {
-                    cx.new(|cx| ConfigArchivePanelView::new(services, app_state, window, cx))
+                    cx.new(|cx| ConfigArchivePanelView::new(client, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
@@ -235,13 +307,45 @@ impl ManagementDrawerView {
 
 impl Render for ManagementDrawerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (section, tokens, locale) = {
+        let (section, tokens, locale, auth_enabled, is_admin) = {
             let st = self.app_state.read(cx);
-            (st.settings_section, st.tokens(), st.locale())
+            let auth_mode = if st.auth_state().auth_mode != AuthMode::Disabled {
+                st.auth_state().auth_mode
+            } else {
+                st.platform().capabilities().auth_mode
+            };
+            let auth_enabled = auth_mode != AuthMode::Disabled;
+            let is_admin = st
+                .auth_state()
+                .whoami
+                .as_ref()
+                .and_then(|w| w.role.as_deref())
+                .is_none_or(|r| r.eq_ignore_ascii_case("ADMIN"));
+            (
+                st.settings_section,
+                st.tokens(),
+                st.locale(),
+                auth_enabled,
+                is_admin,
+            )
         };
+        if !auth_enabled {
+            self.web_tab_override = None;
+        } else if self.web_tab_override == Some(WebSettingsTab::UsersAccess) && !is_admin {
+            self.web_tab_override = Some(WebSettingsTab::PersonalTokens);
+        }
+        let active_web_tab = self.web_tab_override;
         // Settings navigation is a static location list, so the current item only needs a neutral
         // fill; blue stays reserved for switches and focus inside the page.
         let active_pill_bg = ThemeTokens::color(tokens.surface_active);
+
+        let mut web_tabs = Vec::new();
+        if auth_enabled {
+            web_tabs.push(WebSettingsTab::PersonalTokens);
+            if is_admin {
+                web_tabs.push(WebSettingsTab::UsersAccess);
+            }
+        }
 
         let nav_scroll = div()
             .id("mgmt-nav-scroll")
@@ -263,7 +367,7 @@ impl Render for ManagementDrawerView {
                             .into_iter()
                             .enumerate()
                             .map(|(ix, sec)| {
-                                let is_active = sec == section;
+                                let is_active = active_web_tab.is_none() && sec == section;
                                 div()
                                     .id(("settings-nav-item", ix))
                                     .w_full()
@@ -313,7 +417,67 @@ impl Render for ManagementDrawerView {
                                             .child(sec.label_for(locale)),
                                     )
                             }),
-                    ),
+                    )
+                    .when(!web_tabs.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .my(px(SPACE_XS))
+                                .h(px(1.0))
+                                .w_full()
+                                .bg(ThemeTokens::color(tokens.border_subtle)),
+                        )
+                        .children(web_tabs.into_iter().enumerate().map(|(ix, tab)| {
+                            let is_active = active_web_tab == Some(tab);
+                            div()
+                                .id(("settings-web-nav-item", ix))
+                                .w_full()
+                                .min_w_0()
+                                .h(px(CONTROL_MD))
+                                .px(px(SPACE_MD))
+                                .rounded(ThemeTokens::radius_md())
+                                .bg(if is_active {
+                                    active_pill_bg
+                                } else {
+                                    ThemeTokens::transparent()
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(SPACE_MD))
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    if is_active {
+                                        s
+                                    } else {
+                                        s.bg(ThemeTokens::color(tokens.surface_hover))
+                                    }
+                                })
+                                .active({
+                                    let press_bg = ThemeTokens::color(tokens.surface_active);
+                                    move |s| {
+                                        if is_active { s } else { s.bg(press_bg) }
+                                    }
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_web_tab(tab, cx);
+                                }))
+                                .child(
+                                    Icon::new(tab.icon())
+                                        .size(px(ICON_MD))
+                                        .flex_shrink_0()
+                                        .text_color(ThemeTokens::color(tokens.text)),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .truncate()
+                                        .text_size(px(FONT_MD))
+                                        .text_color(ThemeTokens::color(tokens.text))
+                                        .child(tab.label_for(locale)),
+                                )
+                        }))
+                    }),
             );
 
         let left_rail = div()
@@ -332,7 +496,10 @@ impl Render for ManagementDrawerView {
 
         // The title shares the content column (`MGMT_CONTENT_MAX_W`, centered) so its left edge
         // lines up with the group captions and cards below at every window width.
-        let subtitle_tip = section.subtitle_for(locale);
+        let (header_title, subtitle_tip) = match active_web_tab {
+            Some(tab) => (tab.label_for(locale), tab.subtitle_for(locale)),
+            None => (section.label_for(locale), section.subtitle_for(locale)),
+        };
         let section_bar = div()
             .w_full()
             .min_w_0()
@@ -358,12 +525,12 @@ impl Render for ManagementDrawerView {
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(ThemeTokens::color(tokens.text))
                             .tooltip(move |window, cx| Tooltip::new(subtitle_tip).build(window, cx))
-                            .child(section.label_for(locale)),
+                            .child(header_title),
                     ),
             );
 
         let panel_body = self.render_active_panel(section, window, cx);
-        let body = if matches!(section, SettingsSection::ConfigArchive) {
+        let body = if active_web_tab.is_none() && matches!(section, SettingsSection::ConfigArchive) {
             div()
                 .flex_1()
                 .min_w_0()
@@ -413,7 +580,7 @@ impl Render for ManagementDrawerView {
 /// (`Diagnostics`, `Compare`, `ExportTransfer`) render top segmented sub-tabs.
 pub struct WorkspaceToolView {
     tool_kind: WorkspaceToolKind,
-    services: Arc<AppServices>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     focus_handle: FocusHandle,
     cached_connection_id: Option<i64>,
@@ -432,13 +599,15 @@ pub struct WorkspaceToolView {
     migration_panel: Option<Entity<MigrationPanelView>>,
     data_search_panel: Option<Entity<DataSearchPanelView>>,
     audit_panel: Option<Entity<AuditLogPanelView>>,
+    users_panel: Option<Entity<UsersAccessPanelView>>,
+    access_panel: Option<Entity<UsersAccessPanelView>>,
     _app_state_sub: Subscription,
 }
 
 impl WorkspaceToolView {
     pub fn new(
         tool_kind: WorkspaceToolKind,
-        services: Arc<AppServices>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -451,7 +620,7 @@ impl WorkspaceToolView {
         });
         Self {
             tool_kind,
-            services,
+            client,
             app_state,
             focus_handle: cx.focus_handle(),
             cached_connection_id: initial_conn_id,
@@ -469,6 +638,8 @@ impl WorkspaceToolView {
             migration_panel: None,
             data_search_panel: None,
             audit_panel: None,
+            users_panel: None,
+            access_panel: None,
             _app_state_sub,
         }
     }
@@ -491,104 +662,122 @@ impl WorkspaceToolView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let services = self.services.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         match section {
             ManagementSection::Connections => self
                 .connections_panel
                 .get_or_insert_with(|| {
-                    cx.new(|cx| ConnectionsPanelView::new(services, app_state, window, cx))
+                    cx.new(|cx| ConnectionsPanelView::new(client, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
             ManagementSection::Backups => self
                 .backup_panel
                 .get_or_insert_with(|| {
-                    cx.new(|cx| BackupPanelView::new(services, app_state, window, cx))
+                    cx.new(|cx| BackupPanelView::new(client, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
             ManagementSection::Sessions => self
                 .sessions_panel
                 .get_or_insert_with(|| {
-                    cx.new(|cx| SessionsPanelView::new(services, app_state, window, cx))
+                    cx.new(|cx| SessionsPanelView::new(client, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
             ManagementSection::ServerInfo => self
                 .server_info_panel
                 .get_or_insert_with(|| {
-                    cx.new(|cx| ServerInfoPanelView::new(services, app_state, window, cx))
+                    cx.new(|cx| ServerInfoPanelView::new(client, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
             ManagementSection::Pool => self
                 .pool_panel
                 .get_or_insert_with(|| {
-                    cx.new(|cx| PoolOverviewPanelView::new(services, app_state, window, cx))
+                    cx.new(|cx| PoolOverviewPanelView::new(client, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
             ManagementSection::SchemaDiff => self
                 .schema_diff_panel
                 .get_or_insert_with(|| {
-                    cx.new(|cx| SchemaDiffPanelView::new(services, app_state, window, cx))
+                    cx.new(|cx| SchemaDiffPanelView::new(client, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
             ManagementSection::SchemaSnapshots => self
                 .schema_snapshots_panel
                 .get_or_insert_with(|| {
-                    cx.new(|cx| SchemaSnapshotsPanelView::new(services, app_state, window, cx))
+                    cx.new(|cx| SchemaSnapshotsPanelView::new(client, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
             ManagementSection::DataDiff => self
                 .data_diff_panel
                 .get_or_insert_with(|| {
-                    cx.new(|cx| DataDiffPanelView::new(services, app_state, window, cx))
+                    cx.new(|cx| DataDiffPanelView::new(client, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
             ManagementSection::SchemaExport => self
                 .schema_export_panel
                 .get_or_insert_with(|| {
-                    cx.new(|cx| SchemaExportPanelView::new(services, app_state, window, cx))
+                    cx.new(|cx| SchemaExportPanelView::new(client, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
             ManagementSection::ScheduledExports => self
                 .scheduled_exports_panel
                 .get_or_insert_with(|| {
-                    cx.new(|cx| ScheduledExportsPanelView::new(services, app_state, window, cx))
+                    cx.new(|cx| ScheduledExportsPanelView::new(client, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
             ManagementSection::DataTransfer => self
                 .data_transfer_panel
                 .get_or_insert_with(|| {
-                    cx.new(|cx| DataTransferPanelView::new(services, app_state, window, cx))
+                    cx.new(|cx| DataTransferPanelView::new(client, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
             ManagementSection::DatabaseMigration => self
                 .migration_panel
                 .get_or_insert_with(|| {
-                    cx.new(|cx| MigrationPanelView::new(services, app_state, window, cx))
+                    cx.new(|cx| MigrationPanelView::new(client, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),
             ManagementSection::Audit => self
                 .audit_panel
                 .get_or_insert_with(|| {
-                    cx.new(|cx| AuditLogPanelView::new(services, app_state, window, cx))
+                    cx.new(|cx| AuditLogPanelView::new(client, app_state, window, cx))
+                })
+                .clone()
+                .into_any_element(),
+            ManagementSection::Users => self
+                .users_panel
+                .get_or_insert_with(|| {
+                    cx.new(|cx| {
+                        UsersAccessPanelView::new(client, app_state, RbacSubTab::Users, window, cx)
+                    })
+                })
+                .clone()
+                .into_any_element(),
+            ManagementSection::Access => self
+                .access_panel
+                .get_or_insert_with(|| {
+                    cx.new(|cx| {
+                        UsersAccessPanelView::new(client, app_state, RbacSubTab::Access, window, cx)
+                    })
                 })
                 .clone()
                 .into_any_element(),
             _ => self
                 .data_search_panel
                 .get_or_insert_with(|| {
-                    cx.new(|cx| DataSearchPanelView::new(services, app_state, window, cx))
+                    cx.new(|cx| DataSearchPanelView::new(client, app_state, window, cx))
                 })
                 .clone()
                 .into_any_element(),

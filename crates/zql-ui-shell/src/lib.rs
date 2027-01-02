@@ -12,6 +12,7 @@ pub mod header;
 pub mod i18n;
 pub mod layout;
 pub mod modals;
+pub mod noop_client;
 pub mod overlays;
 pub mod palettes;
 pub mod primitives;
@@ -58,6 +59,7 @@ pub use modals::{
     CellViewerModal, TypedConfirmInputState, TypedConfirmationModal,
     compute_cell_viewer_dimensions, evaluate_confirmation_input,
 };
+pub use noop_client::{NoopPlatformBridge, NoopWorkbenchClient};
 pub use overlays::{
     ConflictCellDisplay, ConflictColumnKind, ConflictColumnRow, ConflictModalSpec, DrawerShell,
     ExportBoolToggleCallback, ExportConfirmCallback, ExportModalSpec, ModalShell,
@@ -88,9 +90,12 @@ pub use select::{
     styled_plain_select,
 };
 pub use shortcuts::{
-    ALL_SHORTCUT_DESCRIPTORS, ShortcutDescriptor, effective_shortcut_raw, find_shortcut_conflict,
-    format_keystroke_for_display, keystroke_to_binding_str_for, normalize_binding_str,
-    register_keybindings, register_keybindings_with_overrides, shortcut_descriptor,
+    ALL_SHORTCUT_DESCRIPTORS, ShortcutDescriptor, effective_shortcut_raw,
+    effective_shortcut_raw_for, find_shortcut_conflict, format_keystroke_for_display,
+    format_keystroke_for_display_for, keystroke_to_binding_str_for, normalize_binding_str,
+    register_keybindings, register_keybindings_for_platform, register_keybindings_with_overrides,
+    set_shortcut_display_is_mac, set_shortcut_web_mode, shortcut_descriptor,
+    shortcut_display_is_mac, shortcut_web_mode, web_safe_alternate_binding,
 };
 pub use sql_editor_ops::{
     CaseTransform, EditorTextEdit, MoveLineDirection, apply_editor_text_edit,
@@ -104,7 +109,7 @@ pub use sql_highlighter::{
     sql_highlighter_factory,
 };
 pub use state::{
-    ActiveOperations, ActiveTxStatus, AppState, AppUpdateState, BackgroundTaskSummary,
+    ActiveOperations, ActiveTxStatus, AppState, AppUpdateState, AuthState, BackgroundTaskSummary,
     CatalogObjectItem, CellViewerRequest, ConfirmationPrompt, ConfirmationResult, DocumentTab,
     DocumentTabId, EditorCursorStatus, ErrorLogEntry, ExplorerColumnItem, HeaderDockAction,
     HeaderDockMenuItem, HeaderDockModel, HeaderDockState, NamespaceListState, NotificationEntry,
@@ -126,15 +131,16 @@ pub use theme::{
     TOOLBAR_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH, TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y, ThemeMode,
     ThemeTokens, WIDE_DOCK_BREAKPOINT, active_mono_font, apply_gpui_theme_state,
     apply_highlight_theme_tokens, apply_theme_colors, sync_gpui_theme, sync_gpui_theme_with_source,
-    sync_gpui_theme_with_typography,
+    sync_gpui_theme_with_typography, traffic_light_safe_width,
 };
+pub use futures::channel::oneshot as confirmation_oneshot;
+pub use zql_client;
 pub use zql_core;
-pub use zql_store;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod interaction_tests;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
     use zql_core::{ConnectionProfile, DbType, Environment, SshTunnelSummary};
@@ -163,7 +169,7 @@ mod tests {
 
     #[test]
     fn execution_target_follows_tab_when_browsing_another_connection() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         state.connections = vec![
             sample_profile(10, "A", Environment::Prod),
             sample_profile(20, "B", Environment::Test),
@@ -276,21 +282,21 @@ mod tests {
     fn theme_follow_system_preference_round_trips() {
         let dir = std::env::temp_dir().join(format!("zql-shell-theme-{}", uuid::Uuid::new_v4()));
         let prefs_store = PreferencesStore::new(dir.join("preferences.json"));
-        let mut state = AppState::new(Some(prefs_store.clone()));
+        let mut state = AppState::new_with_desktop_prefs_store(prefs_store.clone());
         assert!(!state.theme_follow_system);
         state.theme_follow_system = true;
         state.theme_mode = ThemeMode::Dark;
         state.persist_preferences();
         state.flush_preferences_sync();
 
-        let mut reloaded = AppState::new(Some(prefs_store.clone()));
+        let mut reloaded = AppState::new_with_desktop_prefs_store(prefs_store.clone());
         assert!(reloaded.theme_follow_system);
         reloaded.theme_follow_system = false;
         reloaded.theme_mode = ThemeMode::Dark;
         reloaded.persist_preferences();
         reloaded.flush_preferences_sync();
 
-        let manual = AppState::new(Some(prefs_store));
+        let manual = AppState::new_with_desktop_prefs_store(prefs_store);
         assert!(!manual.theme_follow_system);
         assert_eq!(manual.theme_mode, ThemeMode::Dark);
         let _ = std::fs::remove_dir_all(&dir);
@@ -306,7 +312,7 @@ mod tests {
 
     #[test]
     fn app_state_sorted_connections_and_multi_connection_tab_detection() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         state.connections = vec![
             sample_profile(1, "zeta-dev", Environment::Dev),
             sample_profile(2, "alpha-prod", Environment::Prod),
@@ -363,7 +369,7 @@ mod tests {
 
     #[test]
     fn pending_confirmation_oneshot_resolves_cleanly() {
-        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let (tx, mut rx) = confirmation_oneshot::channel();
         let pending = PendingConfirmation::new(
             ConfirmationPrompt::Production {
                 connection_name: "prod-pg".into(),
@@ -375,7 +381,7 @@ mod tests {
         pending.resolve(Some(ConfirmationResult {
             typed_text: "prod-pg".into(),
         }));
-        let res = rx.try_recv().unwrap().unwrap();
+        let res = rx.try_recv().unwrap().flatten().unwrap();
         assert_eq!(res.typed_text, "prod-pg");
     }
 
@@ -383,7 +389,7 @@ mod tests {
     fn app_state_loads_and_persists_preferences() {
         let dir = std::env::temp_dir().join(format!("zql-shell-prefs-{}", uuid::Uuid::new_v4()));
         let prefs_store = PreferencesStore::new(dir.join("preferences.json"));
-        let mut state = AppState::new(Some(prefs_store.clone()));
+        let mut state = AppState::new_with_desktop_prefs_store(prefs_store.clone());
         state.theme_mode = ThemeMode::Dark;
         state.explorer_collapsed = true;
         state.explorer_width = 320.0;
@@ -391,7 +397,7 @@ mod tests {
         state.persist_preferences();
         state.flush_preferences_sync();
 
-        let reloaded = AppState::new(Some(prefs_store));
+        let reloaded = AppState::new_with_desktop_prefs_store(prefs_store);
         assert_eq!(reloaded.theme_mode, ThemeMode::Dark);
         assert!(reloaded.explorer_collapsed);
         assert_eq!(reloaded.explorer_width, 320.0);
@@ -526,7 +532,7 @@ mod tests {
 
     #[test]
     fn close_tab_switches_active_connection_emits_activate_and_clears_dock_when_empty() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         let t1 = DocumentTabId::Sql("sql-1".into());
         let t2 = DocumentTabId::Sql("sql-2".into());
         state.tabs.push(DocumentTab {
@@ -591,7 +597,7 @@ mod tests {
 
     #[test]
     fn sql_tab_dirty_baseline_ignores_initial_empty_and_clears_on_empty_or_save() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         let t1 = DocumentTabId::Sql("sql-1".into());
         state.tabs.push(DocumentTab {
             id: t1.clone(),
@@ -629,7 +635,7 @@ mod tests {
 
     #[test]
     fn set_catalog_backfills_missing_sql_tab_execution_schema() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         state.active_connection_id = Some(1);
         let t_default = DocumentTabId::Sql("sql-default".into());
         let t_custom = DocumentTabId::Sql("sql-custom".into());
@@ -672,7 +678,7 @@ mod tests {
         let prefs_store = PreferencesStore::new(dir.join("preferences.json"));
         let mut prefs = prefs_store.load().unwrap_or_default();
         prefs.explorer_width = 140.0;
-        prefs.sql_session_tabs = vec![zql_store::SqlSessionTab {
+        prefs.sql_session_tabs = vec![zql_core::SqlSessionTab {
             id: "ghost".into(),
             title: "Ghost".into(),
             connection_id: Some(999),
@@ -682,7 +688,7 @@ mod tests {
         }];
         prefs_store.save(&prefs).unwrap();
 
-        let mut state = AppState::new(Some(prefs_store));
+        let mut state = AppState::new_with_desktop_prefs_store(prefs_store);
         assert_eq!(state.explorer_width, 200.0);
         assert_eq!(state.tabs.len(), 1);
         state.header_dock.actions.push(HeaderDockAction {
@@ -735,7 +741,7 @@ mod tests {
 
     #[test]
     fn management_tab_survives_connection_reconcile_and_does_not_trigger_multi_conn() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         state.active_connection_id = Some(1);
         state.tabs.push(DocumentTab {
             id: DocumentTabId::Sql("s1".into()),
@@ -777,7 +783,7 @@ mod tests {
     fn management_tab_temporarily_collapses_sidebar_without_persisting() {
         let dir = std::env::temp_dir().join(format!("zql-shell-mgmt-{}", uuid::Uuid::new_v4()));
         let prefs_store = PreferencesStore::new(dir.join("preferences.json"));
-        let mut state = AppState::new(Some(prefs_store.clone()));
+        let mut state = AppState::new_with_desktop_prefs_store(prefs_store.clone());
         assert!(!state.explorer_collapsed);
         assert_eq!(
             management_tab_title_for(
@@ -827,7 +833,7 @@ mod tests {
         assert!(!state.preferred_explorer_collapsed());
         state.persist_preferences();
         state.flush_preferences_sync();
-        assert!(!AppState::new(Some(prefs_store.clone())).explorer_collapsed);
+        assert!(!AppState::new_with_desktop_prefs_store(prefs_store.clone()).explorer_collapsed);
 
         // Manual ⌘B on the management page is honoured while staying there.
         state.explorer_collapsed = false;
@@ -859,7 +865,7 @@ mod tests {
     fn closed_sql_tabs_persist_across_restart_and_omit_non_sql_tabs() {
         let dir = std::env::temp_dir().join(format!("zql-shell-closed-{}", uuid::Uuid::new_v4()));
         let prefs_store = PreferencesStore::new(dir.join("preferences.json"));
-        let mut state = AppState::new(Some(prefs_store.clone()));
+        let mut state = AppState::new_with_desktop_prefs_store(prefs_store.clone());
         let sql_id = DocumentTabId::Sql("sql-recover-1".into());
         state.tabs.push(DocumentTab {
             id: sql_id.clone(),
@@ -875,7 +881,7 @@ mod tests {
         state.flush_preferences_sync();
         assert_eq!(state.closed_tabs.len(), 1);
 
-        let reloaded = AppState::new(Some(prefs_store));
+        let reloaded = AppState::new_with_desktop_prefs_store(prefs_store);
         assert_eq!(reloaded.closed_tabs.len(), 1);
         assert_eq!(reloaded.closed_tabs[0].title, "账单分析");
         assert_eq!(reloaded.closed_tabs[0].connection_id, 7);
@@ -1009,7 +1015,7 @@ mod tests {
     fn pinned_tabs_persist_across_reload_and_clear_on_close() {
         let dir = std::env::temp_dir().join(format!("zql-shell-pin-{}", uuid::Uuid::new_v4()));
         let prefs_store = PreferencesStore::new(dir.join("preferences.json"));
-        let mut state = AppState::new(Some(prefs_store.clone()));
+        let mut state = AppState::new_with_desktop_prefs_store(prefs_store.clone());
         let t1 = DocumentTabId::Sql("sql-pin-1".into());
         state.tabs.push(DocumentTab {
             id: t1.clone(),
@@ -1023,7 +1029,7 @@ mod tests {
         state.persist_preferences();
         state.flush_preferences_sync();
 
-        let mut reloaded = AppState::new(Some(prefs_store));
+        let mut reloaded = AppState::new_with_desktop_prefs_store(prefs_store);
         assert!(reloaded.is_tab_pinned(&t1));
         let _ = reloaded.apply_close_tab(&t1);
         assert!(!reloaded.is_tab_pinned(&t1));
@@ -1097,6 +1103,7 @@ mod tests {
             "zql-ui-sql",
             "zql-ui-table",
             "zql-ui-mgmt",
+            "zql-ui-workbench",
             "zql-app",
         ] {
             let mut stack = vec![root.join(krate).join("src")];
@@ -1135,6 +1142,7 @@ mod tests {
             "zql-ui-sql",
             "zql-ui-table",
             "zql-ui-mgmt",
+            "zql-ui-workbench",
             "zql-app",
         ] {
             let mut stack = vec![root.join(krate).join("src")];
@@ -1219,7 +1227,7 @@ mod tests {
 
     #[test]
     fn tab_connection_switch_is_independent_per_tab_and_leaves_sidebar_untouched() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         let mut c1 = sample_profile(1, "conn-a", Environment::Dev);
         c1.default_schema = Some("schema_a".into());
         let mut c2 = sample_profile(2, "conn-b", Environment::Prod);
@@ -1323,6 +1331,7 @@ mod tests {
 
     #[test]
     fn shortcut_override_conflict_detection_and_normalization_work() {
+        let _lock = shortcuts::test_mode_lock();
         let mut overrides = std::collections::BTreeMap::new();
         assert_eq!(normalize_binding_str("Shift-Cmd-F"), "shift-cmd-f");
         let default_exec = effective_shortcut_raw("sql.execute", &overrides);
@@ -1339,6 +1348,7 @@ mod tests {
 
     #[test]
     fn p0_editor_shortcuts_are_unique_customizable_and_conflict_checked() {
+        let _lock = shortcuts::test_mode_lock();
         let empty = std::collections::BTreeMap::new();
         let mut seen = std::collections::HashMap::<(Option<&str>, String), &str>::new();
         for desc in ALL_SHORTCUT_DESCRIPTORS {
@@ -1441,12 +1451,12 @@ mod tests {
         let export_dir = dir.join("chosen_exports");
         std::fs::create_dir_all(&export_dir).unwrap();
         let prefs_store = PreferencesStore::new(dir.join("preferences.json"));
-        let mut state = AppState::new(Some(prefs_store.clone()));
+        let mut state = AppState::new_with_desktop_prefs_store(prefs_store.clone());
         state.last_export_dir = Some(export_dir.clone());
         state.persist_preferences();
         state.flush_preferences_sync();
 
-        let reloaded = AppState::new(Some(prefs_store));
+        let reloaded = AppState::new_with_desktop_prefs_store(prefs_store);
         assert_eq!(reloaded.default_export_dir(), export_dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1468,7 +1478,7 @@ mod tests {
         assert!(can_close_tab(false));
         assert!(!can_close_tab(true));
 
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         let sole_sql = DocumentTabId::Sql("sql-only".into());
         state.tabs.push(DocumentTab {
             id: sole_sql.clone(),
@@ -1615,6 +1625,7 @@ mod tests {
             "zql-ui-sql",
             "zql-ui-table",
             "zql-ui-mgmt",
+            "zql-ui-workbench",
             "zql-app",
         ] {
             let mut stack = vec![root.join(krate).join("src")];
@@ -1688,6 +1699,7 @@ mod tests {
             "zql-ui-sql",
             "zql-ui-table",
             "zql-ui-mgmt",
+            "zql-ui-workbench",
             "zql-app",
         ] {
             let mut stack = vec![root.join(krate).join("src")];
@@ -1698,8 +1710,14 @@ mod tests {
                         stack.push(path);
                     } else if path.extension().is_some_and(|e| e == "rs") {
                         let text = std::fs::read_to_string(&path).expect("read source");
-                        // Strip `#[cfg(test)]` tail so guard tests referencing forbidden needles don't self-match.
-                        let prod_text = text.split("#[cfg(test)]").next().unwrap_or(&text);
+                        // Strip `#[cfg(test)]` / `#[cfg(all(test, ...))]` tail so guard tests referencing forbidden needles don't self-match.
+                        let test_split_pos = text
+                            .find("#[cfg(test)]")
+                            .into_iter()
+                            .chain(text.find("#[cfg(all(test,"))
+                            .min()
+                            .unwrap_or(text.len());
+                        let prod_text = &text[..test_split_pos];
                         for (i, line) in prod_text.lines().enumerate() {
                             let trimmed = line.trim();
                             if trimmed.starts_with("//") {
@@ -1858,7 +1876,7 @@ mod tests {
         prefs.language = "zh-CN".into();
         prefs_store.save(&prefs).unwrap();
 
-        let mut state = AppState::new(Some(prefs_store.clone()));
+        let mut state = AppState::new_with_desktop_prefs_store(prefs_store.clone());
         assert_eq!(state.locale(), Locale::ZhCn);
         assert_eq!(state.language_preference(), LanguagePreference::ZhCn);
         assert_eq!(state.status.text, "就绪");
@@ -1927,7 +1945,7 @@ mod tests {
     fn explorer_watch_fingerprint_and_tree_cache_key_track_locale() {
         use zql_core::i18n::{LanguagePreference, Locale};
 
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         let _ = state.apply_language_preference(LanguagePreference::ZhCn);
         let fp_cn = ResourceExplorerView::compute_watch_fingerprint(&state);
         let key_cn = ResourceExplorerView::build_tree_cache_key(&state, 1, &None, "", false, 0);
@@ -2094,7 +2112,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zql-width-trans-{}", uuid::Uuid::new_v4()));
         let store = PreferencesStore::new(dir.join("preferences.json"));
         {
-            let mut state = AppState::new(Some(store.clone()));
+            let mut state = AppState::new_with_desktop_prefs_store(store.clone());
             state.persist_preferences();
             state.flush_preferences_sync();
             assert_eq!(store.load().unwrap().explorer_width, 252.0);
@@ -2127,7 +2145,8 @@ mod tests {
     #[test]
     fn cell_viewer_cache_precomputes_metrics_and_matches_dimension_formula() {
         use crate::modals::CellViewerCachedContent;
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
+        use zql_client::time::Instant;
 
         // 1. JSON payload precomputes pretty text, line count, char count, and caches dimensions
         let json_req = CellViewerRequest {
@@ -2251,8 +2270,8 @@ mod tests {
             action_label: "执行 SQL".into(),
             detail: None,
         };
-        let (tx1, _rx1) = tokio::sync::oneshot::channel();
-        let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        let (tx1, _rx1) = confirmation_oneshot::channel();
+        let (tx2, _rx2) = confirmation_oneshot::channel();
         let p1 = PendingConfirmation::new(prompt.clone(), tx1);
         let p2 = PendingConfirmation::new(prompt.clone(), tx2);
         assert!(p2.id > p1.id);
@@ -2380,7 +2399,7 @@ mod tests {
 
     #[test]
     fn app_state_blocking_overlay_and_running_guards_are_idempotent() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         assert!(!state.has_blocking_overlay());
         assert!(!state.has_modal_blocking_palettes());
 
@@ -2424,7 +2443,7 @@ mod tests {
 
     #[test]
     fn close_tab_prefers_same_connection_neighbor_clears_cursor_tx_and_resets_status() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         let c1_sql = DocumentTabId::Sql("c1-sql".into());
         let c1_tbl = DocumentTabId::TableData {
             connection_id: 1,
@@ -2532,7 +2551,7 @@ mod tests {
 
     #[test]
     fn delete_connection_emits_select_connection_stashes_sql_drafts_and_prunes_caches() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         let c1 = sample_profile(1, "old-db", Environment::Dev);
         let c2 = sample_profile(2, "next-db", Environment::Test);
         state.apply_set_connections(vec![c1, c2.clone()]);
@@ -2602,7 +2621,7 @@ mod tests {
 
     #[test]
     fn resolve_new_sql_tab_schema_prefers_same_conn_active_sql_tab_over_explorer_schema() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         let mut c1 = sample_profile(1, "pg-1", Environment::Dev);
         c1.default_schema = Some("default_sc".into());
         let c2 = sample_profile(2, "pg-2", Environment::Test);
@@ -2706,7 +2725,7 @@ mod tests {
             BackgroundTaskTarget::Management(ManagementSection::DatabaseMigration)
         );
 
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         state.connections = vec![
             sample_profile(1, "dev-db", Environment::Dev),
             sample_profile(2, "prod-db", Environment::Prod),
@@ -2756,7 +2775,7 @@ mod tests {
 
     #[test]
     fn rename_and_rekey_object_detail_tab_syncs_state_and_deduplicates_canonical_names() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         let old_id = DocumentTabId::ObjectDetail {
             connection_id: 1,
             schema: Some("SCOTT".into()),
@@ -2870,7 +2889,7 @@ mod tests {
         }"#;
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(store.path(), legacy_json).unwrap();
-        let mut state = AppState::new(Some(store.clone()));
+        let mut state = AppState::new_with_desktop_prefs_store(store.clone());
         assert_eq!(state.tabs.len(), 1);
         assert_eq!(state.tabs[0].id, DocumentTabId::Sql("legacy-sql-1".into()));
 
@@ -2897,7 +2916,7 @@ mod tests {
         state.flush_preferences_sync();
 
         // 3. Reloading restores BOTH Sql and CommandWindow tabs, active tab, pinned state, and script
-        let mut reloaded = AppState::new(Some(store.clone()));
+        let mut reloaded = AppState::new_with_desktop_prefs_store(store.clone());
         assert_eq!(reloaded.tabs.len(), 2);
         assert_eq!(
             reloaded.tabs[0].id,
@@ -2914,10 +2933,118 @@ mod tests {
         // 4. Closing CommandWindow tab persists it in recently_closed_tabs and restores after reload
         let _ = reloaded.apply_close_tab(&cmd_id);
         reloaded.flush_preferences_sync();
-        let reloaded_closed = AppState::new(Some(store));
+        let reloaded_closed = AppState::new_with_desktop_prefs_store(store);
         assert_eq!(reloaded_closed.closed_tabs.len(), 1);
         assert_eq!(reloaded_closed.closed_tabs[0].id, cmd_id);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_platform_capabilities_auth_state_traffic_light_and_alt_shortcuts() {
+        use std::sync::Arc;
+        use zql_core::{AuthMode, AuthStatus, ServerMode, WhoAmI};
+
+        assert_eq!(traffic_light_safe_width(true), TRAFFIC_LIGHT_SAFE_WIDTH);
+        assert_eq!(traffic_light_safe_width(false), SPACE_MD);
+
+        let desktop = AppState::new_noop();
+        assert!(!desktop.capabilities().is_web);
+        assert!(desktop.capabilities().native_window_controls);
+        assert!(desktop.capabilities().reveal_in_os);
+        assert!(!desktop.auth_state().needs_login);
+        assert_eq!(desktop.auth_state().auth_mode, AuthMode::Disabled);
+
+        let web_bridge = NoopPlatformBridge::web(AuthMode::Local)
+            .with_locales(vec!["zh-TW".to_string(), "en-US".to_string()]);
+        let mut web_state = AppState::new_noop_with_platform(Arc::new(web_bridge), None);
+        assert!(web_state.capabilities().is_web);
+        assert!(!web_state.capabilities().native_window_controls);
+        assert!(!web_state.capabilities().reveal_in_os);
+        assert_eq!(web_state.capabilities().auth_mode, AuthMode::Local);
+        assert!(web_state.auth_state().needs_login);
+        assert!(web_state.auth_state().whoami.is_none());
+        assert_eq!(web_state.system_locale(), zql_core::i18n::Locale::ZhTw);
+
+        // Auth state transitions cleanly through AuthStatus -> WhoAmI -> logout
+        let status = AuthStatus {
+            mode: ServerMode::Web,
+            auth_mode: AuthMode::Local,
+            enabled: true,
+            authenticated: true,
+            auth_type: "LOCAL".into(),
+            username: Some("alice".into()),
+            display_name: Some("Alice".into()),
+            role: Some("ADMIN".into()),
+            provider: "LOCAL".into(),
+            password_login: true,
+            login_url: Some("/login".into()),
+            csrf_token: Some("csrf-1".into()),
+            csrf_header_name: Some("X-CSRF-Token".into()),
+            redirect_loopback_host: false,
+        };
+        web_state.auth_state.apply_status(&status);
+        assert!(!web_state.auth_state().needs_login);
+        assert_eq!(web_state.auth_state().auth_mode, AuthMode::Local);
+
+        web_state.auth_state.apply_whoami(WhoAmI {
+            authenticated: true,
+            auth_type: "LOCAL".into(),
+            username: Some("alice".into()),
+            display_name: Some("Alice DBA".into()),
+            role: Some("OPERATOR".into()),
+            token_id: None,
+            token_name: None,
+            connection_scope: None,
+            allowed_connection_ids: None,
+        });
+        assert!(!web_state.auth_state().needs_login);
+        assert_eq!(
+            web_state
+                .auth_state()
+                .whoami
+                .as_ref()
+                .and_then(|w| w.display_name.as_deref()),
+            Some("Alice DBA")
+        );
+        assert_eq!(
+            web_state
+                .auth_state()
+                .whoami
+                .as_ref()
+                .and_then(|w| w.role.as_deref()),
+            Some("OPERATOR")
+        );
+
+        web_state.auth_state.mark_logged_out();
+        assert!(web_state.auth_state().whoami.is_none());
+        assert!(web_state.auth_state().needs_login);
+
+        // Web-safe alternate shortcuts coexist without altering desktop defaults
+        assert_eq!(web_safe_alternate_binding("view.settings"), Some("alt-,"));
+        assert_eq!(web_safe_alternate_binding("view.close_tab"), Some("alt-w"));
+        assert_eq!(
+            web_safe_alternate_binding("view.toggle_theme"),
+            Some("alt-shift-t")
+        );
+        assert_eq!(web_safe_alternate_binding("sql.execute"), None);
+        let _lock = shortcuts::test_mode_lock();
+        let empty = std::collections::BTreeMap::new();
+        assert_eq!(
+            effective_shortcut_raw("view.settings", &empty),
+            if cfg!(target_os = "macos") {
+                "cmd-,"
+            } else {
+                "ctrl-,"
+            }
+        );
+        assert_eq!(
+            effective_shortcut_raw("view.close_tab", &empty),
+            if cfg!(target_os = "macos") {
+                "cmd-w"
+            } else {
+                "ctrl-w"
+            }
+        );
     }
 }

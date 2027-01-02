@@ -8,7 +8,6 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use chrono::{DateTime, Duration, Utc};
 use rand::Rng;
 use rusqlite::{OptionalExtension, params};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::OnceLock;
 use std::time::{Duration as StdDuration, Instant};
@@ -29,94 +28,10 @@ fn dummy_argon2_hash() -> &'static str {
     })
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AppUserRecord {
-    pub id: i64,
-    pub provider: String,
-    pub subject: Option<String>,
-    pub username: String,
-    pub display_name: String,
-    pub role: String, // ADMIN | OPERATOR | VIEWER
-    pub enabled: bool,
-    pub auth_version: i64,
-    pub failed_login_attempts: i32,
-    pub locked_until: Option<String>,
-    pub last_login_at: Option<String>,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AppUserGroupRecord {
-    pub id: i64,
-    pub name: String,
-    pub description: Option<String>,
-    pub member_user_ids: Vec<i64>,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectionAccessPolicyRecord {
-    pub connection_id: i64,
-    pub access_mode: String, // OPEN | RESTRICTED
-    pub owner_user_id: Option<i64>,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectionAccessGrantRecord {
-    pub connection_id: i64,
-    pub grantee_type: String, // USER | GROUP
-    pub grantee_id: i64,
-    pub permission: ConnectionPermission,
-    pub created_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AppAccessTokenRecord {
-    pub id: String,
-    pub user_id: i64,
-    pub name: String,
-    pub issued_auth_version: i64,
-    pub issued_provider: String,
-    pub connection_scope: String, // ALL | SELECTED
-    pub connection_ids: Vec<i64>,
-    pub expires_at: Option<String>,
-    pub last_used_at: Option<String>,
-    pub last_used_ip: Option<String>,
-    pub revoked_at: Option<String>,
-    pub created_at: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct CreatedAccessToken {
-    pub token: AppAccessTokenRecord,
-    /// Full secret `zql_pat_<id>.<secret>` returned once at creation time.
-    pub plaintext: String,
-}
-
-impl std::fmt::Debug for CreatedAccessToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CreatedAccessToken")
-            .field("token", &self.token)
-            .field("plaintext", &"<redacted>")
-            .finish()
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifiedAccessToken {
-    pub user: AppUserRecord,
-    pub token: AppAccessTokenRecord,
-}
+pub use zql_core::dto::store::{
+    AppAccessTokenRecord, AppUserGroupRecord, AppUserRecord, ConnectionAccessGrantRecord,
+    ConnectionAccessPolicyRecord, CreatedAccessToken, VerifiedAccessToken,
+};
 
 impl Store {
     // ── Users & Lockout ──────────────────────────────────────────────────────

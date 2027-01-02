@@ -4,9 +4,9 @@ use crate::{
         ShellMsg, StatusBarMsg,
         shell::format_shortcut_tooltip,
         status_bar::{
-            format_active_tx_badge, format_bell_tooltip, format_cursor_position,
-            format_notif_error_badge, format_notif_tab_label, format_status_schema_tooltip,
-            format_update_available_tooltip,
+            format_active_tx_badge, format_auth_user_tooltip, format_bell_tooltip,
+            format_cursor_position, format_notif_error_badge, format_notif_tab_label,
+            format_status_schema_tooltip, format_update_available_tooltip,
         },
     },
     layout::progress_bar,
@@ -41,9 +41,9 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px,
 };
-use std::{path::Path, rc::Rc};
+use std::rc::Rc;
 use zql_core::i18n::Locale;
-use zql_core::{Environment, ManagementSection, StatusKind, WorkspaceStatus};
+use zql_core::{AuthMode, Environment, ManagementSection, StatusKind, WorkspaceStatus};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StatusBarWatchFingerprint {
@@ -62,6 +62,10 @@ struct StatusBarWatchFingerprint {
     has_trailing_status: bool,
     custom_shortcuts_revision: u64,
     update_badge: Option<(String, bool)>,
+    auth_mode: AuthMode,
+    auth_needs_login: bool,
+    auth_user: Option<String>,
+    auth_role: Option<String>,
 }
 
 impl StatusBarWatchFingerprint {
@@ -96,6 +100,21 @@ impl StatusBarWatchFingerprint {
                 }
                 _ => None,
             },
+            auth_mode: state.auth_state.auth_mode,
+            auth_needs_login: state.auth_state.needs_login,
+            auth_user: state.auth_state.whoami.as_ref().and_then(|w| {
+                w.display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| w.username.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(ToOwned::to_owned)
+            }),
+            auth_role: state
+                .auth_state
+                .whoami
+                .as_ref()
+                .and_then(|w| w.role.clone()),
         }
     }
 }
@@ -169,6 +188,7 @@ impl Render for WorkspaceStatusBarView {
             has_mcp_endpoint,
             settings_sc,
             update_badge,
+            auth_capsule,
         ) = {
             let state = self.app_state.read(cx);
             let connection = state.execution_connection();
@@ -180,6 +200,30 @@ impl Render for WorkspaceStatusBarView {
                 None => state.explorer_schema.clone(),
             };
             let is_sql_tab = matches!(state.active_tab_id, Some(DocumentTabId::Sql(_)));
+            let auth_capsule = if state.auth_state.auth_mode != AuthMode::Disabled
+                && !state.auth_state.needs_login
+            {
+                let who = state.auth_state.whoami.as_ref();
+                let name = who
+                    .and_then(|w| {
+                        w.display_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                w.username
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            })
+                    })
+                    .unwrap_or("user")
+                    .to_string();
+                let role = who.and_then(|w| w.role.clone());
+                Some((name, role))
+            } else {
+                None
+            };
             (
                 state.tokens(),
                 state.locale(),
@@ -206,6 +250,7 @@ impl Render for WorkspaceStatusBarView {
                     }
                     _ => None,
                 },
+                auth_capsule,
             )
         };
 
@@ -635,6 +680,55 @@ impl Render for WorkspaceStatusBarView {
 
         right = right.child(bell_btn).child(theme_btn).child(settings_btn);
 
+        if let Some((user_label, role)) = auth_capsule {
+            let is_admin = role
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("ADMIN"));
+            let user_tip = format_auth_user_tooltip(&user_label, role.as_deref(), locale);
+            let logout_tip = StatusBarMsg::LogoutTooltip.get(locale);
+            right = right
+                .child(
+                    div()
+                        .id("status-auth-user")
+                        .h(px(CONTROL_SM))
+                        .px(px(SPACE_SM))
+                        .rounded(ThemeTokens::radius_sm())
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_XS))
+                        .text_size(px(FONT_SM))
+                        .text_color(ThemeTokens::color(tokens.text_secondary))
+                        .tooltip(move |window, cx| Tooltip::new(user_tip.clone()).build(window, cx))
+                        .child(
+                            Icon::new(IconName::User)
+                                .size(px(ICON_SM))
+                                .flex_shrink_0()
+                                .text_color(ThemeTokens::color(if is_admin {
+                                    tokens.primary
+                                } else {
+                                    tokens.text_secondary
+                                })),
+                        )
+                        .child(div().max_w(px(120.0)).truncate().child(user_label))
+                        .children(is_admin.then(|| {
+                            tinted_badge(
+                                StatusBarMsg::AuthRoleAdmin.get(locale),
+                                tokens.primary,
+                                &tokens,
+                            )
+                        })),
+                )
+                .child(
+                    zql_icon_button("status-auth-logout", IconName::LogOut)
+                        .tooltip(logout_tip)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app_state.update(cx, |_, cx| {
+                                cx.emit(WorkbenchEvent::RequestLogout);
+                            });
+                        })),
+                );
+        }
+
         div()
             .w_full()
             .h(px(STATUS_BAR_HEIGHT))
@@ -647,20 +741,6 @@ impl Render for WorkspaceStatusBarView {
             .child(left)
             .child(right)
     }
-}
-
-fn reveal_path_in_os(path: &Path) {
-    let dir = if path.is_dir() {
-        path
-    } else {
-        path.parent().unwrap_or(path)
-    };
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(dir).spawn();
-    #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("explorer").arg(dir).spawn();
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
 }
 
 /// Floating Notification Center popover anchored above the bottom-right status bar:
@@ -691,7 +771,18 @@ impl BackgroundTasksPopoverView {
 
 impl Render for BackgroundTasksPopoverView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (open, tokens, locale, active_tab, tasks, notifications, error_logs, trailing) = {
+        let (
+            open,
+            tokens,
+            locale,
+            active_tab,
+            tasks,
+            notifications,
+            error_logs,
+            trailing,
+            can_reveal_in_os,
+            platform_for_notif,
+        ) = {
             let state = self.app_state.read(cx);
             (
                 state.bg_tasks_open,
@@ -702,6 +793,8 @@ impl Render for BackgroundTasksPopoverView {
                 state.notifications.clone(),
                 state.error_logs.clone(),
                 state.trailing_status.clone(),
+                state.capabilities().reveal_in_os,
+                state.platform().clone(),
             )
         };
         if !open {
@@ -1083,22 +1176,27 @@ impl Render for BackgroundTasksPopoverView {
                         )
                         .when_some(path_for_reveal, |d, reveal_path| {
                             let copy_p = path_for_copy.unwrap_or_else(|| reveal_path.clone());
+                            let platform_for_reveal = platform_for_notif.clone();
                             d.child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap(px(SPACE_XS))
                                     .pt(px(SPACE_2XS))
-                                    .child(
-                                        Button::new(("notif-reveal-path", ix))
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::FolderOpen)
-                                            .label(StatusBarMsg::NotifRevealDir.get(locale))
-                                            .on_click(move |_, _, _| {
-                                                reveal_path_in_os(Path::new(&reveal_path));
-                                            }),
-                                    )
+                                    .when(can_reveal_in_os, |row| {
+                                        let reveal_p = reveal_path.clone();
+                                        let platform = platform_for_reveal.clone();
+                                        row.child(
+                                            Button::new(("notif-reveal-path", ix))
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::FolderOpen)
+                                                .label(StatusBarMsg::NotifRevealDir.get(locale))
+                                                .on_click(move |_, _, _| {
+                                                    platform.reveal_path(&reveal_p);
+                                                }),
+                                        )
+                                    })
                                     .child(
                                         Button::new(("notif-copy-path", ix))
                                             .ghost()

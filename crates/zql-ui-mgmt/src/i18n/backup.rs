@@ -330,8 +330,13 @@ zql_core::define_messages! {
             "在「備份任務」中建立並執行備份後，備份產物將列於此處並支援 SHA-256 完整性驗證。",
             "Create and run a task in Backup Tasks to see artifacts here with SHA-256 integrity verification."
         ),
+        MenuDownloadBackup => ("下载备份文件", "下載備份檔案", "Download Backup"),
+        MenuRetryUpload => ("重试远程上传", "重試遠端上傳", "Retry Remote Upload"),
         MenuCopyArtifactPath => ("复制产物路径", "複製產物路徑", "Copy Artifact Path"),
         MenuDeleteHistory => ("删除历史记录", "刪除歷史記錄", "Delete History Entry"),
+        StatusBackupDownloaded => ("备份文件已保存", "備份檔案已儲存", "Backup file saved"),
+        StatusUploadRetried => ("已重新触发远程上传", "已重新觸發遠端上傳", "Remote upload retried"),
+        StatusRestoreFileUploaded => ("备份文件已上传就绪", "備份檔案已上傳就緒", "Restore file uploaded and ready"),
         BtnCancelTask => ("取消任务", "取消任務", "Cancel Task"),
         BtnVerifySha256 => ("校验 SHA-256", "驗證 SHA-256", "Verify SHA-256"),
         BtnUseForRestore => ("用于恢复", "用於還原", "Use for Restore"),

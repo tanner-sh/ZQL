@@ -3,10 +3,11 @@ use crate::{
         CommonMsg, QueryBuilderMsg,
         query_builder::{format_filter_section_title, format_sort_section_title},
     },
+    runtime::copy_text_to_clipboard,
     style::clause_section_header,
 };
 use gpui_kit::{
-    Anchor, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
+    Anchor, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
     assets::IconName,
     component::{
@@ -1241,7 +1242,7 @@ impl Render for TableQueryBuilderDrawer {
                         )
                         .disabled(!has_sql_preview)
                         .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(sql_for_copy.clone()));
+                            copy_text_to_clipboard(sql_for_copy.clone(), cx);
                         }),
                     ),
             )

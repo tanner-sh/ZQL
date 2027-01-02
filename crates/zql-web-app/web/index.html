@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ZQL · Database Workbench</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231f5eff'/%3E%3Cpath d='M9 10.5h14v2.7L13.5 19.3H23V22H9v-2.7l9.5-6.1H9z' fill='%23ffffff'/%3E%3C/svg%3E" />
+  <style>
+    :root {
+      color-scheme: light dark;
+      --boot-bg: #e3e4e7;
+      --boot-card: #ffffff;
+      --boot-border: #d4d6dc;
+      --boot-fg: #18191c;
+      --boot-muted: #5f636b;
+      --boot-err-bg: #fef2f2;
+      --boot-err-border: #fecaca;
+      --boot-err-fg: #991b1b;
+      --boot-err-detail: #7f1d1d;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --boot-bg: #141416;
+        --boot-card: #1d1e22;
+        --boot-border: #2c2e35;
+        --boot-fg: #f3f4f6;
+        --boot-muted: #9ca3af;
+        --boot-err-bg: #2a1416;
+        --boot-err-border: #7f1d1d;
+        --boot-err-fg: #fecaca;
+        --boot-err-detail: #fca5a5;
+      }
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: var(--boot-bg);
+      color: var(--boot-fg);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+    }
+    #zql-boot-overlay {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background-color: var(--boot-bg);
+      z-index: 9999;
+    }
+    #zql-boot-card {
+      width: min(460px, 100%);
+      background: var(--boot-card);
+      border: 1px solid var(--boot-border);
+      border-radius: 10px;
+      padding: 24px;
+      box-sizing: border-box;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
+    }
+    #zql-boot-overlay.error #zql-boot-card {
+      background: var(--boot-err-bg);
+      border-color: var(--boot-err-border);
+    }
+    .boot-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--boot-fg);
+    }
+    #zql-boot-overlay.error .boot-head {
+      color: var(--boot-err-fg);
+    }
+    .boot-mark {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      background: #1f5eff;
+      color: #ffffff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+      font-weight: 700;
+      flex: none;
+    }
+    #zql-boot-detail {
+      margin: 0;
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--boot-muted);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    #zql-boot-overlay.error #zql-boot-detail {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: var(--boot-err-detail);
+    }
+    #zql-boot-hint {
+      margin: 0;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--boot-muted);
+      display: none;
+    }
+    #zql-boot-overlay.error #zql-boot-hint {
+      display: block;
+      color: var(--boot-err-fg);
+    }
+  </style>
+</head>
+<body>
+  <div id="zql-boot-overlay" role="status" aria-live="polite">
+    <div id="zql-boot-card">
+      <div class="boot-head">
+        <span class="boot-mark">Z</span>
+        <span id="zql-boot-title">Loading ZQL Workbench…</span>
+      </div>
+      <p id="zql-boot-detail">Loading WebAssembly runtime and fonts (Inter / Noto Sans / Fira Mono)</p>
+      <p id="zql-boot-hint"></p>
+    </div>
+  </div>
+
+  <script type="module">
+    const startedAt = performance.now();
+
+    const resolveInitialLocale = () => {
+      const langs = Array.isArray(navigator.languages) && navigator.languages.length > 0
+        ? navigator.languages
+        : [navigator.language || "en"];
+      for (const raw of langs) {
+        const tag = String(raw || "").toLowerCase();
+        if (tag.startsWith("zh")) {
+          if (tag.includes("tw") || tag.includes("hk") || tag.includes("mo") || tag.includes("hant")) {
+            return "zh-TW";
+          }
+          return "zh-CN";
+        }
+        if (tag.startsWith("en")) return "en";
+      }
+      return "en";
+    };
+
+    const BOOT_COPY = {
+      "zh-CN": {
+        docTitle: "ZQL · 数据库工作台",
+        loadingTitle: "正在启动 ZQL 数据库工作台…",
+        loadingDetail: "正在并行加载 WebAssembly 运行时与离线字体（Inter / Noto Sans / Fira Mono）",
+        failedTitle: "ZQL Web 工作台启动失败",
+        failedHint: "请确认当前浏览器已启用 WebAssembly 与 WebGPU 或 WebGL2 硬件加速，并尝试刷新页面。",
+      },
+      "zh-TW": {
+        docTitle: "ZQL · 資料庫工作台",
+        loadingTitle: "正在啟動 ZQL 資料庫工作台…",
+        loadingDetail: "正在平行載入 WebAssembly 執行時期與離線字型（Inter / Noto Sans / Fira Mono）",
+        failedTitle: "ZQL Web 工作台啟動失敗",
+        failedHint: "請確認目前瀏覽器已啟用 WebAssembly 與 WebGPU 或 WebGL2 硬體加速，並嘗試重新整理頁面。",
+      },
+      "en": {
+        docTitle: "ZQL · Database Workbench",
+        loadingTitle: "Loading ZQL Database Workbench…",
+        loadingDetail: "Loading WebAssembly runtime and offline fonts (Inter / Noto Sans / Fira Mono)",
+        failedTitle: "Failed to start ZQL Web Workbench",
+        failedHint: "Please verify WebAssembly and WebGPU or WebGL2 are enabled in your browser, then reload.",
+      },
+    };
+
+    const initialLocale = resolveInitialLocale();
+    const copy = BOOT_COPY[initialLocale] || BOOT_COPY.en;
+    document.documentElement.lang = initialLocale;
+    document.title = copy.docTitle;
+    const titleEl = document.getElementById("zql-boot-title");
+    const detailEl = document.getElementById("zql-boot-detail");
+    const hintEl = document.getElementById("zql-boot-hint");
+    if (titleEl) titleEl.textContent = copy.loadingTitle;
+    if (detailEl) detailEl.textContent = copy.loadingDetail;
+
+    const diagState = {
+      ready: false,
+      startupMs: null,
+      backend: "Initializing",
+      authMode: "local",
+      authenticated: false,
+      theme: window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+        ? "dark"
+        : "light",
+      locale: initialLocale,
+      errors: [],
+      bootError: null,
+    };
+
+    const readImeTextareaRect = () => {
+      const ta = document.querySelector("textarea");
+      if (!ta) return null;
+      const r = ta.getBoundingClientRect();
+      const round1 = (n) => Math.round(n * 10) / 10;
+      return {
+        left: round1(r.left),
+        top: round1(r.top),
+        width: round1(r.width),
+        height: round1(r.height),
+        right: round1(r.right),
+        bottom: round1(r.bottom),
+      };
+    };
+
+    const diagView = Object.create(null);
+    Object.defineProperties(diagView, {
+      ready: { enumerable: true, get: () => diagState.ready },
+      startupMs: { enumerable: true, get: () => diagState.startupMs },
+      backend: { enumerable: true, get: () => diagState.backend },
+      authMode: { enumerable: true, get: () => diagState.authMode },
+      authenticated: { enumerable: true, get: () => diagState.authenticated },
+      theme: { enumerable: true, get: () => diagState.theme },
+      locale: { enumerable: true, get: () => diagState.locale },
+      imeTextareaRect: { enumerable: true, get: readImeTextareaRect },
+      errors: { enumerable: true, get: () => diagState.errors.slice() },
+      bootError: { enumerable: true, get: () => diagState.bootError },
+    });
+    Object.freeze(diagView);
+    Object.defineProperty(window, "__ZQL_WEB__", {
+      value: diagView,
+      writable: false,
+      configurable: false,
+      enumerable: true,
+    });
+
+    const MAX_DIAG_ERROR_CHARS = 320;
+    const SENSITIVE_RE = /(x-csrf-token|csrftoken|csrf_token|zql_session|authorization|bearer|zql_pat_|zql_mcp_|password|passphrase|private_key|privatekey|master_key|masterkey|set-cookie|cookie:)/i;
+
+    const sanitizeError = (raw) => {
+      let cleaned = String(raw || "").replace(/[\r\n]+/g, " ");
+      const match = SENSITIVE_RE.exec(cleaned);
+      if (match) {
+        cleaned = `${cleaned.slice(0, match.index)}[REDACTED]`;
+      }
+      cleaned = cleaned.trim();
+      if (cleaned.length > MAX_DIAG_ERROR_CHARS) {
+        cleaned = `${cleaned.slice(0, MAX_DIAG_ERROR_CHARS)}...`;
+      }
+      return cleaned;
+    };
+
+    const recordError = (msg) => {
+      const text = sanitizeError(msg);
+      if (!text) return "";
+      const last = diagState.errors[diagState.errors.length - 1];
+      if (last !== text) {
+        diagState.errors.push(text);
+        if (diagState.errors.length > 100) diagState.errors.shift();
+      }
+      return text;
+    };
+
+    const showBootError = (err) => {
+      const rawMsg = err && err.message ? String(err.message) : String(err || "Unknown error");
+      const msg = sanitizeError(rawMsg) || "Unknown error";
+      diagState.bootError = msg;
+      recordError(`[boot] ${msg}`);
+      const overlay = document.getElementById("zql-boot-overlay");
+      if (overlay) {
+        overlay.style.display = "flex";
+        overlay.classList.add("error");
+      }
+      if (titleEl) titleEl.textContent = copy.failedTitle;
+      if (detailEl) detailEl.textContent = msg;
+      if (hintEl) hintEl.textContent = copy.failedHint;
+    };
+
+    const origConsoleError = console.error.bind(console);
+    console.error = (...args) => {
+      const clean = recordError(args.map((a) => (typeof a === "string" ? a : String(a))).join(" "));
+      if (clean) origConsoleError(clean);
+    };
+
+    const updateDiag = (key, value) => {
+      switch (key) {
+        case "ready":
+          diagState.ready = Boolean(value);
+          break;
+        case "startupMs":
+          diagState.startupMs = typeof value === "number" && Number.isFinite(value) ? value : null;
+          break;
+        case "backend":
+          diagState.backend = String(value);
+          break;
+        case "authMode":
+          diagState.authMode = String(value);
+          break;
+        case "authenticated":
+          diagState.authenticated = Boolean(value);
+          break;
+        case "theme":
+          diagState.theme = String(value);
+          break;
+        case "locale":
+          diagState.locale = String(value);
+          break;
+        case "bootError":
+          showBootError(value);
+          break;
+        case "logError": {
+          const clean = recordError(value);
+          if (clean) origConsoleError(clean);
+          break;
+        }
+        case "pushError": {
+          const clean = recordError(value);
+          if (!diagState.ready && !diagState.bootError && clean.includes("PANIC")) {
+            showBootError(clean);
+          }
+          break;
+        }
+        case "hideOverlay": {
+          const overlay = document.getElementById("zql-boot-overlay");
+          if (overlay && value) overlay.style.display = "none";
+          break;
+        }
+        default:
+          break;
+      }
+    };
+
+    window.addEventListener("error", (ev) => {
+      const msg = recordError(`[window.error] ${ev.message || ev.error}`);
+      if (!diagState.ready && !diagState.bootError && msg) showBootError(msg);
+    });
+    window.addEventListener("unhandledrejection", (ev) => {
+      const msg = recordError(`[unhandledrejection] ${ev.reason}`);
+      if (!diagState.ready && !diagState.bootError && msg) showBootError(msg);
+    });
+
+    const fetchFontBytes = async (url) => {
+      const resp = await fetch(url);
+      if (!resp.ok) {
+        throw new Error(`Failed to fetch font ${url}: HTTP ${resp.status}`);
+      }
+      return new Uint8Array(await resp.arrayBuffer());
+    };
+
+    const WASM_JS_URL = "__ZQL_WEB_JS_PATH__";
+    const WASM_BIN_URL = "__ZQL_WEB_WASM_PATH__";
+    const FONT_URLS = [
+      "/assets/fonts/Inter-Regular.ttf",
+      "/assets/fonts/NotoSans-Regular.ttf",
+      "/assets/fonts/FiraMono-Medium.ttf",
+    ];
+
+    try {
+      if (typeof WebAssembly !== "object") {
+        throw new Error("WebAssembly is not supported by this browser.");
+      }
+      const mod = await import(WASM_JS_URL);
+      const [, ...fontBytes] = await Promise.all([
+        mod.default({ module_or_path: WASM_BIN_URL }),
+        ...FONT_URLS.map(fetchFontBytes),
+      ]);
+      mod.start_zql_web(fontBytes, startedAt, updateDiag);
+    } catch (err) {
+      showBootError(err);
+    }
+  </script>
+</body>
+</html>

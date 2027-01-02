@@ -1,25 +1,36 @@
+use crate::i18n::{self, AppMsg};
 use crate::menus::{
-    CloseWindow, HideApp, HideOtherApps, MinimizeWindow, QuitApp, ShowAllApps, ZoomWindow,
-    register_app_keybindings, sync_menus,
+    AboutZql, CheckUpdates, CloseWindow, HideApp, HideOtherApps, InstallZqlCli, MinimizeWindow,
+    NewCommandWindow, OpenAuditMgmt, OpenBackupsMgmt, OpenConnectionsMgmt, OpenDataDir,
+    OpenDataSearchMgmt, OpenDiagnosticsMgmt, OpenLogsDir, OpenMcpMgmt, OpenMigrationMgmt,
+    OpenSchemaDiffMgmt, QuitApp, ShowAllApps, ZoomWindow, install_zql_cli_for,
+    open_directory_in_os_for, parse_management_section, register_app_keybindings, sync_menus,
 };
-use crate::runtime::DesktopRuntime;
-use crate::workbench::WorkbenchRootView;
+use crate::runtime::{DesktopRuntime, DesktopShutdownHandle};
 use gpui_kit::{
-    App, AppContext as _, Bounds, Focusable as _, TaskExt as _, TitlebarOptions, WeakEntity,
-    WindowBounds, WindowOptions, component::TitleBar, point, px, size,
+    App, AppContext as _, AsyncApp, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
+    SharedString, Styled as _, TaskExt as _, TitlebarOptions, WeakEntity, Window, WindowBounds,
+    WindowOptions, component::TitleBar, div, point, px, size,
 };
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use zql_store::{PreferencesStore, UserPreferences};
+use tokio::runtime::Runtime;
+use zql_client::{FilePickOptions, PickedFile, box_client_future};
+use zql_client_local::{DesktopPlatformBridge, DesktopPlatformHooks, LocalWorkbenchClient};
+use zql_core::i18n::Locale;
+use zql_core::{ManagementSection, StatusKind, WorkspaceStatus, ZqlError, ZqlResult};
+use zql_store::{AppHome, PreferencesStore, UserPreferences};
 use zql_ui_shell::{
-    AppState, TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y, ThemeMode, register_keybindings_with_overrides,
-    shortcuts::{
-        ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
-        ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, NewSqlTab,
-        OpenCommandPalette, OpenManagementCenter, OpenObjectSearch, ToggleExplorer, ToggleTheme,
-    },
-    sync_gpui_theme_with_source,
+    AppState, ConfirmationPrompt, SettingsSection, TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y, ThemeMode,
+    register_keybindings_with_overrides, sync_gpui_theme_with_source,
+};
+use zql_ui_workbench::{
+    WorkbenchHostHooks, WorkbenchRootView, ZqlAssets, register_global_workbench_actions,
 };
 
 pub const WINDOW_DEFAULT_WIDTH: f32 = 1440.0;
@@ -52,12 +63,785 @@ pub(crate) fn should_auto_check_updates_on_startup(
     auto_check_updates && quit_after_ms.is_none() && !is_debug
 }
 
+/// Native desktop host hook bridge for [`WorkbenchRootView`]: handles OS menus, system tray,
+/// local folder reveal, `zql` CLI symlink install, desktop auto-updates, and graceful shutdown.
+struct DesktopHostHooks {
+    home: AppHome,
+    tokio_rt: Arc<Runtime>,
+    shutdown_handle: DesktopShutdownHandle,
+    root_weak: Arc<Mutex<Option<WeakEntity<WorkbenchRootView>>>>,
+    tray_available: AtomicBool,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    tray_handle: Mutex<Option<crate::tray::TrayHandle>>,
+    update_download_cancel: Mutex<Option<tokio_util::sync::CancellationToken>>,
+}
+
+impl DesktopHostHooks {
+    fn new(
+        home: AppHome,
+        tokio_rt: Arc<Runtime>,
+        shutdown_handle: DesktopShutdownHandle,
+    ) -> Self {
+        Self {
+            home,
+            tokio_rt,
+            shutdown_handle,
+            root_weak: Arc::new(Mutex::new(None)),
+            tray_available: AtomicBool::new(false),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            tray_handle: Mutex::new(None),
+            update_download_cancel: Mutex::new(None),
+        }
+    }
+
+    fn set_root(&self, weak: WeakEntity<WorkbenchRootView>) {
+        *self.root_weak.lock().unwrap_or_else(|e| e.into_inner()) = Some(weak);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn set_tray(&self, handle: Option<crate::tray::TrayHandle>) {
+        self.tray_available
+            .store(handle.is_some(), Ordering::SeqCst);
+        *self.tray_handle.lock().unwrap_or_else(|e| e.into_inner()) = handle;
+    }
+
+    /// 异步在系统文件管理器中打开目录（迁出 GPUI 主线程，防止 Linux/Windows 同步阻塞 UI，P2-2）。
+    fn open_dir_in_os_async(
+        &self,
+        dir: PathBuf,
+        source_msg: AppMsg,
+        app_state: Entity<AppState>,
+        cx: &mut App,
+    ) {
+        let locale = app_state.read(cx).locale();
+        let rt = self.tokio_rt.clone();
+        cx.spawn(async move |cx| {
+            let outcome = rt
+                .spawn_blocking(move || open_directory_in_os_for(&dir, locale))
+                .await;
+            let err_opt = match outcome {
+                Ok(Ok(())) => None,
+                Ok(Err(err)) => Some(err),
+                Err(join_err) => Some(i18n::format_task_error(join_err, locale)),
+            };
+            if let Some(err) = err_opt {
+                app_state.update(cx, |s, cx| {
+                    s.push_error(source_msg.get(locale), None, err, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn install_cli_action(&self, app_state: Entity<AppState>, cx: &mut App) {
+        let locale = app_state.read(cx).locale();
+        match install_zql_cli_for(locale) {
+            Ok(msg) => {
+                app_state.update(cx, |s, cx| {
+                    s.set_status(
+                        WorkspaceStatus {
+                            kind: StatusKind::Success,
+                            text: msg,
+                            detail: None,
+                        },
+                        cx,
+                    );
+                });
+            }
+            Err(err) => {
+                app_state.update(cx, |s, cx| {
+                    s.push_error(AppMsg::MenuInstallZqlCli.get(locale), None, err, cx);
+                });
+            }
+        }
+    }
+
+    fn apply_macos_replace_and_quit(
+        &self,
+        app_state: Entity<AppState>,
+        release: zql_ui_shell::UpdateReleaseInfo,
+        installer_path: PathBuf,
+        expected_sha256: String,
+        cx: &mut App,
+    ) {
+        let locale = app_state.read(cx).locale();
+        app_state.update(cx, |s, cx| {
+            s.set_app_update(
+                zql_ui_shell::AppUpdateState::Installing {
+                    release: release.clone(),
+                },
+                cx,
+            );
+        });
+        let rt = self.tokio_rt.clone();
+        let shutdown_handle = self.shutdown_handle.clone();
+        let root_weak = self.root_weak.clone();
+        cx.spawn(async move |cx| {
+            let result = rt
+                .spawn_blocking(move || {
+                    crate::updates::stage_and_spawn_macos_app_replace(
+                        &installer_path,
+                        &expected_sha256,
+                        locale,
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| Err(AppMsg::UpdateExtractFailed.get(locale).to_string()));
+            cx.update(|cx| match result {
+                Ok(()) => {
+                    let weak_opt = root_weak.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let Some(weak) = weak_opt {
+                        let _ = weak.update(cx, |root, cx| root.prepare_for_confirmed_quit(cx));
+                    } else {
+                        app_state.read(cx).flush_sql_session();
+                        shutdown_handle.shutdown();
+                    }
+                    cx.quit();
+                }
+                Err(err) => {
+                    app_state.update(cx, |s, cx| {
+                        s.set_app_update(
+                            zql_ui_shell::AppUpdateState::Error {
+                                message: err,
+                                release: Some(release),
+                            },
+                            cx,
+                        );
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+impl WorkbenchHostHooks for DesktopHostHooks {
+    fn sync_native_menus(&self, locale: Locale, cx: &mut App) {
+        sync_menus(locale, cx);
+    }
+
+    fn sync_tray_locale(&self, locale: Locale) {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(ref tray) = *self.tray_handle.lock().unwrap_or_else(|e| e.into_inner()) {
+            tray.set_locale(locale);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = locale;
+    }
+
+    fn tray_available(&self) -> bool {
+        self.tray_available.load(Ordering::SeqCst)
+    }
+
+    fn on_open_data_dir(&self, app_state: Entity<AppState>, cx: &mut App) {
+        self.open_dir_in_os_async(
+            self.home.root().to_path_buf(),
+            AppMsg::MenuOpenDataDir,
+            app_state,
+            cx,
+        );
+    }
+
+    fn on_open_logs_dir(&self, app_state: Entity<AppState>, cx: &mut App) {
+        self.open_dir_in_os_async(self.home.logs_dir(), AppMsg::MenuOpenLogsDir, app_state, cx);
+    }
+
+    fn on_install_cli(&self, app_state: Entity<AppState>, cx: &mut App) {
+        self.install_cli_action(app_state, cx);
+    }
+
+    fn on_check_updates(
+        &self,
+        manual: bool,
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let auto_check = if manual {
+            true
+        } else {
+            app_state.read(cx).auto_check_updates
+        };
+        crate::updates::check_updates_into_state(
+            app_state,
+            self.tokio_rt.clone(),
+            manual,
+            auto_check,
+            window,
+            cx,
+        );
+    }
+
+    fn on_download_update(
+        &self,
+        app_state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(prev) = self
+            .update_download_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            prev.cancel();
+        }
+        let token = tokio_util::sync::CancellationToken::new();
+        *self
+            .update_download_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(token.clone());
+        let updates_dir = self.home.root().join("updates");
+        crate::updates::start_download_update(
+            app_state,
+            updates_dir,
+            self.tokio_rt.clone(),
+            token,
+            window,
+            cx,
+        );
+    }
+
+    fn on_cancel_update_download(&self) {
+        if let Some(token) = self
+            .update_download_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            token.cancel();
+        }
+    }
+
+    fn on_install_update(
+        &self,
+        app_state: Entity<AppState>,
+        quit_reasons: Vec<String>,
+        cx: &mut App,
+    ) {
+        let (locale, state_snapshot) = {
+            let st = app_state.read(cx);
+            (st.locale(), st.app_update.clone())
+        };
+        let zql_ui_shell::AppUpdateState::ReadyToInstall {
+            release,
+            installer_path,
+            verified_sha256,
+            can_auto_replace,
+        } = state_snapshot
+        else {
+            return;
+        };
+
+        if !can_auto_replace {
+            match crate::updates::open_downloaded_installer(&installer_path, locale) {
+                Ok(()) => {
+                    app_state.update(cx, |s, cx| {
+                        s.set_status(
+                            WorkspaceStatus {
+                                kind: StatusKind::Success,
+                                text: AppMsg::UpdateInstallerOpened.get(locale).to_string(),
+                                detail: None,
+                            },
+                            cx,
+                        );
+                    });
+                }
+                Err(err) => {
+                    app_state.update(cx, |s, cx| {
+                        s.set_app_update(
+                            zql_ui_shell::AppUpdateState::Error {
+                                message: err,
+                                release: Some(release),
+                            },
+                            cx,
+                        );
+                    });
+                }
+            }
+            return;
+        }
+
+        let Some(expected_sha256) = verified_sha256 else {
+            app_state.update(cx, |s, cx| {
+                s.set_app_update(
+                    zql_ui_shell::AppUpdateState::Error {
+                        message: AppMsg::UpdateChecksumMissing.get(locale).to_string(),
+                        release: Some(release),
+                    },
+                    cx,
+                );
+            });
+            return;
+        };
+
+        if quit_reasons.is_empty() {
+            self.apply_macos_replace_and_quit(
+                app_state,
+                release,
+                installer_path,
+                expected_sha256,
+                cx,
+            );
+            return;
+        }
+        if app_state.read(cx).pending_confirmation.is_some() {
+            return;
+        }
+        let prompt = ConfirmationPrompt::NoticeConfirm {
+            title: AppMsg::UpdateInstallConfirmTitle.get(locale).to_string(),
+            description: zql_ui_workbench::i18n::format_quit_confirm_description(
+                &quit_reasons,
+                locale,
+            ),
+            confirm_label: AppMsg::UpdateInstallConfirmAction.get(locale).to_string(),
+            danger: true,
+        };
+        let (tx, rx) = zql_ui_shell::confirmation_oneshot::channel();
+        app_state.update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
+
+        let rt = self.tokio_rt.clone();
+        let shutdown_handle = self.shutdown_handle.clone();
+        let root_weak = self.root_weak.clone();
+        cx.spawn(async move |cx| {
+            if let Ok(Some(_)) = rx.await {
+                cx.update(|cx| {
+                    let cur_locale = app_state.read(cx).locale();
+                    app_state.update(cx, |s, cx| {
+                        s.set_app_update(
+                            zql_ui_shell::AppUpdateState::Installing {
+                                release: release.clone(),
+                            },
+                            cx,
+                        );
+                    });
+                    let rt2 = rt.clone();
+                    let shutdown2 = shutdown_handle.clone();
+                    let root_weak2 = root_weak.clone();
+                    let app_state2 = app_state.clone();
+                    let release2 = release.clone();
+                    cx.spawn(async move |cx| {
+                        let result = rt2
+                            .spawn_blocking(move || {
+                                crate::updates::stage_and_spawn_macos_app_replace(
+                                    &installer_path,
+                                    &expected_sha256,
+                                    cur_locale,
+                                )
+                            })
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(AppMsg::UpdateExtractFailed.get(cur_locale).to_string())
+                            });
+                        cx.update(|cx| match result {
+                            Ok(()) => {
+                                let weak_opt =
+                                    root_weak2.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                if let Some(weak) = weak_opt {
+                                    let _ = weak.update(cx, |root, cx| {
+                                        root.prepare_for_confirmed_quit(cx);
+                                    });
+                                } else {
+                                    app_state2.read(cx).flush_sql_session();
+                                    shutdown2.shutdown();
+                                }
+                                cx.quit();
+                            }
+                            Err(err) => {
+                                app_state2.update(cx, |s, cx| {
+                                    s.set_app_update(
+                                        zql_ui_shell::AppUpdateState::Error {
+                                            message: err,
+                                            release: Some(release2),
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }
+                        });
+                    })
+                    .detach();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn on_request_hide_or_minimize(&self, window: Option<&mut Window>, cx: &mut App) -> bool {
+        if !self.tray_available() {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = window;
+            cx.hide();
+            true
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = cx;
+            if let Some(w) = window {
+                w.minimize_window();
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    fn on_shutdown_confirmed(&self) {
+        self.shutdown_handle.shutdown();
+    }
+}
+
+/// Thin native desktop wrapper around the shared [`WorkbenchRootView`]: mounts desktop-exclusive
+/// OS menu actions (`zql_app::*`) without leaking any native-only action types into `zql-ui-workbench`.
+struct DesktopWorkbenchHost {
+    app_state: Entity<AppState>,
+    workbench: Entity<WorkbenchRootView>,
+    hooks: Arc<DesktopHostHooks>,
+}
+
+impl Focusable for DesktopWorkbenchHost {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.workbench.focus_handle(cx)
+    }
+}
+
+impl DesktopWorkbenchHost {
+    fn new(
+        app_state: Entity<AppState>,
+        workbench: Entity<WorkbenchRootView>,
+        hooks: Arc<DesktopHostHooks>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // Apply optional ZQL_OPEN_MGMT=<section> override (for automated visual checks)
+        if let Ok(raw) = std::env::var("ZQL_OPEN_MGMT")
+            && let Some(section) = parse_management_section(&raw)
+        {
+            app_state.update(cx, |s, cx| {
+                s.open_management(section, cx);
+                s.sync_management_sidebar();
+            });
+        }
+        crate::visual_script::spawn_from_env(app_state.clone(), cx);
+
+        Self {
+            app_state,
+            workbench,
+            hooks,
+        }
+    }
+}
+
+impl Render for DesktopWorkbenchHost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("zql-desktop-host")
+            .size_full()
+            .on_action(cx.listener(|this, _: &NewCommandWindow, _, cx| {
+                this.workbench
+                    .update(cx, |wb, cx| wb.open_new_command_window_action(cx));
+            }))
+            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+                this.workbench
+                    .update(cx, |wb, cx| wb.request_close_window_or_hide(Some(window), cx));
+            }))
+            .on_action(cx.listener(|_, _: &HideApp, _, cx| {
+                cx.hide();
+            }))
+            .on_action(cx.listener(|_, _: &HideOtherApps, _, cx| {
+                cx.hide_other_apps();
+            }))
+            .on_action(cx.listener(|_, _: &ShowAllApps, _, cx| {
+                cx.unhide_other_apps();
+            }))
+            .on_action(cx.listener(|_, _: &MinimizeWindow, window, _| {
+                window.minimize_window();
+            }))
+            .on_action(cx.listener(|_, _: &ZoomWindow, window, _| {
+                window.zoom_window();
+            }))
+            .on_action(cx.listener(|this, _: &AboutZql, _, cx| {
+                if this.workbench.read(cx).has_blocking_overlay(cx) {
+                    return;
+                }
+                this.app_state.update(cx, |s, cx| {
+                    s.open_settings(Some(SettingsSection::About), cx);
+                });
+            }))
+            .on_action(cx.listener(|this, _: &CheckUpdates, window, cx| {
+                this.app_state.update(cx, |s, cx| {
+                    s.open_settings(Some(SettingsSection::About), cx);
+                });
+                this.hooks
+                    .on_check_updates(true, this.app_state.clone(), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenDataDir, _, cx| {
+                this.hooks.on_open_data_dir(this.app_state.clone(), cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenLogsDir, _, cx| {
+                this.hooks.on_open_logs_dir(this.app_state.clone(), cx);
+            }))
+            .on_action(cx.listener(|this, _: &InstallZqlCli, _, cx| {
+                this.hooks.on_install_cli(this.app_state.clone(), cx);
+            }))
+            .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
+                if this.workbench.update(cx, |wb, cx| wb.request_quit(cx)) {
+                    cx.quit();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenConnectionsMgmt, _, cx| {
+                if !this.workbench.read(cx).has_blocking_overlay(cx) {
+                    this.app_state.update(cx, |s, cx| {
+                        s.open_management(ManagementSection::Connections, cx)
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenDataSearchMgmt, _, cx| {
+                if !this.workbench.read(cx).has_blocking_overlay(cx) {
+                    this.app_state.update(cx, |s, cx| {
+                        s.open_management(ManagementSection::DataSearch, cx)
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenBackupsMgmt, _, cx| {
+                if !this.workbench.read(cx).has_blocking_overlay(cx) {
+                    this.app_state.update(cx, |s, cx| {
+                        s.open_management(ManagementSection::Backups, cx)
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenDiagnosticsMgmt, _, cx| {
+                if !this.workbench.read(cx).has_blocking_overlay(cx) {
+                    this.app_state.update(cx, |s, cx| {
+                        s.open_management(ManagementSection::Sessions, cx)
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenSchemaDiffMgmt, _, cx| {
+                if !this.workbench.read(cx).has_blocking_overlay(cx) {
+                    this.app_state.update(cx, |s, cx| {
+                        s.open_management(ManagementSection::SchemaDiff, cx)
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenMigrationMgmt, _, cx| {
+                if !this.workbench.read(cx).has_blocking_overlay(cx) {
+                    this.app_state.update(cx, |s, cx| {
+                        s.open_management(ManagementSection::SchemaExport, cx)
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenMcpMgmt, _, cx| {
+                if !this.workbench.read(cx).has_blocking_overlay(cx) {
+                    this.app_state
+                        .update(cx, |s, cx| s.open_management(ManagementSection::Mcp, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenAuditMgmt, _, cx| {
+                if !this.workbench.read(cx).has_blocking_overlay(cx) {
+                    this.app_state
+                        .update(cx, |s, cx| s.open_management(ManagementSection::Audit, cx));
+                }
+            }))
+            .child(self.workbench.clone())
+    }
+}
+
+enum DesktopPlatformRequest {
+    PickFile {
+        opts: FilePickOptions,
+        reply: tokio::sync::oneshot::Sender<ZqlResult<Option<PickedFile>>>,
+    },
+    PickDirectory {
+        title: String,
+        reply: tokio::sync::oneshot::Sender<ZqlResult<Option<PathBuf>>>,
+    },
+    ChooseSavePath {
+        suggested_name: String,
+        reply: tokio::sync::oneshot::Sender<ZqlResult<Option<PathBuf>>>,
+    },
+    ReadClipboard {
+        reply: tokio::sync::oneshot::Sender<ZqlResult<Option<String>>>,
+    },
+    WriteClipboard(String),
+}
+
+fn desktop_fallback_export_dir() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    if let Some(home) = home {
+        let downloads = home.join("Downloads");
+        if downloads.is_dir() {
+            return downloads;
+        }
+        return home;
+    }
+    std::env::temp_dir()
+}
+
+/// Wire GPUI's native file/directory/save dialogs and system clipboard into
+/// [`DesktopPlatformHooks`] via a lock-free foreground dispatcher channel so every desktop UI
+/// panel can safely invoke [`zql_client::PlatformBridge`] from either GPUI or Tokio tasks without
+/// blocking or deadlocking the main UI thread.
+pub(crate) fn install_desktop_platform_hooks(
+    app_state_slot: Arc<Mutex<Option<WeakEntity<AppState>>>>,
+    cx: &mut App,
+) -> DesktopPlatformHooks {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DesktopPlatformRequest>();
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        while let Some(req) = rx.recv().await {
+            let slot = app_state_slot.clone();
+            cx.update(|cx: &mut App| match req {
+                DesktopPlatformRequest::PickFile { opts, reply } => {
+                    let prompt = (!opts.title.trim().is_empty()).then(|| SharedString::from(opts.title));
+                    let prompt_rx = cx.prompt_for_paths(PathPromptOptions {
+                        files: true,
+                        directories: false,
+                        multiple: opts.multiple,
+                        prompt,
+                    });
+                    cx.spawn(async move |_| {
+                        let result = match prompt_rx.await {
+                            Ok(Ok(Some(paths))) => {
+                                Ok(paths.into_iter().next().map(PickedFile::LocalPath))
+                            }
+                            Ok(Ok(None)) | Err(_) => Ok(None),
+                            Ok(Err(err)) => Err(ZqlError::internal(err.to_string())),
+                        };
+                        let _ = reply.send(result);
+                    })
+                    .detach();
+                }
+                DesktopPlatformRequest::PickDirectory { title, reply } => {
+                    let prompt = (!title.trim().is_empty()).then(|| SharedString::from(title));
+                    let prompt_rx = cx.prompt_for_paths(PathPromptOptions {
+                        files: false,
+                        directories: true,
+                        multiple: false,
+                        prompt,
+                    });
+                    cx.spawn(async move |_| {
+                        let result = match prompt_rx.await {
+                            Ok(Ok(Some(paths))) => Ok(paths.into_iter().next()),
+                            Ok(Ok(None)) | Err(_) => Ok(None),
+                            Ok(Err(err)) => Err(ZqlError::internal(err.to_string())),
+                        };
+                        let _ = reply.send(result);
+                    })
+                    .detach();
+                }
+                DesktopPlatformRequest::ChooseSavePath {
+                    suggested_name,
+                    reply,
+                } => {
+                    let default_dir = slot
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .and_then(|weak| weak.read_with(cx, |s, _| s.default_export_dir()).ok())
+                        .unwrap_or_else(desktop_fallback_export_dir);
+                    let suggested =
+                        (!suggested_name.trim().is_empty()).then_some(suggested_name.as_str());
+                    let prompt_rx = cx.prompt_for_new_path(&default_dir, suggested);
+                    cx.spawn(async move |_| {
+                        let result = match prompt_rx.await {
+                            Ok(Ok(path_opt)) => Ok(path_opt),
+                            Err(_) => Ok(None),
+                            Ok(Err(err)) => Err(ZqlError::internal(err.to_string())),
+                        };
+                        let _ = reply.send(result);
+                    })
+                    .detach();
+                }
+                DesktopPlatformRequest::ReadClipboard { reply } => {
+                    let text = cx.read_from_clipboard().and_then(|item| item.text());
+                    let _ = reply.send(Ok(text));
+                }
+                DesktopPlatformRequest::WriteClipboard(text) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            });
+        }
+    })
+    .detach();
+
+    let tx_pick_file = tx.clone();
+    let tx_pick_dir = tx.clone();
+    let tx_save_path = tx.clone();
+    let tx_read_clip = tx.clone();
+    let tx_write_clip = tx;
+
+    DesktopPlatformHooks {
+        pick_file: Some(Arc::new(move |opts: FilePickOptions| {
+            let tx = tx_pick_file.clone();
+            box_client_future(async move {
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                tx.send(DesktopPlatformRequest::PickFile {
+                    opts,
+                    reply: reply_tx,
+                })
+                .map_err(|_| ZqlError::internal("Desktop platform dispatcher closed"))?;
+                reply_rx
+                    .await
+                    .map_err(|_| ZqlError::internal("Desktop file dialog cancelled unexpectedly"))?
+            })
+        })),
+        pick_directory: Some(Arc::new(move |title: String| {
+            let tx = tx_pick_dir.clone();
+            box_client_future(async move {
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                tx.send(DesktopPlatformRequest::PickDirectory {
+                    title,
+                    reply: reply_tx,
+                })
+                .map_err(|_| ZqlError::internal("Desktop platform dispatcher closed"))?;
+                reply_rx.await.map_err(|_| {
+                    ZqlError::internal("Desktop directory dialog cancelled unexpectedly")
+                })?
+            })
+        })),
+        choose_save_path: Some(Arc::new(move |suggested_name: String| {
+            let tx = tx_save_path.clone();
+            box_client_future(async move {
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                tx.send(DesktopPlatformRequest::ChooseSavePath {
+                    suggested_name,
+                    reply: reply_tx,
+                })
+                .map_err(|_| ZqlError::internal("Desktop platform dispatcher closed"))?;
+                reply_rx
+                    .await
+                    .map_err(|_| ZqlError::internal("Desktop save dialog cancelled unexpectedly"))?
+            })
+        })),
+        read_clipboard: Some(Arc::new(move || {
+            let tx = tx_read_clip.clone();
+            box_client_future(async move {
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                tx.send(DesktopPlatformRequest::ReadClipboard { reply: reply_tx })
+                    .map_err(|_| ZqlError::internal("Desktop platform dispatcher closed"))?;
+                reply_rx
+                    .await
+                    .map_err(|_| ZqlError::internal("Desktop clipboard read failed"))?
+            })
+        })),
+        write_clipboard: Some(Arc::new(move |text: String| {
+            let _ = tx_write_clip.send(DesktopPlatformRequest::WriteClipboard(text));
+        })),
+    }
+}
+
 /// Launch the native GPUI desktop application bound to `runtime`.
 pub fn run_desktop_app(runtime: DesktopRuntime, preloaded_prefs: Option<UserPreferences>) {
-    // Enter the shared Tokio runtime on the GPUI main thread so all sibling UI crates
-    // (`zql-ui-sql`, `zql-ui-table`, `zql-ui-mgmt`) share the exact same runtime handle.
+    // Enter the shared Tokio runtime on the GPUI main thread so local client operations
+    // share the exact same runtime handle.
     let _rt_guard = runtime.tokio_rt.enter();
 
+    let home = runtime.home.clone();
     let services = runtime.services.clone();
     let tokio_rt = runtime.tokio_rt.clone();
     let shutdown_handle = runtime.shutdown_handle();
@@ -83,17 +867,54 @@ pub fn run_desktop_app(runtime: DesktopRuntime, preloaded_prefs: Option<UserPref
         .and_then(|v| parse_window_size_override(&v));
 
     gpui_kit::application()
-        .with_assets(crate::assets::ZqlAssets)
+        .with_assets(ZqlAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
 
             let prefs_store = PreferencesStore::new(prefs_path.clone());
-            let mut initial_state =
-                AppState::new_with_preloaded_prefs(Some(prefs_store), preloaded_prefs);
+            let (loaded_prefs, prefs_load_ok) = match preloaded_prefs {
+                Some(prefs) => (Some(prefs), true),
+                None => match prefs_store.load() {
+                    Ok(prefs) => (Some(prefs), true),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "preferences.json could not be loaded; keeping read-only fallback for this session"
+                        );
+                        (None, false)
+                    }
+                },
+            };
+            let shutdown_for_mcp = shutdown_handle.clone();
+            let client = Arc::new(
+                LocalWorkbenchClient::with_handle(services.clone(), tokio_rt.handle().clone())
+                    .with_preferences_store(prefs_store.clone())
+                    .with_on_mcp_disabled(Arc::new(move || {
+                        shutdown_for_mcp.invalidate_mcp_sessions();
+                    })),
+            );
+            let app_state_slot: Arc<Mutex<Option<WeakEntity<AppState>>>> =
+                Arc::new(Mutex::new(None));
+            let platform_hooks = install_desktop_platform_hooks(app_state_slot.clone(), cx);
+            let platform = Arc::new(
+                DesktopPlatformBridge::new()
+                    .with_preferences_store(prefs_store)
+                    .with_hooks(platform_hooks),
+            );
+            let mut initial_state = AppState::new_with_prefs_status(
+                client,
+                platform,
+                loaded_prefs,
+                true,
+                prefs_load_ok,
+            );
             if let Some(mode) = theme_override {
                 initial_state.theme_mode = mode;
                 initial_state.theme_follow_system = false;
             }
+            // Display local CLI / MCP loopback URL in status bar trailing slot
+            initial_state.trailing_status = Some(format!("MCP/CLI: {server_base_url}"));
+
             // Bind app-level and shell-level shortcuts BEFORE building OS menus so every
             // native NSMenuItem picks up its effective key equivalent (⌘Q, ⌘W, ⌘,, ⌘H, ⌘M…).
             let initial_locale = initial_state.locale();
@@ -108,127 +929,19 @@ pub fn run_desktop_app(runtime: DesktopRuntime, preloaded_prefs: Option<UserPref
                 cx,
             );
 
-            let app_state = cx.new(|_| initial_state);
+            let app_state = cx.new(|cx| {
+                initial_state.attach_preferences_autosave(cx);
+                initial_state
+            });
+            *app_state_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(app_state.downgrade());
             let root_slot: Rc<RefCell<Option<WeakEntity<WorkbenchRootView>>>> =
                 Rc::new(RefCell::new(None));
 
-            // Global app-level shortcut fallbacks: even if a transient popover/unmounted widget
-            // leaves window focus outside `WorkbenchRootView`, global shortcuts still fire and
-            // heal focus back into the workbench — while strictly respecting blocking overlays (P1-6/UI-02).
-            {
-                let slot = root_slot.clone();
-                cx.on_action(move |_: &ToggleExplorer, cx: &mut App| {
-                    if let Some(weak) = slot.borrow().as_ref() {
-                        let _ = weak.update(cx, |root, cx| {
-                            if root.has_blocking_overlay(cx) {
-                                return;
-                            }
-                            root.app_state.update(cx, |s, cx| s.toggle_explorer(cx));
-                        });
-                    }
-                });
-            }
-            {
-                let slot = root_slot.clone();
-                cx.on_action(move |_: &ToggleTheme, cx: &mut App| {
-                    if let Some(weak) = slot.borrow().as_ref() {
-                        let _ = weak.update(cx, |root, cx| {
-                            if root.has_blocking_overlay(cx) {
-                                return;
-                            }
-                            root.app_state.update(cx, |s, cx| s.toggle_theme(cx));
-                        });
-                    }
-                });
-            }
-            {
-                let slot = root_slot.clone();
-                cx.on_action(move |_: &OpenCommandPalette, cx: &mut App| {
-                    if let Some(weak) = slot.borrow().as_ref() {
-                        if let Some(win) = cx.active_window() {
-                            let _ = win.update(cx, |_, window, cx| {
-                                let _ = weak.update(cx, |root, cx| {
-                                    root.toggle_command_palette_action(Some(window), cx);
-                                });
-                            });
-                        } else {
-                            let _ = weak.update(cx, |root, cx| {
-                                root.toggle_command_palette_action(None, cx);
-                            });
-                        }
-                    }
-                });
-            }
-            {
-                let slot = root_slot.clone();
-                cx.on_action(move |_: &OpenObjectSearch, cx: &mut App| {
-                    if let Some(weak) = slot.borrow().as_ref() {
-                        if let Some(win) = cx.active_window() {
-                            let _ = win.update(cx, |_, window, cx| {
-                                let _ = weak.update(cx, |root, cx| {
-                                    root.toggle_object_search_action(Some(window), cx);
-                                });
-                            });
-                        } else {
-                            let _ = weak.update(cx, |root, cx| {
-                                root.toggle_object_search_action(None, cx);
-                            });
-                        }
-                    }
-                });
-            }
-            {
-                let slot = root_slot.clone();
-                cx.on_action(move |_: &OpenManagementCenter, cx: &mut App| {
-                    if let Some(weak) = slot.borrow().as_ref() {
-                        let _ = weak.update(cx, |root, cx| {
-                            if root.has_blocking_overlay(cx) {
-                                return;
-                            }
-                            root.app_state.update(cx, |s, cx| {
-                                s.open_settings(None, cx);
-                            });
-                        });
-                    }
-                });
-            }
-            {
-                let slot = root_slot.clone();
-                cx.on_action(move |_: &NewSqlTab, cx: &mut App| {
-                    if let Some(weak) = slot.borrow().as_ref() {
-                        let _ = weak.update(cx, |root, cx| {
-                            if root.has_blocking_overlay(cx) {
-                                return;
-                            }
-                            root.open_new_sql_tab_action(cx);
-                        });
-                    }
-                });
-            }
-            {
-                let slot = root_slot.clone();
-                cx.on_action(move |_: &CloseActiveTab, cx: &mut App| {
-                    if let Some(weak) = slot.borrow().as_ref() {
-                        if let Some(win) = cx.active_window() {
-                            let _ = win.update(cx, |_, window, cx| {
-                                let _ = weak.update(cx, |root, cx| {
-                                    if root.has_blocking_overlay(cx) {
-                                        return;
-                                    }
-                                    root.close_active_tab_action(Some(window), cx);
-                                });
-                            });
-                        } else {
-                            let _ = weak.update(cx, |root, cx| {
-                                if root.has_blocking_overlay(cx) {
-                                    return;
-                                }
-                                root.close_active_tab_action(None, cx);
-                            });
-                        }
-                    }
-                });
-            }
+            // Shared cross-platform global workbench shortcut fallbacks
+            register_global_workbench_actions(root_slot.clone(), cx);
+
+            // Desktop-only OS window / hide / quit global fallbacks
             {
                 let slot = root_slot.clone();
                 cx.on_action(move |_: &CloseWindow, cx: &mut App| {
@@ -266,52 +979,6 @@ pub fn run_desktop_app(runtime: DesktopRuntime, preloaded_prefs: Option<UserPref
                     let _ = win.update(cx, |_, window, _| window.zoom_window());
                 }
             });
-            {
-                let slot = root_slot.clone();
-                cx.on_action(move |_: &CloseModal, cx: &mut App| {
-                    if gpui_kit::component::GlobalState::is_in_deferred_context(cx) {
-                        return;
-                    }
-                    if let Some(weak) = slot.borrow().as_ref() {
-                        if let Some(win) = cx.active_window() {
-                            let _ = win.update(cx, |_, window, cx| {
-                                let _ = weak.update(cx, |root, cx| {
-                                    root.close_topmost_modal(window, cx);
-                                });
-                            });
-                        } else {
-                            let _ = weak.update(cx, |root, cx| {
-                                root.app_state.update(cx, |s, cx| s.close_all_modals(cx));
-                            });
-                        }
-                    }
-                });
-            }
-            macro_rules! bind_global_tab_switch {
-                ($action:ty, $idx:expr) => {{
-                    let slot = root_slot.clone();
-                    cx.on_action(move |_: &$action, cx: &mut App| {
-                        if let Some(weak) = slot.borrow().as_ref() {
-                            let _ = weak.update(cx, |root, cx| {
-                                if root.has_blocking_overlay(cx) {
-                                    return;
-                                }
-                                root.app_state
-                                    .update(cx, |s, cx| s.activate_tab_index($idx, cx));
-                            });
-                        }
-                    });
-                }};
-            }
-            bind_global_tab_switch!(ActivateTab1, 0);
-            bind_global_tab_switch!(ActivateTab2, 1);
-            bind_global_tab_switch!(ActivateTab3, 2);
-            bind_global_tab_switch!(ActivateTab4, 3);
-            bind_global_tab_switch!(ActivateTab5, 4);
-            bind_global_tab_switch!(ActivateTab6, 5);
-            bind_global_tab_switch!(ActivateTab7, 6);
-            bind_global_tab_switch!(ActivateTab8, 7);
-            bind_global_tab_switch!(ActivateTab9, 8);
 
             // Global Cmd/Ctrl+Q fallback routing through WorkbenchRootView's Quit Guard
             {
@@ -354,28 +1021,36 @@ pub fn run_desktop_app(runtime: DesktopRuntime, preloaded_prefs: Option<UserPref
                 ..TitleBar::window_options()
             };
 
-            let services_for_win = services.clone();
+            let hooks = Arc::new(DesktopHostHooks::new(
+                home.clone(),
+                tokio_rt.clone(),
+                shutdown_handle.clone(),
+            ));
             let rt_for_win = tokio_rt.clone();
             let shutdown_for_win = shutdown_handle.clone();
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             let url_for_win = server_base_url.clone();
             let slot_for_win = root_slot.clone();
 
             gpui_kit::open_window(window_options, cx, move |window, cx| {
-                let root = cx.new(|cx| {
-                    WorkbenchRootView::new(
+                let hooks_dyn: Arc<dyn WorkbenchHostHooks> = hooks.clone();
+                let workbench = cx.new(|cx| {
+                    WorkbenchRootView::new(app_state.clone(), hooks_dyn, window, cx)
+                });
+                let root_weak = workbench.downgrade();
+                *slot_for_win.borrow_mut() = Some(root_weak.clone());
+                hooks.set_root(root_weak.clone());
+
+                let host = cx.new(|cx| {
+                    DesktopWorkbenchHost::new(
                         app_state.clone(),
-                        services_for_win.clone(),
-                        rt_for_win.clone(),
-                        shutdown_for_win.clone(),
-                        url_for_win.clone(),
-                        window,
+                        workbench.clone(),
+                        hooks.clone(),
                         cx,
                     )
                 });
-                let root_weak = root.downgrade();
-                *slot_for_win.borrow_mut() = Some(root_weak.clone());
 
-                let focus = root.read(cx).focus_handle(cx);
+                let focus = host.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
 
                 let auto_check_updates = app_state.read(cx).auto_check_updates;
@@ -398,21 +1073,18 @@ pub fn run_desktop_app(runtime: DesktopRuntime, preloaded_prefs: Option<UserPref
                         cx,
                     );
                 }
+
                 // 将系统托盘图标 CPU 超采样光栅化与菜单注册延后至首窗口构建之后，不阻塞冷启动首帧呈现。
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 if std::env::var("ZQL_TRAY").as_deref() != Ok("0") {
                     let app_state_tray = app_state.clone();
                     let url_for_tray = url_for_win.clone();
-                    let root_for_tray = root_weak.clone();
+                    let hooks_for_tray = hooks.clone();
                     window.defer(cx, move |window, cx| {
                         let tray_locale = app_state_tray.read(cx).locale();
                         let tray_handle =
                             crate::tray::install(window, cx, &url_for_tray, tray_locale);
-                        let tray_available = tray_handle.is_some();
-                        let _ = root_for_tray.update(cx, |r, _| {
-                            r.set_tray_available(tray_available);
-                            r.set_tray_handle(tray_handle);
-                        });
+                        hooks_for_tray.set_tray(tray_handle);
                     });
                 }
 
@@ -441,7 +1113,7 @@ pub fn run_desktop_app(runtime: DesktopRuntime, preloaded_prefs: Option<UserPref
                     should_close
                 });
 
-                root
+                host
             })
             .detach_and_log_err(cx);
 
@@ -508,5 +1180,51 @@ mod tests {
             Some(500),
             true
         ));
+    }
+
+    #[test]
+    fn desktop_host_source_guards_enforce_nonblocking_os_open_and_startup_update_pref() {
+        let app = include_str!("app.rs");
+        let app_prod = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        let menus = include_str!("menus.rs");
+        let menus_prod = &menus[..menus.find("#[cfg(test)]").unwrap_or(menus.len())];
+
+        // P2-2: menus.rs uses non-blocking spawn (never .status()), desktop host uses async helper
+        assert!(menus_prod.contains(".spawn()"));
+        assert!(!menus_prod.contains(".status()"));
+        assert!(app_prod.contains("open_dir_in_os_async"));
+
+        // P2-9: startup update check respects auto_check_updates
+        assert!(app_prod.contains("auto_check_updates"));
+
+        // Shared workbench wiring, native dialog/clipboard hooks, and MCP session invalidation
+        assert!(app_prod.contains("register_global_workbench_actions"));
+        assert!(app_prod.contains("WorkbenchRootView::new"));
+        assert!(app_prod.contains("install_desktop_platform_hooks"));
+        assert!(app_prod.contains(".with_hooks(platform_hooks)"));
+        assert!(app_prod.contains(".with_on_mcp_disabled("));
+    }
+
+    #[gpui_kit::test]
+    async fn desktop_platform_hooks_wire_all_dialogs_and_clipboard_without_501(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use zql_client::PlatformBridge as _;
+
+        let slot: Arc<Mutex<Option<WeakEntity<AppState>>>> = Arc::new(Mutex::new(None));
+        let hooks = cx.update(|cx| install_desktop_platform_hooks(slot, cx));
+        assert!(hooks.pick_file.is_some());
+        assert!(hooks.pick_directory.is_some());
+        assert!(hooks.choose_save_path.is_some());
+        assert!(hooks.read_clipboard.is_some());
+        assert!(hooks.write_clipboard.is_some());
+
+        let bridge = DesktopPlatformBridge::new().with_hooks(hooks);
+        bridge.write_clipboard_text("zql-desktop-clipboard-ok".into());
+        let read_back = bridge
+            .read_clipboard_text()
+            .await
+            .expect("clipboard hook must not return 501");
+        assert_eq!(read_back.as_deref(), Some("zql-desktop-clipboard-ok"));
     }
 }

@@ -27,6 +27,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: wasm32-unknown-unknown
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -46,6 +47,19 @@ jobs:
       - name: Workspace clippy (-D warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: WASM clippy & dependency red line (zql-web-app)
+        run: |
+          cargo clippy --locked -p zql-web-app --target wasm32-unknown-unknown -- -D warnings
+          if cargo tree --locked -p zql-web-app --target wasm32-unknown-unknown -e normal | grep -E 'openssl|aws-lc|\bcmake\b|tokio|rusqlite|zql-store|zql-engine|zql-ops|zql-server'; then
+            echo "错误：WASM 依赖树中出现禁止的原生或后端依赖！" >&2
+            exit 1
+          fi
+
+      - name: Client HTTP contract clippy & tests (http-native)
+        run: |
+          cargo clippy --locked -p zql-client --features http-native --all-targets -- -D warnings
+          cargo test --locked -p zql-client --features http-native
+
       - name: Workspace tests (incl. i18n guard)
         run: cargo test --workspace --locked --no-fail-fast
 
@@ -59,6 +73,7 @@ jobs:
         run: |
           bash -n scripts/package_macos.sh
           bash -n scripts/package_linux.sh
+          bash -n scripts/build_web_ui.sh
 
   rust-linux:
     name: Rust (Linux x64)
@@ -91,6 +106,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: wasm32-unknown-unknown
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -114,6 +130,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: wasm32-unknown-unknown
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2

@@ -38,13 +38,40 @@ pub use result_grid::{
     StageEditOutcome, ViewCellCallback, cell_matches_filter_rule, parse_edited_cell_value,
 };
 pub use workspace::{ResultsPaneMode, SqlWorkspaceView};
+pub use zql_client;
 pub use zql_core;
 pub use zql_dialects;
-pub use zql_engine;
-pub use zql_store;
 pub use zql_ui_shell;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) mod test_support {
+    use std::sync::Arc;
+    use zql_client::WorkbenchClient;
+    use zql_client_local::LocalWorkbenchClient;
+    use zql_ops::AppServices;
+    use zql_store::Store;
+
+    pub(crate) fn client_from_store_with_handle(
+        store: Arc<Store>,
+        handle: tokio::runtime::Handle,
+    ) -> (Arc<AppServices>, Arc<dyn WorkbenchClient>) {
+        let services = AppServices::from_store(store);
+        let client: Arc<dyn WorkbenchClient> =
+            Arc::new(LocalWorkbenchClient::with_handle(services.clone(), handle));
+        (services, client)
+    }
+
+    pub(crate) fn client_from_store(
+        store: Arc<Store>,
+    ) -> (Arc<AppServices>, Arc<dyn WorkbenchClient>) {
+        let services = AppServices::from_store(store);
+        let client: Arc<dyn WorkbenchClient> =
+            Arc::new(LocalWorkbenchClient::new(services.clone()));
+        (services, client)
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
     use zql_core::{CellRows, CellValue, ResultColumn, SqlResult, join_inference::JoinColumn};
@@ -509,18 +536,13 @@ mod tests {
         use gpui_kit::{AppContext as _, base::Root, px, size, test::TestWindowExt as _};
         use std::collections::HashMap;
         use std::sync::Arc;
-        use zql_dialects::DialectRegistry;
-        use zql_engine::EngineHub;
-        use zql_store::Store;
-        use zql_ui_shell::{AppState, DocumentTabId};
+        use zql_client::WorkbenchClient;
+        use zql_ui_shell::{AppState, DocumentTabId, NoopWorkbenchClient};
 
         cx.update(gpui_kit::init);
         cx.update(zql_ui_shell::register_keybindings);
 
-        let engine = Arc::new(EngineHub::new(
-            Arc::new(Store::open_in_memory("sql-ui-unify-test").unwrap()),
-            Arc::new(DialectRegistry::default()),
-        ));
+        let client: Arc<dyn WorkbenchClient> = Arc::new(NoopWorkbenchClient);
 
         let sample_result = SqlResult {
             columns: vec![
@@ -568,7 +590,7 @@ mod tests {
         let mut ws_slot = None;
         let mut state_slot = None;
         let window = cx.open_window(size(px(1100.), px(720.)), |window, cx| {
-            let state = cx.new(|_| AppState::new(None));
+            let state = cx.new(|_| AppState::new_noop());
             let tab_id = state.update(cx, |s, cx| {
                 s.open_new_sql_tab(
                     1,
@@ -584,7 +606,7 @@ mod tests {
                     1,
                     Some("main".into()),
                     Some("SELECT * FROM users".into()),
-                    engine.clone(),
+                    client.clone(),
                     state.clone(),
                     window,
                     cx,
@@ -652,7 +674,7 @@ mod tests {
             window.render_frame(cx);
 
             // Also verify SqlExportModal directly with selected rows + format/scope Selects + BOM Switch
-            let exp = cx.new(|cx| SqlExportModal::new(engine.clone(), state.clone(), window, cx));
+            let exp = cx.new(|cx| SqlExportModal::new(client.clone(), state.clone(), window, cx));
             exp.update(cx, |m, cx| {
                 m.open_for(
                     SqlExportContext {
@@ -692,14 +714,14 @@ mod tests {
 
         // 3. Also verify CommandConsoleView narrow toolbar (`workspace_toolbar` + `SegmentedControl::sm()` + `zql_tool_button`)
         let cmd_window = cx.open_window(size(px(1100.), px(640.)), |window, cx| {
-            let state = cx.new(|_| AppState::new(None));
+            let state = cx.new(|_| AppState::new_noop());
             let cmd = cx.new(|cx| {
                 CommandConsoleView::new(
                     DocumentTabId::CommandWindow("cmd-unify".into()),
                     1,
                     Some("main".into()),
                     Some("SELECT 1;".into()),
-                    engine.clone(),
+                    client.clone(),
                     state,
                     window,
                     cx,
@@ -714,5 +736,61 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
+    }
+
+    #[test]
+    fn production_source_guard_forbids_native_only_apis() {
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let forbidden = [
+            "zql_engine",
+            "zql_store",
+            "EngineHub",
+            "tokio::",
+            "std::fs",
+            "std::time::Instant",
+            "prompt_for_",
+            "CryptoService",
+        ];
+        fn visit(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    visit(&path, out);
+                } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        visit(&src_dir, &mut files);
+        for file in files {
+            if file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "interaction_tests.rs")
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            let mut in_test_section = false;
+            for (idx, line) in text.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("#[cfg(") && trimmed.contains("test") {
+                    in_test_section = true;
+                }
+                if in_test_section {
+                    continue;
+                }
+                let code = trimmed.split("//").next().unwrap_or("");
+                for needle in forbidden {
+                    assert!(
+                        !code.contains(needle),
+                        "forbidden native-only token `{needle}` found in production code at {}:{}",
+                        file.display(),
+                        idx + 1
+                    );
+                }
+            }
+        }
     }
 }

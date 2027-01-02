@@ -22,7 +22,7 @@
 
 | 任务范围 | 修改前必读 | 不能遗漏 |
 | --- | --- | --- |
-| 跨 crate 契约、枚举、错误码、依赖调整 | [架构与契约](docs/architecture.md)、根 `Cargo.toml` | 严守 12-crate 无环依赖；不破坏已有序列化字段名与错误码语义 |
+| 跨 crate 契约、枚举、错误码、依赖调整 | [架构与契约](docs/architecture.md)、根 `Cargo.toml` | 严守 16-crate 无环依赖；不破坏已有序列化字段名与错误码语义 |
 | SQL 解析、方言、执行与安全门禁 | [ADR-0003](docs/adr/0003-execution-guard-and-dialect-boundary.md)、`crates/zql-core/src/guard.rs`、`crates/zql-dialects/src/traits.rs` | 11 方言优先收敛至 `DatabaseDialect`；只读 / `prod` / 无 `WHERE` 门禁全入口生效 |
 | 存储、加密、审计链、RBAC | [架构与契约 §3](docs/architecture.md#3-本地存储加密与审计哈希链)、`crates/zql-store/src/crypto.rs`、`crates/zql-store/src/audit.rs` | 主密钥加载顺序、AES-256-GCM 密文兼容、SHA-256 审计链 11 字段精确编码 |
 | 驱动、连接池、SSH 隧道、备份与迁移 | [架构与契约 §4](docs/architecture.md#4-驱动矩阵引擎与运维服务)、`crates/zql-engine/src/drivers/mod.rs`、`crates/zql-ops/src/storage.rs` | 区分内置原生驱动、外置 Agent 与 `501` 诊断驱动；SMB/NFS 支持 `smb2`/`nfs3_client` 直连，留空共享名/导出路径时兼容 `MountBackedStorage` 挂载目录；长任务接入 `BackgroundCoordinator` |
@@ -32,8 +32,8 @@
 
 ## 3. 架构与依赖方向
 
-- **严格无环分层**：`zql-core`（零内部依赖）→ `zql-store` / `zql-dialects` → `zql-engine` → `zql-ops` → `zql-server`；`zql-cli` 仅依赖 `zql-core`，通过 HTTP 调用 `zql-server`。
-- **UI 子 crate 禁止横向互依**：`zql-ui-shell` 仅依赖 `zql-core` 与 `zql-store`，通过共享 `Entity<AppState>` 和 `WorkbenchEvent` 协调 `zql-ui-sql`、`zql-ui-table`、`zql-ui-mgmt`；最终仅由 `zql-app` 组合所有桌面视图与运行时。
+- **严格无环分层**：`zql-core`（零内部依赖）→ `zql-store` / `zql-dialects` → `zql-engine` → `zql-ops` → `zql-server`；`zql-cli` 仅依赖 `zql-core`，通过 HTTP 调用 `zql-server`；跨端客户端契约层 `zql-client` 仅依赖 `zql-core` 与 `zql-dialects`（桌面直调适配器位于 `zql-client-local`）。
+- **UI 子 crate 禁止横向互依且严守 WASM 零原生后端边界**：`zql-ui-shell` 仅依赖 `zql-core` 与 `zql-client`，通过共享 `Entity<AppState>` 和 `WorkbenchEvent` 协调 `zql-ui-sql`、`zql-ui-table`、`zql-ui-mgmt`；由跨端共享根壳 `zql-ui-workbench` 统一组合，并分别挂载到桌面薄宿主 `zql-app` 与 WebAssembly 薄宿主 `zql-web-app`。
 - **修复落在正确层**：协议、权限、方言或并发冲突问题必须在 `zql-core` / `zql-dialects` / `zql-engine` / `zql-ops` 解决，禁止在 UI 层打补丁掩盖底层状态不一致。
 
 ## 4. 协作与分派

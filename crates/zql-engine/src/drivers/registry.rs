@@ -532,48 +532,7 @@ pub fn recommended_jdbc_jar_hint(db_type: DbType) -> &'static str {
     }
 }
 
-pub fn matches_jdbc_jar(db_type: DbType, path: &Path) -> bool {
-    let patterns: &[&str] = match db_type {
-        DbType::Oracle => &["ojdbc", "oracle"],
-        DbType::OceanBaseOracle => &["oceanbase"],
-        DbType::Dameng => &["dmjdbc", "dm8", "dameng"],
-        DbType::H2 => &["h2-", "h2."],
-        DbType::SqlServer => &["mssql-jdbc", "sqljdbc", "jtds"],
-        DbType::PostgreSql => &["postgresql"],
-        DbType::MySql => &["mysql-connector"],
-        DbType::OceanBaseMySql => &["mysql-connector", "oceanbase"],
-        DbType::MariaDb => &["mariadb-java-client"],
-        DbType::Sqlite => &["sqlite-jdbc"],
-        DbType::ClickHouse => &["clickhouse-jdbc"],
-    };
-
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            let lower = name.to_ascii_lowercase();
-            lower.ends_with(".jar")
-                && !lower.ends_with("-sources.jar")
-                && !lower.ends_with("-javadoc.jar")
-                && patterns.iter().any(|pat| lower.contains(pat))
-        })
-}
-
-pub fn matches_companion_jdbc_jar(db_type: DbType, artifact_id: &str, path: &Path) -> bool {
-    let patterns: &[&str] = match (db_type, artifact_id) {
-        (DbType::Oracle, "orai18n") => &["orai18n"],
-        _ => return false,
-    };
-
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            let lower = name.to_ascii_lowercase();
-            lower.ends_with(".jar")
-                && !lower.ends_with("-sources.jar")
-                && !lower.ends_with("-javadoc.jar")
-                && patterns.iter().any(|pat| lower.contains(pat))
-        })
-}
+pub use zql_core::driver_artifacts::{matches_companion_jdbc_jar, matches_jdbc_jar};
 
 pub fn missing_companion_artifacts(
     db_type: DbType,

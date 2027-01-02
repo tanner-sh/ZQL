@@ -83,6 +83,16 @@ pub const TRAFFIC_LIGHT_SAFE_WIDTH: f32 = if cfg!(target_os = "macos") {
 } else {
     SPACE_MD
 };
+
+/// Resolve the left safe padding for the first panel row based on runtime platform capabilities.
+/// In Web mode (`native_window_controls == false`), macOS traffic-light padding is omitted.
+pub const fn traffic_light_safe_width(native_window_controls: bool) -> f32 {
+    if native_window_controls {
+        TRAFFIC_LIGHT_SAFE_WIDTH
+    } else {
+        SPACE_MD
+    }
+}
 /// macOS traffic-light origin (window coordinates), vertically centred in `SIDEBAR_HEAD_HEIGHT`.
 pub const TRAFFIC_LIGHT_X: f32 = SHELL_INSET + 12.0;
 pub const TRAFFIC_LIGHT_Y: f32 = SHELL_INSET + 14.0;

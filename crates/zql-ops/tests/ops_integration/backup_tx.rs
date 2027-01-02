@@ -63,6 +63,7 @@ fn sample_backup_req(conn_id: i64, retention_count: Option<i32>) -> BackupTaskRe
         cron: None,
         schedule_zone: None,
         retention_count,
+        retention_days: None,
         storage_profile_id: None,
         remote_path: None,
         enabled: true,

@@ -19,6 +19,7 @@ pub mod coordinator;
 pub mod data_search;
 pub mod data_transfer;
 pub mod diff;
+pub mod draft_credentials;
 pub mod i18n;
 pub mod migration;
 pub mod native_tools;
@@ -46,6 +47,11 @@ pub use diff::{
     DataDiffService, SchemaDiffCompareRequest, SchemaDiffOptions, SchemaDiffRequest,
     SchemaDiffResponse, SchemaDiffService, TableDiffItem, compare_object_details,
     compare_object_details_with_options, compare_snapshot_drift,
+};
+pub use draft_credentials::{
+    build_storage_draft_record, draft_db_target_changed, draft_ssh_target_changed,
+    resolve_connection_draft_test_credentials, resolve_storage_draft_test_secrets,
+    storage_target_changed,
 };
 pub use migration::package::{
     PackageChecksums, PackageManifest, PackagePartMeta, PackageSchema, PackageTableMeta,
@@ -85,7 +91,6 @@ pub use zql_store::{
 };
 
 use chrono::{Duration as ChronoDuration, Utc};
-use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -101,19 +106,7 @@ use zql_store::{
 const PERIODIC_TEMP_FILE_GRACE_SECS: u64 = 3600;
 const FAILED_BACKUP_STAGING_TTL_DAYS: i64 = 7;
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct StagingCleanupReport {
-    pub removed_part_files: usize,
-    pub removed_restore_uploads: usize,
-    pub removed_restore_cache: usize,
-    pub removed_failed_staging: usize,
-    pub total_removed: usize,
-    #[serde(default)]
-    pub pruned_sql_history_rows: usize,
-    #[serde(default)]
-    pub pruned_command_log_rows: usize,
-}
+pub use zql_core::dto::ops::StagingCleanupReport;
 
 /// Unified facade over all operational & background automation services.
 pub struct OpsHub {
@@ -595,6 +588,64 @@ impl AppServices {
         self.ops.active_tasks_for_connection(connection_id).await
     }
 
+    pub fn list_restore_jobs(&self, limit: usize) -> ZqlResult<Vec<zql_store::RestoreJobRecord>> {
+        self.store.list_restore_jobs(limit)
+    }
+
+    pub fn delete_backup_history(&self, history_id: i64) -> ZqlResult<()> {
+        self.store.delete_backup_history_by_id(history_id)
+    }
+
+    pub fn list_snapshot_targets(
+        &self,
+        connection_id: i64,
+    ) -> ZqlResult<Vec<zql_store::SchemaSnapshotTargetRecord>> {
+        self.store.list_snapshot_targets(connection_id)
+    }
+
+    pub fn delete_snapshot_target(&self, target_id: i64) -> ZqlResult<()> {
+        self.store.delete_snapshot_target_by_id(target_id)
+    }
+
+    pub fn delete_schema_snapshot(&self, snapshot_id: i64, actor: &str) -> ZqlResult<()> {
+        self.ops.snapshots.delete(snapshot_id, actor)
+    }
+
+    pub fn list_scheduled_queries(
+        &self,
+        connection_id: Option<i64>,
+    ) -> ZqlResult<Vec<zql_store::ScheduledQueryRecord>> {
+        self.store.list_scheduled_queries(connection_id)
+    }
+
+    pub fn delete_scheduled_query(&self, id: i64, actor: &str) -> ZqlResult<()> {
+        self.ops.scheduled_query.delete(id, actor)
+    }
+
+    pub fn list_scheduled_query_runs_for_connection(
+        &self,
+        connection_id: Option<i64>,
+        limit: usize,
+    ) -> ZqlResult<Vec<zql_store::ScheduledQueryRunRecord>> {
+        self.store
+            .list_scheduled_query_runs_for_connection(connection_id, limit)
+    }
+
+    pub fn get_scheduled_query_run_by_id(
+        &self,
+        id: i64,
+    ) -> ZqlResult<Option<zql_store::ScheduledQueryRunRecord>> {
+        self.store.get_scheduled_query_run_by_id(id)
+    }
+
+    pub fn connection_has_saved_password(&self, connection_id: i64) -> ZqlResult<bool> {
+        self.store.connection_has_saved_password(connection_id)
+    }
+
+    pub fn get_audit_log_by_id(&self, id: i64) -> ZqlResult<Option<zql_core::AuditLogEntry>> {
+        self.store.get_audit_log_by_id(id)
+    }
+
     pub fn recover_interrupted_jobs_db(&self) -> ZqlResult<InterruptedRecoveryReport> {
         self.ops.recover_interrupted_jobs_db()
     }
@@ -740,6 +791,7 @@ mod startup_recovery_tests {
                     cron: None,
                     schedule_zone: Some("UTC".into()),
                     retention_count: Some(5),
+                    retention_days: None,
                     storage_profile_id: None,
                     remote_path: None,
                     enabled: false,
@@ -1101,5 +1153,63 @@ mod tests {
             "INSERT INTO t VALUES (1)",
             DbType::Sqlite
         ));
+    }
+
+    #[test]
+    fn app_services_sunk_mgmt_facades_and_snapshot_delete_audit_chain() {
+        let dir = std::env::temp_dir().join(format!("zql-ops-sunk-{}", uuid::Uuid::new_v4()));
+        let home = AppHome::new(&dir);
+        let store = Arc::new(
+            Store::open_with_crypto(home, Arc::new(zql_store::CryptoService::new("ops-sunk-key")))
+                .unwrap(),
+        );
+        let services = AppServices::from_store(store.clone());
+
+        let conn = store
+            .create_connection(&zql_core::ConnectionRequest {
+                name: "sunk-db".into(),
+                db_type: zql_core::DbType::Sqlite,
+                jdbc_url: format!("jdbc:sqlite:{}", dir.join("sunk.db").display()),
+                username: String::new(),
+                password: Some("test-only-pw".into()),
+                environment: zql_core::Environment::Dev,
+                readonly: false,
+                driver_mode: zql_core::DriverMode::Auto,
+                group_name: None,
+                tags: None,
+                default_schema: None,
+                init_sql: None,
+                description: None,
+                ssh: None,
+            })
+            .unwrap();
+        assert!(services.connection_has_saved_password(conn.id).unwrap());
+
+        let snap = store
+            .capture_schema_snapshot(conn.id, "main", Some("v1"), 1, "hash1", "[]", "tester")
+            .unwrap()
+            .snapshot;
+        services.delete_schema_snapshot(snap.id, "tester").unwrap();
+        assert!(store.get_schema_snapshot(snap.id).is_err());
+
+        let audits = store
+            .query_audit_logs(&zql_store::AuditLogQuery {
+                action: Some("SCHEMA_SNAPSHOT_DELETE".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(audits.len(), 1);
+        let fetched = services
+            .get_audit_log_by_id(audits[0].id)
+            .unwrap()
+            .expect("audit entry must exist");
+        assert_eq!(fetched.action, "SCHEMA_SNAPSHOT_DELETE");
+        assert_eq!(fetched.connection_id, Some(conn.id));
+        assert_eq!(
+            store.verify_audit_chain().unwrap().status,
+            zql_store::AuditChainStatus::Valid
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

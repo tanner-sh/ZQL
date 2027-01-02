@@ -4,7 +4,7 @@ use crate::{
     state::{AppState, DocumentTabId, WorkbenchEvent, WorkspaceToolKind},
     theme::{
         CONTROL_SM, FONT_MD, FONT_SM, ICON_SM, SPACE_2XS, SPACE_MD, SPACE_SM, SPACE_XS,
-        TAB_PILL_HEIGHT, TAB_STRIP_HEIGHT, TRAFFIC_LIGHT_SAFE_WIDTH, ThemeMode, ThemeTokens,
+        TAB_PILL_HEIGHT, TAB_STRIP_HEIGHT, ThemeMode, ThemeTokens, traffic_light_safe_width,
     },
 };
 use gpui_kit::{
@@ -202,6 +202,7 @@ impl Render for DocumentTabStripView {
             explorer_collapsed,
             toggle_sidebar_sc,
             new_tab_sc,
+            native_window_controls,
         ) = {
             let state = self.app_state.read(cx);
             let conn_map = state
@@ -232,6 +233,7 @@ impl Render for DocumentTabStripView {
                 state.explorer_collapsed,
                 state.effective_shortcut_display("view.toggle_explorer"),
                 state.effective_shortcut_display("view.new_sql_tab"),
+                state.capabilities().native_window_controls,
             )
         };
 
@@ -581,15 +583,16 @@ impl Render for DocumentTabStripView {
             .pl(px(SPACE_SM))
             .gap(px(SPACE_2XS));
 
-        // Sidebar hidden: reserve the traffic-light safe area and surface the sidebar toggle here.
+        // Sidebar hidden: reserve the traffic-light safe area (desktop macOS only) and surface the sidebar toggle here.
         if explorer_collapsed {
             let show_sidebar_tip =
                 format_shortcut_tooltip(ShellMsg::TabShowSidebar.get(locale), &toggle_sidebar_sc);
+            let leading_pad = (traffic_light_safe_width(native_window_controls) - SPACE_SM).max(0.0);
             bar = bar.child(
                 window_drag_area("tab-strip-leading-drag", self.leading_drag_armed.clone())
                     .h_full()
                     .flex_shrink_0()
-                    .pl(px(TRAFFIC_LIGHT_SAFE_WIDTH - SPACE_SM))
+                    .pl(px(leading_pad))
                     .pr(px(SPACE_SM))
                     .flex()
                     .items_center()

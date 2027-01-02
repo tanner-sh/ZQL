@@ -3,14 +3,14 @@
 
 use gpui_kit::{AppContext as _, TestAppContext, base::Root, px, size, test::TestWindowExt as _};
 use std::{hint::black_box, sync::Arc, time::Instant};
+use zql_client::WorkbenchClient;
 use zql_core::{
     CellRows, CellValue, ResultColumn, SortDirection, SqlResult,
     unknown_objects::{KnownSchemaObjects, find_unknown_objects},
 };
-use zql_dialects::DialectRegistry;
-use zql_engine::EngineHub;
-use zql_store::Store;
-use zql_ui_shell::{AppState, CatalogObjectItem, SchemaCatalog, ThemeTokens};
+use zql_ui_shell::{
+    AppState, CatalogObjectItem, NoopWorkbenchClient, SchemaCatalog, ThemeTokens,
+};
 use zql_ui_sql::{SqlResultTableDelegate, SqlWorkspaceView, byte_offset_to_lsp_position};
 
 const WARMUP: usize = 5;
@@ -136,10 +136,7 @@ fn perf_sql_grid() {
 fn perf_sql_keystroke(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(zql_ui_shell::register_keybindings);
-    let engine = Arc::new(EngineHub::new(
-        Arc::new(Store::open_in_memory("sql-perf-test").unwrap()),
-        Arc::new(DialectRegistry::default()),
-    ));
+    let client: Arc<dyn WorkbenchClient> = Arc::new(NoopWorkbenchClient);
     assert_eq!(QUERY.len(), CONTROL.len());
     for (tabs, count, statement, rows) in [
         (1, 0, CONTROL, 0),
@@ -154,7 +151,7 @@ fn perf_sql_keystroke(cx: &mut TestAppContext) {
         let refs = if statement == QUERY { count } else { 0 };
         let sql = statement.repeat(count) + "SELECT 1";
         let state = cx.new(|_| {
-            let mut state = AppState::new(None);
+            let mut state = AppState::new_noop();
             state.catalogs.insert(
                 1,
                 std::sync::Arc::new(SchemaCatalog {
@@ -188,7 +185,7 @@ fn perf_sql_keystroke(cx: &mut TestAppContext) {
                         1,
                         schema,
                         Some(sql.clone()),
-                        engine.clone(),
+                        client.clone(),
                         state.clone(),
                         window,
                         cx,

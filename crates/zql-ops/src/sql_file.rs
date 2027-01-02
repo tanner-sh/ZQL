@@ -2,7 +2,6 @@ use crate::coordinator::{BackgroundTaskCoordinator, OperationKind};
 use crate::i18n::coordinator as i18n;
 use crate::i18n::coordinator::CoordMsg;
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
@@ -20,50 +19,9 @@ use zql_dialects::{
     SqlSplitter,
 };
 use zql_engine::{DbSession, EngineHub};
-use zql_store::{
-    NewAuditEvent, NewSqlCommandLog, SqlCommandJobRecord, SqlCommandLogRecord,
-    SqlFileExecutionRecord, Store,
-};
+use zql_store::{NewAuditEvent, NewSqlCommandLog, SqlFileExecutionRecord, Store};
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct SqlFileSubmitRequest {
-    pub schema_name: Option<String>,
-    pub connection_id: i64,
-    pub file_name: String,
-    pub file_path: String,
-    pub delimiter: Option<String>,
-    #[serde(default)]
-    pub transaction_mode: ScriptTransactionMode,
-    #[serde(default)]
-    pub end_of_file_action: ScriptEofAction,
-    pub production_confirmation: Option<String>,
-    #[serde(default)]
-    pub unscoped_mutation_confirmed: bool,
-    pub actor: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct CommandWindowRequest {
-    pub connection_id: i64,
-    pub script: String,
-    pub delimiter: Option<String>,
-    /// `STOP` (default) or `CONTINUE`.
-    pub on_error: String,
-    pub production_confirmation: Option<String>,
-    #[serde(default)]
-    pub unscoped_mutation_confirmed: bool,
-    pub actor: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct CommandWindowView {
-    pub execution: SqlFileExecutionRecord,
-    pub job: SqlCommandJobRecord,
-    pub logs: Vec<SqlCommandLogRecord>,
-}
+pub use zql_core::dto::ops::{CommandWindowRequest, CommandWindowView, SqlFileSubmitRequest};
 
 /// A single SQL statement emitted by `StreamingSqlFileReader` without loading the full file into RAM.
 #[derive(Debug, Clone)]
@@ -955,6 +913,26 @@ impl SqlFileExecutionService {
         unscoped_mutation_confirmed: bool,
         actor: Option<&str>,
     ) -> ZqlResult<SqlFileExecutionRecord> {
+        self.execute_existing_in_schema(
+            execution_id,
+            None,
+            production_confirmation,
+            unscoped_mutation_confirmed,
+            actor,
+        )
+        .await
+    }
+
+    /// Execute a previously staged `READY` `SqlFileExecutionRecord` after optionally activating
+    /// `schema_name` on the dedicated session before running statements.
+    pub async fn execute_existing_in_schema(
+        &self,
+        execution_id: i64,
+        schema_name: Option<&str>,
+        production_confirmation: Option<&str>,
+        unscoped_mutation_confirmed: bool,
+        actor: Option<&str>,
+    ) -> ZqlResult<SqlFileExecutionRecord> {
         let mut rec = self.store.get_sql_file_execution(execution_id)?;
         let profile = self.store.get_connection(rec.connection_id)?;
         ExecutionGuard::check_execution(
@@ -992,11 +970,12 @@ impl SqlFileExecutionService {
         rec.phase = Some("EXECUTING".into());
         self.store.claim_sql_file_execution(&rec)?;
         let effective_actor = actor.unwrap_or(&rec.actor).to_string();
+        let normalized_schema = schema_name.map(str::trim).filter(|s| !s.is_empty());
         self.run_claimed_file(
             rec,
             profile,
             file_size,
-            None,
+            normalized_schema,
             tx_mode,
             eof_action,
             unscoped_mutation_confirmed,

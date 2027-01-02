@@ -47,12 +47,10 @@ impl std::fmt::Debug for ConnectionSecrets {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct RemotePoolSettings {
-    pub maximum_pool_size: i32,
-    pub updated_at: String,
-}
+pub use zql_core::dto::store::{
+    ConfigArchiveConflictStrategy, ConfigArchiveExportOptions, ConfigArchiveImportOptions,
+    ConfigArchiveImportSummary, RemotePoolSettings,
+};
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -145,98 +143,6 @@ struct ConfigArchivePayload {
     mcp: Option<ExportedMcpPayload>,
 }
 
-/// 配置归档导入时的同名冲突策略。
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum ConfigArchiveConflictStrategy {
-    #[default]
-    Skip,
-    Rename,
-    Overwrite,
-}
-
-impl ConfigArchiveConflictStrategy {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Skip => "skip",
-            Self::Rename => "rename",
-            Self::Overwrite => "overwrite",
-        }
-    }
-}
-
-impl FromStr for ConfigArchiveConflictStrategy {
-    type Err = ZqlError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "skip" => Ok(Self::Skip),
-            "rename" => Ok(Self::Rename),
-            "overwrite" => Ok(Self::Overwrite),
-            other => Err(ZqlError::bad_request(
-                crate::i18n::format_unsupported_archive_conflict(other),
-            )),
-        }
-    }
-}
-
-/// 导出加密配置归档的可选项。
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct ConfigArchiveExportOptions {
-    pub connection_ids: Option<Vec<i64>>,
-    #[serde(default)]
-    pub include_mcp: bool,
-    pub actor: Option<String>,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-/// 导入加密配置归档的可选项。
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ConfigArchiveImportOptions {
-    #[serde(default)]
-    pub conflict_strategy: ConfigArchiveConflictStrategy,
-    #[serde(default = "default_true")]
-    pub include_mcp: bool,
-    pub actor: Option<String>,
-}
-
-impl Default for ConfigArchiveImportOptions {
-    fn default() -> Self {
-        Self {
-            conflict_strategy: ConfigArchiveConflictStrategy::Skip,
-            include_mcp: true,
-            actor: None,
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ConfigArchiveImportSummary {
-    pub imported: usize,
-    pub updated: usize,
-    pub skipped: usize,
-    #[serde(default)]
-    pub renamed: usize,
-    #[serde(default)]
-    pub mcp_settings_imported: bool,
-    #[serde(default)]
-    pub mcp_origins_imported: usize,
-    #[serde(default)]
-    pub mcp_agents_imported: usize,
-    #[serde(default)]
-    pub mcp_agents_updated: usize,
-    #[serde(default)]
-    pub mcp_agents_skipped: usize,
-    #[serde(default)]
-    pub mcp_agent_grants_remapped: usize,
-}
-
 impl Store {
     pub fn list_connections(&self) -> ZqlResult<Vec<ConnectionProfile>> {
         let conn = self.lock_read_conn()?;
@@ -297,6 +203,23 @@ impl Store {
         stmt.query_row(params![name.trim()], map_connection_row)
             .optional()
             .map_err(sqlite_err)
+    }
+
+    /// Check whether a saved connection currently has a non-empty encrypted database password stored,
+    /// without decrypting the secret into memory.
+    pub fn connection_has_saved_password(&self, connection_id: i64) -> ZqlResult<bool> {
+        let conn = self.lock_read_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT CASE WHEN encrypted_password IS NOT NULL AND encrypted_password <> '' THEN 1 ELSE 0 END
+                 FROM db_connection WHERE id = ?1",
+            )
+            .map_err(sqlite_err)?;
+        let flag = stmt
+            .query_row(params![connection_id], |r| r.get::<_, i64>(0))
+            .optional()
+            .map_err(sqlite_err)?;
+        Ok(flag.is_some_and(|v| v != 0))
     }
 
     pub fn get_connection_secrets(&self, id: i64) -> ZqlResult<ConnectionSecrets> {

@@ -48,25 +48,37 @@ pub use table_workspace::{
 };
 
 pub use gpui_kit;
+pub use zql_client;
 pub use zql_core;
-pub use zql_engine;
 pub use zql_ui_shell;
 
 #[cfg(test)]
 mod tests {
     /// 源码回归守卫：确保 `zql-ui-table` 坚守单轨 `window_overlay`、零链式双 `.border_color()` 覆盖、
-    /// 零重复本地条件构建扩展与已淘汰分段原语，并保持 `DataTable::bordered(false)`。
+    /// 零重复本地条件构建扩展与已淘汰分段原语、保持 `DataTable::bordered(false)`，
+    /// 并禁止生产代码残留 `zql_engine`、`tokio`、`std::fs`、原生文件弹窗与 `std::time::Instant`。
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn table_ui_source_guards_enforce_unified_shell_primitives() {
         let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut double_border = Vec::new();
         let mut forbidden = Vec::new();
+        let mut wasm_forbidden = Vec::new();
         let forbidden_needles = [
             ["open_", "dialog"].concat(),
             ["open_sheet_", "at"].concat(),
             ["segmented_sm_", "item"].concat(),
             ["segmented_sm_tinted_", "item"].concat(),
             ["When", "Ext"].concat(),
+        ];
+        let wasm_forbidden_needles = [
+            ["zql_", "engine"].concat(),
+            ["Engine", "Hub"].concat(),
+            ["tokio", "::"].concat(),
+            ["std::", "fs"].concat(),
+            ["prompt_for_", "paths"].concat(),
+            ["prompt_for_new_", "path"].concat(),
+            ["std::time::", "Instant"].concat(),
         ];
 
         for entry in std::fs::read_dir(&src_dir).expect("read src dir").flatten() {
@@ -76,12 +88,26 @@ mod tests {
             }
             let text = std::fs::read_to_string(&path).expect("read source");
             let lines: Vec<&str> = text.lines().collect();
+            let mut in_cfg_test = false;
             for (i, line) in lines.iter().enumerate() {
                 let trimmed_line = line.trim();
+                if trimmed_line.starts_with("#[cfg(test)]")
+                    || trimmed_line.starts_with("#[cfg(all(test,")
+                {
+                    in_cfg_test = true;
+                }
                 if !trimmed_line.starts_with("//") {
                     for needle in &forbidden_needles {
                         if line.contains(needle) {
                             forbidden.push(format!("{}:{} ({needle})", path.display(), i + 1));
+                        }
+                    }
+                    if !in_cfg_test {
+                        for needle in &wasm_forbidden_needles {
+                            if line.contains(needle) {
+                                wasm_forbidden
+                                    .push(format!("{}:{} ({needle})", path.display(), i + 1));
+                            }
                         }
                     }
                 }
@@ -119,6 +145,11 @@ mod tests {
             forbidden.is_empty(),
             "forbidden legacy UI patterns found:\n{}",
             forbidden.join("\n")
+        );
+        assert!(
+            wasm_forbidden.is_empty(),
+            "forbidden non-cross-platform backend/OS coupling found in production code:\n{}",
+            wasm_forbidden.join("\n")
         );
 
         let editable_src = include_str!("editable_table.rs");

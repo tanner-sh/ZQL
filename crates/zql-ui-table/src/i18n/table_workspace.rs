@@ -113,6 +113,7 @@ zql_core::define_messages! {
             "Re-queries and exports using active filters and sorts"
         ),
         BtnChoosePathAndExport => ("选择路径并导出…", "選擇路徑並匯出…", "Choose Path & Export…"),
+        BtnDownloadExport => ("导出并下载", "匯出並下載", "Export & Download"),
 
         // Import modal
         ImportPathPlaceholder => (
@@ -120,6 +121,12 @@ zql_core::define_messages! {
             "輸入本機 CSV / XLSX / JSON / SQL 檔案路徑（留空則使用下方文字）",
             "Local CSV / XLSX / JSON / SQL file path (leave blank to use pasted text)"
         ),
+        ImportWebFilePlaceholder => (
+            "点击右侧选择 CSV / XLSX / JSON / SQL 文件（留空则使用下方文本）",
+            "點擊右側選擇 CSV / XLSX / JSON / SQL 檔案（留空則使用下方文字）",
+            "Choose a CSV / XLSX / JSON / SQL file (or paste data below)"
+        ),
+        BtnClearFile => ("清除已选文件", "清除已選檔案", "Clear selected file"),
         ErrImportEmptySource => (
             "请指定待导入文件路径或在下方粘贴数据内容。",
             "請指定待匯入檔案路徑或在下方貼上資料內容。",
@@ -352,6 +359,29 @@ pub fn format_export_success(rows: usize, bytes: usize, path: &str, locale: Loca
             "Exported {rows} {} ({bytes} B) → {path}",
             en_plural(rows, "row", "rows")
         ),
+    }
+}
+
+pub fn format_export_download_success(bytes: usize, file_name: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => format!("导出成功（{bytes} 字节）→ {file_name}"),
+        Locale::ZhTw => format!("匯出成功（{bytes} 位元組）→ {file_name}"),
+        Locale::En => format!("Exported ({bytes} B) → {file_name}"),
+    }
+}
+
+pub fn format_export_download_truncated(
+    limit: Option<usize>,
+    file_name: &str,
+    locale: Locale,
+) -> String {
+    match (locale, limit) {
+        (Locale::ZhCn, Some(lim)) => format!("导出已截断（上限 {lim} 行）→ {file_name}"),
+        (Locale::ZhTw, Some(lim)) => format!("匯出已截斷（上限 {lim} 列）→ {file_name}"),
+        (Locale::En, Some(lim)) => format!("Export truncated (limit {lim}) → {file_name}"),
+        (Locale::ZhCn, None) => format!("导出已截断 → {file_name}"),
+        (Locale::ZhTw, None) => format!("匯出已截斷 → {file_name}"),
+        (Locale::En, None) => format!("Export truncated → {file_name}"),
     }
 }
 

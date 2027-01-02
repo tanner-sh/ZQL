@@ -5,12 +5,15 @@
 //! 所有写盘操作均严格遵循「合并更新 zql 节点 → 备份 .zql.bak → 临时文件原子替换」，
 //! 绝不覆盖用户既有的其他 MCP Server 或无关配置项。
 
+#[cfg(not(target_family = "wasm"))]
 use crate::i18n::mcp::{
-    McpMsg, format_detected_app, format_detected_config, format_detected_dir,
-    format_err_backup_config, format_err_create_config_dir, format_err_existing_json_invalid,
-    format_err_existing_json_invalid_aborted, format_err_json_key_not_object,
-    format_err_json_parse, format_err_read_existing_config, format_err_replace_config,
-    format_err_write_temp_config,
+    format_detected_app, format_detected_config, format_detected_dir, format_err_backup_config,
+    format_err_create_config_dir, format_err_json_parse, format_err_read_existing_config,
+    format_err_replace_config, format_err_write_temp_config,
+};
+use crate::i18n::mcp::{
+    McpMsg, format_err_existing_json_invalid, format_err_existing_json_invalid_aborted,
+    format_err_json_key_not_object,
 };
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -151,6 +154,7 @@ pub struct McpInstallReport {
     pub backup_path: Option<PathBuf>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn user_home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -158,6 +162,7 @@ fn user_home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn dsh_home_dir(home: &Path) -> PathBuf {
     std::env::var_os("DSH_HOME")
         .filter(|v| !v.is_empty())
@@ -167,6 +172,7 @@ fn dsh_home_dir(home: &Path) -> PathBuf {
 
 /// 解析 DeepSeek Harness (`dsh`) 目标 profile 的 `cordis.patch.yml` 路径。
 /// 优先选用本机已存在的 `desktop` / `web` / `acp` profile，默认回退至 `desktop`。
+#[cfg(not(target_family = "wasm"))]
 pub fn resolve_dsh_patch_path(home: &Path) -> PathBuf {
     let profiles_dir = dsh_home_dir(home).join("profiles");
     for candidate in ["desktop", "web", "acp"] {
@@ -187,6 +193,14 @@ pub fn resolve_dsh_patch_path(home: &Path) -> PathBuf {
         }
     }
     profiles_dir.join("desktop").join("cordis.patch.yml")
+}
+
+#[cfg(target_family = "wasm")]
+pub fn resolve_dsh_patch_path(home: &Path) -> PathBuf {
+    home.join(".dsh")
+        .join("profiles")
+        .join("desktop")
+        .join("cordis.patch.yml")
 }
 
 /// 返回指定客户端在本机默认读取的 MCP 配置文件路径。
@@ -261,6 +275,7 @@ pub fn default_config_path_for_client(kind: McpClientGuideKind, home: &Path) -> 
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn find_executable_in_path(bin_name: &str, home: &Path) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -283,6 +298,7 @@ fn find_executable_in_path(bin_name: &str, home: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn find_macos_app(app_names: &[&str], home: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -300,6 +316,7 @@ fn find_macos_app(app_names: &[&str], home: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn detect_installation(
     kind: McpClientGuideKind,
     home: &Path,
@@ -509,6 +526,7 @@ pub fn build_mcp_client_guide_json(
 }
 
 /// 按指定语种解析配置文件中已有的 `zql` MCP 端点状态。
+#[cfg(not(target_family = "wasm"))]
 pub fn inspect_client_config_status_for(
     kind: McpClientGuideKind,
     config_path: &Path,
@@ -534,6 +552,7 @@ pub fn inspect_client_config_status_for(
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn compare_url(found_url: Option<&str>, expected: &str) -> McpClientConfigStatus {
     match found_url.map(str::trim).filter(|s| !s.is_empty()) {
         Some(u) if u.trim_end_matches('/') == expected.trim_end_matches('/') => {
@@ -544,6 +563,7 @@ fn compare_url(found_url: Option<&str>, expected: &str) -> McpClientConfigStatus
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn inspect_json_status(
     raw: &str,
     root_key: &str,
@@ -586,6 +606,7 @@ fn is_toml_zql_header(trimmed: &str) -> bool {
         || inner.starts_with("mcp_servers.\"zql\".")
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn inspect_codex_toml_status(raw: &str, expected: &str) -> McpClientConfigStatus {
     let mut in_zql = false;
     let mut found_section = false;
@@ -613,6 +634,7 @@ fn inspect_codex_toml_status(raw: &str, expected: &str) -> McpClientConfigStatus
     compare_url(found_url.as_deref(), expected)
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn inspect_dsh_yaml_status(raw: &str, expected: &str) -> McpClientConfigStatus {
     let has_zql = raw.contains(DSH_BEGIN_MARKER)
         || raw
@@ -647,11 +669,22 @@ fn inspect_dsh_yaml_status(raw: &str, expected: &str) -> McpClientConfigStatus {
 }
 
 /// 按指定语种探测本机全部可自动配置的 MCP Agent 客户端。
+#[cfg(not(target_family = "wasm"))]
 pub fn detect_installed_clients_for(endpoint_url: &str, locale: Locale) -> Vec<DetectedMcpClient> {
     let home = user_home_dir();
     detect_installed_clients_in_home_for(&home, endpoint_url, locale)
 }
 
+/// Web / WASM 端无权扫描本机 IDE 配置文件，固定返回空列表。
+#[cfg(target_family = "wasm")]
+pub fn detect_installed_clients_for(
+    _endpoint_url: &str,
+    _locale: Locale,
+) -> Vec<DetectedMcpClient> {
+    Vec::new()
+}
+
+#[cfg(not(target_family = "wasm"))]
 pub fn detect_installed_clients_in_home_for(
     home: &Path,
     endpoint_url: &str,
@@ -815,6 +848,7 @@ pub fn remove_dsh_yaml_mcp_config(existing: &str) -> String {
     joined
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn write_private_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -837,6 +871,7 @@ fn write_private_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn ensure_private_file_mode(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -850,6 +885,7 @@ fn ensure_private_file_mode(path: &Path) -> std::io::Result<()> {
 
 /// 按指定语种执行带自动备份（`<file>.zql.bak`）的原子写盘（同目录临时文件 + rename）。
 /// 在 Unix 平台上对配置文件与 `.zql.bak` 显式强制设置 `0600` 权限，防止同机其他用户读取明文 `Bearer zql_mcp_*` 凭据 (`P1-10`)。
+#[cfg(not(target_family = "wasm"))]
 pub fn write_config_atomically_with_backup_for(
     path: &Path,
     content: &str,
@@ -897,6 +933,7 @@ pub fn write_config_atomically_with_backup_for(
 }
 
 /// 按指定语种一键安装/更新指定客户端的 ZQL MCP 配置。
+#[cfg(not(target_family = "wasm"))]
 pub fn install_mcp_client_config_for(
     kind: McpClientGuideKind,
     config_path: &Path,
@@ -940,7 +977,20 @@ pub fn install_mcp_client_config_for(
     })
 }
 
+/// Web / WASM 端不支持直接写本机 IDE 配置文件，请改用复制配置片段。
+#[cfg(target_family = "wasm")]
+pub fn install_mcp_client_config_for(
+    _kind: McpClientGuideKind,
+    _config_path: &Path,
+    _endpoint_url: &str,
+    _api_key: &str,
+    locale: Locale,
+) -> Result<McpInstallReport, String> {
+    Err(McpMsg::ErrGenericHttpNoAutoWrite.get(locale).to_string())
+}
+
 /// 按指定语种一键从指定客户端配置文件安全移除 ZQL MCP 配置。
+#[cfg(not(target_family = "wasm"))]
 pub fn uninstall_mcp_client_config_for(
     kind: McpClientGuideKind,
     config_path: &Path,
@@ -959,6 +1009,16 @@ pub fn uninstall_mcp_client_config_for(
         _ => remove_json_mcp_config_for(&existing, kind.json_root_key(), locale)?,
     };
     write_config_atomically_with_backup_for(config_path, &updated, locale)
+}
+
+/// Web / WASM 端不支持移除本机 IDE 配置文件。
+#[cfg(target_family = "wasm")]
+pub fn uninstall_mcp_client_config_for(
+    _kind: McpClientGuideKind,
+    _config_path: &Path,
+    _locale: Locale,
+) -> Result<Option<PathBuf>, String> {
+    Ok(None)
 }
 
 #[cfg(test)]

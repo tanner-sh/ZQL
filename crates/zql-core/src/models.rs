@@ -138,7 +138,7 @@ impl fmt::Debug for ConnectionRequest {
 
 /// Redact inline password components in connection URLs (e.g. `scheme://user:pass@host` or
 /// `password=secret` query/semicolon parameters) before emitting in debug output.
-fn redact_url_credentials(url: &str) -> String {
+pub(crate) fn redact_url_credentials(url: &str) -> String {
     let mut out = url.to_string();
     // 1. Redact `://user:pass@host` userinfo password
     if let Some(scheme_pos) = out.find("://") {

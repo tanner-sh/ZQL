@@ -7,12 +7,13 @@
 ## 待实现
 
 - [ ] **移除 `tiberius` 本地补丁并跟踪上游纯 `ring` 支持（`BUG-26`，本地补丁已规避）**。上游 `tiberius 0.13.0` 原会经 `tokio-rustls` 默认特性间接拉入 `aws-lc-rs` / `aws-lc-sys` / `cmake`（历史基线见 [2026-12-20 全栈验收报告](docs/reviews/full-qa-report-2026-12-20.md) `BUG-26`）；当前已通过根 `Cargo.toml` `[patch.crates-io]` 与 `patches/tiberius` 本地补丁规避，锁定工作区依赖树已收敛为单一纯 Rust `rustls + ring` 且不含 `aws-lc-rs`/`cmake`/`openssl-sys`。保留本项跟踪，待上游 `tiberius` 原生提供纯 `ring` 特性后移除本地补丁并持续通过 `cargo tree` 复核。
+- [ ] **移除 `gpui_platform_web` 本地 IME 补丁并跟踪上游修复**。当前为保障 GPUI-on-WASM 中文输入法光标位置追踪与组合态稳定，通过根 `Cargo.toml` `[patch.crates-io]` 指向本地补丁 `patches/gpui_platform_web`；待上游 `gpui_platform_web` 原生合入对应 IME 光标定位与输入修复后移除本地补丁，并在真浏览器重测中文 IME 验收。
 - [ ] **Tier 2/3 专有数据库真库联调与原生升级评估**。分层驱动路由、进程外 JSON-RPC 2.0 `AgentSession`、独立通用 JDBC Agent（`agents/jdbc-agent/`）、原生外置 Agent（`agents/native-agent/`，含 `oci`/`dpi` 条件编译）与嵌入式 H2 端到端测试，以及三语诊断与 `params.locale`/`ZQL_LANG` 透传均已落地；后续需在真实 Oracle（含 Instant Client `libclntsh`）、OceanBase-Oracle、达梦 DM8（含 DPI `libdmdpi`）动态库与真库实例上完成运行态实测，并评估 Oracle 官方纯 Rust `oracledb` 或独立原生二进制 Agent（`zql-agent-oracle`）平滑升入 Tier 1/2。[ADR-0004](docs/adr/0004-tiered-driver-and-agent-architecture.md)
 - [ ] **Agent 组件源生产化**。已支持桌面按库下载安装、取消和重试、按驱动类导入 JAR、Maven Central 固定版本与内置 SHA-256 校验、原子安装和 Adoptium Java 17 JRE 自动准备。待接入 ZQL 签名清单、正式组件镜像、许可证确认和 Oracle/达梦厂商授权源，并完成跨平台真实下载回归。
 
 ## 待验证
 
-- [ ] **多语言（`zh-CN` / `zh-TW` / `en`）跨平台桌面与专有驱动真机实测**。全仓 12-crate 三语基础设施（`zql-core::i18n`、三语偏好与 `sys-locale` 探测、审计链语言无关化、`zql-ops` 零 `unsafe` `ScopedLocaleFuture`、`zql-server` 请求级 Locale 中间件与嵌入式 Web 控制台、MCP 契约、`zql-cli` / `zql-web` `--lang`、全部桌面工作区与系统设置语言下拉、原生菜单/托盘热刷新、`FontFallbacks`）、外置 `native-agent` / `jdbc-agent` 与 macOS 打包本地化均已落地并具备单元/并发隔离/全仓裸中文守卫测试；尚待补齐以下未覆盖实机边界：
+- [ ] **多语言（`zh-CN` / `zh-TW` / `en`）跨平台桌面与专有驱动真机实测**。全仓 16-crate 三语基础设施（`zql-core::i18n`、三语偏好与 `sys-locale` 探测、审计链语言无关化、`zql-ops` 零 `unsafe` `ScopedLocaleFuture`、`zql-server` 请求级 Locale 中间件与嵌入式 Web 控制台、MCP 契约、`zql-cli` / `zql-web` `--lang`、全部桌面与 Web 共享工作区与系统设置语言下拉、原生菜单/托盘热刷新、`FontFallbacks`）、外置 `native-agent` / `jdbc-agent` 与 macOS 打包本地化均已落地并具备单元/并发隔离/全仓裸中文守卫测试；尚待补齐以下未覆盖实机边界：
   1. **Windows / Linux 真机桌面**：实测 `sys-locale` 探测、系统托盘热刷新、Windows `FontFallbacks`（微软正黑体/微软雅黑）与 Linux Fontconfig 简/繁中字形一致性，以及 3 语种 × 宽/窄窗 × 浅/深双主题视觉回归；
   2. **真实专有驱动库运行态**：在目标环境加载真实 Oracle Instant Client（`libclntsh`）与达梦 DPI（`libdmdpi`）动态库，实测 `agents/native-agent`（`--features oci` / `dpi`）的三语诊断与会话复用；
   3. **嵌入式 Web 控制台真实浏览器兼容性**：在主流桌面浏览器（Safari / Chrome / Firefox）核对 11 方言选择器、三语切换、`localStorage` 持久化与长文案排版。[验证矩阵](docs/agents/verification.md#多语言专项验证矩阵)
@@ -21,6 +22,7 @@
 
 - [ ] **SMB / NFS 跨平台联调**。本机隔离服务已通过直连读写回归，继续验证 Windows、Linux、实体 NAS、域控及独立 rpcbind/mountd。
 
+- [ ] **GPUI-on-WASM Web 工作台跨浏览器与多库真机实测**。`zql-client` / `zql-ui-workbench` / `zql-web-app`、`scripts/build_web_ui.sh` 与 `zql-web` 静态托管（CSP、`.br`/`.gz` 预压缩协商、四级静态目录自动发现）均已落地；尚待在 Safari、Firefox 及不同高分屏缩放比下完成 WebGPU/WebGL2 回退、中文 IME 候选框追踪、浏览器剪贴板/文件上传下载、SSE 断线重连及真实远端多数据库联调验证。[验证矩阵](docs/agents/verification.md#gpui-on-wasm-web-工作台构建与真浏览器验收)
 - [ ] **Winc 极简 UI 跨平台与异构真库深度实机复核**。macOS arm64 真实 GPUI 窗口已在隔离模拟 SQLite 环境下完成全套视觉刻度升级（`REM_BASE = 16px`、`FONT_MD = 14px`、`xsmall` 淘汰守卫）与全页面宽/窄屏、浅/深双主题实机复核（壳层侧栏/Dock/状态栏、SQL 工作区与各抽屉弹窗、表数据/设计器/生命周期/可编程对象及全部桌面工具/管理分区，含「运行诊断 → 连接池实时监控」三语宽窄屏/双主题实机复核）；待补齐异构外部真库专有子面板（如 MySQL 表属性实库写回、Oracle 表空间/分区、实时会话阻塞树、真实远程 PG/MySQL/SSH 隧道连接池监控）与 Windows/Linux 平台窗口控制按钮适配实测。[GPUI 验收规范](docs/agents/gpui.md#3-视觉与交互验收清单)
 - [ ] **多数据库真库端到端联调**。在隔离测试实例上分别实测 PostgreSQL、MySQL/MariaDB、SQL Server、ClickHouse 及 SSH 隧道下的元数据浏览、表编辑冲突、备份/恢复与 `.zqlpkg` 异构迁移（当前自动化测试以 SQLite 与本地模拟为主，尚不能替代真库验收）。[验证矩阵](docs/agents/verification.md#2-按改动选择验证范围)
 - [ ] **外部 MCP 客户端真机联调**。使用主流 MCP 客户端（如 Claude Code / Codex / Cursor）对接 `http://127.0.0.1:15173/mcp`，核对初始化握手、20 个工具 Schema、Origin 白名单、`ExecutionGuard` 拒绝提示与会话过期续接。

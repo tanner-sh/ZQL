@@ -8,9 +8,7 @@ use crate::{
             format_prod_drop_action, format_prod_rename_action, format_rename_title,
         },
     },
-    runtime::{
-        ensure_production_confirmation, request_confirmation, run_on_tokio_result, update_weak,
-    },
+    runtime::{ensure_production_confirmation, request_confirmation, update_weak},
     style::constraint_toggle_pill,
     table_designer::{TableDesignDraft, supports_column_comments},
 };
@@ -32,8 +30,8 @@ use gpui_kit::{
 use std::rc::Rc;
 use std::sync::Arc;
 use uuid::Uuid;
-use zql_core::{DbType, StatusKind, WorkspaceStatus, i18n::Locale};
-use zql_engine::{EngineHub, TableLifecycleAction};
+use zql_client::WorkbenchClient;
+use zql_core::{DbType, StatusKind, TableLifecycleAction, WorkspaceStatus, i18n::Locale};
 use zql_ui_shell::{
     AppState, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, DiffLineKind, DrawerShell, DropdownOption,
     DropdownSelect, DropdownTone, FONT_MD, FONT_SM, ICON_MD, ROW_LIST, SPACE_LG, SPACE_MD,
@@ -75,7 +73,7 @@ struct CreateIdxInputs {
 /// Drawer/modal for Create Table (visual column & index builder), Rename Table, and Drop Table —
 /// all with exact DDL preview and production / destructive typed confirmation.
 pub struct TableLifecyclePanel {
-    engine: Arc<EngineHub>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     instance_id: String,
     focus_handle: FocusHandle,
@@ -97,6 +95,8 @@ pub struct TableLifecyclePanel {
 
     // Shared preview & status
     preview_revision: u64,
+    version_revision: u64,
+    loaded_structure_version: Option<String>,
     preview_editor: Option<Entity<EditorState>>,
     preview_statements: Vec<String>,
     busy: bool,
@@ -119,7 +119,7 @@ impl EventEmitter<TableLifecycleEvent> for TableLifecyclePanel {}
 impl TableLifecyclePanel {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        engine: Arc<EngineHub>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         connection_id: i64,
         schema_name: Option<String>,
@@ -168,7 +168,7 @@ impl TableLifecyclePanel {
         );
 
         let mut panel = Self {
-            engine,
+            client,
             app_state,
             instance_id: Uuid::new_v4().simple().to_string(),
             focus_handle: cx.focus_handle(),
@@ -184,6 +184,8 @@ impl TableLifecyclePanel {
             idx_inputs: Vec::new(),
             rename_input,
             preview_revision: 0,
+            version_revision: 0,
+            loaded_structure_version: None,
             preview_editor: None,
             preview_statements: Vec::new(),
             busy: false,
@@ -192,7 +194,47 @@ impl TableLifecyclePanel {
         };
         panel.sync_local_modal_guard(cx);
         panel.rebuild_create_inputs(window, cx);
+        if matches!(mode, TableLifecycleMode::Rename | TableLifecycleMode::Drop) {
+            panel.load_target_structure_version(window, cx);
+        }
         panel
+    }
+
+    /// Seed the target table's optimistic-concurrency `structure_version` captured when the table
+    /// detail was originally loaded so `RENAME`/`DROP` preserve server-side 409 stale checks.
+    pub fn set_expected_structure_version(&mut self, version: Option<String>) {
+        self.version_revision = self.version_revision.wrapping_add(1);
+        self.loaded_structure_version = version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+    }
+
+    fn load_target_structure_version(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.table_name.trim().is_empty()
+            || !matches!(self.mode, TableLifecycleMode::Rename | TableLifecycleMode::Drop)
+        {
+            self.loaded_structure_version = None;
+            return;
+        }
+        self.version_revision = self.version_revision.wrapping_add(1);
+        let rev = self.version_revision;
+        let client = self.client.clone();
+        let conn_id = self.connection_id;
+        let schema = self.schema_name.clone();
+        let table = self.table_name.clone();
+        let weak = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            if let Ok(detail) = client.metadata().object_detail(conn_id, schema, table).await {
+                update_weak(&weak, cx, |this, _, _| {
+                    if this.version_revision == rev && !detail.structure_version.is_empty() {
+                        this.loaded_structure_version = Some(detail.structure_version);
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn sync_local_modal_guard(&self, cx: &mut Context<Self>) {
@@ -261,6 +303,7 @@ impl TableLifecyclePanel {
         self.preview_revision = self.preview_revision.wrapping_add(1);
         self.mode = mode;
         self.table_name = table_name.clone();
+        self.loaded_structure_version = None;
         self.open = true;
         self.preview_editor = None;
         self.preview_statements.clear();
@@ -269,6 +312,9 @@ impl TableLifecyclePanel {
             self.rename_input.update(cx, |inp, cx| {
                 inp.set_value(format!("{table_name}_new"), window, cx);
             });
+            self.load_target_structure_version(window, cx);
+        } else if mode == TableLifecycleMode::Drop {
+            self.load_target_structure_version(window, cx);
         } else if mode == TableLifecycleMode::Create {
             let db_type = self
                 .app_state
@@ -447,15 +493,16 @@ impl TableLifecyclePanel {
         self.error_message = None;
         cx.notify();
 
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let conn_id = self.connection_id;
+        let expected_version = self.loaded_structure_version.clone();
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
-            let res = run_on_tokio_result(async move {
-                engine.design.preview_lifecycle(conn_id, &action).await
-            })
-            .await;
+            let res = client
+                .metadata()
+                .preview_table_lifecycle_checked(conn_id, action, expected_version)
+                .await;
             update_weak(&weak, cx, |this, window, cx| {
                 if !is_lifecycle_preview_current(this.preview_revision, rev, this.mode, req_mode) {
                     return;
@@ -518,11 +565,12 @@ impl TableLifecyclePanel {
             .read(cx)
             .connection_by_id(self.connection_id)
             .cloned();
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
         let app_state_guard = self.app_state.clone();
         let conn_id = self.connection_id;
         let schema = self.schema_name.clone();
+        let expected_version = self.loaded_structure_version.clone();
         let weak = cx.entity().downgrade();
 
         cx.spawn_in(window, async move |_, cx| {
@@ -577,13 +625,10 @@ impl TableLifecyclePanel {
                 }
             };
 
-            let res = run_on_tokio_result(async move {
-                engine
-                    .design
-                    .execute_lifecycle(conn_id, &action, prod_confirm.as_deref(), "desktop")
-                    .await
-            })
-            .await;
+            let res = client
+                .metadata()
+                .execute_table_lifecycle_checked(conn_id, action, prod_confirm, expected_version)
+                .await;
 
             app_state_guard.update(cx, |s, _| {
                 s.set_global_running_guard(guard_key, false);

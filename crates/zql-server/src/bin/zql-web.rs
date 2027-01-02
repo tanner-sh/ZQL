@@ -257,6 +257,10 @@ async fn run_serve(
     let scheduler_handle = spawn_web_scheduler(services.clone(), scheduler_cancel.clone());
 
     // 4. 启动独立 Web HTTP + MCP 服务（ServerMode::Web + AuthMode::Local）
+    let static_dir_label = static_dir
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "embedded".to_string());
     let options = ZqlServerOptions {
         config: ZqlServerConfig {
             mode: ServerMode::Web,
@@ -274,6 +278,7 @@ async fn run_serve(
         addr = %server_handle.addr(),
         url = %server_handle.base_url(),
         home = %home.root().display(),
+        static_dir = %static_dir_label,
         locale = %default_locale.code(),
         "ZQL standalone Web server started"
     );
@@ -357,9 +362,7 @@ async fn main() {
                 args.host.or(cli.host).unwrap_or_else(env_host),
                 args.port.or(cli.port).unwrap_or_else(env_port),
                 args.home.or(cli.home),
-                args.static_dir
-                    .or(cli.static_dir)
-                    .or_else(zql_server::web_static::static_dir_from_env),
+                zql_server::web_static::resolve_static_dir(args.static_dir.or(cli.static_dir)),
                 args.write_cli_endpoint || cli.write_cli_endpoint,
                 locale,
             )
@@ -370,8 +373,7 @@ async fn main() {
                 cli.host.unwrap_or_else(env_host),
                 cli.port.unwrap_or_else(env_port),
                 cli.home,
-                cli.static_dir
-                    .or_else(zql_server::web_static::static_dir_from_env),
+                zql_server::web_static::resolve_static_dir(cli.static_dir),
                 cli.write_cli_endpoint,
                 locale,
             )

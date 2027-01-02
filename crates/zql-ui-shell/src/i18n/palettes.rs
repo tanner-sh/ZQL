@@ -11,6 +11,7 @@ zql_core::define_messages! {
         SecNavigationView => ("导航与视图", "導覽與檢視", "Navigation & View"),
         SecManagement => ("管理中心", "管理中心", "Tools & Management"),
         SecSwitchConnection => ("切换连接", "切換連線", "Switch Connection"),
+        SecAccount => ("账号与会话", "帳號與工作階段", "Account & Session"),
 
         // Disabled reasons & hints
         NeedConnection => ("请先选择数据库连接", "請先選擇資料庫連線", "Select a connection first"),
@@ -82,6 +83,7 @@ zql_core::define_messages! {
         CmdMgmtDataSearch => ("全库数据检索", "全庫資料搜尋", "Full-database Data Search"),
         CmdMgmtMcp => ("MCP Server 与 Agent 权限", "MCP Server 與 Agent 權限", "MCP Server & Agent Permissions"),
         CmdMgmtAudit => ("审计日志与哈希链校验", "稽核日誌與雜湊鏈驗證", "Audit Log & Hash Chain Verification"),
+        CmdAuthLogout => ("退出登录", "登出目前帳號", "Sign Out"),
 
         // Palette chrome & placeholders
         CommandPlaceholder => (
@@ -162,6 +164,7 @@ pub fn palette_command_keywords(id: &str) -> &'static str {
         "mgmt.data_search" => "data search full database 全库检索 全庫搜尋",
         "mgmt.mcp" => "mcp ai agent token 外部集成 外部整合",
         "mgmt.audit" => "audit log chain verify 审计日志 稽核日誌",
+        "auth.logout" => "logout sign out exit account 退出登录 登出 注销 帳號",
         _ => "",
     }
 }

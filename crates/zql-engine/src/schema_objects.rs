@@ -5,7 +5,6 @@ use crate::i18n::ops::{
 use crate::metadata::MetadataCacheService;
 use crate::pool::PoolRegistry;
 use crate::sql::classify_sql_batch;
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use zql_core::{
@@ -16,55 +15,10 @@ use zql_core::{
 use zql_dialects::{DetailedStatementKind, DialectRegistry, SqlSplitter};
 use zql_store::{NewAuditEvent, Store};
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SchemaObjectSummary {
-    pub kind: SchemaObjectKind,
-    pub schema_name: Option<String>,
-    pub name: String,
-    pub status: String,
-    pub object_key: String,
-    /// Optional object subtype / parent table name (for triggers, column 4 of `list_sql`).
-    /// Always serialized explicitly (including `null`) for MCP and REST contract uniformity.
-    #[serde(default)]
-    pub subtype: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SchemaObjectDetail {
-    pub kind: SchemaObjectKind,
-    pub schema_name: Option<String>,
-    pub name: String,
-    pub source: String,
-    pub compilation_errors: Vec<CompilationError>,
-    pub dependencies: Vec<String>,
-    #[serde(default)]
-    pub parameters: Vec<RoutineParameterMeta>,
-    #[serde(default)]
-    pub operations: Vec<SchemaObjectOperation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_table: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct SchemaObjectLifecycleRequest {
-    pub kind: SchemaObjectKind,
-    pub operation: SchemaObjectOperation,
-    pub schema_name: Option<String>,
-    pub name: String,
-    pub ddl: Option<String>,
-    pub production_confirmation: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct SchemaObjectLifecycleResponse {
-    pub statements: Vec<String>,
-    pub executed: bool,
-    pub compilation_errors: Vec<CompilationError>,
-}
+pub use zql_core::dto::engine::{
+    SchemaObjectDetail, SchemaObjectLifecycleRequest, SchemaObjectLifecycleResponse,
+    SchemaObjectSummary,
+};
 
 pub struct SchemaObjectService {
     store: Arc<Store>,

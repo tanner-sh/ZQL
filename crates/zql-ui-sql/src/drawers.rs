@@ -1,8 +1,8 @@
 use crate::i18n::{DrawerMsg, drawers as i18n_drawers};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Subscription,
-    UniformListScrollHandle, Window,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, UniformListScrollHandle,
+    Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _,
@@ -16,24 +16,22 @@ use gpui_kit::{
     div, px, uniform_list,
 };
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
+use zql_client::{FilePickOptions, FileSource, PickedFile, WorkbenchClient};
 use zql_core::i18n::Locale;
 use zql_core::{
-    DbType, ErrorCode, ExecutionGuard, ScriptEofAction, ScriptTransactionMode, StatementKind,
+    DbType, ErrorCode, ScriptEofAction, ScriptTransactionMode, SqlFileExecutionRecord,
+    SqlHistoryQuery, SqlHistoryRecord, SqlHistoryStats, SqlSnippetRecord, SqlSnippetRequest,
     ZqlResult,
 };
-use zql_dialects::{DetailedStatementKind, SqlClassifier, SqlParameters, SqlSplitter};
-use zql_engine::{EngineHub, SqlExecuteRequest, SqlExecutionRegistry, SqlScriptRequest};
-use zql_store::{
-    SqlFileExecutionRecord, SqlHistoryQuery, SqlHistoryRecord, SqlHistoryStats, SqlSnippetRecord,
-    SqlSnippetRequest, crypto::CryptoService,
-};
+use zql_dialects::SqlParameters;
 use zql_ui_shell::{
     AppState, CONTROL_MD, ConfirmationPrompt, DRAWER_BROWSE_WIDTH, DrawerShell, DropdownOption,
     DropdownSelect, FONT_MD, FONT_SM, FONT_XL, FONT_XS, ICON_XS, OverlayCloseCallback, PanelEmpty,
@@ -134,7 +132,7 @@ fn parse_db_type_code(raw: &str) -> Option<DbType> {
 
 /// 720px SQL History & Statistics Drawer.
 pub struct SqlHistoryDrawer {
-    engine: Arc<EngineHub>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     overlay_key: String,
     focus_handle: FocusHandle,
@@ -162,7 +160,7 @@ pub struct SqlHistoryDrawer {
 
 impl SqlHistoryDrawer {
     pub fn new(
-        engine: Arc<EngineHub>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -198,7 +196,7 @@ impl SqlHistoryDrawer {
         );
         let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
         Self {
-            engine,
+            client,
             app_state,
             overlay_key,
             focus_handle: cx.focus_handle(),
@@ -306,77 +304,39 @@ impl SqlHistoryDrawer {
         }
         cx.notify();
 
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let app_state = self.app_state.clone();
-        let req_locale = app_state.read(cx).locale();
-        if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
-            cx.spawn(async move |this, cx| {
-                let outcome = rt_handle
-                    .spawn_blocking(move || {
-                        zql_core::i18n::with_locale(req_locale, || {
-                            engine.store.list_sql_history(&query)
-                        })
-                    })
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.load_generation != generation {
-                        return;
-                    }
-                    this.loading_records = false;
-                    this.loading_more = false;
-                    let locale = app_state.read(cx).locale();
-                    match outcome {
-                        Ok(Ok(mut rows)) => {
-                            this.has_more = rows.len() > HISTORY_PAGE_SIZE;
-                            if this.has_more {
-                                rows.truncate(HISTORY_PAGE_SIZE);
-                            }
-                            if append {
-                                this.records.extend(rows);
-                            } else {
-                                this.records = rows;
-                            }
-                            this.load_error = None;
+        cx.spawn(async move |this, cx| {
+            let outcome = client.sql().list_history(query).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.load_generation != generation {
+                    return;
+                }
+                this.loading_records = false;
+                this.loading_more = false;
+                let locale = app_state.read(cx).locale();
+                match outcome {
+                    Ok(mut rows) => {
+                        this.has_more = rows.len() > HISTORY_PAGE_SIZE;
+                        if this.has_more {
+                            rows.truncate(HISTORY_PAGE_SIZE);
                         }
-                        Ok(Err(e)) => {
-                            this.load_error =
-                                Some(i18n_drawers::format_history_load_failed(&e.message, locale));
+                        if append {
+                            this.records.extend(rows);
+                        } else {
+                            this.records = rows;
                         }
-                        Err(e) => {
-                            this.load_error = Some(i18n_drawers::format_history_load_failed(
-                                &e.to_string(),
-                                locale,
-                            ));
-                        }
+                        this.load_error = None;
                     }
-                    cx.notify();
-                });
-            })
-            .detach();
-        } else {
-            // Synchronous fallback when running inside a minimal test harness without a Tokio runtime
-            self.loading_records = false;
-            self.loading_more = false;
-            match self.engine.store.list_sql_history(&query) {
-                Ok(mut rows) => {
-                    self.has_more = rows.len() > HISTORY_PAGE_SIZE;
-                    if self.has_more {
-                        rows.truncate(HISTORY_PAGE_SIZE);
-                    }
-                    if append {
-                        self.records.extend(rows);
-                    } else {
-                        self.records = rows;
+                    Err(e) => {
+                        this.load_error =
+                            Some(i18n_drawers::format_history_load_failed(&e.message, locale));
                     }
                 }
-                Err(e) => {
-                    let locale = self.app_state.read(cx).locale();
-                    self.load_error =
-                        Some(i18n_drawers::format_history_load_failed(&e.message, locale));
-                }
-            }
-            cx.notify();
-        }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn load_stats_if_needed(&mut self, cx: &mut Context<Self>) {
@@ -387,35 +347,21 @@ impl SqlHistoryDrawer {
         let generation = self.stats_generation;
         self.loading_stats = true;
         cx.notify();
-        let engine = self.engine.clone();
+        let client = self.client.clone();
         let conn_id = self.connection_id;
-        let req_locale = self.app_state.read(cx).locale();
-        if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
-            cx.spawn(async move |this, cx| {
-                let outcome = rt_handle
-                    .spawn_blocking(move || {
-                        zql_core::i18n::with_locale(req_locale, || {
-                            engine.store.sql_history_stats(conn_id, 10)
-                        })
-                    })
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.stats_generation != generation {
-                        return;
-                    }
-                    this.loading_stats = false;
-                    this.stats_dirty = false;
-                    this.stats = outcome.ok().and_then(Result::ok);
-                    cx.notify();
-                });
-            })
-            .detach();
-        } else {
-            self.loading_stats = false;
-            self.stats_dirty = false;
-            self.stats = self.engine.store.sql_history_stats(conn_id, 10).ok();
-            cx.notify();
-        }
+        cx.spawn(async move |this, cx| {
+            let outcome = client.sql().history_stats(conn_id).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.stats_generation != generation {
+                    return;
+                }
+                this.loading_stats = false;
+                this.stats_dirty = false;
+                this.stats = outcome.ok();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
@@ -1010,7 +956,7 @@ impl Render for SqlHistoryDrawer {
 
 /// 720px SQL Snippets & Templates Drawer (CRUD, tags, dbType, `:param` preview, `useCount`, insert).
 pub struct SqlSnippetDrawer {
-    engine: Arc<EngineHub>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     overlay_key: String,
     focus_handle: FocusHandle,
@@ -1033,7 +979,7 @@ pub struct SqlSnippetDrawer {
 
 impl SqlSnippetDrawer {
     pub fn new(
-        engine: Arc<EngineHub>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1097,7 +1043,7 @@ impl SqlSnippetDrawer {
         );
         let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
         Self {
-            engine,
+            client,
             app_state,
             overlay_key,
             focus_handle: cx.focus_handle(),
@@ -1223,24 +1169,18 @@ impl SqlSnippetDrawer {
         self.reload_seq = self.reload_seq.wrapping_add(1);
         let seq = self.reload_seq;
         let kw = self.search_input.read(cx).value().trim().to_string();
-        let store = self.engine.store.clone();
-        let locale = self.app_state.read(cx).locale();
+        let client = self.client.clone();
         self.reload_task = Some(cx.spawn(async move |this, cx| {
             if debounce_ms > 0 {
                 cx.background_executor()
                     .timer(Duration::from_millis(debounce_ms))
                     .await;
             }
-            let snippets = cx
-                .background_executor()
-                .spawn(async move {
-                    zql_core::i18n::with_locale(locale, || {
-                        store
-                            .list_sql_snippets(None, (!kw.is_empty()).then_some(kw.as_str()))
-                            .unwrap_or_default()
-                    })
-                })
-                .await;
+            let snippets = client
+                .sql()
+                .list_snippets(None, (!kw.is_empty()).then_some(kw))
+                .await
+                .unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
                 if this.reload_seq == seq {
                     this.snippets = snippets;
@@ -1279,32 +1219,44 @@ impl SqlSnippetDrawer {
             parameters_json: params_json,
             visibility: Some("SHARED".to_string()),
             owner_user_id: None,
-            actor: Some("desktop".to_string()),
+            actor: None,
         };
 
-        let res = match self.editing_id {
-            Some(id) => self.engine.store.update_sql_snippet(id, &req),
-            None => self.engine.store.create_sql_snippet(&req),
-        };
-        match res {
-            Ok(_) => {
-                self.reset_draft_inputs(window, cx);
-                self.error_msg = None;
-                self.reload(cx);
-            }
-            Err(e) => {
-                self.error_msg = Some(format!("[{}] {}", e.code, e.message));
-                cx.notify();
-            }
-        }
+        let client = self.client.clone();
+        let editing_id = self.editing_id;
+        cx.spawn_in(window, async move |this, cx| {
+            let res = match editing_id {
+                Some(id) => client.sql().update_snippet(id, req).await,
+                None => client.sql().create_snippet(req).await,
+            };
+            let _ = this.update_in(cx, |this, window, cx| match res {
+                Ok(_) => {
+                    this.reset_draft_inputs(window, cx);
+                    this.error_msg = None;
+                    this.reload(cx);
+                }
+                Err(e) => {
+                    this.error_msg = Some(format!("[{}] {}", e.code, e.message));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn delete_snippet(&mut self, sid: i64, window: &mut Window, cx: &mut Context<Self>) {
-        let _ = self.engine.store.delete_sql_snippet(sid);
         if self.editing_id == Some(sid) {
             self.reset_draft_inputs(window, cx);
+            cx.notify();
         }
-        self.reload(cx);
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let _ = client.sql().delete_snippet(sid).await;
+            let _ = this.update(cx, |this, cx| {
+                this.reload(cx);
+            });
+        })
+        .detach();
     }
 }
 
@@ -1547,10 +1499,14 @@ impl Render for SqlSnippetDrawer {
                                                 .label(DrawerMsg::SnippetInsert.get(locale))
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
-                                                        let _ = this
-                                                            .engine
-                                                            .store
-                                                            .mark_sql_snippet_used(sid);
+                                                        let client = this.client.clone();
+                                                        cx.spawn(async move |_, _| {
+                                                            let _ = client
+                                                                .sql()
+                                                                .mark_snippet_used(sid)
+                                                                .await;
+                                                        })
+                                                        .detach();
                                                         if let Some(ref cb) = on_ins {
                                                             cb(sql_for_ins.clone(), window, cx);
                                                         }
@@ -1763,17 +1719,17 @@ struct FrozenSqlFileRequest {
     connection_id: i64,
     schema_name: Option<String>,
     file_path: String,
+    source: FileSource,
     transaction_mode: ScriptTransactionMode,
     end_of_file_action: ScriptEofAction,
-    resume_from_index: usize,
-    completed_before_resume: i64,
+    uploaded_job_id: Option<i64>,
 }
 
-/// 720px Large SQL File Execution Drawer (non-blocking file inspection & execution,
-/// optional `on_submit_file` / `on_cancel_file` hooks for `OpsHub::sql_files` streaming without 500-stmt cap,
+/// 720px Large SQL File Execution Drawer (unified `SqlApi` upload + streaming execution across
+/// Desktop and Web, optional `on_submit_file` / `on_cancel_file` hooks,
 /// AUTOCOMMIT/SCRIPT tx mode + COMMIT/ROLLBACK EOF, prod/unscoped confirmation, cancel, history).
 pub struct SqlFileExecutionDrawer {
-    engine: Arc<EngineHub>,
+    client: Arc<dyn WorkbenchClient>,
     app_state: Entity<AppState>,
     overlay_key: String,
     focus_handle: FocusHandle,
@@ -1782,6 +1738,7 @@ pub struct SqlFileExecutionDrawer {
     connection_id: i64,
     schema_name: Option<String>,
     file_path_input: Entity<InputState>,
+    picked_file: Option<PickedFile>,
     tx_mode_select: Entity<SelectState<SearchableVec<PlainSelectItem<ScriptTransactionMode>>>>,
     eof_action_select: Entity<SelectState<SearchableVec<PlainSelectItem<ScriptEofAction>>>>,
     tx_mode: ScriptTransactionMode,
@@ -1790,20 +1747,17 @@ pub struct SqlFileExecutionDrawer {
     cancelling: bool,
     awaiting_confirm: bool,
     run_generation: u64,
+    reload_generation: u64,
     cancel_flag: Arc<AtomicBool>,
-    cancel_registry: Arc<SqlExecutionRegistry>,
-    active_exec_id: Option<String>,
-    active_stmt_exec_id: Arc<Mutex<Option<String>>>,
+    active_job_id: Option<i64>,
     active_submit_file_path: Option<String>,
     active_submit_conn_id: Option<i64>,
     baseline_max_job_id: i64,
     recent_jobs: Vec<SqlFileExecutionRecord>,
     status_notice: Option<FileStatusNotice>,
-    /// Optional async hook provided by `zql-app` to delegate directly to `OpsHub::sql_files`
-    /// (streaming large SQL files without the 500-statement interactive script cap).
+    /// Optional async hook provided by host to intercept file execution.
     pub on_submit_file: Option<SqlFileSubmitHook>,
-    /// Optional async hook provided by `zql-app` to cancel the active `OpsHub::sql_files` job
-    /// via `BackgroundTaskCoordinator`.
+    /// Optional async hook provided by host to cancel an active file execution job.
     pub on_cancel_file: Option<SqlFileCancelHook>,
     _subscriptions: Vec<Subscription>,
 }
@@ -1850,7 +1804,7 @@ fn eof_action_select_index(action: ScriptEofAction) -> IndexPath {
 
 impl SqlFileExecutionDrawer {
     pub fn new(
-        engine: Arc<EngineHub>,
+        client: Arc<dyn WorkbenchClient>,
         app_state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1959,7 +1913,7 @@ impl SqlFileExecutionDrawer {
         );
         let app_obs = cx.observe(&app_state, |_, _, cx| cx.notify());
         Self {
-            engine,
+            client,
             app_state,
             overlay_key,
             focus_handle: cx.focus_handle(),
@@ -1968,6 +1922,7 @@ impl SqlFileExecutionDrawer {
             connection_id: 0,
             schema_name: None,
             file_path_input,
+            picked_file: None,
             tx_mode_select,
             eof_action_select,
             tx_mode: ScriptTransactionMode::Autocommit,
@@ -1976,10 +1931,9 @@ impl SqlFileExecutionDrawer {
             cancelling: false,
             awaiting_confirm: false,
             run_generation: 0,
+            reload_generation: 0,
             cancel_flag: Arc::new(AtomicBool::new(false)),
-            cancel_registry: Arc::new(SqlExecutionRegistry::default()),
-            active_exec_id: None,
-            active_stmt_exec_id: Arc::new(Mutex::new(None)),
+            active_job_id: None,
             active_submit_file_path: None,
             active_submit_conn_id: None,
             baseline_max_job_id: 0,
@@ -2028,12 +1982,24 @@ impl SqlFileExecutionDrawer {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        self.recent_jobs = self
-            .engine
-            .store
-            .list_sql_file_executions(Some(self.connection_id), 20)
-            .unwrap_or_default();
-        cx.notify();
+        self.reload_generation = self.reload_generation.wrapping_add(1);
+        let generation = self.reload_generation;
+        let conn_id = self.connection_id;
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let jobs = client
+                .sql()
+                .list_file_executions(Some(conn_id), 20)
+                .await
+                .unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                if this.reload_generation == generation {
+                    this.recent_jobs = jobs;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn emit_metadata_invalidated(
@@ -2064,14 +2030,26 @@ impl SqlFileExecutionDrawer {
             cx.notify();
             return;
         }
+        let source = match self.picked_file.as_ref() {
+            Some(PickedFile::Bytes { file_name, bytes }) if file_name == &path_str => {
+                FileSource::Bytes {
+                    file_name: file_name.clone(),
+                    bytes: bytes.clone(),
+                }
+            }
+            Some(PickedFile::LocalPath(p)) if p.to_string_lossy() == path_str => {
+                FileSource::LocalPath(p.clone())
+            }
+            _ => FileSource::LocalPath(PathBuf::from(&path_str)),
+        };
         let frozen = FrozenSqlFileRequest {
             connection_id: self.connection_id,
             schema_name: self.schema_name.clone(),
             file_path: path_str,
+            source,
             transaction_mode: self.tx_mode,
             end_of_file_action: self.eof_action,
-            resume_from_index: 0,
-            completed_before_resume: 0,
+            uploaded_job_id: None,
         };
         self.execute_file_snapshot(frozen, None, false, cx);
     }
@@ -2104,18 +2082,18 @@ impl SqlFileExecutionDrawer {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.cancel_flag = cancel_flag.clone();
 
-        // Preferred path: delegate to OpsHub::sql_files via injected hook (fully streaming, no 500-stmt cap)
+        // Optional injected submit hook (used by desktop host or hook-based tests)
         if let Some(hook) = self.on_submit_file.clone() {
             self.running = true;
-            self.active_exec_id = None;
+            self.active_job_id = None;
             self.active_submit_file_path = Some(path_str.clone());
             self.active_submit_conn_id = Some(conn_id);
             self.baseline_max_job_id = self
-                .engine
-                .store
-                .list_sql_file_executions(Some(conn_id), 20)
-                .ok()
-                .and_then(|jobs| jobs.iter().map(|j| j.id).max())
+                .recent_jobs
+                .iter()
+                .filter(|j| j.connection_id == conn_id)
+                .map(|j| j.id)
+                .max()
                 .unwrap_or(0);
             self.status_notice = Some(FileStatusNotice::ok(
                 DrawerMsg::FileSubmittingBg.get(locale),
@@ -2134,11 +2112,9 @@ impl SqlFileExecutionDrawer {
             };
 
             cx.spawn(async move |this, cx| {
-                let outcome = tokio::runtime::Handle::current()
-                    .spawn(async move { hook(req).await })
-                    .await;
+                let outcome = hook(req).await;
                 match outcome {
-                    Ok(Ok(rec)) => {
+                    Ok(rec) => {
                         let _ = this.update(cx, |this, cx| {
                             if this.run_generation != generation {
                                 return;
@@ -2180,11 +2156,11 @@ impl SqlFileExecutionDrawer {
                             this.reload(cx);
                         });
                     }
-                    Ok(Err(err))
+                    Err(err)
                         if err.code == ErrorCode::ProductionConfirmationRequired
                             || err.code == ErrorCode::UnscopedMutationConfirmationRequired =>
                     {
-                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        let (tx, rx) = zql_ui_shell::confirmation_oneshot::channel();
                         let still_current = this
                             .update(cx, |this, cx| {
                                 if this.run_generation != generation {
@@ -2255,7 +2231,7 @@ impl SqlFileExecutionDrawer {
                             });
                         }
                     }
-                    Ok(Err(e)) if e.code == ErrorCode::SqlCancelled => {
+                    Err(e) if e.code == ErrorCode::SqlCancelled => {
                         let _ = this.update(cx, |this, cx| {
                             if this.run_generation != generation {
                                 return;
@@ -2272,7 +2248,7 @@ impl SqlFileExecutionDrawer {
                             this.reload(cx);
                         });
                     }
-                    Ok(Err(e)) => {
+                    Err(e) => {
                         let _ = this.update(cx, |this, cx| {
                             if this.run_generation != generation {
                                 return;
@@ -2287,623 +2263,169 @@ impl SqlFileExecutionDrawer {
                             this.reload(cx);
                         });
                     }
-                    Err(e) => {
-                        let _ = this.update(cx, |this, cx| {
-                            if this.run_generation != generation {
-                                return;
-                            }
-                            let cur_locale = app_state.read(cx).locale();
-                            this.running = false;
-                            this.cancelling = false;
-                            this.awaiting_confirm = false;
-                            this.active_submit_file_path = None;
-                            this.active_submit_conn_id = None;
-                            this.status_notice = Some(FileStatusNotice::err(
-                                i18n_drawers::format_exec_exception(&e.to_string(), cur_locale),
-                            ));
-                            this.reload(cx);
-                        });
-                    }
                 }
             })
             .detach();
             return;
         }
 
-        // Standalone fallback: inspect & stream file off the GPUI UI thread via spawn_blocking
-        let exec_id = format!("sqlfile-{}", uuid::Uuid::new_v4().simple());
-        let cancel_guard = self.cancel_registry.register_guard(exec_id.clone());
-        let cancel_token = cancel_guard.cancel_token();
+        // Unified Desktop + Web path: upload/stage via `SqlApi::upload_sql_file`, then execute via
+        // `SqlApi::start_file_execution` (polling `get_file_execution` if backend returns 202 RUNNING).
         self.running = true;
-        self.active_exec_id = Some(exec_id.clone());
+        self.active_job_id = frozen.uploaded_job_id;
         self.active_submit_file_path = None;
         self.active_submit_conn_id = None;
-        let active_stmt_slot = Arc::new(Mutex::new(Some(exec_id.clone())));
-        self.active_stmt_exec_id = active_stmt_slot.clone();
         self.status_notice = Some(FileStatusNotice::ok(
             DrawerMsg::FileReadingAndRunning.get(locale),
         ));
         cx.notify();
 
-        let engine = self.engine.clone();
-        let resume_from_index = frozen.resume_from_index;
-        let completed_before_resume = frozen.completed_before_resume;
-
+        let client = self.client.clone();
+        let source = frozen.source.clone();
+        let existing_job_id = frozen.uploaded_job_id;
         cx.spawn(async move |this, cx| {
-            enum FileOutcome {
-                Done {
-                    is_error: bool,
-                    message: String,
-                    ran_any: bool,
-                },
-                NeedsConfirm {
-                    err: zql_core::ZqlError,
-                    resume_index: usize,
-                    done_count: i64,
-                },
-                ReadErr(String),
+            let job_id = if let Some(id) = existing_job_id {
+                id
+            } else {
+                match client
+                    .sql()
+                    .upload_sql_file(
+                        conn_id,
+                        schema_name.clone(),
+                        source,
+                        None,
+                        tx_mode,
+                        eof_action,
+                    )
+                    .await
+                {
+                    Ok(rec) => rec.id,
+                    Err(e) => {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.run_generation != generation {
+                                return;
+                            }
+                            this.running = false;
+                            this.cancelling = false;
+                            this.awaiting_confirm = false;
+                            this.active_job_id = None;
+                            this.status_notice =
+                                Some(FileStatusNotice::err(format!("[{}] {}", e.code, e.message)));
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
+            };
+
+            let _ = this.update(cx, |this, _| {
+                if this.run_generation == generation {
+                    this.active_job_id = Some(job_id);
+                }
+            });
+
+            if cancel_flag.load(Ordering::SeqCst) {
+                let _ = client.sql().cancel_file_execution(job_id).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.run_generation != generation {
+                        return;
+                    }
+                    let cur_locale = app_state.read(cx).locale();
+                    this.running = false;
+                    this.cancelling = false;
+                    this.awaiting_confirm = false;
+                    this.active_job_id = None;
+                    this.status_notice = Some(FileStatusNotice::ok(
+                        DrawerMsg::FileCancelled.get(cur_locale),
+                    ));
+                    this.reload(cx);
+                });
+                return;
             }
 
-            let prod_for_req = prod_confirm.clone();
-            let active_stmt_for_task = active_stmt_slot.clone();
-            let cancel_flag_task = cancel_flag.clone();
-            let schema_for_task = schema_name.clone();
-            let outcome = tokio::runtime::Handle::current()
-                .spawn(async move {
-                    let _cancel_guard = cancel_guard;
-                    if cancel_flag_task.load(Ordering::SeqCst) || cancel_token.is_cancelled() {
-                        return FileOutcome::Done {
-                            is_error: false,
-                            message: DrawerMsg::FileCancelled.get(locale).to_string(),
-                            ran_any: false,
-                        };
-                    }
-                    let path_for_read = path_str.clone();
-                    let read_res = tokio::task::spawn_blocking(move || {
-                        let bytes = std::fs::read(&path_for_read)?;
-                        let checksum = CryptoService::sha256_hex(&bytes);
-                        let script = String::from_utf8_lossy(&bytes).to_string();
-                        Ok::<_, std::io::Error>((bytes.len() as i64, checksum, script))
-                    })
-                    .await;
-
-                    let (file_size, checksum, script) = match read_res {
-                        Ok(Ok(tuple)) => tuple,
-                        Ok(Err(e)) => {
-                            return FileOutcome::ReadErr(i18n_drawers::format_read_file_failed(
-                                &e.to_string(),
-                                locale,
-                            ));
-                        }
-                        Err(e) => {
-                            return FileOutcome::ReadErr(i18n_drawers::format_read_task_exception(
-                                &e.to_string(),
-                                locale,
-                            ));
-                        }
-                    };
-
-                    let file_name = std::path::Path::new(&path_str)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| path_str.clone());
-                    let conn_profile = engine.store.get_connection(conn_id).ok();
-                    let db_type = conn_profile
-                        .as_ref()
-                        .map(|c| c.db_type)
-                        .unwrap_or(zql_core::DbType::Sqlite);
-                    let db_code = db_type.code().to_string();
-                    let profile_name = conn_profile
-                        .as_ref()
-                        .map(|c| c.name.clone())
-                        .unwrap_or_else(|| format!("conn#{conn_id}"));
-
-                    let spans = SqlSplitter::split(&script, db_type, None);
-                    let total_stmts = spans.len() as i64;
-
-                    let mut record = engine
-                        .store
-                        .create_sql_file_execution(&SqlFileExecutionRecord {
-                            id: 0,
-                            connection_id: conn_id,
-                            connection_name: profile_name,
-                            target_db_type: db_code,
-                            file_name,
-                            file_path: path_str,
-                            file_size,
-                            checksum_sha256: checksum,
-                            detected_charset: "UTF-8".to_string(),
-                            statement_delimiter: None,
-                            transaction_mode: format!("{tx_mode:?}").to_ascii_uppercase(),
-                            end_of_file_action: format!("{eof_action:?}").to_ascii_uppercase(),
-                            transaction_control_count: 0,
-                            opaque_count: 0,
-                            commit_count: 0,
-                            rollback_count: 0,
-                            last_commit_index: None,
-                            transaction_outcome: None,
-                            status: "RUNNING".to_string(),
-                            phase: Some("EXECUTING".to_string()),
-                            processed_bytes: 0,
-                            statement_total: total_stmts,
-                            statement_done: completed_before_resume,
-                            failed_start_line: None,
-                            failed_end_line: None,
-                            failed_sql: None,
-                            compilation_errors: None,
-                            message: None,
-                            cancel_requested: false,
-                            actor: "desktop".to_string(),
-                            owner_agent_id: None,
-                            started_at: Some(chrono::Utc::now().to_rfc3339()),
-                            finished_at: None,
-                            created_at: String::new(),
-                        })
-                        .ok();
-
-                    // Small scripts (<= 500 statements) can use execute_script directly (supporting SCRIPT tx mode);
-                    // larger files stream statement-by-statement with full SCRIPT/ROLLBACK + cancel + resume support.
-                    if spans.len() <= 500 && resume_from_index == 0 {
-                        let req = SqlScriptRequest {
-                            connection_id: conn_id,
-                            schema_name: schema_for_task.clone(),
-                            script,
-                            delimiter: None,
-                            execution_id: Some(exec_id.clone()),
-                            max_rows: Some(100),
-                            timeout_secs: Some(300),
-                            transaction_mode: tx_mode,
-                            end_of_file_action: eof_action,
-                            production_confirmation: prod_for_req,
-                            unscoped_mutation_confirmed: unscoped_confirm,
-                            actor: Some("desktop-file".to_string()),
-                        };
-                        match engine.sql.execute_script(&req).await {
-                            Ok(resp) => {
-                                let (is_error, msg) = if let Some(failed) =
-                                    resp.results.iter().find(|r| r.error.is_some())
-                                {
-                                    if let Some(ref mut rec) = record {
-                                        rec.failed_start_line = Some(failed.start_line as i64);
-                                        rec.failed_end_line = Some(failed.end_line as i64);
-                                        rec.failed_sql = Some(failed.sql.clone());
-                                    }
-                                    (
-                                        true,
-                                        failed.error.clone().unwrap_or_else(|| {
-                                            DrawerMsg::FileScriptFailed.get(locale).to_string()
-                                        }),
-                                    )
-                                } else {
-                                    (
-                                        !resp.status.eq_ignore_ascii_case("SUCCESS"),
-                                        i18n_drawers::format_script_exec_done(
-                                            resp.executed_count,
-                                            resp.elapsed_ms,
-                                            locale,
-                                        ),
-                                    )
-                                };
-                                let ran_any = resp.executed_count > 0;
-                                if let Some(ref mut rec) = record {
-                                    rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
-                                    rec.processed_bytes = rec.file_size;
-                                    rec.status = resp.status;
-                                    rec.statement_total = resp.results.len() as i64;
-                                    rec.statement_done = resp.executed_count as i64;
-                                    rec.transaction_outcome = resp.transaction_outcome;
-                                    rec.message = Some(msg.clone());
-                                    let _ = engine.store.update_sql_file_execution(rec);
-                                }
-                                FileOutcome::Done {
-                                    is_error,
-                                    message: msg,
-                                    ran_any,
-                                }
-                            }
-                            Err(e)
-                                if e.code == ErrorCode::ProductionConfirmationRequired
-                                    || e.code
-                                        == ErrorCode::UnscopedMutationConfirmationRequired =>
-                            {
-                                if let Some(ref mut rec) = record {
-                                    rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
-                                    rec.status = "CANCELLED".to_string();
-                                    rec.message = Some(
-                                        DrawerMsg::FileAwaitingConfirmShort.get(locale).to_string(),
-                                    );
-                                    let _ = engine.store.update_sql_file_execution(rec);
-                                }
-                                FileOutcome::NeedsConfirm {
-                                    err: e,
-                                    resume_index: 0,
-                                    done_count: 0,
-                                }
-                            }
-                            Err(e) if e.code == ErrorCode::SqlCancelled => {
-                                let msg = DrawerMsg::FileCancelled.get(locale).to_string();
-                                if let Some(ref mut rec) = record {
-                                    rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
-                                    rec.status = "CANCELLED".to_string();
-                                    rec.cancel_requested = true;
-                                    rec.message = Some(msg.clone());
-                                    let _ = engine.store.update_sql_file_execution(rec);
-                                }
-                                FileOutcome::Done {
-                                    is_error: false,
-                                    message: msg,
-                                    ran_any: false,
-                                }
-                            }
-                            Err(e) => {
-                                let msg = format!("[{}] {}", e.code, e.message);
-                                if let Some(ref mut rec) = record {
-                                    rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
-                                    rec.status = "FAILED".to_string();
-                                    rec.message = Some(msg.clone());
-                                    let _ = engine.store.update_sql_file_execution(rec);
-                                }
-                                FileOutcome::Done {
-                                    is_error: true,
-                                    message: msg,
-                                    ran_any: false,
-                                }
-                            }
-                        }
-                    } else if tx_mode == ScriptTransactionMode::Script {
-                        // Streaming >500 statements inside a single dedicated transaction respecting
-                        // ExecutionGuard, cancel_flag/token, and ScriptEofAction (Commit vs Rollback).
-                        let profile = match engine.store.get_connection(conn_id) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                let msg = format!("[{}] {}", e.code, e.message);
-                                if let Some(ref mut rec) = record {
-                                    rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
-                                    rec.status = "FAILED".to_string();
-                                    rec.message = Some(msg.clone());
-                                    let _ = engine.store.update_sql_file_execution(rec);
-                                }
-                                return FileOutcome::Done {
-                                    is_error: true,
-                                    message: msg,
-                                    ran_any: false,
-                                };
-                            }
-                        };
-                        let mut strictest = StatementKind::Query;
-                        let mut unscoped = Vec::new();
-                        let mut saw_ddl = false;
-                        for span in &spans {
-                            let c = SqlClassifier::classify(&span.sql, profile.db_type);
-                            if c.detailed_kind == DetailedStatementKind::Ddl {
-                                saw_ddl = true;
-                            }
-                            if c.kind == StatementKind::Ddl
-                                || (c.kind == StatementKind::Mutation
-                                    && matches!(
-                                        strictest,
-                                        StatementKind::Query | StatementKind::Unknown
-                                    ))
-                                || (c.kind == StatementKind::Unknown
-                                    && strictest == StatementKind::Query)
-                            {
-                                strictest = c.kind;
-                            }
-                            if c.is_unscoped_mutation {
-                                unscoped.push(span.sql.clone());
-                            }
-                        }
-                        if let Err(e) = ExecutionGuard::check_execution(
-                            &profile,
-                            strictest,
-                            prod_for_req.as_deref(),
-                            &unscoped,
-                            unscoped_confirm,
-                        ) {
-                            if e.code == ErrorCode::ProductionConfirmationRequired
-                                || e.code == ErrorCode::UnscopedMutationConfirmationRequired
-                            {
-                                if let Some(ref mut rec) = record {
-                                    rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
-                                    rec.status = "CANCELLED".to_string();
-                                    rec.message = Some(
-                                        DrawerMsg::FileAwaitingConfirmShort.get(locale).to_string(),
-                                    );
-                                    let _ = engine.store.update_sql_file_execution(rec);
-                                }
-                                return FileOutcome::NeedsConfirm {
-                                    err: e,
-                                    resume_index: 0,
-                                    done_count: 0,
-                                };
-                            }
-                            let msg = format!("[{}] {}", e.code, e.message);
-                            if let Some(ref mut rec) = record {
-                                rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
-                                rec.status = "FAILED".to_string();
-                                rec.message = Some(msg.clone());
-                                let _ = engine.store.update_sql_file_execution(rec);
-                            }
-                            return FileOutcome::Done {
-                                is_error: true,
-                                message: msg,
-                                ran_any: false,
-                            };
-                        }
-
-                        let setup = async {
-                            let (session, tunnel) = engine.pools.open_dedicated(conn_id).await?;
-                            if let Some(ns) =
-                                schema_for_task.as_deref().filter(|s| !s.trim().is_empty())
-                            {
-                                session.activate_namespace(ns).await?;
-                            }
-                            session.begin_transaction().await?;
-                            Ok::<_, zql_core::ZqlError>((session, tunnel))
-                        }
-                        .await;
-                        let (session, _tunnel) = match setup {
-                            Ok(v) => v,
-                            Err(e) => {
-                                let msg = format!("[{}] {}", e.code, e.message);
-                                if let Some(ref mut rec) = record {
-                                    rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
-                                    rec.status = "FAILED".to_string();
-                                    rec.message = Some(msg.clone());
-                                    let _ = engine.store.update_sql_file_execution(rec);
-                                }
-                                return FileOutcome::Done {
-                                    is_error: true,
-                                    message: msg,
-                                    ran_any: false,
-                                };
-                            }
-                        };
-
-                        let mut done_count = 0i64;
-                        let mut err_msg: Option<String> = None;
-                        let mut was_cancelled = false;
-                        for (idx, span) in spans.into_iter().enumerate() {
-                            if cancel_flag_task.load(Ordering::SeqCst)
-                                || cancel_token.is_cancelled()
-                            {
-                                was_cancelled = true;
-                                break;
-                            }
-                            let stmt_id = format!("{exec_id}-{idx}");
-                            if let Ok(mut g) = active_stmt_for_task.lock() {
-                                *g = Some(stmt_id);
-                            }
-                            let c = SqlClassifier::classify(&span.sql, profile.db_type);
-                            let res = if c.kind == StatementKind::Query {
-                                session
-                                    .execute_query(&span.sql, &[], 100, 300, cancel_token.clone())
-                                    .await
-                                    .map(|_| ())
-                            } else {
-                                session
-                                    .execute_update(&span.sql, &[], 300, cancel_token.clone())
-                                    .await
-                                    .map(|_| ())
-                            };
-                            match res {
-                                Ok(()) => {
-                                    done_count += 1;
-                                }
-                                Err(e) if e.code == ErrorCode::SqlCancelled => {
-                                    was_cancelled = true;
-                                    break;
-                                }
-                                Err(e) => {
-                                    let m = format!("[{}] {}", e.code, e.message);
-                                    if let Some(ref mut rec) = record {
-                                        rec.failed_start_line = Some(span.start_line as i64);
-                                        rec.failed_end_line = Some(span.end_line as i64);
-                                        rec.failed_sql = Some(span.sql);
-                                    }
-                                    err_msg = Some(m);
-                                    break;
-                                }
-                            }
-                        }
-
-                        let (status_str, tx_outcome, is_error, msg) = if was_cancelled {
-                            let _ = session.rollback_transaction().await;
-                            (
-                                "CANCELLED".to_string(),
-                                Some("ROLLED_BACK".to_string()),
-                                false,
-                                i18n_drawers::format_stream_exec_cancelled(done_count, locale),
-                            )
-                        } else if let Some(m) = err_msg {
-                            let _ = session.rollback_transaction().await;
-                            (
-                                "FAILED".to_string(),
-                                Some("ROLLED_BACK".to_string()),
-                                true,
-                                m,
-                            )
-                        } else if eof_action == ScriptEofAction::Rollback {
-                            if let Err(e) = session.rollback_transaction().await {
-                                (
-                                    "FAILED".to_string(),
-                                    None,
-                                    true,
-                                    format!("[{}] {}", e.code, e.message),
-                                )
-                            } else {
-                                (
-                                    "SUCCESS".to_string(),
-                                    Some("ROLLED_BACK".to_string()),
-                                    false,
-                                    i18n_drawers::format_stream_exec_rolled_back(
-                                        done_count, locale,
-                                    ),
-                                )
-                            }
-                        } else if let Err(e) = session.commit_transaction().await {
-                            let _ = session.rollback_transaction().await;
-                            (
-                                "FAILED".to_string(),
-                                Some("ROLLED_BACK".to_string()),
-                                true,
-                                format!("[{}] {}", e.code, e.message),
-                            )
-                        } else {
-                            if saw_ddl {
-                                engine.metadata.invalidate_connection(conn_id).await;
-                            }
-                            (
-                                "SUCCESS".to_string(),
-                                Some("COMMITTED".to_string()),
-                                false,
-                                i18n_drawers::format_stream_exec_done(done_count, locale),
-                            )
-                        };
-
-                        if let Some(ref mut rec) = record {
-                            rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
-                            rec.processed_bytes = rec.file_size;
-                            rec.statement_done = done_count;
-                            rec.status = status_str;
-                            rec.transaction_outcome = tx_outcome;
-                            rec.cancel_requested = was_cancelled;
-                            rec.message = Some(msg.clone());
-                            let _ = engine.store.update_sql_file_execution(rec);
-                        }
-                        FileOutcome::Done {
-                            is_error,
-                            message: msg,
-                            ran_any: eof_action == ScriptEofAction::Commit
-                                && !was_cancelled
-                                && !is_error
-                                && done_count > 0,
-                        }
-                    } else {
-                        // Streaming AUTOCOMMIT execution for > 500 statements with cancel & resume-at-breakpoint support
-                        let mut done_count = completed_before_resume;
-                        let mut err_msg: Option<String> = None;
-                        let mut was_cancelled = false;
-                        for (idx, span) in spans.into_iter().enumerate().skip(resume_from_index) {
-                            if cancel_flag_task.load(Ordering::SeqCst)
-                                || cancel_token.is_cancelled()
-                            {
-                                was_cancelled = true;
-                                break;
-                            }
-                            let stmt_id = format!("{exec_id}-{idx}");
-                            if let Ok(mut g) = active_stmt_for_task.lock() {
-                                *g = Some(stmt_id.clone());
-                            }
-                            let req = SqlExecuteRequest {
-                                connection_id: conn_id,
-                                schema_name: schema_for_task.clone(),
-                                sql: span.sql.clone(),
-                                execution_id: Some(stmt_id),
-                                max_rows: Some(100),
-                                timeout_secs: Some(300),
-                                params: None,
-                                production_confirmation: prod_for_req.clone(),
-                                unscoped_mutation_confirmed: unscoped_confirm,
-                                actor: Some("desktop-file".to_string()),
-                            };
-                            match engine.sql.execute(&req, false).await {
-                                Ok(_) => {
-                                    done_count += 1;
-                                }
-                                Err(e) if e.code == ErrorCode::SqlCancelled => {
-                                    was_cancelled = true;
-                                    break;
-                                }
-                                Err(e)
-                                    if e.code == ErrorCode::ProductionConfirmationRequired
-                                        || e.code
-                                            == ErrorCode::UnscopedMutationConfirmationRequired =>
-                                {
-                                    if let Some(ref mut rec) = record {
-                                        rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
-                                        rec.status = "CANCELLED".to_string();
-                                        rec.statement_done = done_count;
-                                        rec.message = Some(
-                                            DrawerMsg::FileAwaitingConfirmShort
-                                                .get(locale)
-                                                .to_string(),
-                                        );
-                                        let _ = engine.store.update_sql_file_execution(rec);
-                                    }
-                                    return FileOutcome::NeedsConfirm {
-                                        err: e,
-                                        resume_index: idx,
-                                        done_count,
-                                    };
-                                }
-                                Err(e) => {
-                                    let m = format!("[{}] {}", e.code, e.message);
-                                    if let Some(ref mut rec) = record {
-                                        rec.failed_start_line = Some(span.start_line as i64);
-                                        rec.failed_end_line = Some(span.end_line as i64);
-                                        rec.failed_sql = Some(span.sql);
-                                    }
-                                    err_msg = Some(m);
-                                    break;
-                                }
-                            }
-                        }
-                        let is_error = err_msg.is_some();
-                        let msg = if was_cancelled {
-                            i18n_drawers::format_stream_exec_cancelled(done_count, locale)
-                        } else {
-                            err_msg.clone().unwrap_or_else(|| {
-                                i18n_drawers::format_stream_exec_done(done_count, locale)
-                            })
-                        };
-                        if let Some(ref mut rec) = record {
-                            rec.finished_at = Some(chrono::Utc::now().to_rfc3339());
-                            rec.processed_bytes = rec.file_size;
-                            rec.statement_done = done_count;
-                            rec.cancel_requested = was_cancelled;
-                            rec.status = if was_cancelled {
-                                "CANCELLED".to_string()
-                            } else if !is_error {
-                                "SUCCESS".to_string()
-                            } else {
-                                "FAILED".to_string()
-                            };
-                            rec.message = Some(msg.clone());
-                            let _ = engine.store.update_sql_file_execution(rec);
-                        }
-                        FileOutcome::Done {
-                            is_error,
-                            message: msg,
-                            ran_any: done_count > 0,
-                        }
-                    }
-                })
+            let start_res = client
+                .sql()
+                .start_file_execution(job_id, prod_confirm.clone(), unscoped_confirm)
                 .await;
 
-            if let Ok(mut g) = active_stmt_slot.lock() {
-                *g = None;
-            }
-            match outcome {
-                Ok(FileOutcome::Done {
-                    is_error,
-                    message,
-                    ran_any,
-                }) => {
+            match start_res {
+                Ok(mut rec) => {
+                    // HTTP server returns 202 with RUNNING/QUEUED status; poll until terminal state.
+                    const MAX_POLL_ERRORS: u8 = 3;
+                    let mut consecutive_poll_errors: u8 = 0;
+                    let mut poll_error: Option<String> = None;
+                    while matches!(
+                        rec.status.trim().to_ascii_uppercase().as_str(),
+                        "RUNNING" | "QUEUED" | "PENDING" | "PREPARING"
+                    ) {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(300))
+                            .await;
+                        let still_current = this
+                            .read_with(cx, |this, _| this.run_generation == generation)
+                            .unwrap_or(false);
+                        if !still_current {
+                            return;
+                        }
+                        match client.sql().get_file_execution(job_id).await {
+                            Ok(latest) => {
+                                consecutive_poll_errors = 0;
+                                rec = latest;
+                            }
+                            Err(err) => {
+                                consecutive_poll_errors += 1;
+                                if consecutive_poll_errors >= MAX_POLL_ERRORS {
+                                    poll_error = Some(err.message);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
                     let _ = this.update(cx, |this, cx| {
                         if this.run_generation != generation {
                             return;
                         }
+                        let cur_locale = app_state.read(cx).locale();
                         this.running = false;
                         this.cancelling = false;
                         this.awaiting_confirm = false;
-                        this.active_exec_id = None;
-                        this.status_notice = Some(if is_error {
-                            FileStatusNotice::err(message)
-                        } else {
-                            FileStatusNotice::ok(message)
+                        this.active_job_id = None;
+                        if let Some(err_msg) = poll_error {
+                            this.status_notice = Some(FileStatusNotice::err(err_msg));
+                            this.reload(cx);
+                            return;
+                        }
+                        let status_up = rec.status.trim().to_ascii_uppercase();
+                        let succeeded =
+                            matches!(status_up.as_str(), "SUCCESS" | "PARTIAL_SUCCESS");
+                        let cancelled = status_up == "CANCELLED";
+                        let failed = !succeeded && !cancelled;
+                        let text = rec.message.clone().unwrap_or_else(|| {
+                            if cancelled {
+                                i18n_drawers::format_stream_exec_cancelled(
+                                    rec.statement_done,
+                                    cur_locale,
+                                )
+                            } else {
+                                i18n_drawers::format_stream_exec_done(
+                                    rec.statement_done,
+                                    cur_locale,
+                                )
+                            }
                         });
-                        if ran_any {
+                        this.status_notice = Some(if failed {
+                            FileStatusNotice::err(text)
+                        } else {
+                            FileStatusNotice::ok(text)
+                        });
+                        let rolled_back = rec
+                            .transaction_outcome
+                            .as_deref()
+                            .is_some_and(|o| o.eq_ignore_ascii_case("ROLLED_BACK"))
+                            || (tx_mode == ScriptTransactionMode::Script
+                                && eof_action == ScriptEofAction::Rollback);
+                        if succeeded && !rolled_back {
                             Self::emit_metadata_invalidated(
                                 &app_state,
                                 conn_id,
@@ -2914,25 +2436,11 @@ impl SqlFileExecutionDrawer {
                         this.reload(cx);
                     });
                 }
-                Ok(FileOutcome::ReadErr(msg)) => {
-                    let _ = this.update(cx, |this, cx| {
-                        if this.run_generation != generation {
-                            return;
-                        }
-                        this.running = false;
-                        this.cancelling = false;
-                        this.awaiting_confirm = false;
-                        this.active_exec_id = None;
-                        this.status_notice = Some(FileStatusNotice::err(msg));
-                        cx.notify();
-                    });
-                }
-                Ok(FileOutcome::NeedsConfirm {
-                    err,
-                    resume_index,
-                    done_count,
-                }) => {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
+                Err(err)
+                    if err.code == ErrorCode::ProductionConfirmationRequired
+                        || err.code == ErrorCode::UnscopedMutationConfirmationRequired =>
+                {
+                    let (tx, rx) = zql_ui_shell::confirmation_oneshot::channel();
                     let still_current = this
                         .update(cx, |this, cx| {
                             if this.run_generation != generation {
@@ -2959,7 +2467,7 @@ impl SqlFileExecutionDrawer {
                             this.running = false;
                             this.cancelling = false;
                             this.awaiting_confirm = true;
-                            this.active_exec_id = None;
+                            this.active_job_id = None;
                             this.status_notice = Some(FileStatusNotice::ok(
                                 DrawerMsg::FileAwaitingConfirm.get(cur_locale),
                             ));
@@ -2983,8 +2491,7 @@ impl SqlFileExecutionDrawer {
                                     (prod_confirm, true)
                                 };
                             let mut next_frozen = frozen;
-                            next_frozen.resume_from_index = resume_index;
-                            next_frozen.completed_before_resume = done_count;
+                            next_frozen.uploaded_job_id = Some(job_id);
                             this.execute_file_snapshot(next_frozen, next_prod, next_unscoped, cx);
                         });
                     } else {
@@ -3003,7 +2510,7 @@ impl SqlFileExecutionDrawer {
                         });
                     }
                 }
-                Err(e) => {
+                Err(e) if e.code == ErrorCode::SqlCancelled => {
                     let _ = this.update(cx, |this, cx| {
                         if this.run_generation != generation {
                             return;
@@ -3012,10 +2519,24 @@ impl SqlFileExecutionDrawer {
                         this.running = false;
                         this.cancelling = false;
                         this.awaiting_confirm = false;
-                        this.active_exec_id = None;
-                        this.status_notice = Some(FileStatusNotice::err(
-                            i18n_drawers::format_exec_exception(&e.to_string(), cur_locale),
+                        this.active_job_id = None;
+                        this.status_notice = Some(FileStatusNotice::ok(
+                            DrawerMsg::FileCancelled.get(cur_locale),
                         ));
+                        this.reload(cx);
+                    });
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.run_generation != generation {
+                            return;
+                        }
+                        this.running = false;
+                        this.cancelling = false;
+                        this.awaiting_confirm = false;
+                        this.active_job_id = None;
+                        this.status_notice =
+                            Some(FileStatusNotice::err(format!("[{}] {}", e.code, e.message)));
                         this.reload(cx);
                     });
                 }
@@ -3036,38 +2557,23 @@ impl SqlFileExecutionDrawer {
         self.status_notice = Some(FileStatusNotice::ok(DrawerMsg::FileCancelling.get(locale)));
         let generation = self.run_generation;
 
-        // 1. Cancel standalone execution tokens / active statements
-        let standalone_exec_id = self.active_exec_id.clone();
-        let stmt_id = self.active_stmt_exec_id.lock().ok().and_then(|g| g.clone());
-        let cancel_registry = self.cancel_registry.clone();
-        let engine = self.engine.clone();
-        if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
-            if let Some(eid) = standalone_exec_id.clone() {
-                let reg = cancel_registry.clone();
-                let eng = engine.clone();
-                rt_handle.spawn(async move {
-                    let _ = reg.cancel(&eid).await;
-                    let _ = eng.sql.cancel(&eid).await;
-                });
-            }
-            if let Some(sid) = stmt_id
-                && standalone_exec_id.as_deref() != Some(sid.as_str())
-            {
-                let eng = engine.clone();
-                rt_handle.spawn(async move {
-                    let _ = eng.sql.cancel(&sid).await;
-                });
-            }
+        // 1. Unified SqlApi path: cancel active backend file execution job
+        if let Some(job_id) = self.active_job_id {
+            let client = self.client.clone();
+            cx.spawn(async move |_, _| {
+                let _ = client.sql().cancel_file_execution(job_id).await;
+            })
+            .detach();
         }
 
-        // 2. Production `on_submit_file` path: discover backend job record and invoke `on_cancel_file`
+        // 2. Production `on_submit_file` hook path: discover backend job record and invoke `on_cancel_file`
         if let (Some(cancel_hook), Some(submit_path), Some(submit_conn_id)) = (
             self.on_cancel_file.clone(),
             self.active_submit_file_path.clone(),
             self.active_submit_conn_id,
         ) {
             let baseline_id = self.baseline_max_job_id;
-            let eng = self.engine.clone();
+            let client = self.client.clone();
             cx.spawn(async move |this, cx| {
                 for _ in 0..50 {
                     let still_cancelling = this
@@ -3078,9 +2584,10 @@ impl SqlFileExecutionDrawer {
                     if !still_cancelling {
                         break;
                     }
-                    let matched_job_id = eng
-                        .store
-                        .list_sql_file_executions(Some(submit_conn_id), 20)
+                    let matched_job_id = client
+                        .sql()
+                        .list_file_executions(Some(submit_conn_id), 20)
+                        .await
                         .ok()
                         .and_then(|jobs| {
                             jobs.into_iter()
@@ -3100,16 +2607,7 @@ impl SqlFileExecutionDrawer {
                         operation_id: matched_job_id.map(|id| format!("sqlfile:{id}")),
                         file_path: submit_path.clone(),
                     };
-                    let hook = cancel_hook.clone();
-                    let cancelled = if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
-                        rt_handle
-                            .spawn(async move { hook(target).await })
-                            .await
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
-                    if cancelled {
+                    if cancel_hook(target).await {
                         break;
                     }
                     cx.background_executor()
@@ -3244,24 +2742,37 @@ impl Render for SqlFileExecutionDrawer {
                                 if this.running || this.awaiting_confirm {
                                     return;
                                 }
-                                let rx = cx.prompt_for_paths(PathPromptOptions {
-                                    files: true,
-                                    directories: false,
-                                    multiple: false,
-                                    prompt: Some(browse_prompt.into()),
-                                });
+                                let platform = this.app_state.read(cx).platform().clone();
+                                let opts = FilePickOptions::new(browse_prompt)
+                                    .with_extensions(["sql"]);
                                 cx.spawn_in(window, async move |this, cx| {
-                                    if let Ok(Ok(Some(paths))) = rx.await
-                                        && let Some(first) = paths.into_iter().next()
-                                    {
-                                        let p = first.to_string_lossy().to_string();
-                                        let _ = this.update_in(cx, |this, window, cx| {
-                                            if !this.running && !this.awaiting_confirm {
-                                                this.file_path_input.update(cx, |state, cx| {
-                                                    state.set_value(p, window, cx);
-                                                });
-                                            }
-                                        });
+                                    match platform.pick_file(opts).await {
+                                        Ok(Some(picked)) => {
+                                            let display_name = match &picked {
+                                                PickedFile::LocalPath(p) => {
+                                                    p.to_string_lossy().to_string()
+                                                }
+                                                PickedFile::Bytes { file_name, .. } => {
+                                                    file_name.clone()
+                                                }
+                                            };
+                                            let _ = this.update_in(cx, |this, window, cx| {
+                                                if !this.running && !this.awaiting_confirm {
+                                                    this.picked_file = Some(picked);
+                                                    this.file_path_input.update(cx, |state, cx| {
+                                                        state.set_value(display_name, window, cx);
+                                                    });
+                                                }
+                                            });
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            let _ = this.update(cx, |this, cx| {
+                                                this.status_notice =
+                                                    Some(FileStatusNotice::err(err.message));
+                                                cx.notify();
+                                            });
+                                        }
                                     }
                                 })
                                 .detach();
@@ -3635,19 +3146,28 @@ mod tests {
     }
 
     use super::*;
+    #[cfg(not(target_family = "wasm"))]
     use gpui_kit::{TestAppContext, base::Root, px, size, test::TestWindowExt as _};
+    #[cfg(not(target_family = "wasm"))]
     use std::sync::Mutex;
-    use zql_core::{ConnectionRequest, DriverMode, Environment, ZqlError};
-    use zql_dialects::DialectRegistry;
-    use zql_store::{SqlFileExecutionRecord, Store};
+    #[cfg(not(target_family = "wasm"))]
+    use zql_core::{
+        ConnectionRequest, DriverMode, Environment, SqlExecuteRequest, SqlFileExecutionRecord,
+        ZqlError,
+    };
+    #[cfg(not(target_family = "wasm"))]
+    use zql_store::Store;
 
+    #[cfg(not(target_family = "wasm"))]
     struct TempCleanup(std::path::PathBuf);
+    #[cfg(not(target_family = "wasm"))]
     impl Drop for TempCleanup {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn test_conn_req(name: &str, db_type: DbType, jdbc_url: &str) -> ConnectionRequest {
         ConnectionRequest {
             name: name.to_string(),
@@ -3667,6 +3187,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn pump_until(
         cx: &mut TestAppContext,
         timeout: std::time::Duration,
@@ -3684,6 +3205,7 @@ mod tests {
         assert!(pred(cx), "condition not satisfied within {timeout:?}");
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[gpui_kit::test]
     fn sql_file_drawer_production_cancel_freezes_snapshot_clears_confirm_and_guards_generation(
         cx: &mut TestAppContext,
@@ -3705,10 +3227,8 @@ mod tests {
                 "jdbc:sqlite::memory:",
             ))
             .unwrap();
-        let engine = Arc::new(EngineHub::new(
-            store.clone(),
-            Arc::new(DialectRegistry::default()),
-        ));
+        let (_services, client) =
+            crate::test_support::client_from_store_with_handle(store.clone(), rt.handle().clone());
 
         let submitted: Arc<Mutex<Vec<SqlFileSubmitRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let cancel_targets: Arc<Mutex<Vec<SqlFileCancelTarget>>> = Arc::new(Mutex::new(Vec::new()));
@@ -3792,7 +3312,7 @@ mod tests {
         let inv_for_sub = invalidated_events.clone();
         let window = cx.open_window(size(px(1100.), px(720.)), |window, cx| {
             let state = cx.new(|_| {
-                let mut s = AppState::new(None);
+                let mut s = AppState::new_noop();
                 s.connections = vec![conn.clone()];
                 s
             });
@@ -3808,7 +3328,7 @@ mod tests {
                     }
                 })
                 .detach();
-                let mut d = SqlFileExecutionDrawer::new(engine.clone(), state.clone(), window, cx)
+                let mut d = SqlFileExecutionDrawer::new(client.clone(), state.clone(), window, cx)
                     .with_cancel_file(cancel_hook.clone());
                 d.on_submit_file = Some(submit_hook.clone());
                 d
@@ -4055,6 +3575,7 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[gpui_kit::test]
     fn sql_file_drawer_standalone_large_file_respects_script_rollback_and_breakpoint_resume(
         cx: &mut TestAppContext,
@@ -4077,39 +3598,34 @@ mod tests {
         let db_path = dir.join("large.sqlite");
         let jdbc_url = format!("jdbc:sqlite:{}", db_path.display());
 
-        let store = Arc::new(Store::open_in_memory("drawer-file-standalone-test").unwrap());
+        let home = zql_store::AppHome::new(dir.join("home"));
+        home.ensure_dirs().unwrap();
+        let crypto = Arc::new(zql_store::CryptoService::new("drawer-file-standalone-test"));
+        let store = Arc::new(Store::open_with_crypto(home, crypto).unwrap());
         let conn = store
             .create_connection(&test_conn_req("sqlite-local", DbType::Sqlite, &jdbc_url))
             .unwrap();
-        let engine = Arc::new(EngineHub::new(
-            store.clone(),
-            Arc::new(DialectRegistry::default()),
-        ));
+        let (_services, client) =
+            crate::test_support::client_from_store_with_handle(store, rt.handle().clone());
 
         // Create tables in real SQLite database
         rt.block_on(async {
-            engine
-                .sql
-                .execute(
-                    &SqlExecuteRequest {
-                        connection_id: conn.id,
-                        sql: "CREATE TABLE items (id INTEGER);".into(),
-                        ..Default::default()
-                    },
-                    false,
-                )
+            client
+                .sql()
+                .execute(SqlExecuteRequest {
+                    connection_id: conn.id,
+                    sql: "CREATE TABLE items (id INTEGER);".into(),
+                    ..Default::default()
+                })
                 .await
                 .unwrap();
-            engine
-                .sql
-                .execute(
-                    &SqlExecuteRequest {
-                        connection_id: conn.id,
-                        sql: "CREATE TABLE scratch (id INTEGER);".into(),
-                        ..Default::default()
-                    },
-                    false,
-                )
+            client
+                .sql()
+                .execute(SqlExecuteRequest {
+                    connection_id: conn.id,
+                    sql: "CREATE TABLE scratch (id INTEGER);".into(),
+                    ..Default::default()
+                })
                 .await
                 .unwrap();
         });
@@ -4125,12 +3641,12 @@ mod tests {
         let mut state_slot = None;
         let window = cx.open_window(size(px(1000.), px(680.)), |window, cx| {
             let state = cx.new(|_| {
-                let mut s = AppState::new(None);
+                let mut s = AppState::new_noop();
                 s.connections = vec![conn.clone()];
                 s
             });
             let drawer =
-                cx.new(|cx| SqlFileExecutionDrawer::new(engine.clone(), state.clone(), window, cx));
+                cx.new(|cx| SqlFileExecutionDrawer::new(client.clone(), state.clone(), window, cx));
             drawer_slot = Some(drawer.clone());
             state_slot = Some(state);
             Root::new(drawer, window, cx)
@@ -4140,16 +3656,13 @@ mod tests {
 
         let count_items = || -> i64 {
             rt.block_on(async {
-                let res = engine
-                    .sql
-                    .execute(
-                        &SqlExecuteRequest {
-                            connection_id: conn.id,
-                            sql: "SELECT COUNT(*) FROM items".into(),
-                            ..Default::default()
-                        },
-                        false,
-                    )
+                let res = client
+                    .sql()
+                    .execute(SqlExecuteRequest {
+                        connection_id: conn.id,
+                        sql: "SELECT COUNT(*) FROM items".into(),
+                        ..Default::default()
+                    })
                     .await
                     .unwrap();
                 match &res.rows[0][0] {
@@ -4175,9 +3688,22 @@ mod tests {
         pump_until(cx, std::time::Duration::from_secs(10), |cx| {
             cx.update(|cx| !drawer.read(cx).running && !drawer.read(cx).awaiting_confirm)
         });
+        cx.update(|cx| {
+            let notice = drawer
+                .read(cx)
+                .status_notice
+                .as_ref()
+                .expect("Case A should produce a status notice");
+            assert!(
+                !notice.is_error,
+                "Case A Script+Rollback must succeed cleanly, got error: {}",
+                notice.text
+            );
+        });
         assert_eq!(count_items(), 0, ">500 Script+Rollback must leave 0 rows");
 
-        // Case B: >500 statements in Autocommit mode with unscoped DELETE at index 501 -> resumes from breakpoint (502 rows, NOT 1003!)
+        // Case B: >500 statements in Autocommit mode with unscoped DELETE at index 501 -> preflight blocks
+        // cleanly before any mutation, then executes all 503 statements exactly once after confirmation (502 rows!).
         let resume_file = dir.join("resume_503.sql");
         let mut resume_sql = String::new();
         for i in 1..=501 {
@@ -4206,11 +3732,11 @@ mod tests {
         });
         assert_eq!(
             count_items(),
-            501,
-            "statements 0..501 ran before unscoped pause"
+            0,
+            "preflight must block unscoped DELETE before executing any statements"
         );
 
-        // Confirm unscoped mutation -> must resume at index 501 instead of re-running 0..501
+        // Confirm unscoped mutation -> executes the staged file once (501 + 1 = 502 rows)
         cx.update(|cx| {
             state.update(cx, |s, cx| {
                 if let Some(pending) = s.pending_confirmation.take() {
@@ -4225,20 +3751,34 @@ mod tests {
         pump_until(cx, std::time::Duration::from_secs(10), |cx| {
             cx.update(|cx| !drawer.read(cx).running && !drawer.read(cx).awaiting_confirm)
         });
+        cx.update(|cx| {
+            let notice = drawer
+                .read(cx)
+                .status_notice
+                .as_ref()
+                .expect("Case B should produce a status notice");
+            assert!(
+                !notice.is_error,
+                "Case B confirmed execution must succeed cleanly, got error: {}",
+                notice.text
+            );
+        });
         assert_eq!(
             count_items(),
             502,
-            "resuming after confirmation must execute from breakpoint, not restart from statement 0"
+            "confirmed execution must commit all 502 inserts exactly once"
         );
 
         cx.update_window(window.into(), |_, window, _| window.remove_window())
             .unwrap();
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[gpui_kit::test]
     fn sql_history_drawer_paginates_records_and_renders_stats_tab_when_stats_none(
         cx: &mut TestAppContext,
     ) {
+        cx.background_executor.allow_parking();
         cx.update(gpui_kit::init);
         cx.update(zql_ui_shell::register_keybindings);
 
@@ -4263,14 +3803,14 @@ mod tests {
                 )
                 .unwrap();
         }
-        let engine = Arc::new(EngineHub::new(store, Arc::new(DialectRegistry::default())));
+        let (_services, client) = crate::test_support::client_from_store(store);
 
         let mut drawer_slot = None;
         let mut state_slot = None;
         let window = cx.open_window(size(px(1000.), px(680.)), |window, cx| {
-            let state = cx.new(|_| AppState::new(None));
+            let state = cx.new(|_| AppState::new_noop());
             let drawer =
-                cx.new(|cx| SqlHistoryDrawer::new(engine.clone(), state.clone(), window, cx));
+                cx.new(|cx| SqlHistoryDrawer::new(client.clone(), state.clone(), window, cx));
             drawer_slot = Some(drawer.clone());
             state_slot = Some(state);
             Root::new(drawer, window, cx)
@@ -4281,7 +3821,11 @@ mod tests {
         cx.update(|cx| {
             drawer.update(cx, |d, cx| d.open(Some(conn.id), cx));
         });
-        cx.run_until_parked();
+        pump_until(cx, std::time::Duration::from_secs(3), |cx| {
+            cx.update(|cx| {
+                !drawer.read(cx).loading_records && drawer.read(cx).records.len() == HISTORY_PAGE_SIZE
+            })
+        });
 
         // First page: 50 items with has_more == true
         cx.update(|cx| {
@@ -4296,7 +3840,9 @@ mod tests {
         cx.update(|cx| {
             drawer.update(cx, |d, cx| d.load_more(cx));
         });
-        cx.run_until_parked();
+        pump_until(cx, std::time::Duration::from_secs(3), |cx| {
+            cx.update(|cx| !drawer.read(cx).loading_more && drawer.read(cx).records.len() == 55)
+        });
         cx.update(|cx| {
             let d = drawer.read(cx);
             assert_eq!(d.records.len(), 55);
@@ -4321,10 +3867,12 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[gpui_kit::test]
     fn sql_snippet_drawer_close_and_delete_clear_editing_draft_and_use_tab_dialect(
         cx: &mut TestAppContext,
     ) {
+        cx.background_executor.allow_parking();
         cx.update(gpui_kit::init);
         cx.update(zql_ui_shell::register_keybindings);
 
@@ -4343,23 +3891,20 @@ mod tests {
                 "jdbc:mysql://localhost:3306/demo",
             ))
             .unwrap();
-        let engine = Arc::new(EngineHub::new(
-            store.clone(),
-            Arc::new(DialectRegistry::default()),
-        ));
+        let (_services, client) = crate::test_support::client_from_store(store.clone());
 
         let mut drawer_slot = None;
         let mut state_slot = None;
         let window = cx.open_window(size(px(1000.), px(680.)), |window, cx| {
             let state = cx.new(|_| {
-                let mut s = AppState::new(None);
+                let mut s = AppState::new_noop();
                 s.connections = vec![pg_conn.clone(), mysql_conn.clone()];
                 // Sidebar active connection is PostgreSQL, while the SQL tab uses MySQL!
                 s.active_connection_id = Some(pg_conn.id);
                 s
             });
             let drawer =
-                cx.new(|cx| SqlSnippetDrawer::new(engine.clone(), state.clone(), window, cx));
+                cx.new(|cx| SqlSnippetDrawer::new(client.clone(), state.clone(), window, cx));
             drawer_slot = Some(drawer.clone());
             state_slot = Some(state);
             Root::new(drawer, window, cx)
@@ -4381,7 +3926,9 @@ mod tests {
             });
         })
         .unwrap();
-        cx.run_until_parked();
+        pump_until(cx, std::time::Duration::from_secs(3), |_| {
+            store.list_sql_snippets(None, None).unwrap().len() == 1
+        });
 
         let saved = store.list_sql_snippets(None, None).unwrap();
         assert_eq!(saved.len(), 1);
@@ -4417,7 +3964,9 @@ mod tests {
             });
         })
         .unwrap();
-        cx.run_until_parked();
+        pump_until(cx, std::time::Duration::from_secs(3), |_| {
+            store.list_sql_snippets(None, None).unwrap().len() == 2
+        });
         let saved_all = store.list_sql_snippets(None, None).unwrap();
         let sqlite_snip = saved_all
             .iter()

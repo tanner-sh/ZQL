@@ -1,17 +1,18 @@
-use crate::i18n::{self, AppMsg};
-use crate::menus::{
-    AboutZql, CheckUpdates, CloseWindow, HideApp, HideOtherApps, InstallZqlCli, MinimizeWindow,
-    NewCommandWindow, OpenAuditMgmt, OpenBackupsMgmt, OpenConnectionsMgmt, OpenDataDir,
-    OpenDataSearchMgmt, OpenDiagnosticsMgmt, OpenLogsDir, OpenMcpMgmt, OpenMigrationMgmt,
-    OpenSchemaDiffMgmt, QuitApp, ShowAllApps, ZoomWindow, install_zql_cli_for,
-    open_directory_in_os_for, parse_management_section, sync_menus,
-};
-use crate::runtime::DesktopShutdownHandle;
+//! 跨端共享工作台根视图（[`WorkbenchRootView`]）：统一编排桌面原生宿主与 WebAssembly 宿主。
+//!
+//! 全部后端数据与任务操作均经由 `AppState::client()`（[`zql_client::WorkbenchClient`]）、
+//! `AppState::platform()`（[`zql_client::PlatformBridge`]）及极薄宿主钩子
+//! [`WorkbenchHostHooks`] 完成，绝不直接依赖 `tokio`、`zql-store`、`zql-engine` 或 `zql-ops`。
+
+use crate::hooks::WorkbenchHostHooks;
+use crate::i18n::{self, WorkbenchMsg};
+use crate::login_view::LoginGateView;
+use futures::StreamExt as _;
 use gpui_kit::{
     App, AppContext as _, Context, CursorStyle, Entity, FocusHandle, Focusable, FontFallbacks,
     InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window,
+    Subscription, Task, Window,
     assets::IconName,
     component::{Icon, tooltip::Tooltip},
     div,
@@ -19,13 +20,12 @@ use gpui_kit::{
     px,
 };
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::runtime::Runtime;
 use zql_core::i18n::Locale;
-use zql_core::{Environment, ManagementSection, SchemaObjectKind, StatusKind, WorkspaceStatus};
-use zql_engine::CompleteSchemaCatalog;
-use zql_ops::{ActiveOperationItem, AppServices, BackendEvent, OperationKind};
+use zql_core::{
+    ActiveOperationItem, AuthMode, BackendEvent, CompleteSchemaCatalog, Environment, ErrorCode,
+    ManagementSection, OperationKind, SchemaObjectKind, StatusKind, WorkspaceStatus,
+};
 use zql_ui_mgmt::{ManagementDrawerView, WorkspaceToolView};
 use zql_ui_shell::{
     ActiveOperations, AppState, BackgroundTaskSummary, BackgroundTaskTarget,
@@ -33,7 +33,7 @@ use zql_ui_shell::{
     CommandPaletteModal, ConfirmationPrompt, DocumentTab, DocumentTabId, DocumentTabStripView,
     EditorTextEdit, ExplorerColumnItem, FONT_LG, FONT_MD, FONT_SM, HeaderDockState, HeaderDockView,
     ICON_MD, MoveLineDirection, NotificationTab, ObjectSearchModal, ROW_LIST, ResourceExplorerView,
-    SHELL_INSET, SPACE_2XL, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SchemaCatalog, SettingsSection,
+    SHELL_INSET, SPACE_2XL, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, SchemaCatalog,
     TAB_STRIP_HEIGHT, ThemeTokens, TypedConfirmationModal, WorkbenchEvent, WorkspaceStatusBarView,
     apply_editor_text_edit, background_task_target, compute_delete_line,
     compute_duplicate_line_or_selection, compute_join_lines, compute_move_lines,
@@ -41,9 +41,9 @@ use zql_ui_shell::{
     connection_avatar, connection_env_badge, focused_code_editor,
     i18n::explorer::format_table_structure_tab_title,
     i18n::shell::format_sql_tab_title,
-    is_staging_tags, is_system_schema, kbd_chip, management_section_for_command,
-    normalize_schema_key, open_editor_search,
-    open_search_on_focused_input, readonly_badge_for, resolve_effective_default_schema,
+    inline_spinner, is_staging_tags, is_system_schema, kbd_chip, management_section_for_command,
+    normalize_schema_key, open_editor_search, open_search_on_focused_input, readonly_badge_for,
+    resolve_effective_default_schema,
     shortcuts::{
         ActivateTab1, ActivateTab2, ActivateTab3, ActivateTab4, ActivateTab5, ActivateTab6,
         ActivateTab7, ActivateTab8, ActivateTab9, CloseActiveTab, CloseModal, DeleteLine,
@@ -54,16 +54,13 @@ use zql_ui_shell::{
     },
     zql_brand_emblem,
 };
-use zql_ui_sql::{
-    CommandConsoleView, SqlFileCancelHook, SqlFileCancelTarget, SqlFileSubmitRequest,
-    SqlWorkspaceView,
-};
+use zql_ui_sql::{CommandConsoleView, SqlWorkspaceView};
 use zql_ui_table::{
     ObjectDetailWorkspaceView, SchemaObjectManagerView, TableLifecycleEvent, TableLifecycleMode,
     TableLifecyclePanel, TableWorkspaceView,
 };
 
-/// 将引擎层 `CompleteSchemaCatalog`（`objects` + 缓存的 `schema_objects`）聚合转换为无截断共享
+/// 将后端 `CompleteSchemaCatalog`（`objects` + 缓存的 `schema_objects`）聚合转换为无截断共享
 /// `SchemaCatalog`：零重复 `VIEW` 查库，O(N) `push_items_dedup` 去重，且始终置
 /// `objects_loaded = true`、`has_more = false`、`truncated = false`。
 pub(crate) fn build_schema_catalog_from_complete(
@@ -280,86 +277,6 @@ pub(crate) fn rekey_tab_view_map<V>(
         changed = true;
     }
     changed
-}
-
-/// 将大文件 SQL 抽屉取消请求转发至 `OpsHub::coordinator` 真正中止在途任务（P1-1）。
-/// 仅当后端实际命中并取消活跃任务时返回 `true`，便于抽屉在任务刚提交尚未注册进协调器时重试。
-pub(crate) async fn cancel_sql_file_target(
-    ops: &zql_ops::OpsHub,
-    store: &zql_store::Store,
-    target: &SqlFileCancelTarget,
-) -> bool {
-    let mut candidate_ops = Vec::new();
-    if let Some(ref op_id) = target.operation_id
-        && !op_id.trim().is_empty()
-    {
-        candidate_ops.push(op_id.clone());
-    }
-    if let Some(job_id) = target.job_id {
-        let primary = format!("sqlfile:{job_id}");
-        if !candidate_ops.contains(&primary) {
-            candidate_ops.push(primary);
-        }
-        candidate_ops.push(format!("script:{job_id}"));
-    }
-    for op_id in &candidate_ops {
-        if ops.coordinator.cancel(op_id).await {
-            return true;
-        }
-    }
-
-    // Fallback 1: scan active SqlFile operations on the target connection matching file name or job ID.
-    let target_file_name = Path::new(&target.file_path)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string());
-    let active_ops = ops
-        .coordinator
-        .active_tasks_for_connection(target.connection_id)
-        .await;
-    for item in active_ops {
-        if item.kind != OperationKind::SqlFile {
-            continue;
-        }
-        let matches_job = target
-            .job_id
-            .is_some_and(|id| item.id == format!("sqlfile:{id}"));
-        let matches_file = target_file_name
-            .as_deref()
-            .is_some_and(|name| item.title == name);
-        if (matches_job || matches_file) && ops.coordinator.cancel(&item.id).await {
-            return true;
-        }
-    }
-
-    // Fallback 2: query store for a matching RUNNING/QUEUED/PENDING job record if job_id wasn't resolved yet.
-    if target.job_id.is_none()
-        && let Ok(jobs) = store.list_sql_file_executions(Some(target.connection_id), 20)
-    {
-        for job in jobs {
-            if matches!(
-                job.status.trim().to_ascii_uppercase().as_str(),
-                "RUNNING" | "QUEUED" | "PENDING"
-            ) && job.file_path == target.file_path
-            {
-                let op_id = format!("sqlfile:{}", job.id);
-                if ops.coordinator.cancel(&op_id).await {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn build_sql_file_cancel_hook(
-    ops: Arc<zql_ops::OpsHub>,
-    store: Arc<zql_store::Store>,
-) -> SqlFileCancelHook {
-    Arc::new(move |target: SqlFileCancelTarget| {
-        let ops = ops.clone();
-        let store = store.clone();
-        Box::pin(async move { cancel_sql_file_target(&ops, &store, &target).await })
-    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -892,6 +809,20 @@ enum TabView {
     Management(Entity<ManagementDrawerView>),
 }
 
+impl Clone for TabView {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Sql(v) => Self::Sql(v.clone()),
+            Self::CommandWindow(v) => Self::CommandWindow(v.clone()),
+            Self::TableData(v) => Self::TableData(v.clone()),
+            Self::ObjectDetail(v) => Self::ObjectDetail(v.clone()),
+            Self::SchemaObject(v) => Self::SchemaObject(v.clone()),
+            Self::Tool(v) => Self::Tool(v.clone()),
+            Self::Management(v) => Self::Management(v.clone()),
+        }
+    }
+}
+
 #[derive(Default)]
 struct CloseGuard {
     dirty: usize,
@@ -925,8 +856,9 @@ impl CloseGuard {
 /// Resolve locale-aware CJK fallback font families injected at `WorkbenchRootView::render`
 /// so Simplified and Traditional Chinese glyphs render with region-appropriate typefaces.
 ///
-/// Note: On Linux, GPUI 0.3.0 delegates glyph fallback directly to system Fontconfig, so no
-/// explicit fallback override list is injected on non-macOS/non-Windows platforms.
+/// Note: On Linux, GPUI 0.3.0 delegates glyph fallback directly to system Fontconfig, and on
+/// WebAssembly `gpui_platform_web` uses `CanvasFontFallback::EmojiAndCjk` with registered static
+/// fonts, so `None` is returned on non-macOS/non-Windows platforms.
 pub(crate) fn locale_font_fallbacks(locale: Locale) -> Option<FontFallbacks> {
     let fonts: &[&str] = match locale {
         Locale::ZhTw => {
@@ -978,9 +910,9 @@ pub(crate) fn refresh_dynamic_tab_titles(tabs: &mut [DocumentTab], locale: Local
             DocumentTabId::CommandWindow(_) => {
                 if Locale::ALL
                     .iter()
-                    .any(|&loc| tab.title == AppMsg::TabCommandWindow.get(loc))
+                    .any(|&loc| tab.title == WorkbenchMsg::TabCommandWindow.get(loc))
                 {
-                    Some(AppMsg::TabCommandWindow.get(locale).to_string())
+                    Some(WorkbenchMsg::TabCommandWindow.get(locale).to_string())
                 } else {
                     i18n::strip_cmd_window_routine_prefix(&tab.title)
                         .map(|routine| i18n::format_cmd_window_routine_title(routine, locale))
@@ -1004,9 +936,9 @@ pub(crate) fn refresh_dynamic_tab_titles(tabs: &mut [DocumentTab], locale: Local
             DocumentTabId::Sql(_) => {
                 if Locale::ALL
                     .iter()
-                    .any(|&loc| tab.title == AppMsg::VisualScriptTabTitle.get(loc))
+                    .any(|&loc| tab.title == WorkbenchMsg::VisualScriptTabTitle.get(loc))
                 {
-                    Some(AppMsg::VisualScriptTabTitle.get(locale).to_string())
+                    Some(WorkbenchMsg::VisualScriptTabTitle.get(locale).to_string())
                 } else {
                     parse_default_sql_tab_seq(&tab.title)
                         .map(|seq| format_sql_tab_title(seq, locale))
@@ -1084,20 +1016,26 @@ fn select_lru_eviction_targets(
     targets
 }
 
-/// Top-level native GPUI workbench root view uniting all 11 workspace crates:
-/// chrome (`zql-ui-shell`), SQL workbench (`zql-ui-sql`), table/designer/ER (`zql-ui-table`),
-/// 18-section management drawer + PAT modal (`zql-ui-mgmt`), and live backend (`zql-ops`/`zql-engine`).
+/// Top-level cross-platform GPUI workbench root view uniting all ZQL UI crates
+/// (`zql-ui-shell`, `zql-ui-sql`, `zql-ui-table`, `zql-ui-mgmt`) over `WorkbenchClient`
+/// and `PlatformBridge`, with integrated Web login gate & session lifecycle management.
 pub struct WorkbenchRootView {
     pub app_state: Entity<AppState>,
-    services: Arc<AppServices>,
-    tokio_rt: Arc<Runtime>,
-    shutdown_handle: DesktopShutdownHandle,
+    hooks: Arc<dyn WorkbenchHostHooks>,
     focus_handle: FocusHandle,
 
     header_dock: Entity<HeaderDockView>,
     explorer: Entity<ResourceExplorerView>,
     tab_strip: Entity<DocumentTabStripView>,
     status_bar: Entity<WorkspaceStatusBarView>,
+
+    login_gate: Option<Entity<LoginGateView>>,
+    auth_bootstrapping: bool,
+    authenticated_bootstrapped: bool,
+    logging_out: bool,
+    session_expired_notice: Option<String>,
+    event_stream_task: Option<Task<()>>,
+    _auth_expired_task: Option<Task<()>>,
 
     management_drawer: Option<Entity<ManagementDrawerView>>,
     command_palette: Option<Entity<CommandPaletteModal>>,
@@ -1116,14 +1054,10 @@ pub struct WorkbenchRootView {
     suppressed_self_invalidations: Vec<(i64, String)>,
     resizing_explorer: bool,
     force_quit_confirmed: bool,
-    tray_available: bool,
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    tray_handle: Option<crate::tray::TrayHandle>,
     stale_focus_candidate: Option<FocusHandle>,
     overlay_focus: OverlayFocusTracker<FocusHandle>,
     prev_explorer_collapsed: bool,
     prev_active_tab_id: Option<DocumentTabId>,
-    update_download_cancel: Option<tokio_util::sync::CancellationToken>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1134,13 +1068,9 @@ impl Focusable for WorkbenchRootView {
 }
 
 impl WorkbenchRootView {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         app_state: Entity<AppState>,
-        services: Arc<AppServices>,
-        tokio_rt: Arc<Runtime>,
-        shutdown_handle: DesktopShutdownHandle,
-        server_base_url: String,
+        hooks: Arc<dyn WorkbenchHostHooks>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1170,16 +1100,41 @@ impl WorkbenchRootView {
             })
         };
 
+        let requires_auth_bootstrap = app_state.read(cx).auth_state.auth_mode != AuthMode::Disabled;
+        let auth_expired_task = if requires_auth_bootstrap {
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+            app_state
+                .read(cx)
+                .client()
+                .set_on_auth_expired(Some(Arc::new(move || {
+                    let _ = tx.unbounded_send(());
+                })));
+            Some(cx.spawn_in(window, async move |this, cx| {
+                while rx.next().await.is_some() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.handle_auth_expired(cx);
+                    });
+                }
+            }))
+        } else {
+            None
+        };
+
         let mut view = Self {
             app_state: app_state.clone(),
-            services: services.clone(),
-            tokio_rt,
-            shutdown_handle,
+            hooks,
             focus_handle,
             header_dock,
             explorer,
             tab_strip,
             status_bar,
+            login_gate: None,
+            auth_bootstrapping: requires_auth_bootstrap,
+            authenticated_bootstrapped: false,
+            logging_out: false,
+            session_expired_notice: None,
+            event_stream_task: None,
+            _auth_expired_task: auth_expired_task,
             management_drawer: None,
             command_palette: None,
             object_search: None,
@@ -1196,87 +1151,151 @@ impl WorkbenchRootView {
             suppressed_self_invalidations: Vec::new(),
             resizing_explorer: false,
             force_quit_confirmed: false,
-            tray_available: false,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            tray_handle: None,
             stale_focus_candidate: None,
             overlay_focus: OverlayFocusTracker::default(),
             prev_explorer_collapsed: app_state.read(cx).explorer_collapsed,
             prev_active_tab_id: app_state.read(cx).active_tab_id.clone(),
-            update_download_cancel: None,
             _subscriptions: vec![app_sub, app_obs, appearance_sub],
         };
 
-        // Display local CLI / MCP loopback URL in status bar trailing slot
-        app_state.update(cx, |s, _| {
-            s.trailing_status = Some(format!("MCP/CLI: {server_base_url}"));
-        });
-
-        // Load connections from Store
-        view.reload_connections_from_store(cx);
-
-        // Auto-open default `SQL 1` tab when a connection is selected and no session tabs exist
-        if let Some(cid) = app_state.read(cx).active_connection_id
-            && app_state.read(cx).tabs.is_empty()
-        {
-            app_state.update(cx, |s, cx| {
-                let sc = s.resolve_new_sql_tab_schema(cid, None);
-                s.open_new_sql_tab(cid, sc, Some("SQL 1".to_string()), None, cx);
-            });
+        if requires_auth_bootstrap {
+            view.start_auth_session_bootstrap(window, cx);
+        } else {
+            // Desktop authless startup: zero extra auth probe latency.
+            view.authenticated_bootstrapped = true;
+            view.bootstrap_authenticated_workspace(Some(window), cx);
         }
-
-        // Apply optional ZQL_OPEN_MGMT=<section> override (for automated visual checks)
-        if let Ok(raw) = std::env::var("ZQL_OPEN_MGMT")
-            && let Some(section) = parse_management_section(&raw)
-        {
-            app_state.update(cx, |s, cx| s.open_management(section, cx));
-        }
-
-        // Guarantee management-page temporary sidebar collapse is synchronized for any startup path
-        // (including `ZQL_OPEN_MGMT` or pre-populated management tabs) without persisting over user prefs.
-        app_state.update(cx, |s, _| {
-            s.sync_management_sidebar();
-        });
-
-        // 冷启动仅实例化当前激活标签页，其余恢复标签保持轻量 DocumentTab 元数据、切换时由 ensure_tab_view 懒创建。
-        if let Some(active_tab) = app_state.read(cx).active_tab().cloned() {
-            view.ensure_tab_view(&active_tab, window, cx);
-        }
-        view.prev_explorer_collapsed = app_state.read(cx).explorer_collapsed;
-        view.prev_active_tab_id = app_state.read(cx).active_tab_id.clone();
-
-        crate::visual_script::spawn_from_env(app_state.clone(), cx);
-
-        // Initial metadata catalog load for active connection and any distinct restored tab connections
-        if let Some(cid) = app_state.read(cx).active_connection_id {
-            let schema = app_state.read(cx).explorer_schema.clone();
-            view.refresh_catalog(cid, schema, cx);
-        }
-        let extra_tab_conns: Vec<i64> = {
-            let s = app_state.read(cx);
-            let active = s.active_connection_id;
-            let mut ids = Vec::new();
-            for tab in &s.tabs {
-                if tab.id.is_connection_scoped()
-                    && Some(tab.connection_id) != active
-                    && !ids.contains(&tab.connection_id)
-                {
-                    ids.push(tab.connection_id);
-                }
-            }
-            ids
-        };
-        for cid in extra_tab_conns {
-            view.ensure_connection_namespaces(cid, cx);
-        }
-
-        // Subscribe to real-time BackendEvent::OperationsChanged from OpsHub
-        view.start_backend_event_listener(cx);
 
         view
     }
 
-    pub(crate) fn has_blocking_overlay(&self, cx: &App) -> bool {
+    fn start_auth_session_bootstrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let client = self.app_state.read(cx).client().clone();
+        let app_state = self.app_state.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let status_res = client.auth().status().await;
+            let status = match status_res {
+                Ok(st) => st,
+                Err(_) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.auth_bootstrapping = false;
+                        app_state.update(cx, |s, cx| s.mark_logged_out(cx));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let _ = this.update(cx, |_, cx| {
+                app_state.update(cx, |s, cx| s.apply_auth_status(&status, cx));
+            });
+
+            if status.auth_mode != AuthMode::Disabled && !status.authenticated {
+                let _ = this.update(cx, |this, cx| {
+                    this.auth_bootstrapping = false;
+                    cx.notify();
+                });
+                return;
+            }
+
+            if status.auth_mode != AuthMode::Disabled
+                && let Ok(whoami) = client.auth().whoami().await
+            {
+                let _ = this.update(cx, |_, cx| {
+                    app_state.update(cx, |s, cx| s.apply_whoami(whoami, cx));
+                });
+            }
+
+            if let Ok(remote_prefs) = client.preferences().load().await {
+                let _ = this.update(cx, |_, cx| {
+                    app_state.update(cx, |s, cx| s.apply_remote_preferences(remote_prefs, cx));
+                });
+            }
+
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.auth_bootstrapping = false;
+                if !this.authenticated_bootstrapped && !this.app_state.read(cx).auth_state.needs_login
+                {
+                    this.authenticated_bootstrapped = true;
+                    this.login_gate = None;
+                    this.session_expired_notice = None;
+                    this.bootstrap_authenticated_workspace(Some(window), cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn bootstrap_authenticated_workspace(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_state.update(cx, |s, _| {
+            s.sync_management_sidebar();
+        });
+        if let Some(win) = window
+            && let Some(active_tab) = self.app_state.read(cx).active_tab().cloned()
+        {
+            self.ensure_tab_view(&active_tab, win, cx);
+        }
+        self.prev_explorer_collapsed = self.app_state.read(cx).explorer_collapsed;
+        self.prev_active_tab_id = self.app_state.read(cx).active_tab_id.clone();
+
+        self.reload_connections_async(cx);
+        self.start_backend_event_listener(cx);
+    }
+
+    fn handle_auth_expired(&mut self, cx: &mut Context<Self>) {
+        let (auth_mode, already_logged_out, locale) = {
+            let s = self.app_state.read(cx);
+            (s.auth_state.auth_mode, s.auth_state.needs_login, s.locale())
+        };
+        if auth_mode == AuthMode::Disabled || self.logging_out || already_logged_out {
+            return;
+        }
+        let notice = WorkbenchMsg::LoginSessionExpired.get(locale).to_string();
+        self.session_expired_notice = Some(notice.clone());
+        if let Some(ref gate) = self.login_gate {
+            gate.update(cx, |g, cx| g.set_session_notice(Some(notice), cx));
+        }
+        self.cancel_running_tab_views_for_quit(cx);
+        // Set needs_login=true and clear user-scoped AppState FIRST so an intermediate frame
+        // cannot recreate tab views or fire unauthenticated requests before teardown finishes.
+        self.app_state
+            .update(cx, |s, cx| s.reset_session_for_logout(cx));
+        self.teardown_authenticated_session(cx);
+    }
+
+    fn teardown_authenticated_session(&mut self, cx: &mut Context<Self>) {
+        self.event_stream_task = None;
+        self.authenticated_bootstrapped = false;
+        self.tab_views.clear();
+        self.sql_result_obs.clear();
+        self.tab_last_accessed.clear();
+        self.management_drawer = None;
+        self.command_palette = None;
+        self.object_search = None;
+        self.confirmation_modal = None;
+        self.cell_viewer_modal = None;
+        self.bg_tasks_popover = None;
+        self.lifecycle_panel = None;
+        self._lifecycle_sub = None;
+        self.metadata_tracker = MetadataRequestTracker::default();
+        self.suppressed_self_invalidations.clear();
+        self.overlay_focus.invalidate_return_targets();
+        cx.notify();
+    }
+
+    pub fn is_login_gate_active(&self, cx: &App) -> bool {
+        self.auth_bootstrapping || {
+            let auth = &self.app_state.read(cx).auth_state;
+            auth.auth_mode != AuthMode::Disabled && auth.needs_login
+        }
+    }
+
+    pub fn has_blocking_overlay(&self, cx: &App) -> bool {
         should_block_workspace_shortcut(self.app_state.read(cx), self.lifecycle_panel.is_some())
     }
 
@@ -1301,13 +1320,12 @@ impl WorkbenchRootView {
         }
     }
 
-    #[allow(dead_code)]
     pub fn toggle_command_palette_action(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if self.has_modal_blocking_palettes(cx) {
+        if self.is_login_gate_active(cx) || self.has_modal_blocking_palettes(cx) {
             return;
         }
         let will_open = !self.app_state.read(cx).command_palette_open;
@@ -1318,13 +1336,12 @@ impl WorkbenchRootView {
             .update(cx, |s, cx| s.toggle_command_palette(cx));
     }
 
-    #[allow(dead_code)]
     pub fn toggle_object_search_action(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if self.has_modal_blocking_palettes(cx) {
+        if self.is_login_gate_active(cx) || self.has_modal_blocking_palettes(cx) {
             return;
         }
         let will_open = !self.app_state.read(cx).object_search_open;
@@ -1428,20 +1445,15 @@ impl WorkbenchRootView {
         }
     }
 
-    #[allow(dead_code)]
     pub fn tray_available(&self) -> bool {
-        self.tray_available
+        self.hooks.tray_available()
     }
 
-    #[allow(dead_code)]
-    pub fn set_tray_available(&mut self, available: bool) {
-        self.tray_available = available;
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    #[allow(dead_code)]
-    pub fn set_tray_handle(&mut self, handle: Option<crate::tray::TrayHandle>) {
-        self.tray_handle = handle;
+    pub fn prepare_for_confirmed_quit(&mut self, cx: &mut Context<Self>) {
+        self.force_quit_confirmed = true;
+        self.cancel_running_tab_views_for_quit(cx);
+        self.app_state.read(cx).flush_sql_session();
+        self.hooks.on_shutdown_confirmed();
     }
 
     pub fn request_close_window_or_hide(
@@ -1449,18 +1461,11 @@ impl WorkbenchRootView {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if self.tray_available {
+        if self.hooks.tray_available() {
             self.app_state.read(cx).flush_sql_session();
-            #[cfg(target_os = "macos")]
-            {
-                let _ = window;
-                cx.hide();
+            if self.hooks.on_request_hide_or_minimize(window, cx) {
+                return;
             }
-            #[cfg(not(target_os = "macos"))]
-            if let Some(w) = window {
-                w.minimize_window();
-            }
-            return;
         }
         if self.request_quit(cx) {
             cx.quit();
@@ -1472,13 +1477,13 @@ impl WorkbenchRootView {
     pub fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
         self.app_state.read(cx).flush_sql_session();
         if self.force_quit_confirmed {
-            self.shutdown_handle.shutdown();
+            self.hooks.on_shutdown_confirmed();
             return true;
         }
         let reasons = self.quit_guard_reasons(cx);
         if reasons.is_empty() {
             self.force_quit_confirmed = true;
-            self.shutdown_handle.shutdown();
+            self.hooks.on_shutdown_confirmed();
             return true;
         }
         if self.app_state.read(cx).pending_confirmation.is_some() {
@@ -1487,23 +1492,19 @@ impl WorkbenchRootView {
 
         let locale = self.app_state.read(cx).locale();
         let prompt = ConfirmationPrompt::NoticeConfirm {
-            title: AppMsg::QuitConfirmTitle.get(locale).to_string(),
+            title: WorkbenchMsg::QuitConfirmTitle.get(locale).to_string(),
             description: i18n::format_quit_confirm_description(&reasons, locale),
-            confirm_label: AppMsg::QuitConfirmAction.get(locale).to_string(),
+            confirm_label: WorkbenchMsg::QuitConfirmAction.get(locale).to_string(),
             danger: true,
         };
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (tx, rx) = zql_ui_shell::confirmation_oneshot::channel();
         self.app_state
             .update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
 
-        let shutdown_handle = self.shutdown_handle.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(Some(_)) = rx.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.force_quit_confirmed = true;
-                    this.cancel_running_tab_views_for_quit(cx);
-                    this.app_state.read(cx).flush_sql_session();
-                    shutdown_handle.shutdown();
+                    this.prepare_for_confirmed_quit(cx);
                     cx.quit();
                 });
             }
@@ -1512,162 +1513,101 @@ impl WorkbenchRootView {
         false
     }
 
-    fn trigger_install_ready_update(&mut self, cx: &mut Context<Self>) {
-        let (locale, state_snapshot) = {
-            let st = self.app_state.read(cx);
-            (st.locale(), st.app_update.clone())
-        };
-        let zql_ui_shell::AppUpdateState::ReadyToInstall {
-            release,
-            installer_path,
-            verified_sha256,
-            can_auto_replace,
-        } = state_snapshot
-        else {
-            return;
-        };
-
-        if !can_auto_replace {
-            match crate::updates::open_downloaded_installer(&installer_path, locale) {
-                Ok(()) => {
-                    self.app_state.update(cx, |s, cx| {
-                        s.set_status(
-                            WorkspaceStatus {
-                                kind: StatusKind::Success,
-                                text: AppMsg::UpdateInstallerOpened.get(locale).to_string(),
-                                detail: None,
-                            },
-                            cx,
-                        );
-                    });
-                }
-                Err(err) => {
-                    self.app_state.update(cx, |s, cx| {
-                        s.set_app_update(
-                            zql_ui_shell::AppUpdateState::Error {
-                                message: err,
-                                release: Some(release),
-                            },
-                            cx,
-                        );
-                    });
-                }
-            }
+    pub fn request_logout(&mut self, cx: &mut Context<Self>) {
+        let auth_mode = self.app_state.read(cx).auth_state.auth_mode;
+        if auth_mode == AuthMode::Disabled || self.is_login_gate_active(cx) || self.logging_out {
             return;
         }
-
-        let Some(expected_sha256) = verified_sha256 else {
-            self.app_state.update(cx, |s, cx| {
-                s.set_app_update(
-                    zql_ui_shell::AppUpdateState::Error {
-                        message: AppMsg::UpdateChecksumMissing.get(locale).to_string(),
-                        release: Some(release),
-                    },
-                    cx,
-                );
-            });
-            return;
-        };
-
         let reasons = self.quit_guard_reasons(cx);
         if reasons.is_empty() {
-            self.apply_macos_replace_and_quit(release, installer_path, expected_sha256, cx);
+            self.perform_logout(cx);
             return;
         }
         if self.app_state.read(cx).pending_confirmation.is_some() {
             return;
         }
+        let locale = self.app_state.read(cx).locale();
         let prompt = ConfirmationPrompt::NoticeConfirm {
-            title: AppMsg::UpdateInstallConfirmTitle.get(locale).to_string(),
-            description: i18n::format_quit_confirm_description(&reasons, locale),
-            confirm_label: AppMsg::UpdateInstallConfirmAction.get(locale).to_string(),
+            title: WorkbenchMsg::LogoutConfirmTitle.get(locale).to_string(),
+            description: i18n::format_logout_confirm_description(&reasons, locale),
+            confirm_label: WorkbenchMsg::LogoutConfirmAction.get(locale).to_string(),
             danger: true,
         };
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (tx, rx) = zql_ui_shell::confirmation_oneshot::channel();
         self.app_state
             .update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
         cx.spawn(async move |this, cx| {
             if let Ok(Some(_)) = rx.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.apply_macos_replace_and_quit(release, installer_path, expected_sha256, cx);
+                    this.perform_logout(cx);
                 });
             }
         })
         .detach();
     }
 
-    fn apply_macos_replace_and_quit(
-        &mut self,
-        release: zql_ui_shell::UpdateReleaseInfo,
-        installer_path: PathBuf,
-        expected_sha256: String,
-        cx: &mut Context<Self>,
-    ) {
-        let locale = self.app_state.read(cx).locale();
-        self.app_state.update(cx, |s, cx| {
-            s.set_app_update(
-                zql_ui_shell::AppUpdateState::Installing {
-                    release: release.clone(),
-                },
-                cx,
-            );
-        });
-        let rt = self.tokio_rt.clone();
-        let shutdown_handle = self.shutdown_handle.clone();
+    pub(crate) fn perform_logout(&mut self, cx: &mut Context<Self>) {
+        if self.logging_out {
+            return;
+        }
+        self.logging_out = true;
+
+        // Collect all open manual transactions across live SQL tabs BEFORE tearing down views so
+        // they are explicitly rolled back on the server before the session cookie is invalidated.
+        let mut active_tx_ids: Vec<String> = Vec::new();
+        for view in self.tab_views.values() {
+            if let TabView::Sql(sql_view) = view {
+                sql_view.update(cx, |ws, cx| {
+                    if let Some(tx) = ws.active_tx.take() {
+                        active_tx_ids.push(tx.id);
+                        cx.notify();
+                    }
+                });
+            }
+        }
+
+        self.cancel_running_tab_views_for_quit(cx);
+        self.app_state.read(cx).flush_sql_session();
+        let client = self.app_state.read(cx).client().clone();
+        self.session_expired_notice = None;
+        // Mark needs_login=true and clear all user-scoped AppState FIRST so render() immediately
+        // switches to LoginGateView and cannot spawn tab views or unauthenticated fetches while
+        // logout is in flight.
+        self.app_state
+            .update(cx, |s, cx| s.reset_session_for_logout(cx));
+        self.teardown_authenticated_session(cx);
+
         cx.spawn(async move |this, cx| {
-            let result = rt
-                .spawn_blocking(move || {
-                    crate::updates::stage_and_spawn_macos_app_replace(
-                        &installer_path,
-                        &expected_sha256,
-                        locale,
-                    )
-                })
-                .await
-                .unwrap_or_else(|_| Err(AppMsg::UpdateExtractFailed.get(locale).to_string()));
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(()) => {
-                    this.force_quit_confirmed = true;
-                    this.cancel_running_tab_views_for_quit(cx);
-                    this.app_state.read(cx).flush_sql_session();
-                    shutdown_handle.shutdown();
-                    cx.quit();
-                }
-                Err(err) => {
-                    this.app_state.update(cx, |s, cx| {
-                        s.set_app_update(
-                            zql_ui_shell::AppUpdateState::Error {
-                                message: err,
-                                release: Some(release),
-                            },
-                            cx,
-                        );
-                    });
-                }
+            for tx_id in active_tx_ids {
+                let _ = client.sql().rollback_transaction(tx_id).await;
+            }
+            let _ = client.auth().logout().await;
+            let _ = this.update(cx, |this, cx| {
+                this.logging_out = false;
+                cx.notify();
             });
         })
         .detach();
     }
 
     fn start_backend_event_listener(&mut self, cx: &mut Context<Self>) {
-        let mut rx = self.services.subscribe_events();
+        let client = self.app_state.read(cx).client().clone();
         let app_state = self.app_state.clone();
-        let rt = self.tokio_rt.clone();
 
-        cx.spawn(async move |_, cx| {
-            loop {
-                let next_event = rt
-                    .spawn(async move {
-                        let ev = rx.recv().await;
-                        (rx, ev)
-                    })
-                    .await;
-                let Ok((returned_rx, recv_res)) = next_event else {
-                    break;
-                };
-                rx = returned_rx;
-                match recv_res {
-                    Ok(BackendEvent::OperationsChanged(snapshot)) => {
+        let task = cx.spawn(async move |this, cx| {
+            let stream_res = client.events().subscribe_operations(None).await;
+            let mut stream = match stream_res {
+                Ok(s) => s,
+                Err(err) => {
+                    if err.code == ErrorCode::AuthRequired || err.status == 401 {
+                        let _ = this.update(cx, |this, cx| this.handle_auth_expired(cx));
+                    }
+                    return;
+                }
+            };
+            while let Some(ev) = stream.next().await {
+                match ev {
+                    BackendEvent::OperationsChanged(snapshot) => {
                         app_state.update(cx, |state, cx| {
                             let tasks = snapshot
                                 .items
@@ -1677,29 +1617,75 @@ impl WorkbenchRootView {
                             state.set_active_operations(ActiveOperations { tasks }, cx);
                         });
                     }
-                    Ok(BackendEvent::MigrationProgress { .. })
-                    | Ok(BackendEvent::CommandLogAppended { .. }) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    BackendEvent::MigrationProgress { .. }
+                    | BackendEvent::CommandLogAppended { .. } => {}
                 }
             }
-        })
-        .detach();
+        });
+        self.event_stream_task = Some(task);
     }
 
-    fn reload_connections_from_store(&mut self, cx: &mut Context<Self>) {
-        match self.services.store.list_connections() {
-            Ok(conns) => {
-                self.app_state
-                    .update(cx, |s, cx| s.set_connections(conns, cx));
-            }
-            Err(e) => {
-                self.app_state.update(cx, |s, cx| {
-                    let src = AppMsg::ErrSourceBootConnections.get(s.locale());
-                    s.push_error(src, Some(e.code.to_string()), e.message, cx);
-                });
-            }
-        }
+    fn reload_connections_async(&mut self, cx: &mut Context<Self>) {
+        let client = self.app_state.read(cx).client().clone();
+        let app_state = self.app_state.clone();
+        cx.spawn(async move |this, cx| {
+            let res = client.connections().list().await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(conns) => {
+                    app_state.update(cx, |s, cx| s.set_connections(conns, cx));
+
+                    // Auto-open default `SQL 1` tab when a connection is selected and no session tabs exist
+                    let auto_sql_cid = {
+                        let s = app_state.read(cx);
+                        if s.tabs.is_empty() {
+                            s.active_connection_id
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(cid) = auto_sql_cid {
+                        app_state.update(cx, |s, cx| {
+                            let sc = s.resolve_new_sql_tab_schema(cid, None);
+                            s.open_new_sql_tab(cid, sc, Some("SQL 1".to_string()), None, cx);
+                        });
+                    }
+
+                    // Initial metadata catalog load for active connection and distinct restored tab connections
+                    if let Some(cid) = app_state.read(cx).active_connection_id {
+                        let schema = app_state.read(cx).explorer_schema.clone();
+                        this.refresh_catalog(cid, schema, cx);
+                    }
+                    let extra_tab_conns: Vec<i64> = {
+                        let s = app_state.read(cx);
+                        let active = s.active_connection_id;
+                        let mut ids = Vec::new();
+                        for tab in &s.tabs {
+                            if tab.id.is_connection_scoped()
+                                && Some(tab.connection_id) != active
+                                && !ids.contains(&tab.connection_id)
+                            {
+                                ids.push(tab.connection_id);
+                            }
+                        }
+                        ids
+                    };
+                    for cid in extra_tab_conns {
+                        this.ensure_connection_namespaces(cid, cx);
+                    }
+                    cx.notify();
+                }
+                Err(e) if e.code == ErrorCode::AuthRequired || e.status == 401 => {
+                    this.handle_auth_expired(cx);
+                }
+                Err(e) => {
+                    app_state.update(cx, |s, cx| {
+                        let src = WorkbenchMsg::ErrSourceBootConnections.get(s.locale());
+                        s.push_error(src, Some(e.code.to_string()), e.message, cx);
+                    });
+                }
+            });
+        })
+        .detach();
     }
 
     /// 加载指定连接与 Schema 的无截断全量共享目录（默认允许复用已就绪共享缓存），并按需异步回填表/视图注释。
@@ -1713,7 +1699,7 @@ impl WorkbenchRootView {
     }
 
     /// 加载指定连接与 Schema 的无截断全量共享目录：
-    /// `force_reload == true` 时强制跳过 `AppState::schema_catalogs` 缓存短路，确保显式失效后一定重新向引擎拉取。
+    /// `force_reload == true` 时强制跳过 `AppState::schema_catalogs` 缓存短路，确保显式失效后一定重新向后端拉取。
     fn refresh_catalog_with_options(
         &mut self,
         connection_id: i64,
@@ -1781,9 +1767,8 @@ impl WorkbenchRootView {
             }
         });
 
-        let services = self.services.clone();
+        let client = self.app_state.read(cx).client().clone();
         let app_state = self.app_state.clone();
-        let rt = self.tokio_rt.clone();
         let conn_profile = self
             .app_state
             .read(cx)
@@ -1792,48 +1777,51 @@ impl WorkbenchRootView {
         let requested_schema_for_err = requested_schema.clone();
 
         cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move {
-                    let ns_res = services
-                        .engine
-                        .metadata
-                        .list_namespaces_shared(connection_id)
-                        .await;
-                    let (schemas, ns_err) = match ns_res {
-                        Ok(arc) => ((*arc).clone(), None),
-                        Err(err) => (Vec::new(), Some(err.message)),
-                    };
-                    let active_schema = requested_schema
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|req| {
-                            schemas
-                                .iter()
-                                .find(|s| s.eq_ignore_ascii_case(req))
-                                .cloned()
-                                .unwrap_or_else(|| req.to_string())
-                        })
-                        .or_else(|| {
-                            conn_profile
-                                .as_ref()
-                                .and_then(|c| resolve_effective_default_schema(c, &schemas))
-                        })
-                        .or_else(|| schemas.iter().find(|s| !is_system_schema(s)).cloned())
-                        .or_else(|| schemas.first().cloned());
-
-                    let complete = services
-                        .engine
-                        .metadata
-                        .list_complete_schema_catalog(connection_id, active_schema.as_deref())
-                        .await;
-                    (schemas, ns_err, active_schema, complete)
+            let ns_res = client.metadata().namespaces(connection_id).await;
+            let (schemas, ns_err, ns_auth_expired) = match ns_res {
+                Ok(list) => (list, None, false),
+                Err(err) => {
+                    let expired = err.code == ErrorCode::AuthRequired || err.status == 401;
+                    (Vec::new(), Some(err.message), expired)
+                }
+            };
+            if ns_auth_expired {
+                let _ = this.update(cx, |this, cx| this.handle_auth_expired(cx));
+                return;
+            }
+            let active_schema = requested_schema
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|req| {
+                    schemas
+                        .iter()
+                        .find(|s| s.eq_ignore_ascii_case(req))
+                        .cloned()
+                        .unwrap_or_else(|| req.to_string())
                 })
+                .or_else(|| {
+                    conn_profile
+                        .as_ref()
+                        .and_then(|c| resolve_effective_default_schema(c, &schemas))
+                })
+                .or_else(|| schemas.iter().find(|s| !is_system_schema(s)).cloned())
+                .or_else(|| schemas.first().cloned());
+
+            let complete = client
+                .metadata()
+                .complete_schema_catalog(connection_id, active_schema.clone(), force_reload)
                 .await;
 
             let _ = this.update(cx, |this, cx| {
                 // P1-2: 过时响应直接丢弃，绝不覆写 namespaces、schema_catalog、catalogs 或错误状态。
                 if !this.metadata_tracker.is_catalog_current(&token) {
+                    return;
+                }
+                if let Err(ref err) = complete
+                    && (err.code == ErrorCode::AuthRequired || err.status == 401)
+                {
+                    this.handle_auth_expired(cx);
                     return;
                 }
                 let ns_is_current = this.metadata_tracker.is_namespace_current(&ns_token);
@@ -1843,8 +1831,8 @@ impl WorkbenchRootView {
                     if state.connection_by_id(connection_id).is_none() {
                         return;
                     }
-                    match res {
-                        Ok((schemas, ns_err, active_schema, Ok(complete))) => {
+                    match complete {
+                        Ok(complete) => {
                             if ns_is_current {
                                 if let Some(err_msg) = ns_err {
                                     state.set_connection_namespaces_error(
@@ -1892,7 +1880,7 @@ impl WorkbenchRootView {
                             );
                             remarks_target = Some(effective_schema);
                         }
-                        Ok((schemas, ns_err, active_schema, Err(err))) => {
+                        Err(err) => {
                             if ns_is_current {
                                 if let Some(err_msg) = ns_err {
                                     state.set_connection_namespaces_error(
@@ -1921,42 +1909,11 @@ impl WorkbenchRootView {
                                 }),
                             );
                             state.push_error(
-                                AppMsg::ErrSourceMetadataLoad.get(locale),
+                                WorkbenchMsg::ErrSourceMetadataLoad.get(locale),
                                 Some(err.code.to_string()),
                                 err.message,
                                 cx,
                             );
-                        }
-                        Err(e) => {
-                            let locale = state.locale();
-                            let msg = i18n::format_metadata_task_error(e, locale);
-                            if ns_is_current
-                                && state
-                                    .connection_namespaces(connection_id)
-                                    .is_some_and(|ns| ns.loading)
-                            {
-                                state.set_connection_namespaces_error(
-                                    connection_id,
-                                    msg.clone(),
-                                    cx,
-                                );
-                            }
-                            let existing_schemas =
-                                state.connection_schema_names(connection_id).to_vec();
-                            state.catalogs.insert(
-                                connection_id,
-                                Arc::new(SchemaCatalog {
-                                    active_schema: requested_schema_for_err,
-                                    schemas: existing_schemas,
-                                    objects_loaded: false,
-                                    remarks_loaded: false,
-                                    loading: false,
-                                    loading_more: false,
-                                    error: Some(msg),
-                                    ..Default::default()
-                                }),
-                            );
-                            cx.notify();
                         }
                     }
                 });
@@ -1987,27 +1944,21 @@ impl WorkbenchRootView {
             .metadata_tracker
             .begin_remarks(connection_id, schema.as_deref());
 
-        let services = self.services.clone();
+        let client = self.app_state.read(cx).client().clone();
         let app_state = self.app_state.clone();
-        let rt = self.tokio_rt.clone();
         let schema_for_req = schema.clone();
 
         cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move {
-                    services
-                        .engine
-                        .metadata
-                        .list_object_remarks(connection_id, schema_for_req.as_deref())
-                        .await
-                })
+            let res = client
+                .metadata()
+                .object_remarks(connection_id, schema_for_req)
                 .await;
             let _ = this.update(cx, |this, cx| {
                 // P1-2: 仅清理本令牌对应的去重键，过时响应绝不删新请求键、不写回旧注释、不置 remarks_loaded = true。
                 if !this.metadata_tracker.finish_remarks(&token) {
                     return;
                 }
-                if let Ok(Ok(remarks)) = res {
+                if let Ok(remarks) = res {
                     app_state.update(cx, |state, cx| {
                         if state.connection_by_id(connection_id).is_none() {
                             return;
@@ -2043,7 +1994,7 @@ impl WorkbenchRootView {
                 s.set_status(
                     WorkspaceStatus {
                         kind: StatusKind::Info,
-                        text: AppMsg::CloseTabsSubmittingBusy.get(locale).into(),
+                        text: WorkbenchMsg::CloseTabsSubmittingBusy.get(locale).into(),
                         detail: None,
                     },
                     cx,
@@ -2060,10 +2011,12 @@ impl WorkbenchRootView {
         let prompt = ConfirmationPrompt::NoticeConfirm {
             title: i18n::format_close_tabs_title(ids.len(), locale),
             description: i18n::format_close_tabs_description(&reasons, locale),
-            confirm_label: AppMsg::CloseTabsConfirmAction.get(locale).to_string(),
+            confirm_label: WorkbenchMsg::CloseTabsConfirmAction
+                .get(locale)
+                .to_string(),
             danger: false,
         };
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (tx, rx) = zql_ui_shell::confirmation_oneshot::channel();
         self.app_state
             .update(cx, |s, cx| s.open_confirmation(prompt, tx, cx));
         cx.spawn(async move |this, cx| {
@@ -2101,7 +2054,7 @@ impl WorkbenchRootView {
         if self.tab_views.contains_key(&tab.id) {
             return;
         }
-        let engine = self.services.engine.clone();
+        let client = self.app_state.read(cx).client().clone();
         let app_state = self.app_state.clone();
         let tab_view = match &tab.id {
             DocumentTabId::Sql(_) => {
@@ -2109,41 +2062,8 @@ impl WorkbenchRootView {
                 let cid = tab.connection_id;
                 let schema = tab.execution_schema.clone();
                 let init_sql = tab.initial_sql.as_deref().map(ToOwned::to_owned);
-                let ops_for_file = self.services.ops.clone();
-                let ops_for_cancel = self.services.ops.clone();
-                let store_for_cancel = self.services.store.clone();
-                let cancel_hook = build_sql_file_cancel_hook(ops_for_cancel, store_for_cancel);
                 let view = cx.new(|cx| {
-                    SqlWorkspaceView::new(tid, cid, schema, init_sql, engine, app_state, window, cx)
-                        .with_cancel_file(cancel_hook)
-                });
-                // Wire Large SQL File drawer directly to streaming OpsHub::sql_file (no 500-stmt cap)
-                view.update(cx, |ws, cx| {
-                    ws.set_file_submit_callback(
-                        Arc::new(move |req: SqlFileSubmitRequest| {
-                            let ops = ops_for_file.clone();
-                            Box::pin(async move {
-                                let file_name = std::path::Path::new(&req.file_path)
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| req.file_path.clone());
-                                let ops_req = zql_ops::SqlFileSubmitRequest {
-                                    connection_id: req.connection_id,
-                                    schema_name: req.schema_name,
-                                    file_name,
-                                    file_path: req.file_path,
-                                    delimiter: None,
-                                    transaction_mode: req.transaction_mode,
-                                    end_of_file_action: req.end_of_file_action,
-                                    production_confirmation: req.production_confirmation,
-                                    unscoped_mutation_confirmed: req.unscoped_mutation_confirmed,
-                                    actor: Some("desktop".to_string()),
-                                };
-                                ops.sql_file.execute_file(&ops_req).await
-                            })
-                        }),
-                        cx,
-                    );
+                    SqlWorkspaceView::new(tid, cid, schema, init_sql, client, app_state, window, cx)
                 });
                 // 观察该 SQL 标签结果集实体变化，新大结果落地时自动触发跨标签 LRU 内存预算检查。
                 let results_entity = view.read(cx).results.clone();
@@ -2162,7 +2082,7 @@ impl WorkbenchRootView {
                 let init_sql = tab.initial_sql.as_deref().map(ToOwned::to_owned);
                 let view = cx.new(|cx| {
                     CommandConsoleView::new(
-                        tid, cid, schema, init_sql, engine, app_state, window, cx,
+                        tid, cid, schema, init_sql, client, app_state, window, cx,
                     )
                 });
                 TabView::CommandWindow(view)
@@ -2176,7 +2096,7 @@ impl WorkbenchRootView {
                 let sc = schema.clone();
                 let tbl = table.clone();
                 let view = cx
-                    .new(|cx| TableWorkspaceView::new(engine, app_state, cid, sc, tbl, window, cx));
+                    .new(|cx| TableWorkspaceView::new(client, app_state, cid, sc, tbl, window, cx));
                 TabView::TableData(view)
             }
             DocumentTabId::ObjectDetail {
@@ -2189,7 +2109,7 @@ impl WorkbenchRootView {
                 let sc = schema.clone();
                 let obj_name = name.clone();
                 let view = cx.new(|cx| {
-                    ObjectDetailWorkspaceView::new(engine, app_state, cid, sc, obj_name, window, cx)
+                    ObjectDetailWorkspaceView::new(client, app_state, cid, sc, obj_name, window, cx)
                 });
                 TabView::ObjectDetail(view)
             }
@@ -2205,21 +2125,19 @@ impl WorkbenchRootView {
                 let obj_name = name.clone();
                 let view = cx.new(|cx| {
                     SchemaObjectManagerView::new(
-                        engine, app_state, cid, sc, k, obj_name, window, cx,
+                        client, app_state, cid, sc, k, obj_name, window, cx,
                     )
                 });
                 TabView::SchemaObject(view)
             }
             DocumentTabId::Tool(kind) => {
                 let k = *kind;
-                let services = self.services.clone();
-                let view = cx.new(|cx| WorkspaceToolView::new(k, services, app_state, window, cx));
+                let view = cx.new(|cx| WorkspaceToolView::new(k, client, app_state, window, cx));
                 TabView::Tool(view)
             }
             DocumentTabId::Management => {
-                let services = self.services.clone();
                 let drawer = self.management_drawer.get_or_insert_with(|| {
-                    cx.new(|cx| ManagementDrawerView::new(services, app_state, window, cx))
+                    cx.new(|cx| ManagementDrawerView::new(client, app_state, window, cx))
                 });
                 TabView::Management(drawer.clone())
             }
@@ -2285,11 +2203,11 @@ impl WorkbenchRootView {
             self._lifecycle_sub = None;
         }
         self.capture_pre_overlay_focus(window, cx);
-        let engine = self.services.engine.clone();
+        let client = self.app_state.read(cx).client().clone();
         let app_state = self.app_state.clone();
         let panel = cx.new(|cx| {
             let mut p = TableLifecyclePanel::new(
-                engine,
+                client,
                 app_state,
                 connection_id,
                 schema.clone(),
@@ -2373,9 +2291,9 @@ impl WorkbenchRootView {
     }
 
     /// 手动刷新入口（`view.refresh_metadata`、`RefreshExplorer`）：
-    /// 先同步递增 `catalog_seq` / epoch 并在后台先行失效引擎 moka 缓存与连接池，
+    /// 先同步递增 `catalog_seq` / epoch 并在后台先行失效后端元数据缓存与连接池，
     /// 完成后清理竞态窗口期前端缓存并自抑广播 `MetadataInvalidated` 让各 `SqlEditorView` 重载，
-    /// 彻底消除编辑器读回旧 moka 缓存的竞态（P1-3）。
+    /// 彻底消除编辑器读回旧缓存的竞态（P1-3）。
     fn trigger_manual_metadata_refresh(
         &mut self,
         connection_id: i64,
@@ -2387,28 +2305,19 @@ impl WorkbenchRootView {
             .invalidate(connection_id, schema.as_deref());
         self.clear_frontend_metadata_caches(connection_id, schema.as_deref(), cx);
 
-        let services = self.services.clone();
-        let rt = self.tokio_rt.clone();
+        let client = self.app_state.read(cx).client().clone();
         let schema_for_backend = schema.clone();
         cx.spawn(async move |this, cx| {
-            let _ = rt
-                .spawn(async move {
-                    if schema_for_backend.is_none() {
-                        services
-                            .engine
-                            .metadata
-                            .invalidate_connection(connection_id)
-                            .await;
-                    } else {
-                        services
-                            .engine
-                            .metadata
-                            .invalidate_schema(connection_id, schema_for_backend.as_deref())
-                            .await;
-                    }
-                    services.engine.pools.evict(connection_id).await;
-                })
-                .await;
+            if schema_for_backend.is_none() {
+                let _ = client.metadata().invalidate_connection(connection_id).await;
+            } else {
+                let _ = client
+                    .metadata()
+                    .invalidate_schema(connection_id, schema_for_backend)
+                    .await;
+            }
+            let _ = client.connections().evict_pool(connection_id).await;
+
             let _ = this.update(cx, |this, cx| {
                 if !this.metadata_tracker.is_invalidation_current(&inv_token)
                     || this
@@ -2476,33 +2385,24 @@ impl WorkbenchRootView {
             .invalidate(connection_id, schema.as_deref());
         self.clear_frontend_metadata_caches(connection_id, schema.as_deref(), cx);
 
-        let services = self.services.clone();
-        let rt = self.tokio_rt.clone();
+        let client = self.app_state.read(cx).client().clone();
         let schema_for_backend = schema.clone();
         cx.spawn(async move |this, cx| {
-            let _ = rt
-                .spawn(async move {
-                    // 先微秒级失效引擎元数据缓存，最大限度压缩与并发 SqlEditorView 重载的竞态窗口。
-                    if schema_for_backend.is_none() {
-                        services
-                            .engine
-                            .metadata
-                            .invalidate_connection(connection_id)
-                            .await;
-                    } else {
-                        services
-                            .engine
-                            .metadata
-                            .invalidate_schema(connection_id, schema_for_backend.as_deref())
-                            .await;
-                    }
-                    if should_evict_pool {
-                        // JDBC 驱动可能在池内保留已被数据库关闭的会话（例如 ORA-17008）。
-                        // 重试或全连接失效时淘汰连接池，确保下一次元数据请求建立新会话。
-                        services.engine.pools.evict(connection_id).await;
-                    }
-                })
-                .await;
+            // 先失效后端元数据缓存，最大限度压缩与并发 SqlEditorView 重载的竞态窗口。
+            if schema_for_backend.is_none() {
+                let _ = client.metadata().invalidate_connection(connection_id).await;
+            } else {
+                let _ = client
+                    .metadata()
+                    .invalidate_schema(connection_id, schema_for_backend)
+                    .await;
+            }
+            if should_evict_pool {
+                // JDBC 驱动可能在池内保留已被数据库关闭的会话（例如 ORA-17008）。
+                // 重试或全连接失效时淘汰连接池，确保下一次元数据请求建立新会话。
+                let _ = client.connections().evict_pool(connection_id).await;
+            }
+
             let _ = this.update(cx, |this, cx| {
                 if !this.metadata_tracker.is_invalidation_current(&inv_token)
                     || this
@@ -2523,9 +2423,9 @@ impl WorkbenchRootView {
                         cat.is_some_and(|c| c.loading),
                     )
                 };
-                // P1-3: 侧栏刷新/重试/右键刷新直接发射 MetadataInvalidated 时，引擎 moka 失效完成后
+                // P1-3: 侧栏刷新/重试/右键刷新直接发射 MetadataInvalidated 时，后端缓存失效完成后
                 // 再次清除竞态窗口期可能被并发编辑器回写的旧前端缓存，并自抑补发一次 MetadataInvalidated
-                // 让 SqlEditorView 递增 metadata_generation 并基于已清空的引擎 moka 缓存重载。
+                // 让 SqlEditorView 递增 metadata_generation 并基于已清空的后端缓存重载。
                 this.clear_frontend_metadata_caches(connection_id, schema.as_deref(), cx);
                 let norm = normalize_schema_key(schema.as_deref());
                 this.suppressed_self_invalidations
@@ -2564,21 +2464,18 @@ impl WorkbenchRootView {
         self.app_state.update(cx, |s, cx| {
             s.set_connection_namespaces_loading(connection_id, cx);
         });
-        let services = self.services.clone();
+        let client = self.app_state.read(cx).client().clone();
         let app_state = self.app_state.clone();
-        let rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move {
-                    services
-                        .engine
-                        .metadata
-                        .list_namespaces_shared(connection_id)
-                        .await
-                })
-                .await;
+            let res = client.metadata().namespaces(connection_id).await;
             let _ = this.update(cx, |this, cx| {
                 if !this.metadata_tracker.is_namespace_current(&token) {
+                    return;
+                }
+                if let Err(ref err) = res
+                    && (err.code == ErrorCode::AuthRequired || err.status == 401)
+                {
+                    this.handle_auth_expired(cx);
                     return;
                 }
                 app_state.update(cx, |state, cx| {
@@ -2586,19 +2483,11 @@ impl WorkbenchRootView {
                         return;
                     }
                     match res {
-                        Ok(Ok(schemas)) => {
-                            state.set_connection_namespaces(connection_id, (*schemas).clone(), cx);
+                        Ok(schemas) => {
+                            state.set_connection_namespaces(connection_id, schemas, cx);
                         }
-                        Ok(Err(err)) => {
+                        Err(err) => {
                             state.set_connection_namespaces_error(connection_id, err.message, cx);
-                        }
-                        Err(e) => {
-                            let locale = state.locale();
-                            state.set_connection_namespaces_error(
-                                connection_id,
-                                i18n::format_metadata_task_error(e, locale),
-                                cx,
-                            );
                         }
                     }
                 });
@@ -2620,23 +2509,21 @@ impl WorkbenchRootView {
         self.app_state.update(cx, |s, cx| {
             s.set_explorer_table_columns_loading(connection_id, schema.clone(), &table, cx);
         });
-        let services = self.services.clone();
+        let client = self.app_state.read(cx).client().clone();
         let app_state = self.app_state.clone();
-        let rt = self.tokio_rt.clone();
         cx.spawn(async move |this, cx| {
-            let sc_req = schema.clone();
-            let tbl_req = table.clone();
-            let res = rt
-                .spawn(async move {
-                    services
-                        .engine
-                        .metadata
-                        .object_detail(connection_id, sc_req.as_deref(), &tbl_req)
-                        .await
-                })
+            let res = client
+                .metadata()
+                .object_detail(connection_id, schema.clone(), table.clone())
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !this.metadata_tracker.is_columns_current(&token) {
+                    return;
+                }
+                if let Err(ref err) = res
+                    && (err.code == ErrorCode::AuthRequired || err.status == 401)
+                {
+                    this.handle_auth_expired(cx);
                     return;
                 }
                 app_state.update(cx, |s, cx| {
@@ -2644,7 +2531,7 @@ impl WorkbenchRootView {
                         return;
                     }
                     match res {
-                        Ok(Ok(detail)) => {
+                        Ok(detail) => {
                             let fk_cols: std::collections::HashSet<String> = detail
                                 .foreign_keys
                                 .iter()
@@ -2666,22 +2553,12 @@ impl WorkbenchRootView {
                                 .collect();
                             s.set_explorer_table_columns(connection_id, schema, &table, cols, cx);
                         }
-                        Ok(Err(e)) => {
+                        Err(e) => {
                             s.set_explorer_table_columns_error(
                                 connection_id,
                                 schema,
                                 &table,
                                 e.message,
-                                cx,
-                            );
-                        }
-                        Err(e) => {
-                            let locale = s.locale();
-                            s.set_explorer_table_columns_error(
-                                connection_id,
-                                schema,
-                                &table,
-                                i18n::format_load_columns_failed(e, locale),
                                 cx,
                             );
                         }
@@ -2693,7 +2570,7 @@ impl WorkbenchRootView {
     }
 
     pub fn open_new_sql_tab_action(&mut self, cx: &mut Context<Self>) {
-        if self.has_blocking_overlay(cx) {
+        if self.is_login_gate_active(cx) || self.has_blocking_overlay(cx) {
             return;
         }
         let cid = self.app_state.read(cx).active_connection_id;
@@ -2710,7 +2587,7 @@ impl WorkbenchRootView {
     }
 
     pub fn close_active_tab_action(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        if self.has_blocking_overlay(cx) {
+        if self.is_login_gate_active(cx) || self.has_blocking_overlay(cx) {
             return;
         }
         if let Some(id) = self.app_state.read(cx).active_tab_id.clone() {
@@ -2797,7 +2674,7 @@ impl WorkbenchRootView {
         let id = DocumentTabId::CommandWindow(format!("cmd-{}", uuid::Uuid::new_v4().simple()));
         let tab = DocumentTab {
             id: id.clone(),
-            title: AppMsg::TabCommandWindow.get(locale).to_string(),
+            title: WorkbenchMsg::TabCommandWindow.get(locale).to_string(),
             connection_id: cid,
             execution_schema: schema,
             dirty: false,
@@ -2808,8 +2685,8 @@ impl WorkbenchRootView {
         id
     }
 
-    fn open_new_command_window_action(&mut self, cx: &mut Context<Self>) {
-        if self.has_blocking_overlay(cx) {
+    pub fn open_new_command_window_action(&mut self, cx: &mut Context<Self>) {
+        if self.is_login_gate_active(cx) || self.has_blocking_overlay(cx) {
             return;
         }
         let cid = self.app_state.read(cx).active_connection_id;
@@ -2977,7 +2854,7 @@ impl WorkbenchRootView {
                         s.set_status(
                             WorkspaceStatus {
                                 kind: StatusKind::Success,
-                                text: AppMsg::StatusSqlDraftSaved.get(locale).to_string(),
+                                text: WorkbenchMsg::StatusSqlDraftSaved.get(locale).to_string(),
                                 detail: None,
                             },
                             cx,
@@ -2987,29 +2864,6 @@ impl WorkbenchRootView {
                 _ => {}
             }
         }
-    }
-
-    /// 异步在系统文件管理器中打开目录（迁出 GPUI 主线程，防止 Linux/Windows 同步阻塞 UI，P2-2）。
-    fn open_dir_in_os_async(&self, dir: PathBuf, source_msg: AppMsg, cx: &mut Context<Self>) {
-        let locale = self.app_state.read(cx).locale();
-        let app_state = self.app_state.clone();
-        let rt = self.tokio_rt.clone();
-        cx.spawn(async move |_, cx| {
-            let outcome = rt
-                .spawn_blocking(move || open_directory_in_os_for(&dir, locale))
-                .await;
-            let err_opt = match outcome {
-                Ok(Ok(())) => None,
-                Ok(Err(err)) => Some(err),
-                Err(join_err) => Some(i18n::format_task_error(join_err, locale)),
-            };
-            if let Some(err) = err_opt {
-                app_state.update(cx, |s, cx| {
-                    s.push_error(source_msg.get(locale), None, err, cx);
-                });
-            }
-        })
-        .detach();
     }
 
     fn finish_explorer_resize(&mut self, cx: &mut Context<Self>) {
@@ -3027,12 +2881,44 @@ impl WorkbenchRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let conn_id_override = task_id
+        if let Some(job_id) = task_id
             .strip_prefix("sqlfile:")
             .and_then(|s| s.parse::<i64>().ok())
-            .and_then(|job_id| self.services.store.get_sql_file_execution(job_id).ok())
-            .map(|rec| rec.connection_id);
+        {
+            let client = self.app_state.read(cx).client().clone();
+            let task_id_owned = task_id.to_string();
+            let kind_owned = kind.to_string();
+            cx.spawn_in(window, async move |this, cx| {
+                let conn_id_override = client
+                    .sql()
+                    .get_file_execution(job_id)
+                    .await
+                    .ok()
+                    .map(|rec| rec.connection_id);
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.apply_focus_background_task_plan(
+                        &task_id_owned,
+                        &kind_owned,
+                        conn_id_override,
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .detach();
+            return;
+        }
+        self.apply_focus_background_task_plan(task_id, kind, None, window, cx);
+    }
 
+    fn apply_focus_background_task_plan(
+        &mut self,
+        task_id: &str,
+        kind: &str,
+        conn_id_override: Option<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let running_cmd_tabs: HashSet<DocumentTabId> = self
             .tab_views
             .iter()
@@ -3134,6 +3020,39 @@ impl WorkbenchRootView {
         cx: &mut Context<Self>,
     ) {
         match ev {
+            WorkbenchEvent::AuthStateChanged => {
+                let auth = self.app_state.read(cx).auth_state.clone();
+                if auth.auth_mode != AuthMode::Disabled {
+                    if !auth.needs_login && !self.auth_bootstrapping && !self.authenticated_bootstrapped {
+                        self.authenticated_bootstrapped = true;
+                        self.login_gate = None;
+                        self.session_expired_notice = None;
+                        let client = self.app_state.read(cx).client().clone();
+                        let app_state = self.app_state.clone();
+                        cx.spawn_in(window, async move |this, cx| {
+                            if let Ok(remote_prefs) = client.preferences().load().await {
+                                let _ = this.update(cx, |_, cx| {
+                                    app_state.update(cx, |s, cx| {
+                                        s.apply_remote_preferences(remote_prefs, cx);
+                                    });
+                                });
+                            }
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                if !this.app_state.read(cx).auth_state.needs_login {
+                                    this.bootstrap_authenticated_workspace(Some(window), cx);
+                                }
+                            });
+                        })
+                        .detach();
+                    } else if auth.needs_login && self.authenticated_bootstrapped {
+                        self.teardown_authenticated_session(cx);
+                    }
+                }
+                cx.notify();
+            }
+            WorkbenchEvent::RequestLogout => {
+                self.request_logout(cx);
+            }
             WorkbenchEvent::SelectConnection(cid) => {
                 let (sc, has_tabs) = {
                     let s = self.app_state.read(cx);
@@ -3298,14 +3217,11 @@ impl WorkbenchRootView {
             }
             WorkbenchEvent::KeybindingsChanged => {
                 let locale = self.app_state.read(cx).locale();
-                sync_menus(locale, cx);
+                self.hooks.sync_native_menus(locale, cx);
             }
             WorkbenchEvent::LanguageChanged(locale) => {
-                sync_menus(*locale, cx);
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
-                if let Some(ref tray) = self.tray_handle {
-                    tray.set_locale(*locale);
-                }
+                self.hooks.sync_native_menus(*locale, cx);
+                self.hooks.sync_tray_locale(*locale);
                 self.app_state.update(cx, |s, cx| {
                     if refresh_dynamic_tab_titles(&mut s.tabs, *locale) {
                         cx.notify();
@@ -3317,12 +3233,12 @@ impl WorkbenchRootView {
                 self.restore_focus_after_overlay(window, cx);
             }
             WorkbenchEvent::CancelBackgroundTask(task_id) => {
-                let services = self.services.clone();
+                let client = self.app_state.read(cx).client().clone();
                 let tid = task_id.clone();
-                let rt = self.tokio_rt.clone();
-                rt.spawn(async move {
-                    let _ = services.ops.coordinator.cancel(&tid).await;
-                });
+                cx.spawn(async move |_, _| {
+                    let _ = client.ops().cancel_operation(tid).await;
+                })
+                .detach();
             }
             WorkbenchEvent::FocusBackgroundTask { task_id, kind } => {
                 self.handle_focus_background_task(task_id, kind, window, cx);
@@ -3449,80 +3365,42 @@ impl WorkbenchRootView {
                 );
             }
             WorkbenchEvent::OpenDataDir => {
-                let dir = self.services.store.home().root().to_path_buf();
-                self.open_dir_in_os_async(dir, AppMsg::MenuOpenDataDir, cx);
+                self.hooks.on_open_data_dir(self.app_state.clone(), cx);
             }
             WorkbenchEvent::OpenLogsDir => {
-                let dir = self.services.store.home().logs_dir();
-                self.open_dir_in_os_async(dir, AppMsg::MenuOpenLogsDir, cx);
+                self.hooks.on_open_logs_dir(self.app_state.clone(), cx);
             }
             WorkbenchEvent::InstallZqlCli => {
-                let locale = self.app_state.read(cx).locale();
-                match install_zql_cli_for(locale) {
-                    Ok(msg) => {
-                        self.app_state.update(cx, |s, cx| {
-                            s.set_status(
-                                WorkspaceStatus {
-                                    kind: StatusKind::Success,
-                                    text: msg,
-                                    detail: None,
-                                },
-                                cx,
-                            );
-                        });
-                    }
-                    Err(err) => {
-                        self.app_state.update(cx, |s, cx| {
-                            s.push_error(AppMsg::MenuInstallZqlCli.get(locale), None, err, cx);
-                        });
-                    }
-                }
+                self.hooks.on_install_cli(self.app_state.clone(), cx);
             }
             WorkbenchEvent::CheckUpdates => {
-                crate::updates::check_updates_into_state(
-                    self.app_state.clone(),
-                    self.tokio_rt.clone(),
-                    true,
-                    true,
-                    window,
-                    cx,
-                );
+                self.hooks
+                    .on_check_updates(true, self.app_state.clone(), window, cx);
             }
             WorkbenchEvent::DownloadUpdate => {
-                if let Some(prev) = self.update_download_cancel.take() {
-                    prev.cancel();
-                }
-                let token = tokio_util::sync::CancellationToken::new();
-                self.update_download_cancel = Some(token.clone());
-                let updates_dir = self.services.store.home().root().join("updates");
-                crate::updates::start_download_update(
-                    self.app_state.clone(),
-                    updates_dir,
-                    self.tokio_rt.clone(),
-                    token,
-                    window,
-                    cx,
-                );
+                self.hooks
+                    .on_download_update(self.app_state.clone(), window, cx);
             }
             WorkbenchEvent::CancelUpdateDownload => {
-                if let Some(token) = self.update_download_cancel.take() {
-                    token.cancel();
-                }
+                self.hooks.on_cancel_update_download();
             }
             WorkbenchEvent::InstallUpdate => {
-                self.trigger_install_ready_update(cx);
+                let reasons = self.quit_guard_reasons(cx);
+                self.hooks
+                    .on_install_update(self.app_state.clone(), reasons, cx);
             }
             WorkbenchEvent::OpenUpdateReleasePage => {
-                let url = self
-                    .app_state
-                    .read(cx)
-                    .app_update
-                    .release()
-                    .map(|r| r.html_url.clone());
+                let (url, platform) = {
+                    let s = self.app_state.read(cx);
+                    (
+                        s.app_update.release().map(|r| r.html_url.clone()),
+                        s.platform().clone(),
+                    )
+                };
                 if let Some(url) = url
-                    && crate::updates::is_valid_https_url(&url)
+                    && is_valid_https_url(&url)
                 {
-                    cx.open_url(&url);
+                    platform.open_url(&url);
                 }
             }
             WorkbenchEvent::OpenDataSearch {
@@ -3541,57 +3419,48 @@ impl WorkbenchRootView {
                 object_name,
                 ..
             } => {
-                let services = self.services.clone();
+                let client = self.app_state.read(cx).client().clone();
                 let app_state = self.app_state.clone();
-                let rt = self.tokio_rt.clone();
                 let cid = *connection_id;
                 let sc = schema.clone();
                 let name = object_name.clone();
-                cx.spawn(async move |_, cx| {
-                    let sc_for_req = sc.clone();
-                    let name_for_req = name.clone();
-                    let outcome = rt
-                        .spawn(async move {
-                            services
-                                .engine
-                                .metadata
-                                .object_ddl(cid, sc_for_req.as_deref(), &name_for_req)
-                                .await
-                        })
+                cx.spawn(async move |this, cx| {
+                    let outcome = client
+                        .metadata()
+                        .object_ddl(cid, sc.clone(), name.clone())
                         .await;
-                    app_state.update(cx, |s, cx| match outcome {
-                        Ok(Ok(ddl)) => {
-                            s.open_new_sql_tab(
-                                cid,
-                                sc,
-                                Some(format!("{name} · DDL")),
-                                Some(ddl),
-                                cx,
-                            );
+                    match outcome {
+                        Ok(ddl) => {
+                            app_state.update(cx, |s, cx| {
+                                s.open_new_sql_tab(
+                                    cid,
+                                    sc,
+                                    Some(format!("{name} · DDL")),
+                                    Some(ddl),
+                                    cx,
+                                );
+                            });
                         }
-                        Ok(Err(e)) => {
-                            let locale = s.locale();
-                            s.push_error(
-                                AppMsg::ErrSourceGenerateDdl.get(locale),
-                                Some(e.code.to_string()),
-                                e.message,
-                                cx,
-                            );
+                        Err(e) if e.code == ErrorCode::AuthRequired || e.status == 401 => {
+                            let _ = this.update(cx, |this, cx| this.handle_auth_expired(cx));
                         }
                         Err(e) => {
-                            let locale = s.locale();
-                            s.push_error(
-                                AppMsg::ErrSourceGenerateDdl.get(locale),
-                                None,
-                                i18n::format_task_error(e, locale),
-                                cx,
-                            );
+                            app_state.update(cx, |s, cx| {
+                                let locale = s.locale();
+                                s.push_error(
+                                    WorkbenchMsg::ErrSourceGenerateDdl.get(locale),
+                                    Some(e.code.to_string()),
+                                    e.message,
+                                    cx,
+                                );
+                            });
                         }
-                    });
+                    }
                 })
                 .detach();
             }
             WorkbenchEvent::ExecuteCommand(cmd_id) => match cmd_id.as_str() {
+                "auth.logout" => self.request_logout(cx),
                 "sql.new_tab" => self.open_new_sql_tab_action(cx),
                 "sql.new_cmd_window" => self.open_new_command_window_action(cx),
                 "sql.execute" => self.trigger_active_sql_execute(false, window, cx),
@@ -3835,14 +3704,14 @@ impl WorkbenchRootView {
                         .text_size(px(FONT_LG))
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(ThemeTokens::color(tokens.text))
-                        .child(AppMsg::WelcomeNoConnTitle.get(locale)),
+                        .child(WorkbenchMsg::WelcomeNoConnTitle.get(locale)),
                 )
                 .child(
                     div()
                         .text_size(px(FONT_SM))
                         .text_color(ThemeTokens::color(tokens.text_muted))
                         .text_center()
-                        .child(AppMsg::WelcomeNoConnSubtitle.get(locale)),
+                        .child(WorkbenchMsg::WelcomeNoConnSubtitle.get(locale)),
                 );
 
             let first_run_commands = div()
@@ -3852,7 +3721,7 @@ impl WorkbenchRootView {
                 .child(cmd_row(
                     "welcome-open-conn",
                     IconName::Plus,
-                    AppMsg::WelcomeNewConn.get(locale),
+                    WorkbenchMsg::WelcomeNewConn.get(locale),
                     None,
                     true,
                     Box::new(|this, _, cx| {
@@ -3863,7 +3732,7 @@ impl WorkbenchRootView {
                 .child(cmd_row(
                     "welcome-cmd-palette",
                     IconName::Search,
-                    AppMsg::WelcomeCmdPalette.get(locale),
+                    WorkbenchMsg::WelcomeCmdPalette.get(locale),
                     Some(sc_palette.clone()),
                     false,
                     Box::new(|this, _, cx| {
@@ -3875,7 +3744,7 @@ impl WorkbenchRootView {
                 .child(cmd_row(
                     "welcome-toggle-sidebar",
                     IconName::PanelLeft,
-                    AppMsg::WelcomeToggleSidebar.get(locale),
+                    WorkbenchMsg::WelcomeToggleSidebar.get(locale),
                     Some(sc_sidebar.clone()),
                     false,
                     Box::new(|this, _, cx| {
@@ -3913,7 +3782,7 @@ impl WorkbenchRootView {
                         .text_size(px(FONT_SM))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(ThemeTokens::color(tokens.text_muted))
-                        .child(AppMsg::WelcomeQuickConns.get(locale)),
+                        .child(WorkbenchMsg::WelcomeQuickConns.get(locale)),
                 );
             for (ix, conn) in quick_conns.into_iter().enumerate() {
                 let cid = conn.id;
@@ -4020,7 +3889,7 @@ impl WorkbenchRootView {
                             .truncate()
                             .text_size(px(FONT_SM))
                             .text_color(ThemeTokens::color(tokens.text_muted))
-                            .child(AppMsg::WelcomeSubtitle.get(locale)),
+                            .child(WorkbenchMsg::WelcomeSubtitle.get(locale)),
                     ),
             );
 
@@ -4031,7 +3900,7 @@ impl WorkbenchRootView {
             .child(cmd_row(
                 "welcome-new-sql",
                 IconName::FilePlus,
-                AppMsg::WelcomeNewSql.get(locale),
+                WorkbenchMsg::WelcomeNewSql.get(locale),
                 Some(sc_new_sql),
                 true,
                 Box::new(|this, _, cx| this.open_new_sql_tab_action(cx)),
@@ -4040,7 +3909,7 @@ impl WorkbenchRootView {
             .child(cmd_row(
                 "welcome-obj-search",
                 IconName::Layers,
-                AppMsg::WelcomeJumpToObject.get(locale),
+                WorkbenchMsg::WelcomeJumpToObject.get(locale),
                 Some(sc_objects),
                 false,
                 Box::new(|this, _, cx| {
@@ -4051,7 +3920,7 @@ impl WorkbenchRootView {
             .child(cmd_row(
                 "welcome-cmd-palette",
                 IconName::Search,
-                AppMsg::WelcomeCmdPalette.get(locale),
+                WorkbenchMsg::WelcomeCmdPalette.get(locale),
                 Some(sc_palette.clone()),
                 false,
                 Box::new(|this, _, cx| {
@@ -4063,7 +3932,7 @@ impl WorkbenchRootView {
             .child(cmd_row(
                 "welcome-toggle-sidebar",
                 IconName::PanelLeft,
-                AppMsg::WelcomeToggleSidebar.get(locale),
+                WorkbenchMsg::WelcomeToggleSidebar.get(locale),
                 Some(sc_sidebar.clone()),
                 false,
                 Box::new(|this, _, cx| {
@@ -4074,7 +3943,7 @@ impl WorkbenchRootView {
             .child(cmd_row(
                 "welcome-open-connections",
                 IconName::Plug,
-                AppMsg::WelcomeConnMgmt.get(locale),
+                WorkbenchMsg::WelcomeConnMgmt.get(locale),
                 None,
                 false,
                 Box::new(|this, _, cx| {
@@ -4098,22 +3967,87 @@ impl WorkbenchRootView {
     }
 }
 
-impl Clone for TabView {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Sql(v) => Self::Sql(v.clone()),
-            Self::CommandWindow(v) => Self::CommandWindow(v.clone()),
-            Self::TableData(v) => Self::TableData(v.clone()),
-            Self::ObjectDetail(v) => Self::ObjectDetail(v.clone()),
-            Self::SchemaObject(v) => Self::SchemaObject(v.clone()),
-            Self::Tool(v) => Self::Tool(v.clone()),
-            Self::Management(v) => Self::Management(v.clone()),
-        }
-    }
+fn is_valid_https_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with("https://")
+        && trimmed.len() > "https://".len()
+        && !trimmed.chars().any(char::is_whitespace)
 }
 
 impl Render for WorkbenchRootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 1. Web Auth Bootstrap / Login Gate short-circuit before rendering authenticated shell
+        if self.auth_bootstrapping {
+            let (tokens, locale) = {
+                let s = self.app_state.read(cx);
+                (s.tokens(), s.locale())
+            };
+            return div()
+                .id("zql-workbench-root")
+                .track_focus(&self.focus_handle)
+                .relative()
+                .size_full()
+                .bg(ThemeTokens::color(tokens.app_bg))
+                .text_color(ThemeTokens::color(tokens.text))
+                .text_size(px(FONT_MD))
+                .when_some(locale_font_fallbacks(locale), |mut d, fallbacks| {
+                    d.text_style().font_fallbacks = Some(fallbacks);
+                    d
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .px(px(SPACE_2XL))
+                        .py(px(SPACE_LG))
+                        .rounded(ThemeTokens::radius_panel())
+                        .bg(ThemeTokens::color(tokens.surface))
+                        .border_1()
+                        .border_color(ThemeTokens::color(tokens.border))
+                        .shadow(tokens.panel_shadow())
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_MD))
+                        .child(inline_spinner(tokens.primary))
+                        .child(
+                            div()
+                                .text_size(px(FONT_MD))
+                                .text_color(ThemeTokens::color(tokens.text_secondary))
+                                .child(WorkbenchMsg::LoginCheckingSession.get(locale)),
+                        ),
+                );
+        }
+
+        if self.is_login_gate_active(cx) {
+            let (tokens, locale) = {
+                let s = self.app_state.read(cx);
+                (s.tokens(), s.locale())
+            };
+            let notice = self.session_expired_notice.clone();
+            let app_state = self.app_state.clone();
+            let gate = self
+                .login_gate
+                .get_or_insert_with(|| cx.new(|cx| LoginGateView::new(app_state, notice, window, cx)))
+                .clone();
+            return div()
+                .id("zql-workbench-root")
+                .track_focus(&self.focus_handle)
+                .relative()
+                .size_full()
+                .bg(ThemeTokens::color(tokens.app_bg))
+                .text_color(ThemeTokens::color(tokens.text))
+                .text_size(px(FONT_MD))
+                .when_some(locale_font_fallbacks(locale), |mut d, fallbacks| {
+                    d.text_style().font_fallbacks = Some(fallbacks);
+                    d
+                })
+                .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
+                    this.app_state.update(cx, |s, cx| s.toggle_theme(cx));
+                }))
+                .child(gate);
+        }
+
         let (
             tokens,
             locale,
@@ -4474,7 +4408,7 @@ impl Render for WorkbenchRootView {
                     this.finish_explorer_resize(cx);
                 }),
             )
-            // Global workbench keyboard actions (strictly gated by `has_blocking_overlay`, P1-6 / UI-02)
+            // Cross-platform global workbench keyboard actions (strictly gated by `has_blocking_overlay`, P1-6 / UI-02)
             .on_action(cx.listener(|this, _: &ToggleExplorer, window, cx| {
                 if this.has_blocking_overlay(cx) {
                     return;
@@ -4507,29 +4441,8 @@ impl Render for WorkbenchRootView {
             .on_action(cx.listener(|this, _: &NewSqlTab, _, cx| {
                 this.open_new_sql_tab_action(cx);
             }))
-            .on_action(cx.listener(|this, _: &NewCommandWindow, _, cx| {
-                this.open_new_command_window_action(cx);
-            }))
             .on_action(cx.listener(|this, _: &CloseActiveTab, window, cx| {
                 this.close_active_tab_action(Some(window), cx);
-            }))
-            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
-                this.request_close_window_or_hide(Some(window), cx);
-            }))
-            .on_action(cx.listener(|_, _: &HideApp, _, cx| {
-                cx.hide();
-            }))
-            .on_action(cx.listener(|_, _: &HideOtherApps, _, cx| {
-                cx.hide_other_apps();
-            }))
-            .on_action(cx.listener(|_, _: &ShowAllApps, _, cx| {
-                cx.unhide_other_apps();
-            }))
-            .on_action(cx.listener(|_, _: &MinimizeWindow, window, _| {
-                window.minimize_window();
-            }))
-            .on_action(cx.listener(|_, _: &ZoomWindow, window, _| {
-                window.zoom_window();
             }))
             .on_action(cx.listener(|this, _: &ExecuteSql, window, cx| {
                 this.trigger_active_sql_execute(false, window, cx);
@@ -4676,117 +4589,6 @@ impl Render for WorkbenchRootView {
                 if !this.has_blocking_overlay(cx) {
                     this.app_state
                         .update(cx, |s, cx| s.activate_tab_index(8, cx));
-                }
-            }))
-            // Native OS Menu actions
-            .on_action(cx.listener(|this, _: &AboutZql, _, cx| {
-                if this.has_blocking_overlay(cx) {
-                    return;
-                }
-                this.app_state.update(cx, |s, cx| {
-                    s.open_settings(Some(SettingsSection::About), cx);
-                });
-            }))
-            .on_action(cx.listener(|this, _: &CheckUpdates, window, cx| {
-                this.app_state.update(cx, |s, cx| {
-                    s.open_settings(Some(SettingsSection::About), cx);
-                });
-                crate::updates::check_updates_into_state(
-                    this.app_state.clone(),
-                    this.tokio_rt.clone(),
-                    true,
-                    true,
-                    window,
-                    cx,
-                );
-            }))
-            .on_action(cx.listener(|this, _: &OpenDataDir, _, cx| {
-                let dir = this.services.store.home().root().to_path_buf();
-                this.open_dir_in_os_async(dir, AppMsg::MenuOpenDataDir, cx);
-            }))
-            .on_action(cx.listener(|this, _: &OpenLogsDir, _, cx| {
-                let dir = this.services.store.home().logs_dir();
-                this.open_dir_in_os_async(dir, AppMsg::MenuOpenLogsDir, cx);
-            }))
-            .on_action(cx.listener(|this, _: &InstallZqlCli, _, cx| {
-                let locale = this.app_state.read(cx).locale();
-                match install_zql_cli_for(locale) {
-                    Ok(msg) => {
-                        this.app_state.update(cx, |s, cx| {
-                            s.set_status(
-                                WorkspaceStatus {
-                                    kind: StatusKind::Success,
-                                    text: msg,
-                                    detail: None,
-                                },
-                                cx,
-                            );
-                        });
-                    }
-                    Err(err) => {
-                        this.app_state.update(cx, |s, cx| {
-                            s.push_error(AppMsg::MenuInstallZqlCli.get(locale), None, err, cx);
-                        });
-                    }
-                }
-            }))
-            .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
-                if this.request_quit(cx) {
-                    cx.quit();
-                }
-            }))
-            .on_action(cx.listener(|this, _: &OpenConnectionsMgmt, _, cx| {
-                if !this.has_blocking_overlay(cx) {
-                    this.app_state.update(cx, |s, cx| {
-                        s.open_management(ManagementSection::Connections, cx)
-                    });
-                }
-            }))
-            .on_action(cx.listener(|this, _: &OpenDataSearchMgmt, _, cx| {
-                if !this.has_blocking_overlay(cx) {
-                    this.app_state.update(cx, |s, cx| {
-                        s.open_management(ManagementSection::DataSearch, cx)
-                    });
-                }
-            }))
-            .on_action(cx.listener(|this, _: &OpenBackupsMgmt, _, cx| {
-                if !this.has_blocking_overlay(cx) {
-                    this.app_state.update(cx, |s, cx| {
-                        s.open_management(ManagementSection::Backups, cx)
-                    });
-                }
-            }))
-            .on_action(cx.listener(|this, _: &OpenDiagnosticsMgmt, _, cx| {
-                if !this.has_blocking_overlay(cx) {
-                    this.app_state.update(cx, |s, cx| {
-                        s.open_management(ManagementSection::Sessions, cx)
-                    });
-                }
-            }))
-            .on_action(cx.listener(|this, _: &OpenSchemaDiffMgmt, _, cx| {
-                if !this.has_blocking_overlay(cx) {
-                    this.app_state.update(cx, |s, cx| {
-                        s.open_management(ManagementSection::SchemaDiff, cx)
-                    });
-                }
-            }))
-            .on_action(cx.listener(|this, _: &OpenMigrationMgmt, _, cx| {
-                if !this.has_blocking_overlay(cx) {
-                    this.app_state.update(cx, |s, cx| {
-                        s.open_management(ManagementSection::SchemaExport, cx)
-                    });
-                }
-            }))
-            .on_action(cx.listener(|this, _: &OpenMcpMgmt, _, cx| {
-                if !this.has_blocking_overlay(cx) {
-                    this.app_state
-                        .update(cx, |s, cx| s.open_management(ManagementSection::Mcp, cx));
-                }
-            }))
-            .on_action(cx.listener(|this, _: &OpenAuditMgmt, _, cx| {
-                if !this.has_blocking_overlay(cx) {
-                    this.app_state
-                        .update(cx, |s, cx| s.open_management(ManagementSection::Audit, cx));
                 }
             }))
             // Winc floating dual-panel shell on `app_bg` + transparent bottom StatusBar
@@ -4940,7 +4742,7 @@ mod close_guard_tests {
         let mut tabs = vec![
             DocumentTab {
                 id: DocumentTabId::CommandWindow("cmd-1".into()),
-                title: AppMsg::TabCommandWindow.get(Locale::ZhCn).into(),
+                title: WorkbenchMsg::TabCommandWindow.get(Locale::ZhCn).into(),
                 connection_id: 1,
                 execution_schema: None,
                 dirty: false,
@@ -5002,21 +4804,21 @@ mod close_guard_tests {
 
     #[test]
     fn build_schema_catalog_from_complete_loads_unthrottled_and_deduplicates_views() {
-        let mut raw_objects: Vec<zql_engine::RawObjectSummary> = (0..500usize)
-            .map(|i| zql_engine::RawObjectSummary {
+        let mut raw_objects: Vec<zql_core::RawObjectSummary> = (0..500usize)
+            .map(|i| zql_core::RawObjectSummary {
                 schema_name: Some("sales".into()),
                 name: format!("tbl_{i:04}"),
                 object_type: "TABLE".into(),
                 remarks: None,
             })
             .collect();
-        raw_objects.push(zql_engine::RawObjectSummary {
+        raw_objects.push(zql_core::RawObjectSummary {
             schema_name: Some("sales".into()),
             name: "v_orders".into(),
             object_type: "VIEW".into(),
             remarks: Some("订单视图".into()),
         });
-        raw_objects.push(zql_engine::RawObjectSummary {
+        raw_objects.push(zql_core::RawObjectSummary {
             schema_name: Some("sales".into()),
             name: "mv_daily".into(),
             object_type: "MATERIALIZED_VIEW".into(),
@@ -5027,7 +4829,7 @@ mod close_guard_tests {
             schema_name: Some("sales".into()),
             objects: Arc::new(raw_objects),
             schema_objects: Arc::new(vec![
-                zql_engine::SchemaObjectSummary {
+                zql_core::SchemaObjectSummary {
                     kind: SchemaObjectKind::View,
                     schema_name: Some("sales".into()),
                     name: "v_orders".into(),
@@ -5035,7 +4837,7 @@ mod close_guard_tests {
                     object_key: "View:sales:v_orders".into(),
                     subtype: None,
                 },
-                zql_engine::SchemaObjectSummary {
+                zql_core::SchemaObjectSummary {
                     kind: SchemaObjectKind::MaterializedView,
                     schema_name: Some("sales".into()),
                     name: "mv_daily".into(),
@@ -5043,7 +4845,7 @@ mod close_guard_tests {
                     object_key: "MaterializedView:sales:mv_daily".into(),
                     subtype: None,
                 },
-                zql_engine::SchemaObjectSummary {
+                zql_core::SchemaObjectSummary {
                     kind: SchemaObjectKind::Function,
                     schema_name: Some("sales".into()),
                     name: "calc_tax".into(),
@@ -5051,7 +4853,7 @@ mod close_guard_tests {
                     object_key: "Function:sales:calc_tax".into(),
                     subtype: Some("SCALAR".into()),
                 },
-                zql_engine::SchemaObjectSummary {
+                zql_core::SchemaObjectSummary {
                     kind: SchemaObjectKind::Procedure,
                     schema_name: Some("sales".into()),
                     name: "sync_ledger".into(),
@@ -5059,7 +4861,7 @@ mod close_guard_tests {
                     object_key: "Procedure:sales:sync_ledger".into(),
                     subtype: None,
                 },
-                zql_engine::SchemaObjectSummary {
+                zql_core::SchemaObjectSummary {
                     kind: SchemaObjectKind::Sequence,
                     schema_name: Some("sales".into()),
                     name: "seq_id".into(),
@@ -5067,7 +4869,7 @@ mod close_guard_tests {
                     object_key: "Sequence:sales:seq_id".into(),
                     subtype: None,
                 },
-                zql_engine::SchemaObjectSummary {
+                zql_core::SchemaObjectSummary {
                     kind: SchemaObjectKind::Trigger,
                     schema_name: Some("sales".into()),
                     name: "trg_audit".into(),
@@ -5109,7 +4911,7 @@ mod close_guard_tests {
 
     #[test]
     fn namespace_fetch_isolation_and_error_retry_never_creates_empty_catalog_shell() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         // 首次连接未拉取命名空间：允许拉取
         assert!(should_fetch_connection_namespaces(&state, 42));
         assert!(!state.catalogs.contains_key(&42));
@@ -5214,19 +5016,27 @@ mod close_guard_tests {
             "workbench.rs 生产代码不得残留 EXPLORER_PAGE_SIZE 前端分页切片"
         );
         assert!(
-            prod.contains("list_complete_schema_catalog"),
-            "workbench.rs 必须接入 list_complete_schema_catalog 全量共享目录"
+            prod.contains("complete_schema_catalog("),
+            "workbench.rs 必须接入 complete_schema_catalog 全量共享目录"
         );
         assert!(
             prod.contains("GlobalState::is_in_deferred_context(cx)"),
             "close_topmost_modal 必须校验 GlobalState::is_in_deferred_context(cx)"
         );
+        for forbidden in ["zql_engine", "zql_store", "zql_ops", "tokio::", "std::fs"] {
+            assert!(
+                !prod.contains(forbidden),
+                "zql-ui-workbench 生产源码禁止直连原生/后端符号 `{forbidden}`"
+            );
+        }
 
-        let app_src = include_str!("app.rs");
-        let app_prod_end = app_src.find("#[cfg(test)]").unwrap_or(app_src.len());
+        let shortcuts_src = include_str!("global_shortcuts.rs");
+        let shortcuts_prod_end = shortcuts_src
+            .find("#[cfg(test)]")
+            .unwrap_or(shortcuts_src.len());
         assert!(
-            app_src[..app_prod_end].contains("GlobalState::is_in_deferred_context(cx)"),
-            "app.rs 全局 CloseModal 入口必须校验 GlobalState::is_in_deferred_context(cx)"
+            shortcuts_src[..shortcuts_prod_end].contains("GlobalState::is_in_deferred_context(cx)"),
+            "global_shortcuts.rs 全局 CloseModal 入口必须校验 GlobalState::is_in_deferred_context(cx)"
         );
 
         let inv_fn_start = prod
@@ -5241,11 +5051,11 @@ mod close_guard_tests {
             .find("invalidate_connection(connection_id)")
             .expect("invalidate_connection call");
         let evict_pos = inv_fn_body
-            .find("services.engine.pools.evict(connection_id)")
-            .expect("pools.evict call");
+            .find("evict_pool(connection_id)")
+            .expect("evict_pool call");
         assert!(
             inv_meta_pos < evict_pos,
-            "invalidate_and_refresh 必须先失效引擎元数据缓存再淘汰连接池"
+            "invalidate_and_refresh 必须先失效后端元数据缓存再淘汰连接池"
         );
         assert!(
             inv_fn_body
@@ -5256,7 +5066,7 @@ mod close_guard_tests {
 
     #[test]
     fn force_reload_bypasses_cached_schema_catalog_even_after_concurrent_stale_writeback() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         let mut stale_cat = SchemaCatalog {
             active_schema: Some("public".into()),
             schemas: vec!["public".into()],
@@ -5309,19 +5119,25 @@ mod close_guard_tests {
         );
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[tokio::test]
-    async fn cancel_sql_file_target_cancels_coordinator_by_op_id_or_active_file_match() {
-        let dir = std::env::temp_dir().join(format!("zql-p1-1-cancel-{}", uuid::Uuid::new_v4()));
-        let services = AppServices::from_store(Arc::new(
+    async fn cancel_operation_via_workbench_client_cancels_active_coordinator_task() {
+        use zql_client::WorkbenchClient as _;
+
+        let dir = std::env::temp_dir().join(format!("zql-wb-cancel-{}", uuid::Uuid::new_v4()));
+        let services = zql_ops::AppServices::from_store(Arc::new(
             zql_store::Store::open_with_crypto(
                 zql_store::AppHome::new(dir.clone()),
-                Arc::new(zql_store::CryptoService::new("p1-1-cancel-test-key")),
+                Arc::new(zql_store::CryptoService::new("wb-cancel-test-key")),
             )
             .unwrap(),
         ));
+        let client = zql_client_local::LocalWorkbenchClient::with_handle(
+            services.clone(),
+            tokio::runtime::Handle::current(),
+        );
 
-        // 1. Explicit operation_id cancellation
-        let guard1 = services
+        let guard = services
             .ops
             .coordinator
             .register_guarded(
@@ -5333,79 +5149,35 @@ mod close_guard_tests {
             )
             .await
             .unwrap();
-        let tok1 = guard1.cancel_token();
-        assert!(!tok1.is_cancelled());
-        let hit1 = cancel_sql_file_target(
-            &services.ops,
-            &services.store,
-            &SqlFileCancelTarget {
-                connection_id: 7,
-                job_id: Some(101),
-                operation_id: Some("sqlfile:101".into()),
-                file_path: "/tmp/big.sql".into(),
-            },
-        )
-        .await;
-        assert!(
-            hit1,
-            "P1-1: explicit sqlfile:<id> target must cancel active coordinator task"
-        );
-        assert!(tok1.is_cancelled());
-        guard1.finish();
-
-        // 2. Fallback match by (connection_id, file_name) when job_id/operation_id not yet resolved
-        let guard2 = services
-            .ops
-            .coordinator
-            .register_guarded(
-                "sqlfile:202",
-                OperationKind::SqlFile,
-                Some(8),
-                "migration.sql",
-                2048,
-            )
+        let tok = guard.cancel_token();
+        assert!(!tok.is_cancelled());
+        let hit = client
+            .ops()
+            .cancel_operation("sqlfile:101".into())
             .await
             .unwrap();
-        let tok2 = guard2.cancel_token();
-        let hit2 = cancel_sql_file_target(
-            &services.ops,
-            &services.store,
-            &SqlFileCancelTarget {
-                connection_id: 8,
-                job_id: None,
-                operation_id: None,
-                file_path: "/var/data/migration.sql".into(),
-            },
-        )
-        .await;
         assert!(
-            hit2,
-            "P1-1: fallback match by file_name on connection must cancel active task"
+            hit,
+            "WorkbenchClient::ops().cancel_operation must cancel active coordinator task"
         );
-        assert!(tok2.is_cancelled());
-        guard2.finish();
+        assert!(tok.is_cancelled());
+        guard.finish();
 
-        // 3. Non-existent task returns false so drawer keeps retrying until backend registers
-        let miss = cancel_sql_file_target(
-            &services.ops,
-            &services.store,
-            &SqlFileCancelTarget {
-                connection_id: 99,
-                job_id: Some(999),
-                operation_id: Some("sqlfile:999".into()),
-                file_path: "/tmp/nonexistent.sql".into(),
-            },
-        )
-        .await;
+        let miss = client
+            .ops()
+            .cancel_operation("sqlfile:999".into())
+            .await
+            .unwrap();
         assert!(!miss);
 
+        drop(client);
         drop(services);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn metadata_request_tracker_guards_catalog_namespaces_remarks_and_columns_against_stale_responses()
-     {
+    {
         let mut tracker = MetadataRequestTracker::default();
 
         // 1. Invalidation synchronously increments catalog_seq even for non-sidebar schema (P1-2)
@@ -5493,7 +5265,7 @@ mod close_guard_tests {
 
     #[test]
     fn blocking_overlay_gates_workspace_and_palette_shortcuts_accurately() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         assert!(!should_block_workspace_shortcut(&state, false));
         assert!(!should_block_palette_shortcut(&state, false));
 
@@ -5654,7 +5426,7 @@ mod close_guard_tests {
 
     #[test]
     fn resolve_focus_background_task_plan_routes_sql_file_command_window_and_management() {
-        let mut state = AppState::new(None);
+        let mut state = AppState::new_noop();
         state.connections = vec![
             zql_core::ConnectionProfile {
                 id: 1,
@@ -5790,8 +5562,8 @@ mod close_guard_tests {
 
     #[test]
     fn connections_changed_refresh_decision_avoids_duplicates_and_recovers_missing_or_errored_catalogs()
-     {
-        let mut state = AppState::new(None);
+    {
+        let mut state = AppState::new_noop();
         state.active_connection_id = Some(1);
         state.explorer_schema = Some("public".into());
 
@@ -5858,19 +5630,17 @@ mod close_guard_tests {
     }
 
     #[test]
-    fn wave4_source_guards_enforce_app_integration_contracts() {
+    fn wave4_source_guards_enforce_workbench_integration_contracts() {
         let wb = include_str!("workbench.rs");
         let wb_prod = &wb[..wb.find("#[cfg(test)]").unwrap_or(wb.len())];
-        let app = include_str!("app.rs");
-        let app_prod = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
-        let menus = include_str!("menus.rs");
-        let menus_prod = &menus[..menus.find("#[cfg(test)]").unwrap_or(menus.len())];
+        let shortcuts = include_str!("global_shortcuts.rs");
+        let shortcuts_prod =
+            &shortcuts[..shortcuts.find("#[cfg(test)]").unwrap_or(shortcuts.len())];
 
-        // P1-1: SqlWorkspaceView wired with real .with_cancel_file
-        assert!(wb_prod.contains(".with_cancel_file("));
-        assert!(wb_prod.contains("ops.coordinator.cancel("));
+        // Background task cancellation routes through WorkbenchClient::ops().cancel_operation
+        assert!(wb_prod.contains("cancel_operation("));
 
-        // P1-3: manual refresh invalidates moka cache BEFORE emitting MetadataInvalidated
+        // P1-3: manual refresh invalidates backend cache BEFORE emitting MetadataInvalidated
         let manual_start = wb_prod
             .find("fn trigger_manual_metadata_refresh(")
             .expect("trigger_manual_metadata_refresh exists");
@@ -5882,24 +5652,27 @@ mod close_guard_tests {
         let inv_pos = manual_body
             .find("invalidate_connection(connection_id)")
             .expect("invalidate_connection in manual refresh");
+        let evict_manual_pos = manual_body
+            .find("evict_pool(connection_id)")
+            .expect("evict_pool in manual refresh");
         let emit_pos = manual_body
             .find("WorkbenchEvent::MetadataInvalidated")
             .expect("emit MetadataInvalidated in manual refresh");
         assert!(
-            inv_pos < emit_pos,
-            "P1-3: manual refresh must invalidate engine moka cache BEFORE emitting MetadataInvalidated"
+            inv_pos < evict_manual_pos && evict_manual_pos < emit_pos,
+            "P1-3: manual refresh must invalidate metadata cache -> evict_pool BEFORE emitting MetadataInvalidated"
         );
 
         // P1-3 (explorer refresh/retry path): invalidate_and_refresh clears racing frontend caches
-        // and self-suppress re-emits MetadataInvalidated AFTER engine moka invalidation completes
+        // and self-suppress re-emits MetadataInvalidated AFTER backend invalidation completes
         let inv_fn_end = wb_prod[manual_end..]
             .find("fn ensure_connection_namespaces(")
             .map(|r| manual_end + r)
             .expect("ensure_connection_namespaces follows invalidate_and_refresh");
         let inv_fn_body = &wb_prod[manual_end..inv_fn_end];
         let post_evict_pos = inv_fn_body
-            .find("services.engine.pools.evict(connection_id)")
-            .expect("pools.evict in invalidate_and_refresh");
+            .find("evict_pool(connection_id)")
+            .expect("evict_pool in invalidate_and_refresh");
         let post_tail = &inv_fn_body[post_evict_pos..];
         let post_clear_pos = post_tail
             .find("this.clear_frontend_metadata_caches(connection_id, schema.as_deref(), cx)")
@@ -5917,11 +5690,11 @@ mod close_guard_tests {
             post_clear_pos < post_suppress_pos
                 && post_suppress_pos < post_emit_pos
                 && post_emit_pos < post_refresh_pos,
-            "P1-3: invalidate_and_refresh must clear frontend caches -> suppress self -> re-emit MetadataInvalidated -> force refresh AFTER engine moka invalidation"
+            "P1-3: invalidate_and_refresh must clear frontend caches -> suppress self -> re-emit MetadataInvalidated -> force refresh AFTER backend invalidation"
         );
 
-        // P1-6 / UI-02: both app.rs and workbench.rs check blocking overlays
-        assert!(app_prod.contains("has_blocking_overlay"));
+        // P1-6 / UI-02: both global_shortcuts.rs and workbench.rs check blocking overlays
+        assert!(shortcuts_prod.contains("has_blocking_overlay"));
         assert!(wb_prod.contains("has_blocking_overlay"));
 
         // UI-13 / UI-15 / UI-16 / P-02 / P-05
@@ -5931,6 +5704,7 @@ mod close_guard_tests {
         assert!(wb_prod.contains("has_any_running_guard"));
         assert!(wb_prod.contains("WorkbenchEvent::TabIdChanged"));
         assert!(wb_prod.contains("WorkbenchEvent::FocusBackgroundTask"));
+        assert!(wb_prod.contains("WorkbenchEvent::RequestLogout"));
         assert!(wb_prod.contains("resolve_new_sql_tab_schema"));
 
         // P2-1 / P2-11: transient sidebar width + left button check + mouse_up_out + commit
@@ -5939,28 +5713,13 @@ mod close_guard_tests {
         assert!(wb_prod.contains("on_mouse_up_out"));
         assert!(wb_prod.contains("ev.pressed_button != Some(MouseButton::Left)"));
 
-        // P2-2: menus.rs uses non-blocking spawn (never .status()), workbench calls async helper
-        assert!(menus_prod.contains(".spawn()"));
-        assert!(!menus_prod.contains(".status()"));
-        assert!(wb_prod.contains("open_dir_in_os_async"));
-
-        // P2-9: app.rs startup update check respects auto_check_updates
-        assert!(app_prod.contains("auto_check_updates"));
-
         // ExecuteCommand routes all desktop `mgmt.*` commands (including `mgmt.pool`) via
-        // shared `management_section_for_command`, matching CommandPaletteModal and visual script.
+        // shared `management_section_for_command`, matching CommandPaletteModal.
         assert!(wb_prod.contains("management_section_for_command("));
     }
 
     #[test]
     fn execute_command_routes_all_palette_mgmt_commands_including_pool() {
-        let steps = crate::visual_script::parse_visual_script("cmd:mgmt.pool");
-        assert_eq!(
-            steps,
-            vec![crate::visual_script::VisualStep::Command(
-                "mgmt.pool".into()
-            )]
-        );
         assert_eq!(
             management_section_for_command("mgmt.pool"),
             Some(ManagementSection::Pool)
@@ -5980,6 +5739,25 @@ mod close_guard_tests {
                 section,
                 ManagementSection::Users | ManagementSection::Access
             ));
+        }
+    }
+
+    impl WorkbenchRootView {
+        pub(crate) fn set_active_sql_tx_for_test(
+            &self,
+            tx: zql_core::SqlTransactionInfo,
+            cx: &mut Context<Self>,
+        ) -> bool {
+            for view in self.tab_views.values() {
+                if let TabView::Sql(sql_view) = view {
+                    sql_view.update(cx, |ws, cx| {
+                        ws.active_tx = Some(tx.clone());
+                        cx.notify();
+                    });
+                    return true;
+                }
+            }
+            false
         }
     }
 }

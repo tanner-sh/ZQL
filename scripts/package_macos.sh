@@ -43,6 +43,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --profile)
+      [[ $# -ge 2 ]] || { echo "错误：--profile 需要构建配置参数" >&2; exit 2; }
       ZQL_RELEASE_PROFILE="$2"
       shift 2
       ;;

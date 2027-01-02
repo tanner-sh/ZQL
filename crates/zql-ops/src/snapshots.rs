@@ -1,27 +1,16 @@
-use crate::diff::{SchemaDiffResponse, compare_snapshot_drift};
+use crate::diff::compare_snapshot_drift;
 use crate::i18n::diff_transfer as i18n;
 use crate::i18n::diff_transfer::DiffTransferMsg;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use zql_core::{AuditLogEntry, ErrorCode, ObjectDetail, ZqlError, ZqlResult};
+pub use zql_core::dto::ops::SchemaDriftResponse;
+use zql_core::{ErrorCode, ObjectDetail, ZqlError, ZqlResult};
 use zql_engine::EngineHub;
 use zql_store::{
     AuditLogQuery, NewAuditEvent, SchemaSnapshotCaptureResult, SchemaSnapshotRecord,
     SchemaSnapshotTargetRecord, Store,
 };
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct SchemaDriftResponse {
-    pub baseline_id: i64,
-    pub captured_at: String,
-    pub diff: SchemaDiffResponse,
-    pub warnings: Vec<String>,
-    pub audit_events: Vec<AuditLogEntry>,
-    pub audit_notice: String,
-}
 
 type SnapshotCaptureLockMap = HashMap<(i64, String), Arc<tokio::sync::Mutex<()>>>;
 
@@ -187,6 +176,21 @@ impl SchemaSnapshotService {
     ) -> ZqlResult<Vec<SchemaSnapshotRecord>> {
         self.store
             .list_schema_snapshots(connection_id, schema_name, limit)
+    }
+
+    /// Delete a stored schema snapshot and append a `SCHEMA_SNAPSHOT_DELETE` audit event.
+    pub fn delete(&self, snapshot_id: i64, actor: &str) -> ZqlResult<()> {
+        let snap = self.store.get_schema_snapshot(snapshot_id)?;
+        self.store.delete_schema_snapshot(snapshot_id)?;
+        let _ = self.store.append_audit_log(&NewAuditEvent {
+            actor: actor.into(),
+            action: "SCHEMA_SNAPSHOT_DELETE".into(),
+            connection_id: Some(snap.connection_id),
+            target: Some(format!("schema_snapshot:{snapshot_id}")),
+            detail: Some(format!("schema={}, snapshotId={snapshot_id}", snap.schema_name)),
+            ..Default::default()
+        });
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
